@@ -2,14 +2,13 @@
 
 import argparse
 from collections.abc import Iterable
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
 from check_cli import CHECKS
-from plan_work import valid_path
+from plan_work import plan_work, read_features, read_work_items, valid_path
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -17,8 +16,8 @@ ROOT = TOOLS.parent
 
 
 def read_work() -> dict:
-    output = subprocess.check_output([sys.executable, "-B", TOOLS / "plan_work.py", "--json"])
-    return json.loads(output)["work"]
+    features = read_features(ROOT)
+    return plan_work(features, read_work_items(ROOT, features))["work"]
 
 
 def workflows_for(work: dict, names: Iterable[str]) -> list[str]:
@@ -90,15 +89,26 @@ def main() -> int:
         names = dict.fromkeys(args.work_ids)
         workflows = workflows_for(work, work if args.validate else names)
         if args.validate:
+            for name, item in work.items():
+                if item["state"] != "done":
+                    continue
+                if not item["workflows"]:
+                    raise ValueError(f"{name}: completed work needs a registered acceptance workflow")
+                for dependency in item["requires"]:
+                    if work[dependency]["state"] != "done":
+                        raise ValueError(f"{name}: unfinished prerequisite {dependency!r}")
             print(f"Validated {len(work)} work items against {len(CHECKS)} CLI workflows.")
             return 0
-        if not workflows:
-            raise ValueError("the selected work items declare no CLI workflows")
+        missing = [name for name in names if not work[name]["workflows"]]
+        if missing and args.gut:
+            raise ValueError(f"these work items declare no CLI workflows: {', '.join(missing)}")
         if args.files is not None or args.base is not None:
             paths = args.files if args.files is not None else changed_files(args.base)
             claims = {path for name in names for path in work[name]["files"]}
             audit_files(paths, claims)
             print(f"Checked ownership of {len(set(paths))} paths.")
+        if missing:
+            print(f"No CLI workflows registered for: {', '.join(missing)}")
         print(f"Workflows: {' '.join(workflows)}", flush=True)
         if not args.gut or args.dry_run:
             return 0

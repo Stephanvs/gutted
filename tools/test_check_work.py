@@ -106,6 +106,21 @@ class CheckWorkTests(unittest.TestCase):
         self.assert_rejected("unknown work id 'missing'", "a", "missing")
         self.write_work("b", ["core/b/"], [])
         self.assert_rejected("declare no CLI workflows", "b", "--gut", "gut.exe")
+        self.assert_rejected("declare no CLI workflows", "a", "b", "--gut", "gut.exe")
+        self.assertEqual(self.invoke("b", "--files", "core/b/test.blood").returncode, 0)
+
+    def test_completed_work_needs_evidence_and_completed_prerequisites(self):
+        self.write("docs/analysis/features.tsv", "id\tstatus\nanalysis.a\tplanned\nanalysis.b\tdone\n")
+        self.write_work("b", ["core/b/"], [])
+        self.assert_rejected("completed work needs a registered acceptance workflow", "--validate")
+        self.write_work("b", ["core/b/"], ["reading"])
+        path = self.manifests / "b.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["requires"] = ["a"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assert_rejected("unfinished prerequisite 'a'", "--validate")
+        self.write("docs/analysis/features.tsv", "id\tstatus\nanalysis.a\tdone\nanalysis.b\tdone\n")
+        self.assertEqual(self.invoke("--validate").returncode, 0)
 
     def test_audits_union_of_literal_files_and_directories(self):
         result = self.invoke("a", "b", "--files", "core/a.blood", "core/a/child.blood", "core/b/with spaces.blood")
