@@ -1,0 +1,141 @@
+namespace gutted
+
+priv fn copy_type_ref(name: str) -> gutted.model.Type { .Named(gutted.model.TypeId.of(name)) }
+
+priv fn copy_type_edit(name: str, move shape: gutted.model.Shape) -> gutted.model.Edit {
+    .Say(.Type(.{ name: name.clone(), shape: move shape }))
+}
+
+priv fn copy_type_fixture() -> Saved {
+    Saved { journal: journal_with([
+        copy_type_edit("Root", .Alias(copy_type_ref("struct CopyNode"))),
+        copy_type_edit("struct CopyNode", .Struct { size: 32, fields: [
+            .{ name: "next", offset: 0, of: .Pointer(copy_type_ref("Root")) },
+            .{ name: "handlers", offset: 8, of: .Array { of: copy_type_ref("CopyCallback"), count: 2 } },
+            .{ name: "payload", offset: 24, of: copy_type_ref("union CopyData") },
+        ] }),
+        copy_type_edit("CopyCallback", .Alias(.Pointer(.Function(.{
+            result: copy_type_ref("Count"), parameters: [.{ name: "node", of: .Pointer(copy_type_ref("struct CopyNode")) }],
+        })))),
+        copy_type_edit("union CopyData", .Union { size: 8, fields: [
+            .{ name: "count", offset: 0, of: copy_type_ref("Count") },
+            .{ name: "root", offset: 0, of: .Pointer(copy_type_ref("Root")) },
+        ] }),
+        copy_type_edit("Count", .Alias(.Integer { size: 4, signed: false })),
+        copy_type_edit("Unrelated", .Alias(.Void)),
+    ]) }
+}
+
+test "copy type records the cyclic dependency closure once and reuses an identical destination declaration" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let saved = copy_type_fixture()
+        let source = Session.open(tiny(), saved)?
+        let other = Option.Some(move source)
+        let .Some(original) = other else { fail NotFound {} }
+        let source_revision = original.program.revision()
+        let destination = Session.open(tiny(), Saved { journal: journal_with([
+            copy_type_edit("Count", .Alias(.Integer { size: 4, signed: false })),
+        ]) })?
+        let request = cli.parse<Request>(["copy-type", "source", "Root"])?
+        let reply = destination.ask_with_inputs(std.json.decode<Request>(std.json.encode(request))?, asker("copy"), [], other)?
+        assert reply.answer == .Done("Copied 4 types for 'Root'.") && reply.additions.suggestions.is_empty()
+        assert reply.additions.journal.lines().len() == 1
+        let entry = std.json.decode<gutted.model.Entry>(reply.additions.journal.trim())?
+        let .Did(edits) = entry.act else { fail NotFound {} }
+        let names = ["Root", "struct CopyNode", "CopyCallback", "union CopyData"]
+        assert [edit.slot() for edit in edits] == [.Type(gutted.model.TypeId.of(name)) for name in names]
+
+        let reopened = Session.open(tiny(), destination.saved)?
+        for name in names {
+            let id = gutted.model.TypeId.of(name)
+            let before = original.program.declaration(id) ?? fail NotFound {}
+            assert reopened.program.declaration(id) is .Some(after) && after.value == before.value
+        }
+        assert reopened.program.declaration(gutted.model.TypeId.of("Unrelated")).is_none()
+        assert original.saved == saved && original.program.revision() == source_revision
+        let retry = reopened.ask(request, asker("copy"))?
+        assert retry.additions == Saved {} && retry.answer == reply.answer
+        let _ = reopened.ask(.Undo, asker("undo"))?
+        for name in names { assert reopened.program.declaration(gutted.model.TypeId.of(name)).is_none() }
+        assert reopened.program.declaration(gutted.model.TypeId.of("Count")).is_some()
+        let _ = reopened.ask(.Redo, asker("redo"))?
+        for name in names { assert reopened.program.declaration(gutted.model.TypeId.of(name)).is_some() }
+        let before = reopened.saved.clone()
+        assert (try reopened.ask_with_inputs(request, asker("again"), [], other)).err() is .Some(why)
+            && why.reason == .BadInput && why.message.contains("already has 'Root' and all its dependencies")
+        assert reopened.saved == before
+    }
+}
+
+test "copy type refuses a conflicting or denied dependency and an incomplete source closure atomically" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let source = Session.open(tiny(), copy_type_fixture())?
+        let conflicting = Saved { journal: journal_with([copy_type_edit("Count", .Alias(.Bool))]) }
+        let destination = Session.open(tiny(), conflicting)?
+        assert (try copy_type(mut destination, source, asker("conflict"), "Root")).err() is .Some(why)
+            && why.reason == .BadInput && why.message.contains("different definition of 'Count'")
+        assert destination.saved == conflicting && destination.program.declaration(gutted.model.TypeId.of("Root")).is_none()
+
+        let missing = Session.open(tiny(), Saved { journal: journal_with([
+            copy_type_edit("Root", .Alias(.Pointer(copy_type_ref("Count")))),
+        ]) })?
+        assert (try copy_type(mut destination, missing, asker("missing"), "Root")).err() is .Some(why)
+            && why.reason == .BadInput && why.message.contains("Source type 'Root' refers to an undeclared type")
+        assert (try copy_type(mut destination, source, asker("bad root"), "unknown")).err() is .Some(why) && why.reason == .NotFound
+        assert destination.saved == conflicting
+
+        let excluded = Saved { journal: journal_with([.Deny(.Type(gutted.model.TypeId.of("Count")))]) }
+        let destination = Session.open(tiny(), excluded)?
+        assert (try copy_type(mut destination, source, assistant("excluded"), "Root")).err() is .Some(why)
+            && why.reason == .BadInput && why.message.contains("explicitly excludes 'Count'")
+        assert destination.saved == excluded && destination.program.declaration(gutted.model.TypeId.of("Root")).is_none()
+    }
+}
+
+test "copy type follows dependencies past the maximum graph depth" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let source = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        for i in 0u64..72 {
+            draft.say(.Type(.{ name: "Alias$i", shape: .Alias(copy_type_ref("Alias${i + 1}")) }))
+        }
+        draft.say(.Type(.{ name: "Alias72", shape: .Alias(.Bool) }))
+        tell(mut source, PERSON, move draft)
+        let destination = Session.open(tiny(), Saved {})?
+        let reply = copy_type(mut destination, source, asker("chain"), "Alias0")?
+        assert reply.answer == .Done("Copied 73 types for 'Alias0'.")
+        assert destination.program.declaration(gutted.model.TypeId.of("Alias72")).is_some()
+    }
+}
+
+layer Monitor.StopTypeCopy: gutted.analysis.Monitor {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { checks.fetch_add(1, .Relaxed) >= 3 }
+}
+
+test "copy type checks target alignments, escaped journal size, and cancellation before committing" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let source = Session.open(tiny(), copy_type_fixture())?
+        let target = Session.open(tiny(), Saved {})?
+        target.target.pointer_alignment = 4
+        assert (try copy_type(mut target, source, asker("alignment"), "Count")).err() is .Some(why)
+            && why.reason == .BadInput && why.message.contains("incompatible type layouts or processors")
+        assert target.saved == Saved {}
+
+        let destination = Session.open(tiny(), Saved {})?
+        provide { Monitor.StopTypeCopy } {
+            assert (try copy_type(mut destination, source, asker("cancel"), "Count")).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert destination.saved == Saved {} && destination.program.declaration(gutted.model.TypeId.of("Count")).is_none()
+
+        let draft = gutted.model.Draft.new()
+        draft.say(.Type(.{ name: "Wide", shape: .Enum { size: 1, members: [
+            .{ name: "\n".repeat(MAX_STORED_OUTPUT / 2), value: 1 },
+        ] } }))
+        tell(mut source, PERSON, move draft)
+        assert (try copy_type(mut destination, source, asker("large"), "Wide")).err() is .Some(why)
+            && why.reason == .BadInput && why.message.contains("2 MiB size limit")
+        assert destination.saved == Saved {} && destination.program.declaration(gutted.model.TypeId.of("Wide")).is_none()
+    }
+}

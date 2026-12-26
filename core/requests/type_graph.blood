@@ -4,13 +4,18 @@ namespace gutted
 priv const MOST_TYPE_GRAPH_STEPS: u64 = 65_536
 
 @derive(Copy)
+priv enum TypeWalkMode { Graph { depth: u64 }, Closure }
+
+@derive(Copy)
 priv struct TypeGraphVisit {
     id: gutted.model.TypeId
     node: gutted.graph.NodeId
     level: u64
+    parent: Option<gutted.model.TypeId>
 }
 
 priv struct TypeGraphWalk {
+    mode: TypeWalkMode
     graph: gutted.graph.Graph = .{}
     nodes: Map<gutted.model.TypeId, gutted.graph.NodeId> = Map.new()
     queue: Vec<TypeGraphVisit> = []
@@ -18,13 +23,16 @@ priv struct TypeGraphWalk {
     steps: u64 = 0
 }
 
-priv fn check_type_graph() needs { gutted.analysis.Monitor } fails { Refusal } {
-    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Type graph cancelled." } }
+priv fn check_type_walk(mode: TypeWalkMode) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() {
+        fail Refusal { reason: .Cancelled, message: if mode is .Closure { "Type copy cancelled." } else { "Type graph cancelled." } }
+    }
 }
 
 priv fn TypeGraphWalk.step(mut walk: TypeGraphWalk) needs { gutted.analysis.Monitor } fails { Refusal } {
-    if walk.steps % 256 == 0 { check_type_graph()? }
+    if walk.steps % 256 == 0 { check_type_walk(walk.mode)? }
     if walk.steps >= MOST_TYPE_GRAPH_STEPS {
+        if walk.mode is .Closure { fail Refusal.bad_input("Type copy reached its dependency scan limit.", "Select a smaller type.") }
         fail Refusal.bad_input("The type graph reached its work limit.", "Use a smaller --depth or select a nested type directly.")
     }
     walk.steps += 1
@@ -43,16 +51,25 @@ priv fn TypeGraphWalk.label(mut walk: TypeGraphWalk, prefix: str, suffix: str = 
     text
 }
 
+priv fn TypeGraphWalk.copy_text(mut walk: TypeGraphWalk, bytes: u64) fails { Refusal } {
+    if walk.mode is .Closure {
+        if bytes > MAX_STORED_OUTPUT - walk.bytes { fail copy_type_limit() }
+        walk.bytes += bytes
+    }
+}
+
 priv fn TypeGraphWalk.node(
     mut walk: TypeGraphWalk, program: gutted.model.Program, id: gutted.model.TypeId, level: u64,
+    parent: Option<gutted.model.TypeId> = .None,
 ) -> gutted.graph.NodeId fails { Refusal } {
     if walk.nodes.lookup(id) is .Some(node) { return node }
-    let node = gutted.graph.NodeId { index: walk.graph.nodes.len() }
-    let known = program.declaration(id)
-    if known is .Some(declaration) {
+    let node = gutted.graph.NodeId { index: walk.nodes.len() }
+    if walk.mode is .Closure {
+        walk.queue.push(.{ id, node, level, parent })
+    } else if program.declaration(id) is .Some(declaration) {
         let text = walk.label(declaration.value.name)?
         walk.graph.nodes.push(.{ kind: .Type, text: move text })
-        walk.queue.push(.{ id, node, level })
+        walk.queue.push(.{ id, node, level, parent })
     } else {
         let text = walk.label("undeclared type")?
         walk.graph.nodes.push(.{ kind: .External, text: move text })
@@ -72,6 +89,10 @@ priv fn TypeGraphWalk.follow(
     let next = nesting + 1
     match of {
         .Named(id) => {
+            if walk.mode is .Closure {
+                let _ = walk.node(program, id, source.level + 1, .Some(source.id))?
+                return
+            }
             if walk.graph.edges.len() >= MOST_GRAPH_EDGES {
                 fail Refusal.bad_input("The type graph exceeds $MOST_GRAPH_EDGES edges.", "Use a smaller --depth or select a nested type directly.")
             }
@@ -85,50 +106,90 @@ priv fn TypeGraphWalk.follow(
         .Const(inner) => walk.follow(program, source, inner, label, "$trail const", pointer, next)?,
         .Volatile(inner) => walk.follow(program, source, inner, label, "$trail volatile", pointer, next)?,
         .Function(prototype) => {
+            walk.copy_text(prototype.convention.len())?
             walk.follow(program, source, prototype.result, label, "$trail result", pointer, next)?
             for i in 0..prototype.parameters.len() {
-                walk.follow(program, source, prototype.parameters[i].of, label, "$trail parameter ${i + 1}", pointer, next)?
+                let parameter = prototype.parameters[i]
+                walk.copy_text(parameter.name.len())?
+                walk.follow(program, source, parameter.of, label, "$trail parameter ${i + 1}", pointer, next)?
             }
         },
         _ => {},
     }
 }
 
-priv fn type_dependency_graph(
-    program: gutted.model.Program, name: str, depth: u64,
-) -> gutted.graph.Graph needs { gutted.analysis.Monitor } fails { Refusal } {
-    check_type_graph()?
-    if depth > MOST_GRAPH_DEPTH { fail Refusal.bad_input("--depth must be between 0 and $MOST_GRAPH_DEPTH.", "") }
-    if name.len() > MOST_GRAPH_NAME_BYTES { fail type_graph_label_limit() }
-    let id = gutted.model.TypeId.of(name)
-    if program.declaration(id).is_none() {
-        fail Refusal { reason: .NotFound, message: "There is no type '$name' in this program.", hint: "Use 'gut find-types' for the full type name." }
+priv fn TypeGraphWalk.root(
+    mut walk: TypeGraphWalk, program: gutted.model.Program, name: str,
+) -> gutted.graph.NodeId fails { Refusal } {
+    let limit = if walk.mode is .Closure { MAX_STORED_OUTPUT } else { MOST_GRAPH_NAME_BYTES }
+    if name.len() > limit {
+        if walk.mode is .Closure { fail copy_type_limit() }
+        fail type_graph_label_limit()
     }
-    let walk = TypeGraphWalk {}
-    let root = walk.node(program, id, 0)?
-    let title = walk.label("Type graph of ", name)?
-    walk.graph.title = move title
-    walk.graph.entries.push(root)
+    let id = gutted.model.TypeId.of(name)
+    if !(program.declaration(id) is .Some(known) && known.value.name == name) {
+        let where = if walk.mode is .Closure { "the source project" } else { "this program" }
+        fail Refusal { reason: .NotFound, message: "There is no type '$name' in $where.", hint: "Use 'gut find-types' for the full type name." }
+    }
+    walk.node(program, id, 0)?
+}
 
-    // Breadth first discovery makes the first distance final. Edges to visited nodes still count.
+/// Breadth first discovery makes the first distance final. Edges to visited nodes still count.
+priv fn TypeGraphWalk.scan(
+    mut walk: TypeGraphWalk, program: gutted.model.Program,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
     let cursor: u64 = 0
     while cursor < walk.queue.len() {
         let source = walk.queue[cursor]
-        if source.level == depth { break }
+        if walk.mode is .Graph(depth) && source.level == depth { break }
         cursor += 1
         walk.step()?
-        let known = program.declaration(source.id) ?? continue
+        let .Some(known) = program.declaration(source.id) else {
+            let parent = source.parent ?? continue
+            let owner = program.declaration(parent) ?? continue
+            fail Refusal.bad_input("Source type '${owner.value.name}' refers to an undeclared type.", "Define the dependency in the source project first.")
+        }
+        walk.copy_text(known.value.name.len())?
         match known.value.shape {
             .Struct { fields, .. } | .Union { fields, .. } => for i in 0..fields.len() {
                 let field = fields[i]
+                walk.copy_text(field.name.len())?
                 if field.name.is_empty() { walk.follow(program, source, field.of, "<anonymous $i>")? }
                 else { walk.follow(program, source, field.of, field.name)? }
             },
             .Alias(of) => walk.follow(program, source, of, "typedef")?,
-            .Enum { .. } => {},
+            .Enum { members, .. } => if walk.mode is .Closure {
+                for member in members {
+                    walk.step()?
+                    walk.copy_text(member.name.len())?
+                }
+            },
         }
     }
-    check_type_graph()?
+}
+
+priv fn type_dependency_closure(
+    program: gutted.model.Program, name: str,
+) -> Vec<TypeGraphVisit> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let walk = TypeGraphWalk { mode: .Closure }
+    let _ = walk.root(program, name)?
+    walk.scan(program)?
+    move walk.queue
+}
+
+priv fn type_dependency_graph(
+    program: gutted.model.Program, name: str, depth: u64,
+) -> gutted.graph.Graph needs { gutted.analysis.Monitor } fails { Refusal } {
+    let mode = TypeWalkMode.Graph(depth)
+    check_type_walk(mode)?
+    if depth > MOST_GRAPH_DEPTH { fail Refusal.bad_input("--depth must be between 0 and $MOST_GRAPH_DEPTH.", "") }
+    let walk = TypeGraphWalk { mode }
+    let root = walk.root(program, name)?
+    let title = walk.label("Type graph of ", name)?
+    walk.graph.title = move title
+    walk.graph.entries.push(root)
+    walk.scan(program)?
+    check_type_walk(mode)?
     move walk.graph
 }
 
@@ -138,6 +199,6 @@ priv fn type_graph(
     check_graph_layout(format, layout)?
     let graph = type_dependency_graph(session.program, name, depth)?
     let answer = render_graph(graph, format, layout)?
-    check_type_graph()?
+    check_type_walk(.Graph(depth))?
     answer
 }

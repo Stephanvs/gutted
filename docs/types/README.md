@@ -108,6 +108,12 @@ Offsets start at the outer record. Both `data.pair` and `data.raw` begin at byte
 
 The `bits` column gives a bit field's first bit and width, as in `3:6`. Count from the low bit of the displayed bytes in target byte order. Arrays occupy one row and pointers stop expansion. Use `--depth 0` for just direct members, or choose up to 16 nested levels. The default is 4. Use `--hex` for hexadecimal offsets and byte counts. A layout is limited to 10,000 rows and 2 MiB of formatted text.
 
+## Duplicate a type
+
+Use the exact stored name from `gut find-types`. The new name is a bare identifier. For example, after importing the header below, run `gut duplicate-type "struct Packet" Message` and inspect the new structure with `gut layout "struct Message"`. You can edit it without changing `struct Packet`. A pointer to the original structure inside its own definition becomes a pointer to the duplicate. Other named dependencies stay shared.
+
+Copying the typedef with `gut duplicate-type Packet MessageAlias` creates another alias of the original structure. Use the tag if you want to change the fields independently. To bring declarations into another project, use [`gut copy-type`](../comparison/README.md).
+
 ## Edit a fixed layout
 
 Save this header as `sample.h`. Import it, inspect the record, then edit its stored offsets directly. These edits do not automatically align fields.

@@ -128,6 +128,33 @@ The comparison uses visible saved declarations, including suggestions. It exclud
 
 JSON stores the counts and rows in `DiffTypes.page`. A field or enum member has its own row, so a long declaration can span pages. Use `--limit` and the returned `--after` value to continue with the same filters.
 
+## Copy a saved type
+
+Use the [two Linux builds](#compare-two-builds) and save this header as `copy-link.h` in the repository root.
+
+```c
+typedef unsigned CopyCount;
+union CopyPayload { struct CopyLink *links[2]; CopyCount count; };
+typedef struct CopyLink {
+    struct CopyLink *next;
+    union CopyPayload payload;
+} CopyLink;
+```
+
+```sh
+gut --project control_flow-O0 import types copy-link.h
+gut --project control_flow-O2 copy-type control_flow-O0 CopyLink
+gut --project control_flow-O2 show type "union CopyPayload"
+gut --project control_flow-O2 undo
+gut --project control_flow-O2 redo
+```
+
+Give the source project and the exact name from its type list, here `gut --project control_flow-O0 list types`. The projects must use compatible processors and type layouts, including byte order and calling conventions.
+
+The destination receives the `CopyLink` typedef, `struct CopyLink`, `union CopyPayload` and `CopyCount`. Gutted follows named dependencies through fields, aliases, pointers and arrays and visits recursive declarations once. The source project and unrelated declarations stay as they were.
+
+Gutted reuses identical definitions. If all definitions already match, the command reports that they are already present. A conflict anywhere in the dependency chain stops the copy before it changes the destination. For a successful copy, one `undo` removes the newly copied declarations together and `redo` restores them.
+
 ## Compare references
 
 ```sh

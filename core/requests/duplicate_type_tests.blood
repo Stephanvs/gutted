@@ -1,0 +1,114 @@
+namespace gutted
+
+priv fn copied_type_shape(session: Session, name: str) -> gutted.model.Shape fails { NotFound } {
+    let known = session.program.declaration(gutted.model.TypeId.of(name)) ?? fail NotFound {}
+    known.value.shape.clone()
+}
+
+test "type duplication preserves record layout and remaps self references through arrays and callbacks" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = saved_types("""
+            typedef struct Payload { char flag; } Payload;
+            typedef struct Node {
+                struct Node *next;
+                const struct Node *peers[2];
+                struct Node *(*build)(struct Node *node, const Payload *payload, ...);
+                Payload *payload;
+                unsigned bits:3;
+            } Node;
+            """)?
+        let before = copied_type_shape(session, "struct Node")?
+        let alias = copied_type_shape(session, "Node")?
+        let dependency = copied_type_shape(session, "struct Payload")?
+        let request = cli.parse<Request>(["duplicate-type", "struct Node", "Variant"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("copy"))?
+        assert reply.answer == .Done("Duplicated 'struct Node' as 'struct Variant'.")
+        assert reply.additions.journal.lines().len() == 1 && session.journal.entries().len() == 2
+        assert session.journal.entries()[1].act is .Did(edits) && edits.len() == 1
+
+        let .Struct { size, fields } = before else { fail NotFound {} }
+        assert fields[4].bits is .Some(bits) && bits.count == 3
+        let renamed = gutted.model.Type.Named(gutted.model.TypeId.of("struct Variant"))
+        let expected = fields[..].to_vec()
+        expected[0].of = .Pointer(renamed.clone())
+        expected[1].of = .Array { of: .Pointer(.Const(renamed.clone())), count: 2 }
+        let .Pointer(.Function(prototype)) = fields[2].of else { fail NotFound {} }
+        let callback = prototype.clone()
+        assert callback.variadic && callback.parameters.len() == 2
+        callback.result = .Pointer(renamed.clone())
+        callback.parameters[0].of = .Pointer(renamed.clone())
+        expected[2].of = .Pointer(.Function(move callback))
+
+        let reopened = Session.open(tiny(), session.saved)?
+        let saved = copied_type_shape(reopened, "struct Variant")?
+        assert saved == gutted.model.Shape.Struct { size, fields: move expected }
+        assert copied_type_shape(reopened, "struct Node")? == before && copied_type_shape(reopened, "Node")? == alias
+        assert copied_type_shape(reopened, "struct Payload")? == dependency
+        let _ = reopened.ask(.Undo, asker("undo"))?
+        assert reopened.program.declaration(gutted.model.TypeId.of("struct Variant")).is_none()
+        let _ = reopened.ask(.Redo, asker("redo"))?
+        assert copied_type_shape(reopened, "struct Variant")? == saved
+    }
+}
+
+test "type duplication keeps aliases, unions and enums in their original kinds" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = saved_types("""
+            typedef struct Item { int count; } Item;
+            union Pair { union Pair *next; Item *item; };
+            enum Status { Gone = -1, Ready = 7 };
+            """)?
+        let _ = session.ask(.DuplicateType { name: "Item", copy: "ItemAlias" }, asker("alias"))?
+        assert copied_type_shape(session, "ItemAlias")? == gutted.model.Shape.Alias(.Named(gutted.model.TypeId.of("struct Item")))
+        let _ = session.ask(.DuplicateType { name: "enum Status", copy: "State" }, asker("enum"))?
+        assert copied_type_shape(session, "enum State")? == copied_type_shape(session, "enum Status")?
+        let _ = session.ask(.DuplicateType { name: "union Pair", copy: "Partner" }, asker("union"))?
+        let .Union { size, fields } = copied_type_shape(session, "union Pair")? else { fail NotFound {} }
+        let expected = fields[..].to_vec()
+        expected[0].of = .Pointer(.Named(gutted.model.TypeId.of("union Partner")))
+        assert copied_type_shape(session, "union Partner")? == gutted.model.Shape.Union { size, fields: move expected }
+    }
+}
+
+layer Monitor.StopTypeDuplication: gutted.analysis.Monitor {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { checks.fetch_add(1, .Relaxed) >= 2 }
+}
+
+test "type duplication refuses collisions, invalid names, deep types, excess output and cancellation" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let pointer = gutted.model.Type.Void
+        for _ in 0..(MOST_NESTING + 1) { pointer = .Pointer(move pointer) }
+        let draft = gutted.model.Draft.new()
+        draft.say(.Type(.{ name: "Deep", shape: .Alias(move pointer) }))
+        draft.say(.Type(.{ name: "Busy", shape: .Alias(.Function(.{ result: .Void, parameters: [
+            .{ name: "p$i", of: .Bool } for i in 0u64..600
+        ] })) }))
+        draft.say(.Type(.{ name: "enum Taken", shape: .Enum { size: 1, members: [] } }))
+        draft.say(.Type(.{ name: "struct Source", shape: .Struct { size: 1, fields: [
+            .{ name: "value", offset: 0, of: .Bool },
+        ] } }))
+        draft.say(.Type(.{ name: "struct Big", shape: .Struct { size: 1, fields: [
+            .{ name: "\\".repeat(MAX_STORED_OUTPUT / 2), offset: 0, of: .Bool },
+        ] } }))
+        tell(mut session, PERSON, move draft)
+
+        for destination in ["Taken", "Source", "while", "struct New", "x".repeat(256)] {
+            let request = Request.DuplicateType { name: "struct Source", copy: destination.clone() }
+            assert (try session.ask(request, asker("tag"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert (try session.ask(.DuplicateType { name: "Busy", copy: "Deep" }, asker("alias"))).err() is .Some(why) && why.reason == .BadInput
+        assert (try session.ask(.DuplicateType { name: "Source", copy: "New" }, asker("missing"))).err() is .Some(why) && why.reason == .NotFound
+        assert (try session.ask(.DuplicateType { name: "Deep", copy: "New" }, asker("deep"))).err() is .Some(why) && why.message.contains("nesting limit")
+        assert (try session.ask(.DuplicateType { name: "struct Big", copy: "New" }, asker("big"))).err() is .Some(why) && why.message.contains("size limit")
+        let large_stamp = asker("large")
+        large_stamp.stamp.author = "\\".repeat(MAX_STORED_OUTPUT / 2)
+        assert (try duplicate_type(mut session, large_stamp, "struct Source", "New")).err() is .Some(why) && why.message.contains("size limit")
+        provide { Monitor.StopTypeDuplication } {
+            assert (try session.ask(.DuplicateType { name: "Busy", copy: "New" }, asker("stopped"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert session.saved == Saved {} && session.journal.entries().is_empty()
+    }
+}
