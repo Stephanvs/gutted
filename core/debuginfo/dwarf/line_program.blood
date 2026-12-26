@@ -17,9 +17,19 @@ pub struct LineHeader {
     line_range: u64 = 1
     lengths: Vec<u8> = []
     files: Vec<SourceFile> = []
+    old_folders: Vec<str> = []
 }
 
 pub fn Dwarf.read_lines(d: Dwarf, unit: DwarfUnit, mut work: Work) -> Lines {
+    read_line_program(d, unit, true, mut work)
+}
+
+pub fn Dwarf.read_files(d: Dwarf, unit: DwarfUnit, mut work: Work) -> Vec<SourceFile> {
+    let lines = read_line_program(d, unit, false, mut work)
+    move lines.files
+}
+
+priv fn read_line_program(d: Dwarf, unit: DwarfUnit, with_rows: bool, mut work: Work) -> Lines {
     let writer = LineWriter { lines: Lines {} }
     let .Some(at) = unit.lines_at else { return Lines {} }
     let c = d.sections.cursor(unit.file, .Line, at)
@@ -28,6 +38,7 @@ pub fn Dwarf.read_lines(d: Dwarf, unit: DwarfUnit, mut work: Work) -> Lines {
         return Lines {}
     }
     writer.lines.files = std.mem.take(mut header.files)
+    if !with_rows && header.version == 5 { return LineWriter.into_lines(move writer) }
     c = Cursor { data: c.data[..header.end], at: header.program, big: c.big }
     let first = LineState { is_statement: header.starts_as_statement }
     let state = first
@@ -36,36 +47,43 @@ pub fn Dwarf.read_lines(d: Dwarf, unit: DwarfUnit, mut work: Work) -> Lines {
     let is_dead = false
     let special = header.lengths.len() + 1
     while c.at < c.data.len() {
-        if !work.spend(STEPS_FOR_A_ROW) { break }
+        if !work.spend(if with_rows { STEPS_FOR_A_ROW } else { 1 }) { break }
         let op = c.u8().to_u64()
         if op >= special {
             let steps = op - special
             header.advance(mut state, steps / header.line_range)
             state.line = (state.line.to_i64() + header.line_base + (steps % header.line_range).to_i64()).to_u32()
-            if !is_dead { writer.add(state.at, state.line, state.file, state.column, state.is_statement) }
+            if with_rows && !is_dead { writer.add(state.at, state.line, state.file, state.column, state.is_statement) }
             continue
         }
         match op {
             0 => {
                 let length = c.leb()
-                let next = c.at.saturating_add(length)
-                if length == 0 || next > c.data.len() { continue }
+                if length == 0 { continue }
+                if !c.has(length) { c.fail_read(); break }
+                let next = c.at + length
                 match c.u8() {
                     1 => {
-                        if is_dead { writer.drop_run() } else { writer.finish(state.at) }
+                        if with_rows {
+                            if is_dead { writer.drop_run() } else { writer.finish(state.at) }
+                        }
                         state = first
                         is_dead = false
                     }
                     2 => {
                         state.at = c.number(std.num.min(length - 1, 8)) & largest
                         state.step = 0
-                        is_dead = d.is_discarded(unit, state.at)
-                    }
+                        is_dead = with_rows && d.is_discarded(unit, state.at)
+                    },
+                    3 if header.version < 5 => {
+                        let record = c.until(next)
+                        read_defined_file(mut record, header.old_folders, mut writer.lines.files, mut work)
+                    },
                     _ => (),
                 }
                 c.at = next
             }
-            1 => if !is_dead { writer.add(state.at, state.line, state.file, state.column, state.is_statement) },
+            1 => if with_rows && !is_dead { writer.add(state.at, state.line, state.file, state.column, state.is_statement) },
             2 => header.advance(mut state, c.leb()),
             3 => state.line = (state.line.to_i64().wrapping_add(c.signed_leb())).to_u32(),
             4 => state.file = c.leb().to_u32(),
@@ -83,14 +101,10 @@ pub fn Dwarf.read_lines(d: Dwarf, unit: DwarfUnit, mut work: Work) -> Lines {
     }
     if c.broken { work.problem(.Truncated, "line program") }
     // A program that does not end its last run says nothing about where it ends.
-    if is_dead { writer.drop_run() } else { writer.finish(state.at) }
+    if with_rows {
+        if is_dead { writer.drop_run() } else { writer.finish(state.at) }
+    }
     LineWriter.into_lines(move writer)
-}
-
-pub fn Dwarf.read_files(d: Dwarf, unit: DwarfUnit, mut work: Work) -> Vec<SourceFile> {
-    let .Some(at) = unit.lines_at else { return [] }
-    let c = d.sections.cursor(unit.file, .Line, at)
-    if d.read_line_header(unit, mut c, mut work) is .Some(header) { header.files.clone() } else { [] }
 }
 
 pub fn LineHeader.advance(h: LineHeader, mut state: LineState, count: u64) {
@@ -133,32 +147,58 @@ pub fn Dwarf.read_line_header(d: Dwarf, unit: DwarfUnit, mut c: Cursor, mut work
         folder = d.text_in(unit, entry, AT_COMPILATION_FOLDER, mut work)
         name = d.text_in(unit, entry, AT_NAME, mut work)
     }
-    if h.version == 5 { d.read_file_lists(unit, mut c, mut h, folder, mut work) } else { read_old_file_lists(mut c, mut h, folder, name, mut work) }
+    if h.version == 5 {
+        d.read_file_lists(unit, mut c, mut h, folder, mut work)
+    } else {
+        let lists = c.until(h.program)
+        read_old_file_lists(mut lists, mut h, folder, name, mut work)
+    }
     .Some(move h)
 }
 
 /// The lists of DWARF 2 to 4 count from 1. The unit itself takes the number 0.
 priv fn read_old_file_lists(mut c: Cursor, mut h: LineHeader, folder: str, name: str, mut work: Work) {
-    let folders: Vec<str> = [folder.clone()]
+    h.old_folders.push(folder.clone())
     while c.at < h.program {
         let text = c.text()
         if text.is_empty() || c.broken { break }
         let full = join_path(folder, work.text(text))
         if !work.spend(24 + full.len()) { return }
-        folders.push(move full)
+        h.old_folders.push(move full)
     }
     h.files.push(SourceFile { path: join_path(folder, name) })
     while c.at < h.program {
-        let text = c.text()
-        if text.is_empty() || c.broken { break }
-        let own = work.text(text)
-        let index = c.leb()
-        let _ = c.leb()
-        let _ = c.leb()
-        let path = if index < folders.len() { join_path(folders[index], own) } else { move own }
-        if !work.spend(40 + path.len() * STEPS_FOR_EACH_LETTER) { return }
-        h.files.push(SourceFile { path: move path })
+        let parsed = read_old_line_file(mut c, h.old_folders, mut work)
+        let .Some(file) = move parsed else { return }
+        h.files.push(move file)
     }
+}
+
+priv fn read_old_line_file(mut c: Cursor, folders: [str], mut work: Work) -> Option<SourceFile> {
+    let name = c.text()
+    if c.broken || name.is_empty() { return .None }
+    let own = work.text(name)
+    let directory = c.leb()
+    let _ = c.leb()
+    let _ = c.leb()
+    if c.broken { return .None }
+    let path = if directory < folders.len() { join_path(folders[directory], own) } else { move own }
+    if !work.spend(STEPS_FOR_A_RANGE + path.len() * STEPS_FOR_EACH_LETTER) { return .None }
+    .Some(SourceFile { path: move path })
+}
+
+priv fn read_defined_file(mut c: Cursor, folders: [str], mut files: Vec<SourceFile>, mut work: Work) {
+    let file = read_old_line_file(mut c, folders, mut work)
+    if c.at == c.data.len() {
+        match move file {
+            .Some(known) => { files.push(move known); return },
+            .None => (),
+        }
+    }
+    if work.has_given_up { return }
+    work.problem(.Unreadable, "line file definition")
+    // The following file numbers still count this record.
+    if work.spend(STEPS_FOR_A_RANGE) { files.push(.{ path: "" }) }
 }
 
 pub fn Dwarf.read_file_lists(d: Dwarf, unit: DwarfUnit, mut c: Cursor, mut h: LineHeader, folder: str, mut work: Work) {
