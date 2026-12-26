@@ -83,7 +83,8 @@ Each step between named declarations uses one level of depth. Choose `--depth` f
 Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.
 
 ```sh
-gut graph flow gcd --format svg > gcd.svg
+gut --output gcd.svg graph flow gcd --format svg
+gut --output program.dot program-graph
 gut graph flow gcd --format matrix > gcd.matrix
 gut graph flow gcd --format dimacs > gcd.gr
 gut graph flow countdown --format json --layout layered
@@ -93,6 +94,8 @@ gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut graph refs-from 0x1001e43 --depth 2 --format json
 gut graph refs-to puts --depth 2 --format svg > references.svg
 ```
+
+Put `--output PATH` before `graph`, `program-graph` or `type-graph` to create a file containing the exact bytes that would go to standard output. The parent directory must exist. A failed graph request leaves the path untouched, and an existing destination causes an error. For a graph that another tool can read directly, use `--format json`. Adding the global `--json` flag wraps it in the usual command response.
 
 `flow` groups instructions into basic blocks. A returning call normally stays inside its block. Add `--split-calls` to start another block at the next instruction. An unresolved computed jump gets an explicit unknown target. The command reports an error for instructions with delay slots.
 

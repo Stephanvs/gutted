@@ -20,7 +20,7 @@ gut dump gcd --count 16 --marks
 gut disassemble gcd
 gut disassemble gcd+0x15 --count 2 --address function --byte-group 2
 gut call-tree puts --callers --depth 2
-gut graph flow gcd --format svg > gcd.svg
+gut --output gcd.svg graph flow gcd --format svg
 gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
@@ -257,6 +257,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `export ir` | [Save optimized SSA graphs as JSON](decompiler/README.md#export-optimized-ir) for a selection, its callees or the whole project |
 | `program-graph` | [Draw every known call or only calls between selected functions](graphs/README.md#draw-a-program-call-graph) |
 | `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Use `--depth` to follow calls through several functions. |
+| `--output PATH` before `graph`, `program-graph` or `type-graph` | Save the graph to a new file in any supported format. Existing files are preserved. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
 | Other commands above | Planned |
