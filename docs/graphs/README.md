@@ -51,6 +51,33 @@ Names and interior addresses resolve to function entries. Gutted keeps the first
 
 `--hide-imports` omits imported nodes and calls to them. Local stubs remain visible. Set `--max-nodes` from 1 to 65,536 to refuse graphs over a chosen size. Existing graph work and format limits still apply. The [graph formats and layouts](#draw-a-graph) work here too.
 
+## Draw a type graph
+
+Save these declarations as `link.h` in the repository root.
+
+```c
+union LinkPayload { struct Link *links[2]; char raw[16]; };
+typedef struct Link {
+    struct Link *next;
+    union LinkPayload payload;
+    struct Link *previous;
+} Link;
+```
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut import types link.h
+gut type-graph Link
+gut type-graph "struct Link" --depth 1 --format json
+gut type-graph Link --format svg --layout layered > link.svg
+```
+
+Use the exact name from `gut list types`. Starting at `Link` shows the typedef edge to `struct Link`. The `next pointer` and `previous pointer` edges loop back to the same struct node, and `payload` leads to `union LinkPayload`. The union's `links array[2] pointer` edge points back to the struct.
+
+Nodes show named declarations and mark unresolved references as `undeclared type`. Edge labels name the member or typedef and include any array bounds and pointer steps along the way. In the SVG, hover over an arrow to read its label.
+
+Each step between named declarations uses one level of depth. Choose `--depth` from 0 to 64, with a default of 8. At depth 0 the graph contains only the named root. The command writes DOT by default and supports the [same graph formats and layouts](#draw-a-graph).
+
 ## Draw a graph
 
 Open the [sample project](../cli.md#what-it-looks-like) and choose a function by name or by an address inside it.

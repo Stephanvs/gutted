@@ -211,6 +211,10 @@ gut find-types --kind struct --size 26 --offset 19
 
 ## Read an enum value
 
+Run `gut enum-members NAME` to see every constant in declaration order. Names that share a value each get their own row. Decimal output respects the enum's signedness. Use `--format hex`, `--format octal` or `--format binary` to see the stored bits. For a signed one-byte enum, these print `-1` as `0xff`, `0o377` and `0b11111111` respectively.
+
+Use `--format character` for character codes. Printable ASCII bytes appear in single quotes. Other bytes use hexadecimal escapes and wider values retain all their bits in hexadecimal.
+
 After importing `wire.h`, use `gut enum-value` with an enum tag, its full name or a typedef. The output shows the enum, its size in bytes, the decimal value, the stored bits and an expression.
 
 ```sh

@@ -1,0 +1,143 @@
+namespace gutted
+
+/// Bound the walk even for declarations whose fields never refer to a stored type.
+priv const MOST_TYPE_GRAPH_STEPS: u64 = 65_536
+
+@derive(Copy)
+priv struct TypeGraphVisit {
+    id: gutted.model.TypeId
+    node: gutted.graph.NodeId
+    level: u64
+}
+
+priv struct TypeGraphWalk {
+    graph: gutted.graph.Graph = .{}
+    nodes: Map<gutted.model.TypeId, gutted.graph.NodeId> = Map.new()
+    queue: Vec<TypeGraphVisit> = []
+    bytes: u64 = 0
+    steps: u64 = 0
+}
+
+priv fn check_type_graph() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Type graph cancelled." } }
+}
+
+priv fn TypeGraphWalk.step(mut walk: TypeGraphWalk) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if walk.steps % 256 == 0 { check_type_graph()? }
+    if walk.steps >= MOST_TYPE_GRAPH_STEPS {
+        fail Refusal.bad_input("The type graph reached its work limit.", "Use a smaller --depth or select a nested type directly.")
+    }
+    walk.steps += 1
+}
+
+priv fn type_graph_label_limit() -> Refusal {
+    Refusal.bad_input("The labels in the type graph exceed $MOST_GRAPH_NAME_BYTES bytes.", "Use a smaller --depth or select a nested type directly.")
+}
+
+priv fn TypeGraphWalk.label(mut walk: TypeGraphWalk, prefix: str, suffix: str = "") -> str fails { Refusal } {
+    let remaining = MOST_GRAPH_NAME_BYTES - walk.bytes
+    if prefix.len() > remaining || suffix.len() > remaining - prefix.len() { fail type_graph_label_limit() }
+    let text = escape_control_characters("$prefix$suffix")
+    if text.len() > remaining { fail type_graph_label_limit() }
+    walk.bytes += text.len()
+    text
+}
+
+priv fn TypeGraphWalk.node(
+    mut walk: TypeGraphWalk, program: gutted.model.Program, id: gutted.model.TypeId, level: u64,
+) -> gutted.graph.NodeId fails { Refusal } {
+    if walk.nodes.lookup(id) is .Some(node) { return node }
+    let node = gutted.graph.NodeId { index: walk.graph.nodes.len() }
+    let known = program.declaration(id)
+    if known is .Some(declaration) {
+        let text = walk.label(declaration.value.name)?
+        walk.graph.nodes.push(.{ kind: .Type, text: move text })
+        walk.queue.push(.{ id, node, level })
+    } else {
+        let text = walk.label("undeclared type")?
+        walk.graph.nodes.push(.{ kind: .External, text: move text })
+    }
+    walk.nodes.insert(id, node)
+    node
+}
+
+/// Inline declarators qualify a relationship without increasing its distance from the root.
+/// A callback can refer to named types in both its result and its parameters.
+priv fn TypeGraphWalk.follow(
+    mut walk: TypeGraphWalk, program: gutted.model.Program, source: TypeGraphVisit, of: gutted.model.Type,
+    label: str, trail: str = "", pointer: bool = false, nesting: u64 = 0,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    walk.step()?
+    if nesting > MOST_NESTING { fail Refusal.bad_input("A type exceeds the nesting limit of $MOST_NESTING.", "") }
+    let next = nesting + 1
+    match of {
+        .Named(id) => {
+            if walk.graph.edges.len() >= MOST_GRAPH_EDGES {
+                fail Refusal.bad_input("The type graph exceeds $MOST_GRAPH_EDGES edges.", "Use a smaller --depth or select a nested type directly.")
+            }
+            let to = walk.node(program, id, source.level + 1)?
+            let text = walk.label(label, trail)?
+            let kind: gutted.graph.EdgeKind = if pointer { .Pointer } else { .UsesType }
+            walk.graph.edges.push(.{ from: source.node, to, kind, text: move text })
+        },
+        .Pointer(inner) => walk.follow(program, source, inner, label, "$trail pointer", true, next)?,
+        .Array { of: inner, count } => walk.follow(program, source, inner, label, "$trail array[$count]", pointer, next)?,
+        .Const(inner) => walk.follow(program, source, inner, label, "$trail const", pointer, next)?,
+        .Volatile(inner) => walk.follow(program, source, inner, label, "$trail volatile", pointer, next)?,
+        .Function(prototype) => {
+            walk.follow(program, source, prototype.result, label, "$trail result", pointer, next)?
+            for i in 0..prototype.parameters.len() {
+                walk.follow(program, source, prototype.parameters[i].of, label, "$trail parameter ${i + 1}", pointer, next)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn type_dependency_graph(
+    program: gutted.model.Program, name: str, depth: u64,
+) -> gutted.graph.Graph needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_type_graph()?
+    if depth > MOST_GRAPH_DEPTH { fail Refusal.bad_input("--depth must be between 0 and $MOST_GRAPH_DEPTH.", "") }
+    if name.len() > MOST_GRAPH_NAME_BYTES { fail type_graph_label_limit() }
+    let id = gutted.model.TypeId.of(name)
+    if program.declaration(id).is_none() {
+        fail Refusal { reason: .NotFound, message: "There is no type '$name' in this program.", hint: "Use 'gut find-types' for the full type name." }
+    }
+    let walk = TypeGraphWalk {}
+    let root = walk.node(program, id, 0)?
+    let title = walk.label("Type graph of ", name)?
+    walk.graph.title = move title
+    walk.graph.entries.push(root)
+
+    // Breadth first discovery makes the first distance final. Edges to visited nodes still count.
+    let cursor: u64 = 0
+    while cursor < walk.queue.len() {
+        let source = walk.queue[cursor]
+        if source.level == depth { break }
+        cursor += 1
+        walk.step()?
+        let known = program.declaration(source.id) ?? continue
+        match known.value.shape {
+            .Struct { fields, .. } | .Union { fields, .. } => for i in 0..fields.len() {
+                let field = fields[i]
+                if field.name.is_empty() { walk.follow(program, source, field.of, "<anonymous $i>")? }
+                else { walk.follow(program, source, field.of, field.name)? }
+            },
+            .Alias(of) => walk.follow(program, source, of, "typedef")?,
+            .Enum { .. } => {},
+        }
+    }
+    check_type_graph()?
+    move walk.graph
+}
+
+priv fn type_graph(
+    session: Session, name: str, depth: u64, format: GraphFormat, layout: Option<GraphLayout>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_graph_layout(format, layout)?
+    let graph = type_dependency_graph(session.program, name, depth)?
+    let answer = render_graph(graph, format, layout)?
+    check_type_graph()?
+    answer
+}
