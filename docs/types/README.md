@@ -114,6 +114,20 @@ Use the exact stored name from `gut find-types`. The new name is a bare identifi
 
 Copying the typedef with `gut duplicate-type Packet MessageAlias` creates another alias of the original structure. Use the tag if you want to change the fields independently. To bring declarations into another project, use [`gut copy-type`](../comparison/README.md).
 
+## Compare two types
+
+After importing the [Packet header](#edit-a-fixed-layout) in a fresh project, make a variant and inspect the effect of inserting a gap.
+
+```sh
+gut duplicate-type "struct Packet" Extended
+gut struct-insert "struct Extended" 4 4
+gut compare-types "struct Packet" "struct Extended"
+```
+
+On Linux x86-64, the comparison shows `count` unchanged and `data` moving from offset 8 to 12. It pairs members by name in declaration order. Repeated names, including anonymous bit fields, pair by occurrence. The left column sets the order, followed by any additions on the right. The first row compares the definitions. Named references keep their stored identity, so compare a nested declaration separately to inspect its fields.
+
+Use the full names from `gut find-types`. Use `--limit` and `--after` to page through long comparisons. To compare declarations across projects, see [type differences](../comparison/README.md).
+
 ## Edit a fixed layout
 
 Save this header as `sample.h`. Import it, inspect the record, then edit its stored offsets directly. These edits do not automatically align fields.
@@ -233,6 +247,20 @@ gut enum-value Delta 0xffffff
 An exact match takes precedence, so 3 prints as `Both`. For `0x85`, Gutted combines the recognized flags and keeps the remaining bits in hexadecimal as `Read | Execute | 0x80`.
 
 Put `--` before a negative argument. Decimal values must fit the enum's signed or unsigned range. Hexadecimal input can specify the full bit pattern. In the signed three-byte `Delta`, both `-1` and `0xffffff` give `Lost`. The command supports enums from one through eight bytes and leaves the declaration unchanged.
+
+## Combine enums
+
+After importing [wire.h](#use-integers-of-3-5-6-or-7-bytes), combine two declarations and inspect the new constants.
+
+```sh
+gut combine-enums Combined Delta Access
+gut enum-members Combined
+gut undo
+```
+
+The command accepts enum tags, full names and typedefs. It keeps the original declarations and records the new enum in one undoable edit. Constants appear in input order. Two names for the same value both survive. A repeated name with the same numeric value appears once. A repeated name with different values cancels the edit.
+
+The result keeps at least the widest input size and widens when needed to represent both negative and positive values. An incompatible range, more than 10,000 output members or a journal entry over 2 MiB causes the command to fail before saving.
 
 ## Change a prototype or a data type
 

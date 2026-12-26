@@ -229,12 +229,14 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `enum-value NAME VALUE` | [Explain an integer](types/README.md#read-an-enum-value) using an enum's constants and any remaining bits |
 | `layout NAME` | [Inspect member offsets, sizes and padding](types/README.md#inspect-a-record-layout) in nested structures and unions |
 | `duplicate-type NAME COPY` | Make an independently editable [copy of a declaration](types/README.md#duplicate-a-type) |
+| `compare-types LEFT RIGHT` | [Compare two types in the same project](types/README.md#compare-two-types) side by side, including member offsets, bit widths and values |
 | `copy-type SOURCE NAME` | Bring a type and its dependencies into the current project from another [saved project](comparison/README.md) |
 | `struct-from-data PLACE SIZE TAG` | Define a structure from typed data in a byte range, keeping gaps and item names |
 | `make-array PLACE COUNT` | Group a typed data item and the following bytes into one array |
 | `fill-items PLACE COUNT` | Repeat a typed data item as separate items |
 | `type-graph NAME` | [Draw type dependencies](graphs/README.md#draw-a-type-graph) and follow pointers and embedded records |
 | `enum-members NAME` | [List enum constants](types/README.md#read-an-enum-value) in decimal, hex, octal, binary or character form |
+| `combine-enums TAG NAME NAME ...` | [Create a new enum](types/README.md#combine-enums) from the constants of two or more existing enums |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
