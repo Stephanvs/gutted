@@ -135,6 +135,23 @@ The [data analysis](../../core/analysis/data.blood) uses the width of a load or 
 
 When you [import a C header](../types/README.md#import-a-c-header), the listing keeps typedef names and uses the underlying type to read scalar values and array elements. For an enum it shows the first matching constant among the first 4,096 members. If there is no match it prints the value. Cyclic aliases or declarations whose sizes disagree with the data can leave the bytes undecoded.
 
+### Repeat a data item
+
+`gut make-array PLACE COUNT` and `gut fill-items PLACE COUNT` start at the first byte of a complete data item. Use `gut retype` to define the source if needed. `COUNT` includes the source item.
+
+```sh
+gut retype 0x1000920 uint32_t
+gut make-array 0x1000920 3
+gut show 0x1000924
+gut undo
+gut fill-items 0x1000920 3
+gut disassemble 0x1000920 --count 3
+```
+
+On the control flow sample, `make-array` gives the 12 bytes one type, `uint32_t [3]`. Applying it to an array adds an outer dimension. `fill-items` defines three separately addressable `uint32_t` items at `0x1000920`, `0x1000924`, and `0x1000928`. Both commands interpret the bytes already at those addresses.
+
+Choose a positive count that fits in mapped memory. Any existing item beyond the source must occupy exactly one element at an element boundary and have the same type as the source. A refusal leaves the project unchanged. One `gut undo` or `gut redo` applies to the whole edit.
+
 ## Terms
 
 - **Code unit or item.** One instruction or one data value, with all the bytes it occupies.

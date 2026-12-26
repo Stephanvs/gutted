@@ -227,6 +227,9 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `preview-values PLACE` | [Compare several readings](types/README.md#preview-several-readings) of the same bytes in the order you choose |
 | `enum-value NAME VALUE` | [Explain an integer](types/README.md#read-an-enum-value) using an enum's constants and any remaining bits |
 | `layout NAME` | [Inspect member offsets, sizes and padding](types/README.md#inspect-a-record-layout) in nested structures and unions |
+| `struct-from-data PLACE SIZE TAG` | Define a structure from typed data in a byte range, keeping gaps and item names |
+| `make-array PLACE COUNT` | Group a typed data item and the following bytes into one array |
+| `fill-items PLACE COUNT` | Repeat a typed data item as separate items |
 | `type-graph NAME` | [Draw type dependencies](graphs/README.md#draw-a-type-graph) and follow pointers and embedded records |
 | `enum-members NAME` | [List enum constants](types/README.md#read-an-enum-value) in decimal, hex, octal, binary or character form |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |

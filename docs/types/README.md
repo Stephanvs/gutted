@@ -245,6 +245,22 @@ The example uses `0x2000` to illustrate the size of an array. The two packets co
 
 Each import or retype is one journal entry. Here `undo` removes the array and leaves the prototype and the imported types in place. `redo` restores the array. You can reopen the project and replay the edits without the original header.
 
+## Create a structure from typed data
+
+`gut struct-from-data PLACE SIZE TAG` saves a new `struct TAG` from the typed data in a mapped byte range. Give the size in bytes and choose an unused C tag. Each complete data item supplies a member at its offset from `PLACE`. Members take their names from existing labels or use `field_` followed by their decimal offset. Repeated names get suffixes such as `_2`. Gaps appear as padding in `layout`.
+
+In the Linux x86-64 `control_flow-O0` sample, select 12 bytes in `.eh_frame_hdr`.
+
+```sh
+gut retype 0x1000a64 uint16_t
+gut rename 0x1000a64 frame_prefix
+gut retype 0x1000a68 int32_t
+gut struct-from-data frame_prefix 12 ObservedPair
+gut layout "struct ObservedPair"
+```
+
+`frame_prefix` starts at offset 0 and `field_4` starts at offset 4. The selected range must include each intersecting data item in full. Creation preserves the original data types, names, and bytes. `undo` removes the new declaration and `redo` restores it.
+
 ## Type libraries and layout rules
 
 When a project opens, Gutted looks up imported functions by library and symbol name. It reads the C table and either the Windows or the POSIX table. Gutted copies only the shared types that the matched prototypes need. A prototype from the loader takes precedence over the library. Your edits take precedence over both.
