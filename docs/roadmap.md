@@ -60,3 +60,61 @@ Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-
 Group related rows around a shared operation and a sample that proves it works. For example, one set of result columns supplies the report's filter rules, sort keys, clipboard values and CSV headings. A new list can reuse all four.
 
 Give each contributor a separate implementation and its tests. Agree on the request, result fields and example first. Keep registration, shared fixtures and the generated scoreboard with the person integrating the batch. Build once, run [focused checks](../README.md#work-on-gutted) during development, then run all sample workflows alongside native tests. A change to a shared result must pass the checks for every consumer.
+
+### Select independent work
+
+Run these commands from the repository root with Python 3.11 or newer.
+
+```sh
+python -B tools/plan_work.py --jobs 4
+python -B tools/plan_work.py --jobs 4 --busy address-selection
+python -B tools/plan_work.py --jobs 24 --json
+python -B tools/related_work.py struct-members --limit 5
+```
+
+The planner reads every row in the [inventory](README.md) and joins it to the [work items](../tools/work_items). Each item lists the behavior to verify for each feature, required work, file claims and focused checks. An item becomes ready after all features in its prerequisites are done. The planner selects ready items in name order and skips overlapping files and directories. A path ending in `/` claims that directory and its descendants.
+
+One coordinator assigns the results. Pass each current assignment with `--busy` on the next run. Busy items count toward the job limit. Reservations last for one invocation. The planner does not start workers or lock files.
+
+The JSON output includes unfinished features without an assignment under `untriaged`. Use `related_work.py` with a work item or feature ID to find candidates that cite the same references. A source mentioned by fewer features carries more weight. Check the behavior before adding a dependency. Two features can share documentation and still be independent.
+
+### Check an assignment
+
+Use the [structure byte edits](../tools/work_items/struct-bytes.json) as an example. Check a contributor's paths against the manifest before integrating. In a separate checkout, replace `BASE` with the commit that contributor started from. The audit includes committed, staged, unstaged and untracked files. In a shared checkout, pass the individual contributor's paths to `--files` instead.
+
+```sh
+python -B tools/check_work.py struct-bytes --base BASE
+python -B tools/check_work.py struct-bytes --files core/requests/record_bytes.blood
+python -B tools/check_work.py struct-bytes struct-members --gut ./gut --jobs 3
+python -B tools/check_work.py --validate
+```
+
+The runner combines the declared workflows and runs each once. Give the check author a sample and expected outputs independent of the implementation. For example, the [byte edit workflow](../tools/workflow_struct_bytes.py) compares the original record with a native C layout from Python's `ctypes`. It also checks the bytes of the project files after refused edits. Add a dedicated acceptance check when a work item only lists related regression tests. CI validates workflow names and requires a registered check and finished prerequisites for completed items.
+
+Keep the final checks on a single commit. Use [the snapshot runner](../README.md#work-on-gutted) to run the full native suite and CLI workflows in isolated copies while development continues. Record a feature as done only after its acceptance checks pass.
+
+### Generate structure commands
+
+The [command descriptors](../tools/struct_commands.py) generate the structure cases and dispatch in the Blood request type, the [CLI reference](cli.md#edit-a-structure) and the [Python client](../tools/struct_client.py). Blood derives the CLI parser and JSON representation. The edit rules live in the core library. After changing a descriptor run `python -B tools/struct_commands.py --write`. CI runs the same tool with `--check` to catch stale output.
+
+For example, after [importing Packet](types/README.md#edit-a-fixed-layout), this Python script changes the selected project and restores the original offsets. Run it from the repository root with `gut` on the path.
+
+```python
+from tools.struct_client import Structures
+
+records = Structures("gut", "control_flow-O0.gut")
+records.insert("Packet", 4, 4)
+records.remove("Packet", 4, 4)
+```
+
+### Measure delivery
+
+Use an elapsed time window from assignment through successful verification. Give each accepted user workflow a stable name so rerunning an existing workflow earns no extra credit. For example, replace the revisions and times below with the actual batch data.
+
+```sh
+python -B tools/delivery.py diff --base BASE --rev REV
+python -B tools/delivery.py record layouts --base BASE --rev REV --start 2026-01-08T09:00:00Z --end 2026-01-08T09:45:00Z --accepted struct-bytes --accepted struct-members
+python -B tools/delivery.py report --json
+```
+
+The report uses the latest ten local records in `build/delivery/`. It counts overlapping intervals once and reports inventory changes separately. Record measured wait, rework, agent time and cost when available. Compare batches of similar difficulty and inspect regressions before adding workers. More compiler capacity helps when verification holds up integration. More agent capacity helps when independent work is ready and the existing contributors are busy.
