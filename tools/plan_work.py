@@ -5,8 +5,10 @@ from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
 from graphlib import CycleError, TopologicalSorter
 import json
+from os import fsdecode
 from pathlib import Path
 import re
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,8 +170,52 @@ def reserve_busy(items: dict[str, WorkItem], busy: Iterable[str]) -> dict[str, l
     return reserved
 
 
+def git_output(root: Path, *args: str) -> bytes:
+    try:
+        result = subprocess.run(
+            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+            cwd=root, capture_output=True,
+        )
+    except FileNotFoundError as error:
+        raise ValueError("--avoid-edits requires Git on PATH") from error
+    if result.returncode:
+        message = result.stderr.decode(errors="replace").strip()
+        raise ValueError(f"--avoid-edits could not run git {args[0]} in {root}: {message}")
+    return result.stdout
+
+
+def read_local_edits(root: Path) -> list[str]:
+    if git_output(root, "rev-parse", "--show-prefix").rstrip(b"\r\n"):
+        raise ValueError(f"--avoid-edits requires --root to be the Git worktree root: {root}")
+    status = git_output(
+        root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none", "--renames",
+    )
+    entries = iter(status.split(b"\0")[:-1])
+    edits = set()
+    for entry in entries:
+        edits.add(fsdecode(entry[3:]))
+        if b"R" in entry[:2] or b"C" in entry[:2]:
+            original = next(entries, None)
+            if not original:
+                raise ValueError("--avoid-edits received an incomplete rename or copy from git status")
+            edits.add(fsdecode(original))
+    return sorted(edits)
+
+
+def overlapping_edits(claims: list[str], edits: list[str]) -> list[str]:
+    # A dirty file can occupy a claimed directory, and a dirty directory can occupy a claimed file.
+    scopes = [claim.rstrip("/").casefold() + "/" for claim in claims]
+    matches = []
+    for path in edits:
+        scope = path.rstrip("/").casefold() + "/"
+        if any(scope.startswith(claim) or claim.startswith(scope) for claim in scopes):
+            matches.append(path)
+    return matches
+
+
 def plan_work(
-    features: dict[str, str], items: dict[str, WorkItem], *, jobs: int = 4, busy: Iterable[str] = ()
+    features: dict[str, str], items: dict[str, WorkItem], *, jobs: int = 4, busy: Iterable[str] = (),
+    local_edits: list[str] | None = None,
 ) -> dict:
     if not 1 <= jobs <= 64:
         raise ValueError("--jobs must be between 1 and 64")
@@ -181,6 +227,8 @@ def plan_work(
         "selected": [],
         "untriaged": [],
     }
+    if local_edits is not None:
+        report["skipped"] = {}
     for name, item in sorted(items.items()):
         if name in reserved:
             state = "busy"
@@ -188,7 +236,9 @@ def plan_work(
             state = "done"
         elif set(item.requires) <= done:
             state = "ready"
-            if len(reserved) < jobs and not any(first_conflict(item.files, paths) for paths in reserved.values()):
+            if local_edits and (paths := overlapping_edits(item.files, local_edits)):
+                report["skipped"][name] = {"reason": "local-edits", "paths": paths}
+            elif len(reserved) < jobs and not any(first_conflict(item.files, paths) for paths in reserved.values()):
                 report["selected"].append(name)
                 reserved[name] = item.files
         else:
@@ -213,9 +263,12 @@ def print_plan(report: dict) -> None:
             print(f"    {feature}: {criterion}")
         if item["workflows"]:
             print(f"    Workflows: {' '.join(item['workflows'])}")
+    skipped = report.get("skipped", {})
+    for name, item in skipped.items():
+        print(f"Skipped {name} due to local edits in {', '.join(map(repr, item['paths']))}")
     for state in ("busy", "ready", "blocked", "done"):
         names = [name for name, item in report["work"].items()
-                 if item["state"] == state and name not in report["selected"]]
+                 if item["state"] == state and name not in report["selected"] and name not in skipped]
         if names:
             print(f"{state.title()}: {', '.join(names)}")
     print(f"Untriaged unfinished features: {len(report['untriaged'])} (list with --json)")
@@ -226,6 +279,7 @@ def main() -> None:
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root (defaults to this repository)")
     parser.add_argument("--jobs", type=int, default=4, help="maximum busy and selected work items in total (default 4)")
     parser.add_argument("--busy", action="append", default=[], metavar="WORK_ID", help="reserve an active work item (repeatable)")
+    parser.add_argument("--avoid-edits", action="store_true", help="skip work that overlaps local Git edits")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate the inputs and exit")
     mode.add_argument("--json", action="store_true", help="output the plan as JSON")
@@ -235,11 +289,12 @@ def main() -> None:
     try:
         features = read_features(args.root)
         items = read_work_items(args.root, features)
+        local_edits = read_local_edits(args.root) if args.avoid_edits else None
         if args.check:
             reserve_busy(items, args.busy)
             print(f"Validated {len(features)} features and {len(items)} work items.")
             return
-        report = plan_work(features, items, jobs=args.jobs, busy=args.busy)
+        report = plan_work(features, items, jobs=args.jobs, busy=args.busy, local_edits=local_edits)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.json:

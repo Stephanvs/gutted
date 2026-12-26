@@ -103,6 +103,14 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(result["cost_cents"], {"total": 125, "batches_reported": 1})
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_text_report_uses_singular_for_one_batch_and_workflow(self):
+        self.run_command(*self.record_args("sample"), "--accepted", "Browse symbols", "--rework", "1")
+        summary, rework, row = self.run_command("report").splitlines()
+        self.assertEqual(summary, "1 batch, 1.00 elapsed hour, 1 distinct accepted workflow, "
+                                  "1.00 accepted per elapsed hour")
+        self.assertEqual(rework, "Rework events 1 (1/1 reported)")
+        self.assertIn("1 workflow accepted", row)
+
     def test_no_records_and_latest_ten(self):
         self.assertIsNone(json.loads(self.run_command("report", "--json"))["accepted_per_elapsed_hour"])
         path = self.root / self.run_command(*self.record_args("sample")).strip()

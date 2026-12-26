@@ -2,7 +2,9 @@
 
 import csv
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -19,6 +21,7 @@ class PlanWorkTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.git_env = None
         self.manifests = self.root / "tools/work_items"
         self.manifests.mkdir(parents=True)
         self.features = {
@@ -56,8 +59,32 @@ class PlanWorkTests(unittest.TestCase):
     def invoke(self, *args):
         return subprocess.run(
             [sys.executable, "-B", str(PLANNER), "--root", str(self.root), *args],
-            cwd=self.root, capture_output=True, encoding="utf-8", timeout=10,
+            cwd=self.root, env=self.git_env, capture_output=True, encoding="utf-8", timeout=10,
         )
+
+    def write_file(self, name, content):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def git(self, *args):
+        result = subprocess.run(
+            ["git", *args], cwd=self.root, env=self.git_env, capture_output=True,
+            encoding="utf-8", timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def commit_fixture(self):
+        if not shutil.which("git"):
+            self.skipTest("Git is required for worktree fixture tests")
+        self.git_env = {name: value for name, value in os.environ.items()
+                        if not name.upper().startswith("GIT_")}
+        self.git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        self.git("init", "--quiet")
+        self.git("add", ".")
+        self.git("-c", "user.name=Planner Fixture", "-c", "user.email=planner@example.invalid",
+                 "commit", "--quiet", "-m", "test: add planner fixture")
 
     def plan(self, *args):
         result = self.invoke("--json", *args)
@@ -150,6 +177,82 @@ class PlanWorkTests(unittest.TestCase):
         self.assertEqual(self.plan(*busy, "--jobs", "1")["selected"], [])
         self.assert_rejected("busy", "--busy", "alpha", "--busy", "bravo")
         self.assert_rejected("missing", "--busy", "missing")
+
+    def test_avoid_edits_handles_git_status_paths_and_ignores(self):
+        staged = "core/units/staged.blood"
+        unstaged = "core/units/unstaged.blood"
+        untracked = "core/units/nested/new name.blood"
+        ignored = "core/ignored.blood"
+        self.write_work("alpha", files=[staged])
+        self.write_work("bravo", "analysis.b", files=[unstaged.upper()])
+        self.write_work("charlie", "analysis.c", files=[untracked])
+        self.write_work("foxtrot", "analysis.e", files=["core/units/"])
+        self.write_work("echo", "analysis.f", files=[ignored, "core/units-old/clean.blood"])
+        self.write_file(".gitignore", f"/{ignored}\n")
+        self.write_file(staged, "original\n")
+        self.write_file(unstaged, "original\n")
+        self.commit_fixture()
+        self.assertEqual(self.plan("--avoid-edits")["skipped"], {})
+
+        self.write_file(staged, "staged change\n")
+        self.git("add", "--", staged)
+        self.write_file(unstaged, "unstaged change\n")
+        self.write_file(untracked, "untracked change\n")
+        self.write_file(ignored, "ignored change\n")
+        status = self.git("status", "--porcelain", "--untracked-files=all")
+
+        default = self.plan("--jobs", "1")
+        self.assertEqual(default["selected"], ["alpha"])
+        self.assertNotIn("skipped", default)
+        plan = self.plan("--avoid-edits", "--jobs", "1")
+        self.assertEqual(plan["selected"], ["echo"])
+        self.assertEqual({name: row["state"] for name, row in plan["work"].items()},
+                         {name: "ready" for name in plan["work"]})
+        self.assertEqual(plan["skipped"], {
+            "alpha": {"reason": "local-edits", "paths": [staged]},
+            "bravo": {"reason": "local-edits", "paths": [unstaged]},
+            "charlie": {"reason": "local-edits", "paths": [untracked]},
+            "foxtrot": {"reason": "local-edits", "paths": sorted([staged, unstaged, untracked])},
+        })
+        checked = self.invoke("--check", "--avoid-edits")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), status)
+
+    def test_avoid_edits_preserves_busy_reservations_and_job_limit(self):
+        edited = "core/units/edited.blood"
+        self.write_work("alpha", files=["core/units/"])
+        self.write_work("bravo", "analysis.b", files=["core/units/reserved.blood"])
+        self.write_work("charlie", "analysis.c", files=[edited])
+        self.write_work("delta", "analysis.e")
+        self.commit_fixture()
+        self.write_file(edited, "untracked change\n")
+
+        busy = ("--avoid-edits", "--busy", "alpha")
+        plan = self.plan(*busy, "--jobs", "2")
+        self.assertEqual(plan["work"]["alpha"]["state"], "busy")
+        self.assertEqual(plan["selected"], ["delta"])
+        self.assertEqual(plan["skipped"], {
+            "charlie": {"reason": "local-edits", "paths": [edited]},
+        })
+        self.assertEqual(self.plan(*busy, "--jobs", "1")["selected"], [])
+        self.assert_rejected("busy", *busy, "--busy", "bravo")
+
+    def test_avoid_edits_protects_both_paths_of_a_staged_rename(self):
+        source = "core/source name.blood"
+        destination = "core/destination name.blood"
+        self.write_work("alpha", files=[source])
+        self.write_work("bravo", "analysis.b", files=[destination])
+        self.write_work("charlie", "analysis.c")
+        self.write_file(source, "original\n")
+        self.commit_fixture()
+        self.git("mv", "--", source, destination)
+
+        plan = self.plan("--avoid-edits")
+        self.assertEqual(plan["selected"], ["charlie"])
+        self.assertEqual(plan["skipped"], {
+            "alpha": {"reason": "local-edits", "paths": [source]},
+            "bravo": {"reason": "local-edits", "paths": [destination]},
+        })
 
     def test_rejects_duplicate_feature_ids_and_claims(self):
         self.write_work("alpha")

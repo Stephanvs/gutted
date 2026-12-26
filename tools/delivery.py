@@ -191,14 +191,22 @@ def print_report(result):
         print("No recorded delivery batches.")
         return
     batches = result["batches"]
-    print(f"{len(batches)} batches, {result['elapsed_seconds'] / 3600:.2f} elapsed hours, "
-          f"{result['accepted_count']} distinct accepted workflows, {rate:.2f} accepted per elapsed hour")
+    batch_count = len(batches)
+    batch_label = "batch" if batch_count == 1 else "batches"
+    hours = f"{result['elapsed_seconds'] / 3600:.2f}"
+    hour_label = "hour" if hours == "1.00" else "hours"
+    accepted_count = result["accepted_count"]
+    workflow_label = "workflow" if accepted_count == 1 else "workflows"
+    print(f"{batch_count} {batch_label}, {hours} elapsed {hour_label}, "
+          f"{accepted_count} distinct accepted {workflow_label}, {rate:.2f} accepted per elapsed hour")
     for key, label in OPTIONAL_METRICS:
         metric = result[key]
         if metric["batches_reported"]:
-            print(f"{label} {metric['total']} across {metric['batches_reported']}/{len(batches)} batches")
+            print(f"{label} {metric['total']} ({metric['batches_reported']}/{batch_count} reported)")
     for batch in batches:
-        print(f"{batch['name']}  {batch['start']} to {batch['end']}  {len(batch['accepted'])} accepted  "
+        accepted_count = len(batch["accepted"])
+        workflow_label = "workflow" if accepted_count == 1 else "workflows"
+        print(f"{batch['name']}  {batch['start']} to {batch['end']}  {accepted_count} {workflow_label} accepted  "
               f"{feature_line(batch['features'])}")
 
 
