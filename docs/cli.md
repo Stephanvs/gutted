@@ -257,7 +257,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
 | `export ir` | [Save optimized SSA graphs as JSON](decompiler/README.md#export-optimized-ir) for a selection, its callees or the whole project |
 | `program-graph` | [Draw every known call or only calls between selected functions](graphs/README.md#draw-a-program-call-graph) |
-| `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Use `--depth` to follow calls through several functions. |
+| `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Bound a neighborhood with `--incoming-depth`, `--outgoing-depth` and `--max-nodes`. |
 | `--output PATH` before `graph`, `program-graph` or `type-graph` | Save the graph to a new file in any supported format. Existing files are preserved. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |

@@ -91,6 +91,7 @@ gut graph flow countdown --format json --layout layered
 gut graph calls countdown
 gut graph callers puts --format csv
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
+gut --output callers.svg graph neighborhood countdown --incoming-depth 2 --outgoing-depth 1 --max-nodes 30 --format svg
 gut graph refs-from 0x1001e43 --depth 2 --format json
 gut graph refs-to puts --depth 2 --format svg > references.svg
 ```
@@ -99,7 +100,11 @@ Put `--output PATH` before `graph`, `program-graph` or `type-graph` to create a 
 
 `flow` groups instructions into basic blocks. A returning call normally stays inside its block. Add `--split-calls` to start another block at the next instruction. An unresolved computed jump gets an explicit unknown target. The command reports an error for instructions with delay slots.
 
-`calls` follows calls out of a function. `callers` traces them back to the functions that made them. `neighborhood` does both, starting each walk at the selected function. Use `--depth N` to follow 1 to 64 levels in each direction. The default is one level. For example, `gut graph callers puts --depth 2` includes `main` because it calls `countdown`, which calls `puts`.
+`calls` follows calls out of a function. `callers` traces them back to the functions that made them. `neighborhood` does both, starting each walk at the selected function. Use `--depth N` to follow 0 to 64 levels in each direction. The default is one level. For example, `gut graph callers puts --depth 2` includes `main` because it calls `countdown`, which calls `puts`.
+
+On a neighborhood, `--incoming-depth` and `--outgoing-depth` override `--depth` for callers and callees separately. A depth of zero stops that walk at the selected node. The default layered SVG places callers above the selected function and callees below it. A function reached both ways appears once, on the nearer side. Ties go below the selected function. Use `--format json --layout layered` to get the same positions as coordinates.
+
+Set `--max-nodes` from 1 to 65,536 on any call or reference graph. The selected node counts once, and both directions share the limit. Repeated calls and recursive edges reuse nodes. If another node would exceed the limit, the command reports the limit and leaves the output path untouched.
 
 Each edge carries the address of the call instruction. Recursive calls can lead back to the same node. Calls through an import stub normally point to the imported function. An unresolved branch or indirect call can leave a call site out of the graph.
 
