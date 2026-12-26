@@ -26,7 +26,7 @@ To use an existing Chrome installation, set CHROME_CHANNEL to chrome and skip th
 3. Merge to main or run the Gutted website workflow on main. Check the deployment at https://gutted.pages.dev (or the project URL assigned by Cloudflare).
 4. With gutted.dev active as a zone in the same Cloudflare account, open the Pages project's Custom domains tab, add gutted.dev and complete DNS validation. Verify HTTPS after the certificate is active.
 
-Pull requests build and test without deployment credentials. Changes to the website, docs, root README or workflow on main publish web/dist directly through Wrangler. No Git integration or deploy hook is needed.
+Matching pull requests build and test without deployment credentials. On main, changes to website inputs, Markdown under `docs/`, the root README, `.gitattributes`, or the website workflow publish `web/dist` directly through Wrangler. Running the workflow manually on main also publishes the site. No Git integration or deploy hook is needed.
 
 ## Illustrations
 
