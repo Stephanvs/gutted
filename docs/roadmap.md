@@ -89,10 +89,13 @@ Use the [structure byte edits](../tools/work_items/struct-bytes.json) as an exam
 python -B tools/check_work.py struct-bytes --base BASE
 python -B tools/check_work.py struct-bytes --files core/requests/record_bytes.blood
 python -B tools/check_work.py struct-bytes struct-members --gut ./gut --jobs 3
+python -B tools/check_work.py offline-call-tree-expansion type-bit-layout --gut ./gut --browser /usr/bin/chromium
 python -B tools/check_work.py --validate
 ```
 
 The runner combines the declared workflows and runs each once. Give the check author a sample and expected outputs independent of the implementation. For example, the [byte edit workflow](../tools/workflow_struct_bytes.py) compares the original record with a native C layout from Python's `ctypes`. It also checks the bytes of the project files after refused edits. Add a dedicated acceptance check when a work item only lists related regression tests. CI validates workflow names and requires a registered check and finished prerequisites for completed items.
+
+Use `python -B tools/check_report.py --list` to find browser checks. Prefix each name with `report:` in the manifest, for example `"report:calls-expansion"`. Pass the path to a Chromium browser with `--browser` when running those items. You can select browser and CLI workflows together against the same executable.
 
 Keep the final checks on a single commit. Use [the snapshot runner](../README.md#work-on-gutted) to run the full native suite and CLI workflows in isolated copies while development continues. Record a feature as done only after its acceptance checks pass.
 

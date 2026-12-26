@@ -21,6 +21,17 @@ if __name__ == "__main__":
     Path("invoked.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
     sys.exit(7)
 """
+CHECK_REPORT = """\
+import json
+from pathlib import Path
+import sys
+
+PROBES = {"copy-context": None, "commands-narrow": None}
+
+if __name__ == "__main__":
+    Path("invoked-report.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+    sys.exit(8)
+"""
 
 
 class CheckWorkTests(unittest.TestCase):
@@ -34,6 +45,7 @@ class CheckWorkTests(unittest.TestCase):
         for name in ("plan_work.py", "check_work.py"):
             copyfile(TOOLS / name, self.tools / name)
         self.write("tools/check_cli.py", CHECK_CLI)
+        self.write("tools/check_report.py", CHECK_REPORT)
         self.write("docs/analysis/features.tsv", "id\tstatus\nanalysis.a\tplanned\nanalysis.b\tplanned\n")
         self.write_work("a", ["core/a.blood", "core/a/"], ["reading", "navigation"])
         self.write_work("b", ["core/b/"], ["navigation", "prototype"])
@@ -72,6 +84,7 @@ class CheckWorkTests(unittest.TestCase):
         self.assertIn(reason, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.root / "invoked.json").exists())
+        self.assertFalse((self.root / "invoked-report.json").exists())
         return result.stderr
 
     def test_lists_workflows_without_running_and_deduplicates(self):
@@ -90,6 +103,59 @@ class CheckWorkTests(unittest.TestCase):
         self.assertEqual(
             invocation, [str(executable.resolve()), "--jobs", "2", "--only", "reading", "navigation", "prototype"],
         )
+
+    def test_runs_mixed_workflows_and_deduplicates_both_selectors(self):
+        self.write_work("a", ["core/a/"], ["reading", "report:copy-context", "report:commands-narrow"])
+        self.write_work("b", ["core/b/"], ["report:copy-context", "navigation", "reading"])
+        gut = "path with spaces/gut.exe"
+        browser = "browser with spaces/chrome.exe"
+        self.write(gut)
+        self.write(browser)
+
+        result = self.invoke("a", "b", "a", "--gut", gut, "--browser", browser, "--jobs", "2")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        invocation = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
+        self.assertEqual(invocation, [
+            str((self.root / gut).resolve()), "--jobs", "2", "--browser", str((self.root / browser).resolve()),
+            "--report-only", "copy-context", "commands-narrow", "--only", "reading", "navigation",
+        ])
+        self.assertFalse((self.root / "invoked-report.json").exists())
+
+    def test_runs_only_report_probes_directly(self):
+        self.write_work("a", ["core/a/"], ["report:commands-narrow"])
+        self.write_work("b", ["core/b/"], ["report:copy-context", "report:commands-narrow"])
+        self.write("gut.exe")
+        self.write("chrome.exe")
+        result = self.invoke("a", "b", "--gut", "gut.exe", "--browser", "chrome.exe", "--jobs", "1")
+        self.assertEqual(result.returncode, 8, result.stderr)
+        invocation = json.loads((self.root / "invoked-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(invocation, [
+            str((self.root / "gut.exe").resolve()), str((self.root / "chrome.exe").resolve()),
+            "--jobs", "1", "--only", "commands-narrow", "copy-context",
+        ])
+        self.assertFalse((self.root / "invoked.json").exists())
+
+    def test_lists_and_validates_report_probes_without_running_them(self):
+        self.write_work("a", ["core/a/"], ["report:copy-context", "reading"])
+        self.write_work("b", ["core/b/"], ["navigation", "report:copy-context", "report:commands-narrow"])
+        for options in ((), ("--gut", "gut.exe", "--dry-run")):
+            with self.subTest(options=options):
+                result = self.invoke("b", "a", "b", *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Workflows: navigation report:copy-context report:commands-narrow reading", result.stdout)
+        self.assertEqual(self.invoke("--validate").returncode, 0)
+        self.assertFalse((self.root / "invoked.json").exists())
+        self.assertFalse((self.root / "invoked-report.json").exists())
+
+        self.write_work("b", ["core/b/"], ["report:missing-probe"])
+        self.assert_rejected("b: unknown report probe 'missing-probe'", "--validate")
+        self.assert_rejected("b: unknown report probe 'missing-probe'", "b")
+        self.assertEqual(self.invoke("a").returncode, 0)
+
+    def test_running_report_probes_requires_browser(self):
+        self.write_work("a", ["core/a/"], ["report:copy-context"])
+        self.write("gut.exe")
+        self.assert_rejected("--browser is required to run report probes", "a", "--gut", "gut.exe")
 
     def test_validates_all_declared_workflows(self):
         result = self.invoke("--validate")
