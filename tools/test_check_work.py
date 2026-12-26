@@ -1,0 +1,149 @@
+"""Exercise focused workflow selection and ownership checks in temporary repositories."""
+
+import json
+from pathlib import Path
+from shutil import copyfile
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+
+TOOLS = Path(__file__).resolve().parent
+CHECK_CLI = """\
+import json
+from pathlib import Path
+import sys
+
+CHECKS = {"reading": None, "navigation": None, "prototype": None}
+
+if __name__ == "__main__":
+    Path("invoked.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+    sys.exit(7)
+"""
+
+
+class CheckWorkTests(unittest.TestCase):
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tools = self.root / "tools"
+        self.manifests = self.tools / "work_items"
+        self.manifests.mkdir(parents=True)
+        for name in ("plan_work.py", "check_work.py"):
+            copyfile(TOOLS / name, self.tools / name)
+        self.write("tools/check_cli.py", CHECK_CLI)
+        self.write("docs/analysis/features.tsv", "id\tstatus\nanalysis.a\tplanned\nanalysis.b\tplanned\n")
+        self.write_work("a", ["core/a.blood", "core/a/"], ["reading", "navigation"])
+        self.write_work("b", ["core/b/"], ["navigation", "prototype"])
+
+    def write(self, name, contents="test\n"):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="utf-8")
+
+    def write_work(self, name, files, workflows):
+        manifest = {
+            "title": f"Implement {name}",
+            "requires": [],
+            "files": files,
+            "features": {f"analysis.{name}": "The CLI shows the result."},
+            "workflows": workflows,
+        }
+        self.write(f"tools/work_items/{name}.json", json.dumps(manifest))
+
+    def invoke(self, *args):
+        return subprocess.run(
+            [sys.executable, "-B", self.tools / "check_work.py", *args],
+            cwd=self.root, capture_output=True, encoding="utf-8", timeout=15,
+        )
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Check Work", "-c", "user.email=check@example.com",
+             "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args],
+            cwd=self.root, text=True, timeout=15,
+        ).strip()
+
+    def assert_rejected(self, reason, *args):
+        result = self.invoke(*args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.root / "invoked.json").exists())
+        return result.stderr
+
+    def test_lists_workflows_without_running_and_deduplicates(self):
+        for options in ((), ("--gut", "missing.exe", "--dry-run")):
+            with self.subTest(options=options):
+                result = self.invoke("b", "a", "b", *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Workflows: navigation prototype reading", result.stdout)
+                self.assertFalse((self.root / "invoked.json").exists())
+
+    def test_runs_selected_workflows_with_gut_and_returns_runner_exit_status(self):
+        result = self.invoke("a", "b", "--gut", "path with spaces/gut.exe", "--jobs", "2")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        invocation = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
+        executable = self.root / "path with spaces/gut.exe"
+        self.assertEqual(
+            invocation, [str(executable.resolve()), "--jobs", "2", "--only", "reading", "navigation", "prototype"],
+        )
+
+    def test_validates_all_declared_workflows(self):
+        result = self.invoke("--validate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Validated 2 work items", result.stdout)
+        self.write_work("b", ["core/b/"], ["typo"])
+        self.assert_rejected("b: unknown CLI workflow 'typo'", "--validate")
+        self.assert_rejected("b: unknown CLI workflow 'typo'", "b")
+        result = self.invoke("a")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_empty_or_unknown_work_selections(self):
+        self.assert_rejected("at least one WORK_ID is required")
+        self.assert_rejected("unknown work id 'missing'", "a", "missing")
+        self.write_work("b", ["core/b/"], [])
+        self.assert_rejected("declare no CLI workflows", "b", "--gut", "gut.exe")
+
+    def test_audits_union_of_literal_files_and_directories(self):
+        result = self.invoke("a", "b", "--files", "core/a.blood", "core/a/child.blood", "core/b/with spaces.blood")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Checked ownership of 3 paths", result.stdout)
+        error = self.assert_rejected("paths outside the selected work items", "a", "--files",
+                                     "core/a.blood.bak", "core/adjacent/child.blood", "README.md")
+        for path in ("core/a.blood.bak", "core/adjacent/child.blood", "README.md"):
+            self.assertIn(path, error)
+        self.assertIn("Integration owns shared paths", error)
+
+    def test_rejects_unsafe_file_paths(self):
+        for path in ("core/a/../outside", "/absolute", "C:/absolute", "core\\a\\relative", "core/a/", "core//a/file"):
+            with self.subTest(path=path):
+                self.assert_rejected("unsafe file path", "a", "--files", path)
+
+    def test_base_audit_includes_committed_staged_unstaged_and_untracked_paths(self):
+        self.git("init", "--quiet")
+        self.write(".gitignore", "*.ignored\n")
+        self.write("shared/renamed.blood")
+        self.write("shared/unstaged.blood")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "chore: create fixture")
+        base = self.git("rev-parse", "HEAD")
+        (self.root / "core").mkdir()
+        self.git("mv", "shared/renamed.blood", "core/a.blood")
+        self.git("commit", "--quiet", "-m", "feat: move fixture")
+        self.write("shared/staged.blood")
+        self.git("add", "shared/staged.blood")
+        self.write("shared/unstaged.blood", "changed\n")
+        self.write("shared/untracked file.blood")
+        self.write("shared/output.ignored")
+        error = self.assert_rejected("paths outside the selected work items", "a", "--base", base)
+        for path in ("renamed.blood", "staged.blood", "unstaged.blood", "untracked file.blood"):
+            self.assertIn(f"shared/{path}", error)
+        self.assertNotIn("core/a.blood", error)
+        self.assertNotIn("output.ignored", error)
+
+
+if __name__ == "__main__":
+    unittest.main()

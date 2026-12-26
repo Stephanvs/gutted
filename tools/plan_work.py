@@ -1,0 +1,252 @@
+"""Validate the feature index and select a wave of independent work items."""
+
+import argparse
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, fields
+from graphlib import CycleError, TopologicalSorter
+import json
+from pathlib import Path
+import re
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORD_ID = r"[a-z0-9]+(?:-[a-z0-9]+)*"
+WORK_ID = re.compile(WORD_ID)
+FEATURE_ID = re.compile(rf"{WORD_ID}\.{WORD_ID}")
+FEATURE_STATUSES = {"planned", "partial", "done"}
+INVALID_PATH_CHARS = re.compile(r'[<>:"\\|?*\x00-\x1f]')
+DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class WorkItem:
+    title: str
+    requires: list[str]
+    files: list[str]
+    features: dict[str, str]
+    workflows: list[str]
+
+
+def read_features(root: Path) -> dict[str, str]:
+    paths = sorted(root.glob("docs/*/features.tsv"))
+    if not paths:
+        raise ValueError(f"{root}: no docs/*/features.tsv files found")
+    features = {}
+    for path in paths:
+        lines = iter(path.read_text(encoding="utf-8-sig").splitlines())
+        header = next(lines, "").split("\t")
+        if not {"id", "status"} <= set(header) or len(set(header)) != len(header):
+            raise ValueError(f"{path}: expected a TSV header with unique columns including id and status")
+        id_column = header.index("id")
+        status_column = header.index("status")
+        for number, line in enumerate(lines, start=2):
+            if not line:
+                continue
+            cells = line.split("\t")
+            location = f"{path}:{number}"
+            if len(cells) != len(header):
+                raise ValueError(f"{location}: expected {len(header)} TSV columns, found {len(cells)}")
+            feature_id = cells[id_column]
+            status = cells[status_column]
+            if feature_id in features:
+                raise ValueError(f"{location}: duplicate feature id {feature_id!r}")
+            if not FEATURE_ID.fullmatch(feature_id) or not feature_id.startswith(f"{path.parent.name}."):
+                raise ValueError(f"{location}: invalid feature id {feature_id!r} for area {path.parent.name!r}")
+            if status not in FEATURE_STATUSES:
+                raise ValueError(f"{location}: invalid feature status {status!r} for {feature_id!r}")
+            features[feature_id] = status
+    return features
+
+
+def unique_json_object(pairs: list[tuple]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def valid_path(path: str) -> bool:
+    return all(
+        part and not part.endswith((".", " ")) and not INVALID_PATH_CHARS.search(part)
+        and not DEVICE_NAME.fullmatch(part.split(".", 1)[0].rstrip())
+        for part in path.removesuffix("/").split("/")
+    )
+
+
+def read_work_item(path: Path) -> WorkItem:
+    try:
+        if not WORK_ID.fullmatch(path.stem):
+            raise ValueError(f"invalid work id {path.stem!r}")
+        data = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_json_object)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        expected = {field.name for field in fields(WorkItem)}
+        if missing := expected - data.keys():
+            raise ValueError(f"missing fields: {', '.join(sorted(missing))}")
+        if unknown := data.keys() - expected:
+            raise ValueError(f"unknown fields: {', '.join(sorted(unknown))}")
+        if not isinstance(data["title"], str) or not data["title"].strip():
+            raise ValueError("title must be a nonempty string")
+        for field in ("requires", "files", "workflows"):
+            values = data[field]
+            if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+                raise ValueError(f"{field} must be a list of strings")
+            if len(set(values)) != len(values):
+                raise ValueError(f"duplicate value in {field}")
+        if not data["files"]:
+            raise ValueError("files must claim at least one path")
+        for claim in data["files"]:
+            if not valid_path(claim):
+                raise ValueError(f"unsafe file claim {claim!r}; use a repository-relative path")
+        if len({claim.rstrip("/").casefold() for claim in data["files"]}) != len(data["files"]):
+            raise ValueError("duplicate path in files")
+        if not isinstance(data["features"], dict) or not data["features"]:
+            raise ValueError("features must be an object with at least one feature claim")
+        for feature, criterion in data["features"].items():
+            if not FEATURE_ID.fullmatch(feature):
+                raise ValueError(f"invalid feature id {feature!r}")
+            if not isinstance(criterion, str) or not criterion.strip():
+                raise ValueError(f"feature {feature!r} needs a nonempty acceptance criterion")
+        for dependency in data["requires"]:
+            if not WORK_ID.fullmatch(dependency):
+                raise ValueError(f"invalid required work id {dependency!r}")
+        for workflow in data["workflows"]:
+            if not workflow.isidentifier():
+                raise ValueError(f"invalid name in workflows: {workflow!r}")
+        return WorkItem(**data)
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def read_work_items(root: Path, features: dict[str, str]) -> dict[str, WorkItem]:
+    paths = sorted(root.glob("tools/work_items/*.json"))
+    items = {path.stem: read_work_item(path) for path in paths}
+    owners = {}
+    for work_id, item in items.items():
+        for dependency in item.requires:
+            if dependency not in items:
+                raise ValueError(f"{work_id}: unknown required work id {dependency!r}")
+        for feature in item.features:
+            if feature not in features:
+                raise ValueError(f"{work_id}: unknown feature id {feature!r}")
+            if feature in owners:
+                raise ValueError(f"{work_id}: duplicate feature claim for {feature!r}, already claimed by {owners[feature]!r}")
+            owners[feature] = work_id
+    try:
+        TopologicalSorter({name: item.requires for name, item in items.items()}).prepare()
+    except CycleError as error:
+        raise ValueError(f"work dependency cycle: {' -> '.join(error.args[1])}") from error
+    return items
+
+
+def first_conflict(left: list[str], right: list[str]) -> tuple[str, str] | None:
+    for first in left:
+        left_path = first.casefold()
+        for second in right:
+            right_path = second.casefold()
+            if (
+                left_path.rstrip("/") == right_path.rstrip("/")
+                or (left_path.endswith("/") and right_path.startswith(left_path))
+                or (right_path.endswith("/") and left_path.startswith(right_path))
+            ):
+                return first, second
+    return None
+
+
+def reserve_busy(items: dict[str, WorkItem], busy: Iterable[str]) -> dict[str, list[str]]:
+    reserved = {}
+    for name in sorted(set(busy)):
+        if name not in items:
+            raise ValueError(f"unknown busy work id {name!r}")
+        for other, paths in reserved.items():
+            if conflict := first_conflict(items[name].files, paths):
+                first, second = conflict
+                raise ValueError(f"busy work conflict: {name!r} claims {first!r} and {other!r} claims {second!r}")
+        reserved[name] = items[name].files
+    return reserved
+
+
+def plan_work(
+    features: dict[str, str], items: dict[str, WorkItem], *, jobs: int = 4, busy: Iterable[str] = ()
+) -> dict:
+    if not 1 <= jobs <= 64:
+        raise ValueError("--jobs must be between 1 and 64")
+    reserved = reserve_busy(items, busy)
+    done = {name for name, item in items.items() if all(features[key] == "done" for key in item.features)}
+    report = {
+        "features": {key: {"status": value, "work": None, "criterion": None} for key, value in sorted(features.items())},
+        "work": {},
+        "selected": [],
+        "untriaged": [],
+    }
+    for name, item in sorted(items.items()):
+        if name in reserved:
+            state = "busy"
+        elif name in done:
+            state = "done"
+        elif set(item.requires) <= done:
+            state = "ready"
+            if len(reserved) < jobs and not any(first_conflict(item.files, paths) for paths in reserved.values()):
+                report["selected"].append(name)
+                reserved[name] = item.files
+        else:
+            state = "blocked"
+        report["work"][name] = {**asdict(item), "state": state}
+        for key, criterion in item.features.items():
+            report["features"][key].update(work=name, criterion=criterion)
+    report["untriaged"] = [key for key, feature in report["features"].items()
+                           if feature["work"] is None and feature["status"] != "done"]
+    return report
+
+
+def print_plan(report: dict) -> None:
+    print("Selected work")
+    if not report["selected"]:
+        print("  No work selected.")
+    for name in report["selected"]:
+        item = report["work"][name]
+        print(f"  {name}  {item['title']}")
+        print(f"    Files: {', '.join(item['files'])}")
+        for feature, criterion in item["features"].items():
+            print(f"    {feature}: {criterion}")
+        if item["workflows"]:
+            print(f"    Workflows: {' '.join(item['workflows'])}")
+    for state in ("busy", "ready", "blocked", "done"):
+        names = [name for name, item in report["work"].items()
+                 if item["state"] == state and name not in report["selected"]]
+        if names:
+            print(f"{state.title()}: {', '.join(names)}")
+    print(f"Untriaged unfinished features: {len(report['untriaged'])} (list with --json)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT, help="repository root (defaults to this repository)")
+    parser.add_argument("--jobs", type=int, default=4, help="maximum busy and selected work items in total (default 4)")
+    parser.add_argument("--busy", action="append", default=[], metavar="WORK_ID", help="reserve an active work item (repeatable)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="validate the inputs and exit")
+    mode.add_argument("--json", action="store_true", help="output the plan as JSON")
+    args = parser.parse_args()
+    if not 1 <= args.jobs <= 64:
+        parser.error("--jobs must be between 1 and 64")
+    try:
+        features = read_features(args.root)
+        items = read_work_items(args.root, features)
+        if args.check:
+            reserve_busy(items, args.busy)
+            print(f"Validated {len(features)} features and {len(items)} work items.")
+            return
+        report = plan_work(features, items, jobs=args.jobs, busy=args.busy)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print_plan(report)
+
+
+if __name__ == "__main__":
+    main()

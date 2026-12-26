@@ -1,0 +1,114 @@
+"""List or run the CLI workflows declared for selected work items."""
+
+import argparse
+from collections.abc import Iterable
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from check_cli import CHECKS
+from plan_work import valid_path
+
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+
+
+def read_work() -> dict:
+    output = subprocess.check_output([sys.executable, "-B", TOOLS / "plan_work.py", "--json"])
+    return json.loads(output)["work"]
+
+
+def workflows_for(work: dict, names: Iterable[str]) -> list[str]:
+    workflows = {}
+    for name in names:
+        if name not in work:
+            raise ValueError(f"unknown work id {name!r}")
+        for workflow in work[name]["workflows"]:
+            if workflow not in CHECKS:
+                raise ValueError(f"{name}: unknown CLI workflow {workflow!r}; see check_cli.py --list")
+            workflows[workflow] = None
+    return list(workflows)
+
+
+def changed_files(base: str) -> set[str]:
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"], cwd=ROOT,
+    ).decode("ascii").strip()
+    diff = ["git", "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none"]
+    commands = [
+        [*diff, revision, "HEAD", "--"],
+        [*diff, "--cached", "--"],
+        [*diff, "--"],
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+    ]
+    return {
+        os.fsdecode(path)
+        for command in commands
+        for path in subprocess.check_output(command, cwd=ROOT).split(b"\0")
+        if path
+    }
+
+
+def audit_files(paths: Iterable[str], claims: Iterable[str]) -> None:
+    exact = {claim for claim in claims if not claim.endswith("/")}
+    directories = tuple(claim for claim in claims if claim.endswith("/"))
+    unauthorized = []
+    for path in sorted(set(paths)):
+        if path.endswith("/") or not valid_path(path):
+            raise ValueError(f"unsafe file path {path!r}; use a repository-relative file path with '/' separators")
+        if path not in exact and not path.startswith(directories):
+            unauthorized.append(path)
+    if unauthorized:
+        listed = ", ".join(repr(path) for path in unauthorized)
+        raise ValueError(f"paths outside the selected work items: {listed}. Integration owns shared paths.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work_ids", nargs="*", metavar="WORK_ID", help="work item IDs from plan_work.py")
+    parser.add_argument("--gut", type=Path, help="execute the workflows with this built gut executable")
+    parser.add_argument("--jobs", type=int, help="maximum concurrent workflows")
+    audit = parser.add_mutually_exclusive_group()
+    audit.add_argument("--files", nargs="+", action="extend", metavar="PATH", help="audit these repository-relative files")
+    audit.add_argument("--base", metavar="REV",
+                       help="audit changes from this revision plus staged, unstaged, and untracked files")
+    parser.add_argument("--dry-run", action="store_true", help="list workflows without running them, even with --gut")
+    parser.add_argument("--validate", action="store_true", help="validate all declared workflow names and exit")
+    args = parser.parse_args()
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.validate:
+        if args.work_ids or args.gut or args.jobs or args.files or args.base is not None or args.dry_run:
+            parser.error("--validate must be used on its own")
+    elif not args.work_ids:
+        parser.error("at least one WORK_ID is required unless you use --validate")
+    try:
+        work = read_work()
+        names = dict.fromkeys(args.work_ids)
+        workflows = workflows_for(work, work if args.validate else names)
+        if args.validate:
+            print(f"Validated {len(work)} work items against {len(CHECKS)} CLI workflows.")
+            return 0
+        if not workflows:
+            raise ValueError("the selected work items declare no CLI workflows")
+        if args.files is not None or args.base is not None:
+            paths = args.files if args.files is not None else changed_files(args.base)
+            claims = {path for name in names for path in work[name]["files"]}
+            audit_files(paths, claims)
+            print(f"Checked ownership of {len(set(paths))} paths.")
+        print(f"Workflows: {' '.join(workflows)}", flush=True)
+        if not args.gut or args.dry_run:
+            return 0
+        command = [sys.executable, "-B", TOOLS / "check_cli.py", args.gut.resolve()]
+        if args.jobs is not None:
+            command.extend(["--jobs", str(args.jobs)])
+        return subprocess.run([*command, "--only", *workflows], cwd=ROOT).returncode
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
