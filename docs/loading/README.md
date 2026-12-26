@@ -8,6 +8,10 @@ Run `gut overview` after `gut open FILE`. It lists the format, processor, pointe
 
 The counts describe the current project, including edits. Instructions count only complete instructions in recognized code. Symbols count primary names. The summary marks lower bounds and unknown values when it reaches a work limit, lacks a processor or cannot decode a run. Use `gut list problems` for the diagnostics and `gut list coverage` to see how much executable memory belongs to functions.
 
+## Inspect ELF build information
+
+Run `gut list properties` to see the build ID, minimum system version from the ABI tag, GNU properties, and compiler and linker comments when present. The loader reads both note sections and program headers. When they cover the same bytes, each note is read once. Recognized processor flags appear under `protections`. Other GNU properties include the property number and up to 64 bytes of data in hexadecimal. The loader reports truncated ABI tags and property records in `gut list problems`.
+
 ## Export assembly
 
 ```sh
