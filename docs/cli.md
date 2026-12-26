@@ -187,6 +187,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | Command | State |
 |---|---|
 | `identify`, `open`, `analyze` | Identify files, make a project and repeat the full analysis |
+| `processors` | List installed [processor variants](processors/README.md) without opening a project |
 | `overview` | Report file and memory properties, counts and analysis problems |
 | `check-coverage` | [Check instruction and data coverage](analysis/README.md#check-instruction-and-data-coverage) against a minimum percentage |
 | `list unreferenced` | [Find function entries without known references](search/README.md#find-unreferenced-functions) |

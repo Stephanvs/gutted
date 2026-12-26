@@ -4,6 +4,17 @@ A program file is a sequence of bytes. A processor turns those bytes into instru
 
 The full list of capabilities is in [features.tsv](features.tsv).
 
+## List installed processors
+
+Run `gut processors` to list the variants in the installed library. The command works from any directory with access to the library, including before opening a project.
+
+```sh
+gut processors
+gut --json processors
+```
+
+Each row gives the language ID, processor name, data byte order, address size in bits, variant name, and the compiled `.sla` path relative to the library. Set `GUT_LIBRARY` to list a different installation. See how `gut` finds the [library](../../library/README.md).
+
 ## Compile and test a definition
 
 The [SLEIGH compiler](../../core/sleigh/compile.blood) reads the instruction rules and generates a table for the decoder. The [library](../../library/README.md) includes Ghidra definitions, documented corrections to them and Gutted's own SM83 definition.
