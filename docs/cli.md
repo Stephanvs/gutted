@@ -79,6 +79,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
 | `strings-report` | Write complete quoted string definitions and their total to standard output | [string report](search/README.md#save-a-string-report) |
 | `symbols` | Filter and sort primary names and aliases by origin, kind and reference count | [symbol table](symbols/README.md#browse-the-symbol-table) |
+| `source-files`, `source-lines PATH FIRST [--through LAST]` | List recorded source paths and find the code ranges for one or more lines | [debug information](symbols/README.md#use-debug-information) |
 | `find-types` | Search stored declarations by name, kind, member, size, offset or enum value | [type search](types/README.md#find-a-type) |
 | `diff-notes SOURCE` | Compare comments, bookmarks and personal labels at the same addresses | [annotation differences](comparison/README.md#compare-annotations-by-address) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |

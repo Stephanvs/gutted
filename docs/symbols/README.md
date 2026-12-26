@@ -52,7 +52,13 @@ gut open core/debuginfo/testdata/data_types-x86_64-v5-O0
 gut --project data_types-x86_64-v5-O0 show push
 gut --project data_types-x86_64-v5-O0 show type specimen
 gut --project data_types-x86_64-v5-O0 show data_types.c:49
+gut --project data_types-x86_64-v5-O0 source-files
+gut --project data_types-x86_64-v5-O0 source-lines data_types.c 49 --through 52
 ```
+
+`source-files` lists each distinct recorded path and the number of address ranges mapped to positive line numbers. Files without code, such as headers, can have a count of zero. A project without debug line tables returns an empty list.
+
+`source-lines` accepts a full recorded path or a unique suffix. Use the full path when two files share a name. The first and last line numbers are both included. Each row gives the source path, line, column, first address and exclusive end address. Column zero means the compiler left the column unspecified. In this example line 50 maps to two ranges beginning at `0x201333` and `0x201342`. Use `--limit` and `--after` on either command to read the next page.
 
 To disassemble or decompile a function you need the program bytes. Open the matching executable and supply the debug file if Gutted did not find it automatically. `gut disassemble FUNCTION --source` shows the recorded paths and line numbers. Gutted does not open the source paths inside a program. User edits take precedence over names from the compiler. Optimized locals and inline ranges can be incomplete. Mach-O dSYM bundles and network symbol servers are still planned.
 
