@@ -28,10 +28,12 @@ def gnu_note(kind, data, alignment):
 def fixture():
     # PT_NOTE sees the build ID alone, and SHT_NOTE starts there and continues to the GNU properties.
     build_id = gnu_note(3, bytes.fromhex("a1b200ff09"), 8)
-    features = padded(struct.pack("<III", 0xC0000002, 4, 3), 8)
+    features = padded(struct.pack("<III", 0xC0000002, 4, 1), 8)
     unknown = padded(struct.pack("<III", 0xC0001234, 4, 0x11223344), 8)
     note_section = build_id + gnu_note(5, features + unknown, 8)
-    abi = gnu_note(1, struct.pack("<IIII", 0, 3, 2, 5), 4)
+    # This segment has a second known flag. Both must survive the property lookup.
+    segment_notes = gnu_note(1, struct.pack("<IIII", 0, 3, 2, 5), 4)
+    segment_notes += gnu_note(5, padded(struct.pack("<III", 0xC0000002, 4, 2), 8), 4)
     comments = b"\0fixture cc 1\0fixture cc 1\0fixture cc 2\0Linker: fixture ld\0"
 
     names = bytearray(b"\0")
@@ -53,7 +55,7 @@ def fixture():
     text_offset = place(text, 16)
     entry = 0x400000 + text_offset
     notes_offset = place(note_section, 8)
-    abi_offset = place(abi, 4)
+    segment_offset = place(segment_notes, 8)
     comment_offset = place(comments, 1)
     names_offset = place(names, 1)
 
@@ -77,7 +79,7 @@ def fixture():
     segments = [
         (1, 5, text_offset, entry, entry, len(text), len(text), 0x1000),  # PT_LOAD, read and execute
         (4, 4, notes_offset, 0, 0, len(build_id), len(build_id), 8),  # PT_NOTE, shared build ID
-        (4, 4, abi_offset, 0, 0, len(abi), len(abi), 4),  # PT_NOTE, segment-only ABI tag
+        (4, 4, segment_offset, 0, 0, len(segment_notes), len(segment_notes), 4),
     ]
     for index, segment in enumerate(segments):
         PROGRAM_HEADER.pack_into(contents, ELF_HEADER.size + index * PROGRAM_HEADER.size, *segment)
