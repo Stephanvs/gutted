@@ -108,6 +108,49 @@ Offsets start at the outer record. Both `data.pair` and `data.raw` begin at byte
 
 The `bits` column gives a bit field's first bit and width, as in `3:6`. Count from the low bit of the displayed bytes in target byte order. Arrays occupy one row and pointers stop expansion. Use `--depth 0` for just direct members, or choose up to 16 nested levels. The default is 4. Use `--hex` for hexadecimal offsets and byte counts. A layout is limited to 10,000 rows and 2 MiB of formatted text.
 
+## Edit a fixed layout
+
+Save this header as `sample.h`. Import it, inspect the record, then edit its stored offsets directly. These edits do not automatically align fields.
+
+```c
+typedef struct Packet {
+    unsigned count;
+    const char *data;
+} Packet;
+```
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut import types sample.h
+gut layout Packet
+gut struct-insert Packet 4 4
+gut layout Packet
+gut undo
+gut layout Packet
+gut redo
+gut layout Packet
+```
+
+On Linux x86-64, the original record is 16 bytes. `count` is at offset 0 and `data` is at offset 8. Inserting four bytes at offset 4 creates a gap and moves `data` to offset 12, making the record 20 bytes. `undo` restores the imported layout and `redo` reapplies the insertion. Each command is recorded in the project journal.
+
+All arguments are positional except the optional `--count`. It defaults to 1.
+
+| Command | Effect |
+|---|---|
+| `gut struct-insert TYPE OFFSET COUNT` | Insert a gap at an offset. |
+| `gut struct-remove TYPE OFFSET COUNT` | Remove whole fields or padding starting at an offset. |
+| `gut struct-clear TYPE MEMBER` | Delete a field while keeping its space. |
+| `gut struct-resize TYPE SIZE` | Set the record size and drop members that start at or beyond the new end. |
+| `gut struct-move TYPE MEMBER up\|down [--count N]` | Move a block of fields one neighboring position up or down. Gaps between the positions stay in place. |
+| `gut struct-duplicate TYPE MEMBER [--count N]` | Add copies immediately after the named field, named `member_1`, `member_2`, and so on. |
+| `gut struct-array TYPE MEMBER COUNT` | Group adjacent fields of the same type into an array, keeping the first field's name. |
+| `gut struct-nest TYPE MEMBER COUNT NAME TAG` | Replace a run of fields with a `struct TAG` named `NAME`. The new struct keeps the original field names and gaps. |
+| `gut struct-unpack TYPE MEMBER` | Expand a struct field into its original names, or an array field into names such as `member_0`. |
+
+The editor accepts up to 10,000 uniquely named, nonoverlapping fields of known, positive size. It refuses bit fields, partial cuts and zero counts. A size change is refused if another record contains the structure by value or if typed data already uses it. Pointers to the structure can keep their existing size.
+
+To rename a field without changing its layout, run `gut rename-member count length --record Packet`. Omit `--record Packet` to rename every exact match across structures and unions in one edit. If any record already has a conflicting name, the command leaves the project unchanged.
+
 ## Find a type
 
 `gut find-types` searches the named declarations in the project, including types copied from libraries. Try these searches after importing `sample.h`.

@@ -157,6 +157,28 @@ The text column shows `.` for invalid bytes and control characters. A character 
 
 `gut --json dump gcd --marks` returns `Table.table`. Its `columns` are `address`, `values`, `text`, optional `marks` and, for multiple regions, `region`. Each entry in `rows[].cells[]` has `text` and `spans`. A span gives the token kind (`ink`), its first source address (`at`) and any related region or coverage fact (`about`). The offsets `from` (inclusive) and `to` (exclusive) count UTF-8 bytes within the cell.
 
+## Edit a structure
+
+These commands edit [fixed layouts](types/README.md#edit-a-fixed-layout). Each successful edit is one journal entry. Use `gut layout TYPE` to check the offsets and `gut undo` to reverse the edit.
+
+<!-- Begin generated structure commands -->
+
+| Command | What it does |
+|---|---|
+| `gut struct-insert TYPE OFFSET COUNT` | Insert a byte gap and shift later members |
+| `gut struct-remove TYPE OFFSET COUNT` | Remove a byte range and close the gap |
+| `gut struct-resize TYPE SIZE` | Set the structure size, dropping members beyond the new end |
+| `gut struct-clear TYPE MEMBER` | Delete a member while keeping its space |
+| `gut struct-move TYPE MEMBER up\|down [--count N]` | Move a block of members past its neighbor |
+| `gut struct-duplicate TYPE MEMBER [--count N]` | Insert copies immediately after a member |
+| `gut struct-array TYPE MEMBER COUNT` | Group adjacent members of the same type into an array |
+| `gut struct-nest TYPE MEMBER COUNT NAME TAG` | Group consecutive members into a new structure member |
+| `gut struct-unpack TYPE MEMBER` | Expand a structure or array member into its parts |
+
+<!-- End generated structure commands -->
+
+Use `gut rename-member MEMBER NAME` to rename a field in all structures and unions. Add `--record TYPE` to limit the edit to one record. If the new name is already in use in any affected record, the entire edit is refused.
+
 ## Output
 
 Without options, a command prints text for a person. `--json` prints the same answer for a program. Long lists stop after 1,000 rows and say how to continue.

@@ -1,0 +1,120 @@
+namespace gutted
+
+priv fn dependency_record() -> gutted.model.Fact {
+    .Type(.{ name: "struct Item", shape: .Struct { size: 4, fields: [] } })
+}
+
+priv fn dependency_name(name: str) -> gutted.model.Type { .Named(gutted.model.TypeId.of(name)) }
+
+priv fn dependency_program(move facts: Vec<gutted.model.Fact>) -> gutted.model.Program fails { NotFound } {
+    let program = gutted.model.Program.new([], [(PERSON, .Stated), (ASSISTANT, .Suggested)])
+    let author = program.layer_of(ASSISTANT) ?? fail NotFound {}
+    let draft = gutted.model.Draft.new()
+    draft.say(dependency_record())
+    for fact in move facts { draft.say(move fact) }
+    let _ = program.absorb(author, .Whole, move draft)
+    move program
+}
+
+test "record dependency check finds structs and unions that store the record by value" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let id = gutted.model.TypeId.of("struct Item")
+        let direct = dependency_program([.Type(.{ name: "struct Box", shape: .Struct { size: 4, fields: [
+            .{ name: "item", offset: 0, of: .Named(id) },
+        ] } })])?
+        assert (try check_record_dependents(direct, id)).err() is .Some(why) && why.reason == .BadInput
+            && why.message.contains("struct Box") && why.message.contains("field 'item'")
+
+        let wrapped = dependency_program([
+            .Type(.{ name: "ItemTable", shape: .Alias(.Const(dependency_name("ItemArray"))) }),
+            .Type(.{ name: "ItemArray", shape: .Alias(.Volatile(.Array { of: .Named(id), count: 3 })) }),
+            .Type(.{ name: "union Table", shape: .Union { size: 12, fields: [
+                .{ name: "items", offset: 0, of: dependency_name("ItemTable") },
+            ] } }),
+        ])?
+        assert (try check_record_dependents(wrapped, id)).err() is .Some(why) && why.reason == .BadInput
+            && why.message.contains("union Table") && why.message.contains("field 'items'")
+    }
+}
+
+test "record dependency check permits pointers, function types and unrelated alias cycles" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let id = gutted.model.TypeId.of("struct Item")
+        let program = dependency_program([
+            .Type(.{ name: "ItemPointer", shape: .Alias(.Pointer(.Named(id))) }),
+            .Type(.{ name: "LoopA", shape: .Alias(.Const(dependency_name("LoopB"))) }),
+            .Type(.{ name: "LoopB", shape: .Alias(dependency_name("LoopA")) }),
+            .Type(.{ name: "ItemCallback", shape: .Alias(.Function(.{ result: .Named(id), parameters: [
+                .{ name: "item", of: .Named(id) },
+            ] })) }),
+            .Type(.{ name: "struct Uses", shape: .Struct { size: 32, fields: [
+                .{ name: "references", offset: 0, of: .Array { of: dependency_name("ItemPointer"), count: 2 } },
+                .{ name: "callback", offset: 16, of: .Pointer(dependency_name("ItemCallback")) },
+                .{ name: "cycle", offset: 24, of: dependency_name("LoopA") },
+            ] } }),
+            .Cover { at: at(0x1000), cover: .Data { size: 8, of: dependency_name("ItemPointer") } },
+            .Cover { at: at(0x1008), cover: .Data { size: 8, of: dependency_name("ItemCallback") } },
+        ])?
+        check_record_dependents(program, id)?
+    }
+}
+
+test "record dependency check finds visible typed data after an overlapping cover in another space" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let id = gutted.model.TypeId.of("struct Item")
+        let space = gutted.model.Space.of("overlay")
+        let place = space.at(0x1003)
+        let program = dependency_program([
+            .Type(.{ name: "ItemAlias", shape: .Alias(.Const(.Named(id))) }),
+            .Cover { at: place, cover: .Data { size: 8, of: .Array { of: dependency_name("ItemAlias"), count: 2 } } },
+        ])?
+        let author = program.layer_of(PERSON) ?? fail NotFound {}
+        let shadow = gutted.model.Draft.new()
+        shadow.say(.Cover { at: space.at(0x1000), cover: .Nothing { size: 6 } })
+        let _ = program.absorb(author, .Whole, move shadow)
+        assert (try check_record_dependents(program, id)).err() is .Some(why) && why.reason == .BadInput
+            && why.message.contains("typed data at $place")
+
+        let hidden = gutted.model.Draft.new()
+        hidden.say(.Cover { at: space.at(0x1000), cover: .Nothing { size: 16 } })
+        let _ = program.absorb(author, .Whole, move hidden)
+        check_record_dependents(program, id)?
+    }
+}
+
+test "record dependency check visits the last address and refuses excessive type nesting" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let id = gutted.model.TypeId.of("struct Item")
+        let last = gutted.model.Address.parse("#ffffffff:0xffffffffffffffff") ?? fail NotFound {}
+        let place = last.space.at(last.offset() - 3)
+        let program = dependency_program([.Cover { at: place, cover: .Data { size: 4, of: .Named(id) } }])?
+        assert (try check_record_dependents(program, id)).err() is .Some(why) && why.message.contains("typed data at $place")
+
+        let author = program.layer_of(PERSON) ?? fail NotFound {}
+        let shadow = gutted.model.Draft.new()
+        shadow.say(.Cover { at: place, cover: .Nothing { size: 4 } })
+        let _ = program.absorb(author, .Whole, move shadow)
+        check_record_dependents(program, id)?
+
+        let of = gutted.model.Type.Named(id)
+        for _ in 0..(MOST_NESTING + 1) { of = .Const(move of) }
+        let deep = dependency_program([.Type(.{ name: "struct Deep", shape: .Struct { size: 4, fields: [
+            .{ name: "item", offset: 0, of: move of },
+        ] } })])?
+        assert (try check_record_dependents(deep, id)).err() is .Some(why) && why.message.contains("nesting limit")
+    }
+}
+
+layer Monitor.StopRecordDependencies: gutted.analysis.Monitor {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { checks.fetch_add(1, .Relaxed) >= 1 }
+}
+
+test "record dependency check polls cancellation while walking covers" {
+    let id = gutted.model.TypeId.of("struct Item")
+    let program = dependency_program([.Cover { at: at(i), cover: .Nothing { size: 1 } } for i in 0u64..600])?
+    provide { Monitor.StopRecordDependencies } {
+        assert (try check_record_dependents(program, id)).err() is .Some(why) && why.reason == .Cancelled
+    }
+}

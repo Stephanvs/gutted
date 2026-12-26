@@ -1,0 +1,110 @@
+namespace gutted
+
+priv fn member_rename_shape(session: Session, name: str) -> gutted.model.Shape fails { NotFound } {
+    let known = session.program.declaration(gutted.model.TypeId.of(name)) ?? fail NotFound {}
+    known.value.shape.clone()
+}
+
+test "member rename changes exact struct and union matches together and survives undo and redo" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = saved_types("""
+            typedef struct Packet { uint16_t value; uint16_t values; uint16_t Value; } Packet;
+            union Payload { unsigned value:3; unsigned raw; };
+            enum Status { value = 7 };
+            """)?
+        let packet = member_rename_shape(session, "struct Packet")?
+        let payload = member_rename_shape(session, "union Payload")?
+        let status = member_rename_shape(session, "enum Status")?
+        let alias = member_rename_shape(session, "Packet")?
+        let request = cli.parse<Request>(["rename-member", "value", "reading"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("rename"))?
+        assert reply.answer == .Done("Renamed 'value' to 'reading' in 2 records.")
+        assert reply.additions.journal.lines().len() == 1 && session.journal.entries().len() == 2
+        assert session.journal.entries()[1].act is .Did(edits) && edits.len() == 2
+
+        let .Struct { size: packet_size, fields: packet_fields } = packet else { fail NotFound {} }
+        let expected_packet = packet_fields[..].to_vec()
+        expected_packet[0].name = "reading"
+        let .Union { size: payload_size, fields: payload_fields } = payload else { fail NotFound {} }
+        assert payload_fields[0].bits is .Some(bits) && bits.count == 3
+        let expected_payload = payload_fields[..].to_vec()
+        expected_payload[0].name = "reading"
+
+        let reopened = Session.open(tiny(), session.saved)?
+        let renamed_packet = member_rename_shape(reopened, "struct Packet")?
+        let renamed_payload = member_rename_shape(reopened, "union Payload")?
+        assert renamed_packet == gutted.model.Shape.Struct { size: packet_size, fields: move expected_packet }
+        assert renamed_payload == gutted.model.Shape.Union { size: payload_size, fields: move expected_payload }
+        assert member_rename_shape(reopened, "enum Status")? == status && member_rename_shape(reopened, "Packet")? == alias
+        let retry = reopened.ask(request, asker("rename"))?
+        assert retry.answer == reply.answer && retry.additions == Saved {}
+
+        let _ = reopened.ask(.Undo, asker("undo"))?
+        assert member_rename_shape(reopened, "struct Packet")? == packet && member_rename_shape(reopened, "union Payload")? == payload
+        let _ = reopened.ask(.Redo, asker("redo"))?
+        assert member_rename_shape(reopened, "struct Packet")? == renamed_packet && member_rename_shape(reopened, "union Payload")? == renamed_payload
+    }
+}
+
+test "member rename refuses an entire colliding change and can target a qualified typedef" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = saved_types("""
+            typedef struct A { char value; } A;
+            typedef const A First;
+            struct Z { char value; char reading; };
+            enum Status { value = 7 };
+            """)?
+        let before = session.saved.clone()
+        let first = member_rename_shape(session, "struct A")?
+        let last = member_rename_shape(session, "struct Z")?
+        assert (try session.ask(.RenameMember { member: "value", name: "reading" }, asker("collision"))).err() is .Some(why) && why.reason == .BadInput
+        assert (try session.ask(.RenameMember { member: "Value", name: "reading" }, asker("missing"))).err() is .Some(why) && why.reason == .NotFound
+        assert (try session.ask(.RenameMember { member: "value", name: "reading", record: .Some("Missing") }, asker("missing-type"))).err() is .Some(why) && why.reason == .NotFound
+        assert (try session.ask(.RenameMember { member: "value", name: "reading", record: .Some("enum Status") }, asker("enum"))).err() is .Some(why) && why.reason == .BadInput
+        for invalid in ["", "two words", "123name", "while", "x".repeat(256)] {
+            let request = Request.RenameMember { member: "value", name: invalid.clone() }
+            assert (try session.ask(request, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert session.saved == before && member_rename_shape(session, "struct A")? == first && member_rename_shape(session, "struct Z")? == last
+
+        let scoped = cli.parse<Request>(["rename-member", "value", "reading", "--record", "First"])?
+        let _ = session.ask(scoped, asker("scoped"))?
+        let .Struct { fields, .. } = member_rename_shape(session, "struct A")? else { fail NotFound {} }
+        assert fields[0].name == "reading" && member_rename_shape(session, "struct Z")? == last
+    }
+}
+
+layer Monitor.StopMemberRename: gutted.analysis.Monitor {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { checks.fetch_add(1, .Relaxed) >= 2 }
+}
+
+test "member rename refuses ambiguous, oversized or cancelled declarations without adding edits" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = Session.open(tiny(), Saved {})?
+        let draft = gutted.model.Draft.new()
+        draft.say(.Type(.{ name: "struct Duplicate", shape: .Struct { size: 2, fields: [
+            .{ name: "value", offset: 0, of: .Bool },
+            .{ name: "value", offset: 1, of: .Bool },
+        ] } }))
+        draft.say(.Type(.{ name: "struct Display", shape: .Struct { size: 2, fields: [
+            .{ name: "value", offset: 0, of: .Bool },
+            .{ name: "sample.value", offset: 1, of: .Bool },
+        ] } }))
+        draft.say(.Type(.{ name: "struct Big", shape: .Struct { size: MAX_RECORD_FIELDS + 1, fields: [
+            .{ name: if i == 0 { "value" } else { "flag$i" }, offset: i, of: .Bool } for i in 0..(MAX_RECORD_FIELDS + 1)
+        ] } }))
+        tell(mut session, PERSON, move draft)
+        let duplicate = Request.RenameMember { member: "value", name: "sample_value", record: .Some("struct Duplicate") }
+        assert (try session.ask(duplicate, asker("ambiguous"))).err() is .Some(why) && why.reason == .Ambiguous
+        let display = Request.RenameMember { member: "value", name: "sample_value", record: .Some("struct Display") }
+        assert (try session.ask(display, asker("display"))).err() is .Some(why) && why.reason == .BadInput
+        let big = Request.RenameMember { member: "value", name: "sample_value", record: .Some("struct Big") }
+        assert (try session.ask(big, asker("limit"))).err() is .Some(why) && why.message.contains("exceeds $MAX_RECORD_FIELDS members")
+        provide { Monitor.StopMemberRename } {
+            assert (try session.ask(big, asker("cancel"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert session.saved == Saved {} && session.journal.entries().is_empty()
+    }
+}

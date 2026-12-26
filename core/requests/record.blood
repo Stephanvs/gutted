@@ -1,0 +1,130 @@
+namespace gutted
+
+priv const MAX_RECORD_FIELDS: u64 = 10_000
+
+/// Fixed offsets are authoritative. Repacking an imported record would need
+/// alignment and packing attributes that are absent from stored declarations.
+@derive(Eq)
+priv struct RecordDraft {
+    size: u64
+    fields: Vec<gutted.model.Field>
+    widths: Vec<u64>
+}
+
+priv fn record_index_of(record: RecordDraft, member: str) -> u64 fails { Refusal } {
+    record.fields.find_index({ field => field.name == member }) ?? fail Refusal { reason: .NotFound, message: "There is no member '$member' in this structure." }
+}
+
+/// Bound the expansion before cloning the element type or the base name.
+priv fn check_record_copies(name: str, of: gutted.model.Type, count: u64) fails { Refusal } {
+    if name.len() + std.json.encode(of).len() > MAX_STORED_OUTPUT / count {
+        fail Refusal.bad_input("The expanded members would exceed 2 MiB.", "Use fewer elements.")
+    }
+}
+
+priv fn record_draft(
+    program: gutted.model.Program, sizes: gutted.types.Sizes, shape: gutted.model.Shape,
+) -> RecordDraft fails { Refusal } {
+    let .Struct { size, fields } = shape else {
+        fail Refusal.bad_input("Expected a structure or a typedef of one.", "Use 'gut find-types --kind struct'.")
+    }
+    if fields.len() > MAX_RECORD_FIELDS { fail Refusal.bad_input("The structure exceeds $MAX_RECORD_FIELDS members.", "") }
+    let names: Set<str> = Set.new()
+    let order: Vec<(u64, u64)> = []
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if field.bits.is_some() || field.name.is_empty() || !names.insert(field.name.clone()) {
+            fail Refusal.bad_input("Editing requires unique, named members without bit fields.", "Inspect the record with 'gut layout'.")
+        }
+        order.push((field.offset, i))
+    }
+    order.sort()
+    let record = RecordDraft { size, fields: [], widths: [] }
+    let end: u64 = 0
+    for (offset, i) in order {
+        let field = fields[i]
+        let invalid = Refusal.bad_input("Member '${field.name}' has no fixed, nonoverlapping extent inside this structure.", "Inspect the record with 'gut layout'.")
+        let .Some((_, width)) = field_range(program, sizes, field) else { fail invalid }
+        if width == 0 || offset < end || offset > size || width > size - offset { fail invalid }
+        end = offset + width
+        record.fields.push(field.clone())
+        record.widths.push(width)
+    }
+    move record
+}
+
+priv fn edit_record(
+    mut session: Session, asker: Asker, name: str, request: Request,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_stored_cancelled()?
+    let program = session.program
+    let requested = gutted.model.TypeId.of(name)
+    if program.declaration(requested).is_none() {
+        fail Refusal { reason: .NotFound, message: "There is no type '$name' in this program.", hint: "Use 'gut find-types' for the full type name." }
+    }
+    let bad = Refusal.bad_input("Expected a structure or a typedef of one.", "Use 'gut find-types --kind struct'.")
+    let .Some(.Named(id)) = stored_type(program, .Named(requested)) else { fail bad }
+    let original = program.declaration(id) ?? fail bad
+    let sizes = stored_sizes(session.target, program.declarations())?
+    let record = record_draft(program, sizes, original.value.shape)?
+    let before = record.size
+    let edits: Vec<gutted.model.Edit> = []
+    let action = match request {
+        .StructInsert { offset, count, .. } => {
+            record_insert_bytes(mut record, offset, count)?
+            "Inserted $count bytes at $offset"
+        },
+        .StructRemove { offset, count, .. } => {
+            record_remove_bytes(mut record, offset, count)?
+            "Removed $count bytes at $offset"
+        },
+        .StructClear { member, .. } => {
+            record_clear_member(mut record, member)?
+            "Cleared '$member'"
+        },
+        .StructResize { size, .. } => {
+            record_resize_record(mut record, size)?
+            "Set size to $size bytes"
+        },
+        .StructMove { member, direction, count, .. } => {
+            record_move_members(mut record, member, count, direction == .Down)?
+            "Moved ${counted(count, "member")} starting at '$member'"
+        },
+        .StructDuplicate { member, count, .. } => {
+            record_duplicate_member(mut record, member, count)?
+            "Added ${counted(count, "duplicate")} of '$member'"
+        },
+        .StructArray { member, count, .. } => {
+            record_group_array(mut record, member, count)?
+            "Formed an array of $count elements at '$member'"
+        },
+        .StructNest { member, count, field, tag, .. } => {
+            if field.len() > 255 || tag.len() > 255 || gutted.decompile.identifier(field) != field || gutted.decompile.identifier(tag) != tag {
+                fail Refusal.bad_input("Expected a new field name and structure tag.", "Use C identifiers of at most 255 bytes.")
+            }
+            let child = "struct $tag"
+            let child_id = gutted.model.TypeId.of(child)
+            if program.declaration(child_id).is_some() || program.declaration(gutted.model.TypeId.of("union $tag")).is_some() ||
+                program.declaration(gutted.model.TypeId.of("enum $tag")).is_some() {
+                fail Refusal.bad_input("The tag '$tag' is already in use.", "Choose another structure tag.")
+            }
+            let shape = record_nest_members(mut record, member, count, field, child_id)?
+            edits.push(.Say(.Type(.{ name: child.clone(), shape: move shape })))
+            "Nested '$field' as $child"
+        },
+        .StructUnpack { member, .. } => {
+            record_unpack_member(mut record, member, program, sizes)?
+            "Unpacked '$member'"
+        },
+        _ => fail bad,
+    }
+    if record.size != before { check_record_dependents(program, id)? }
+    let shape = gutted.model.Shape.Struct { size: record.size, fields: move record.fields }
+    let label = "$action in ${original.value.name}."
+    edits.push(.Say(.Type(.{ name: original.value.name.clone(), shape: move shape })))
+    if std.json.encode(edits).len() > MAX_STORED_OUTPUT {
+        fail Refusal.bad_input("The edited declarations exceed 2 MiB.", "Use a smaller structure.")
+    }
+    check_stored_cancelled()?
+    change(mut session, asker, label, move edits)
+}
