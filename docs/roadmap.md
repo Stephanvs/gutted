@@ -68,6 +68,7 @@ Run these commands from the repository root with Python 3.11 or newer.
 ```sh
 python -B tools/plan_work.py --jobs 4
 python -B tools/plan_work.py --jobs 4 --busy address-selection
+python -B tools/plan_work.py --jobs 24 --avoid-edits
 python -B tools/plan_work.py --jobs 24 --json
 python -B tools/related_work.py struct-members --limit 5
 ```
@@ -75,6 +76,8 @@ python -B tools/related_work.py struct-members --limit 5
 The planner reads every row in the [inventory](README.md) and joins it to the [work items](../tools/work_items). Each item lists the behavior to verify for each feature, required work, file claims and focused checks. An item becomes ready after all features in its prerequisites are done. The planner selects ready items in name order and skips overlapping files and directories. A path ending in `/` claims that directory and its descendants.
 
 One coordinator assigns the results. Pass each current assignment with `--busy` on the next run. Busy items count toward the job limit. Reservations last for one invocation. The planner does not start workers or lock files.
+
+Use `--avoid-edits` in a shared Git checkout to skip work that touches staged, unstaged or untracked files. The planner checks both names of a rename and reports matching paths under `skipped` in JSON. Skipped items leave slots open for other work. Keep passing `--busy` for assignments whose owners have yet to edit a file.
 
 The JSON output includes unfinished features without an assignment under `untriaged`. Use `related_work.py` with a work item or feature ID to find candidates that cite the same references. A source mentioned by fewer features carries more weight. Check the behavior before adding a dependency. Two features can share documentation and still be independent.
 
@@ -92,6 +95,8 @@ python -B tools/check_work.py --validate
 The runner combines the declared workflows and runs each once. Give the check author a sample and expected outputs independent of the implementation. For example, the [byte edit workflow](../tools/workflow_struct_bytes.py) compares the original record with a native C layout from Python's `ctypes`. It also checks the bytes of the project files after refused edits. Add a dedicated acceptance check when a work item only lists related regression tests. CI validates workflow names and requires a registered check and finished prerequisites for completed items.
 
 Keep the final checks on a single commit. Use [the snapshot runner](../README.md#work-on-gutted) to run the full native suite and CLI workflows in isolated copies while development continues. Record a feature as done only after its acceptance checks pass.
+
+The [native layout check](../tools/workflow_struct_reference.py) compiles a small C fixture and checks member offsets, widths and total sizes after grouping, moving, nesting and unpacking fields. It reports a skip on hosts without a matching sample or a C compiler (`clang` or `cc`).
 
 ### Generate structure commands
 
