@@ -644,16 +644,16 @@ for name, probe in feature_probes():
 def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None, overlay=None):
     comparisons = 0
 
-    def gut(*args):
-        return run(folder, [executable, *args], GUT_LIBRARY=str(ROOT / "library"),
+    def gut(*args, workspace=folder):
+        return run(workspace, [executable, *args], GUT_LIBRARY=str(ROOT / "library"),
                    GUT_CACHE=str(folder / "cache"))
 
-    def export(name, *args, project=None):
+    def export(name, *args, project=None, workspace=folder):
         nonlocal comparisons
         prefix = ("--project", project) if project else ()
         command = (*prefix, "export", "html", *args)
-        page = gut(*command)
-        expected = json.loads(gut("--json", *command))["Report"]["report"]
+        page = gut(*command, workspace=workspace)
+        expected = json.loads(gut("--json", *command, workspace=workspace))["Report"]["report"]
         if page.count(DATA) != 1 or page.count("</body>") != 1:
             raise RuntimeError(f"{name} has no unique report data or body")
         payload = page.split(DATA)[1].split("</script>", 1)[0]
@@ -663,7 +663,7 @@ def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None, overlay=No
             raise RuntimeError(f"{name} disagrees with the JSON export")
         if "--coverage" in args:
             coverage = expected["coverage"]
-            rows = json.loads(gut("--json", *prefix, "list", "coverage"))["Table"]["table"]["rows"]
+            rows = json.loads(gut("--json", *prefix, "list", "coverage", workspace=workspace))["Table"]["table"]["rows"]
             actual = [[cell["text"] for cell in row["cells"]] for row in rows]
             counts = [(region["name"], region["counts"]) for region in coverage["regions"]]
             counts.append(("total", coverage["total"]))
@@ -697,12 +697,36 @@ def verify(folder, executable, browser, jobs=DEFAULT_JOBS, only=None, overlay=No
             gut("bookmark", "gcd+0x15", "Remainder", "--group", "Arithmetic")
 
     @cache
+    def type_workspace():
+        workspace = folder / "types"
+        workspace.mkdir()
+        gut("open", SAMPLE, workspace=workspace)
+        header = workspace / "viewer.h"
+        header.write_text("""\
+typedef struct ViewerPayload { unsigned long long quantity; } ViewerPayload;
+typedef ViewerPayload ViewerPayloadAlias;
+struct ViewerPacket { unsigned char prefix; ViewerPayloadAlias payload; unsigned char trailer; };
+typedef int (*ViewerDecode)(ViewerPayloadAlias *entry);
+enum ViewerStatus : signed char { ViewerFailed = -1, ViewerReady = 2 };
+""", encoding="utf-8")
+        gut("import", "types", header.name, workspace=workspace)
+        gut("edit-enum", "ViewerStatus", "comment:ViewerFailed=CAFÉ <img src=x onerror=window.bad=true>",
+            workspace=workspace)
+        return workspace
+
+    @cache
     def page(fixture):
         if fixture == "stripped":
             open_sample(STRIPPED)
             return export(fixture, "--coverage", project=STRIPPED.name + ".gut")
         if fixture == "coverage-pages":
             return with_coverage_pages(page("stripped"))
+        if fixture == "source-lines":
+            from report_source_lines import with_source_lines
+            return with_source_lines(page("functions"))
+        if fixture in ("types", "types-default"):
+            flags = ("--types",) if fixture == "types" else ()
+            return export(fixture, "gcd", *flags, workspace=type_workspace())
 
         open_sample(SAMPLE)
         if fixture == "functions":

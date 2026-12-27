@@ -1,0 +1,198 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct ReportType {
+    pub key: str
+    pub name: str
+    pub kind: str
+    pub size: Option<str> = .None
+    pub declaration: str = ""
+    pub members: Vec<ReportTypeMember> = []
+    pub targets: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+pub struct ReportTypeMember {
+    pub name: str
+    @std.Json(rename: "type")
+    pub of: str = ""
+    pub offset: Option<str> = .None
+    pub size: Option<str> = .None
+    pub bits: str = ""
+    pub value: Option<str> = .None
+    pub comment: str = ""
+    pub targets: Vec<str> = []
+}
+
+priv const MOST_REPORTED_TYPE_WORK: u64 = 65_536
+
+priv struct ReportTypeWork {
+    sizes: gutted.types.Sizes
+    steps: u64 = 0
+    input_left: u64 = MOST_SOURCE_BYTES
+    output_left: u64
+}
+
+priv fn report_type_limit() -> Refusal {
+    Refusal.bad_input("Local types exceed the report size or work limit.", "Omit --types to export the report without the type catalog.")
+}
+
+priv fn check_report_types_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Type catalog export cancelled." } }
+}
+
+priv fn ReportTypeWork.step(mut work: ReportTypeWork) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if work.steps % 256 == 0 { check_report_types_cancelled()? }
+    if work.steps == MOST_REPORTED_TYPE_WORK { fail report_type_limit() }
+    work.steps += 1
+}
+
+priv fn ReportTypeWork.text(mut work: ReportTypeWork, bytes: u64) fails { Refusal } {
+    if bytes > work.input_left { fail report_type_limit() }
+    work.input_left -= bytes
+}
+
+/// Collect direct named targets inside the declarator. Named declarations have their own rows,
+/// so following a reference does not copy definitions or recurse through typedef cycles.
+priv fn ReportTypeWork.references(
+    mut work: ReportTypeWork, program: gutted.model.Program, of: gutted.model.Type,
+    mut seen: Set<gutted.model.TypeId>, mut targets: Vec<str>, depth: u64 = 0,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    work.step()?
+    if depth > MOST_NESTING { fail report_type_limit() }
+    match of {
+        .Named(id) => if program.declaration(id) is .Some(known) {
+            work.text(known.value.name.len())?
+            if seen.insert(id) { targets.push(known.value.name.clone()) }
+        },
+        .Array { of: child, .. } | .Pointer(child) | .Const(child) | .Volatile(child) =>
+            work.references(program, child, mut seen, mut targets, depth + 1)?,
+        .Function(prototype) => {
+            work.text(prototype.convention.len())?
+            work.references(program, prototype.result, mut seen, mut targets, depth + 1)?
+            for parameter in prototype.parameters {
+                work.text(parameter.name.len())?
+                work.references(program, parameter.of, mut seen, mut targets, depth + 1)?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn report_type_targets(mut work: ReportTypeWork, program: gutted.model.Program, of: gutted.model.Type) -> Vec<str>
+needs { gutted.analysis.Monitor } fails { Refusal } {
+    let seen: Set<gutted.model.TypeId> = Set.new()
+    let out: Vec<str> = []
+    work.references(program, of, mut seen, mut out)?
+    move out
+}
+
+priv fn report_record_fields(
+    mut row: ReportType, mut work: ReportTypeWork, program: gutted.model.Program, fields: [gutted.model.Field],
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let tag = if row.name.starts_with("${row.kind} ") { row.name.clone() } else { "${row.kind} ${row.name}" }
+    row.declaration = "$tag {"
+    let seen: Set<str> = Set.new()
+    for field in fields {
+        work.text(field.name.len())?
+        let targets = report_type_targets(mut work, program, field.of)?
+        for target in targets { if seen.insert(target.clone()) { row.targets.push(target.clone()) } }
+        if stored_type(program, field.of) is .Some(resolved) { remember_stored_size(program, mut work.sizes, resolved) }
+        let offset = field.offset
+        let size: Option<str> = .None
+        if field_range(program, work.sizes, field) is .Some((at, length)) {
+            offset = at
+            size = .Some("$length")
+        }
+        let bits = if field.bits is .Some(value) { "${value.first}:${value.count}" } else { "" }
+        let width = if field.bits is .Some(value) { " : ${value.count}" } else { "" }
+        row.declaration.push("\n    ${type_text(program, field.of, field.name)}$width;")
+        row.members.push(.{ name: field.name.clone(), of: type_text(program, field.of, ""), offset: .Some("$offset"), size, bits: move bits, targets: move targets })
+    }
+    row.declaration.push("\n};")
+}
+
+priv fn report_enum_members(
+    mut row: ReportType, mut work: ReportTypeWork, program: gutted.model.Program,
+    members: [gutted.model.Member], size: u8, signed: bool,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let tag = if row.name.starts_with("enum ") { row.name.clone() } else { "enum ${row.name}" }
+    let underlying = type_text(program, .Integer { size, signed }, "")
+    row.declaration = "$tag : $underlying {"
+    for member in members {
+        work.step()?
+        work.text(member.name.len())?
+        work.text(member.comment.len())?
+        let value = member_value(member.value, size, signed)
+        row.declaration.push("\n    ${member.name} = $value,")
+        row.members.push(.{ name: member.name.clone(), of: underlying.clone(), value: .Some(move value), comment: member.comment.clone() })
+    }
+    row.declaration.push("\n};")
+}
+
+priv fn report_prototype_parts(
+    mut row: ReportType, mut work: ReportTypeWork, program: gutted.model.Program, of: gutted.model.Type,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    match of {
+        .Pointer(child) | .Const(child) | .Volatile(child) => report_prototype_parts(mut row, mut work, program, child)?,
+        .Function(prototype) => {
+            row.members.push(.{
+                name: "return", of: type_text(program, prototype.result, ""), targets: report_type_targets(mut work, program, prototype.result)?
+            })
+            for parameter in prototype.parameters {
+                row.members.push(.{
+                    name: parameter.name.clone(), of: type_text(program, parameter.of, ""), targets: report_type_targets(mut work, program, parameter.of)?
+                })
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn report_type(
+    mut work: ReportTypeWork, program: gutted.model.Program, declaration: gutted.model.Declaration,
+) -> ReportType needs { gutted.analysis.Monitor } fails { Refusal } {
+    work.text(declaration.name.len())?
+    let row = ReportType {
+        key: declaration.name.clone(), name: declaration.name.clone(), kind: std.text.ascii_lower_str(type_kind(declaration.shape).name())
+    }
+    match declaration.shape {
+        .Struct { size, fields } | .Union { size, fields } => {
+            row.size = .Some("$size")
+            report_record_fields(mut row, mut work, program, fields)?
+        },
+        .Enum { size, signed, members } => {
+            row.size = .Some("$size")
+            report_enum_members(mut row, mut work, program, members, size, signed)?
+        },
+        .Alias(of) => {
+            row.targets = report_type_targets(mut work, program, of)?
+            if stored_type(program, of) is .Some(resolved) { remember_stored_size(program, mut work.sizes, resolved) }
+            if type_bytes(program, work.sizes, declaration) is .Some(size) { row.size = .Some("$size") }
+            row.declaration = "typedef ${type_text(program, of, declaration.name)};"
+            report_prototype_parts(mut row, mut work, program, of)?
+        },
+    }
+    // Include the escaping added when the JSON is embedded in an HTML script element.
+    let bytes = std.json.encode(row).replace("<", "\\u003c").len() + 1
+    if bytes > work.output_left { fail report_type_limit() }
+    work.output_left -= bytes
+    row
+}
+
+priv fn report_types(session: Session) -> Vec<ReportType> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_report_types_cancelled()?
+    let work = ReportTypeWork { sizes: .{ target: session.target }, output_left: MOST_SOURCE_BYTES - 2 }
+    let program = session.program
+    let rows: Vec<ReportType> = []
+    let after: Option<gutted.model.TypeId> = .None
+    while program.declaration_claim_after(after) is .Some(id) {
+        work.step()?
+        after = .Some(id)
+        let known = program.declaration(id) ?? continue
+        rows.push(report_type(mut work, program, known.value)?)
+    }
+    rows.sort_by { a, b => a.name.cmp(b.name) }
+    check_report_types_cancelled()?
+    move rows
+}
