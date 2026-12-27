@@ -5,6 +5,7 @@ priv struct Conversions {
     widths: Vec<u8> = []
     strings: Vec<u64> = []
     integers: Vec<IntegerArgument> = []
+    doubles: Vec<u64> = []
     floating: bool = false
     understood: bool = true
 }
@@ -57,7 +58,8 @@ priv fn format_argument(kind: u8, length: FormatLength, width: u8) -> FormatArgu
     }
     if kind == 'c' && length is .Plain { return .{ kind: 'd', length, width } }
     if kind is 'a' | 'A' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' {
-        return .{ kind: 'f', length: if length is .Long { FormatLength.Plain } else { length }, width }
+        let modifier = if length is .Long { FormatLength.Plain } else { length }
+        return .{ kind: 'f', length: modifier, width: if modifier is .Plain { 8 } else { 0 } }
     }
     .{ kind, length, width }
 }
@@ -65,6 +67,7 @@ priv fn format_argument(kind: u8, length: FormatLength, width: u8) -> FormatArgu
 priv fn append_format_argument(mut result: Conversions, argument: FormatArgument) {
     let index = result.widths.len()
     if argument.kind == 's' && argument.length is .Plain { result.strings.push(index) }
+    if argument.kind == 'f' && argument.length is .Plain { result.doubles.push(index) }
     if argument.kind is 'd' | 'u' && integer_length(argument.length) is .Some(length) {
         result.integers.push(.{ index, signed: argument.kind == 'd', length })
     }
@@ -111,7 +114,7 @@ priv fn conversions(format: str, long_size: Option<u8> = .None) -> Conversions {
                 at += 1
                 let star = argument_position(format, mut at)
                 if !record_format_argument(mut result, mut numbered, star, .{ kind: 'd', length: .Plain, width: 4 }) {
-                    return Conversions { understood: false }
+                    return Conversions { understood: false, floating: result.floating }
                 }
             } else {
                 while at < format.len() && format.byte(at) >= '0' && format.byte(at) <= '9' { at += 1 }
@@ -144,9 +147,14 @@ priv fn conversions(format: str, long_size: Option<u8> = .None) -> Conversions {
             else if length is .Long && long_size is .Some(width) && (width == 4 || width == 8) { width }
             else { 0 }
         let argument = format_argument(kind, length, size)
-        if argument.kind == 'f' { result.floating = true }
+        if argument.kind == 'f' {
+            result.floating = true
+            if !(argument.length is .Plain | .LongDouble) {
+                return Conversions { understood: false, floating: true }
+            }
+        }
         if !record_format_argument(mut result, mut numbered, position, argument) {
-            return Conversions { understood: false }
+            return Conversions { understood: false, floating: result.floating }
         }
         at += 1
     }
@@ -159,10 +167,59 @@ priv fn conversions(format: str, long_size: Option<u8> = .None) -> Conversions {
     result
 }
 
-/// Stack promotion can reveal a constant format after removing the stores that supplied
-/// its arguments. Read those slots on the next lift, while the stores are still visible.
-priv fn stack_formats(mut lens: gutted.model.Lens, f: gutted.ir.Function, convention: Convention) -> Map<u64, Vec<u8>> {
-    let slots: Map<u64, Vec<u8>> = Map.new()
+/// Only the unnamed arguments. Bit positions include the fixed prefix so
+/// the same mask can follow the call through every stage of the IR.
+priv struct VariadicLayout {
+    arguments: Vec<(gutted.ir.Input, u8)> = []
+    double_arguments: u64 = 0
+    stack_reads: u64 = 0
+}
+
+/// The supported printf-family signatures have an integer/pointer prefix.
+/// A spilled argument consumes a stack slot without closing the other bank.
+priv fn variadic_layout(abi: Convention, fixed: u64, format: Conversions) -> Option<VariadicLayout> {
+    if !format.understood || fixed > MOST_PARAMETERS || format.widths.len() > MOST_PARAMETERS - fixed { return .None }
+    if format.floating && (format.doubles.is_empty() || abi.float_arguments.is_empty()) { return .None }
+    let layout = VariadicLayout {}
+    let integers = fixed
+    let floats = 0u64
+    // Fixed parameters beyond the integer bank already occupy stack slots.
+    let prefix = (fixed - std.num.min(fixed, abi.arguments.len())) * 8
+    if abi.stack_arguments > std.i64.MAX.to_u64() - prefix { return .None }
+    let stack = abi.stack_arguments + prefix
+    for i in 0..format.widths.len() {
+        let width = format.widths[i]
+        if !(width is 4 | 8) { return .None }
+        let double = format.doubles.get_cloned(floats) == .Some(i)
+        if double { layout.double_arguments |= 1u64 << (fixed + i) }
+        let lane: Option<u64> = if abi.variadic_on_stack {
+            .None
+        } else if abi.shared_slots {
+            // Microsoft x64 mirrors a variadic double into the corresponding
+            // integer register. That is the copy the callee reads via va_arg.
+            abi.arguments.get_cloned(fixed + i)
+        } else if double {
+            abi.float_arguments.get_cloned(floats)
+        } else {
+            abi.arguments.get_cloned(integers)
+        }
+        if double { floats += 1 } else { integers += 1 }
+        if lane is .Some(register) {
+            layout.arguments.push((.Register(register), width))
+        } else {
+            if stack > std.i64.MAX.to_u64() - 8 { return .None }
+            layout.arguments.push((.Stack(stack.to_i64()), width))
+            stack += 8
+            layout.stack_reads += 1
+        }
+    }
+    .Some(move layout)
+}
+
+/// The first lift reveals literal formats after stack promotion. Revisit
+/// each affected instruction with its own register and stack assignments.
+priv fn variadic_layouts(mut lens: gutted.model.Lens, f: gutted.ir.Function, convention: Convention) -> Map<u64, VariadicLayout> {
+    let slots: Map<u64, VariadicLayout> = Map.new()
     let left = MOST_STACK_READS
     for block in f.order() {
         for id in f.blocks[block.index].effects {
@@ -173,13 +230,16 @@ priv fn stack_formats(mut lens: gutted.model.Lens, f: gutted.ir.Function, conven
             if !known.variadic { continue }
             let fixed = known.parameters.len()
             let format = print_format(mut lens, to, fixed, f, f.args(id), convention.long_size) ?? continue
-            if !format.understood || format.floating || fixed + format.widths.len() > MOST_PARAMETERS { continue }
-            let in_registers: u64 = if convention.variadic_on_stack { 0 } else { convention.arguments.len().saturating_sub(fixed) }
-            if format.widths.len() <= in_registers { continue }
-            let stack = format.widths[in_registers..]
-            if stack.len > left || stack.any({ width => width == 0 }) { continue }
-            slots.insert(site.instruction, stack.to_vec())
-            left -= stack.len
+            if format.floating {
+                if !known.convention.trim().is_empty() && known.convention != convention.name { continue }
+                if known.parameters.any({ parameter => unspecified_scalar(parameter.of) }) { continue }
+                let of = signature_type(known.parameters[fixed - 1].of)
+                if of.stars != 1 || !(of.base is .Character) { continue }
+            }
+            let layout = variadic_layout(convention, fixed, format) ?? continue
+            if layout.stack_reads == 0 && !format.floating || layout.stack_reads > left { continue }
+            left -= layout.stack_reads
+            slots.insert(site.instruction, move layout)
         }
     }
     slots

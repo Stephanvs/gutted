@@ -2,6 +2,8 @@
 #include <stdint.h>
 
 #if !__STDC_HOSTED__
+int snprintf(char *out, size_t count, const char *format, ...);
+
 /* Clang may use memset to initialize the histogram in a freestanding build. */
 void *memset(void *to, int value, size_t count)
 {
@@ -10,9 +12,12 @@ void *memset(void *to, int value, size_t count)
         p[i] = (unsigned char)value;
     return to;
 }
+#else
+#include <stdio.h>
 #endif
 
 #define EXAMPLE __attribute__((noinline))
+#define INFER EXAMPLE
 
 EXAMPLE int clamp_sum(const int *a, int n, int lo, int hi)
 {
@@ -481,4 +486,65 @@ EXAMPLE double stack_difference(double a, double b, double c, double d, double e
 EXAMPLE double forward_difference(double a, double b, double c, double d, double e, double f, double g, double h, double i, int bias)
 {
     return stack_difference(a, b, c, d, e, f, g, h, i, bias);
+}
+
+EXAMPLE int format_double(char *out, size_t count, int width, int precision, double value, int tag)
+{
+    return snprintf(out, count, "%*.*f:%d", width, precision, value, tag);
+}
+
+EXAMPLE int format_float(char *out, size_t count, float value, int tag)
+{
+    int first = snprintf(out, count, "%.7g", value);
+    return first + snprintf(out + count, count, "%d", tag);
+}
+
+/* Exhaust both register banks. The last double spills between two integers. */
+EXAMPLE int format_spills(char *out, size_t count, int tag, double value)
+{
+    return snprintf(out, count, "%d%d%d%d%d%d%g%g%g%g%g%g%g%g%g%d",
+                    1, 2, 3, 4, 5, 6, value, value, value, value, value, value, value, value, value, tag);
+}
+
+EXAMPLE int float_array_arithmetic(const float *input, float *output)
+{
+    output[0] = input[0];
+    output[1] = input[1] + input[2];
+    output[2] = input[2] - input[3];
+    output[3] = input[3] * input[0];
+    return 0;
+}
+
+EXAMPLE int double_array_arithmetic(const double *input, double *output)
+{
+    output[0] = input[0];
+    output[1] = input[1] + input[2];
+    output[2] = input[2] - input[3];
+    output[3] = input[3] * input[0];
+    return 0;
+}
+
+EXAMPLE int is_positive_zero(const float *p)
+{
+    return __builtin_bit_cast(uint32_t, *p) == 0;
+}
+
+EXAMPLE uint64_t double_exponent(const double *p)
+{
+    return (__builtin_bit_cast(uint64_t, *p) >> 52) & 2047;
+}
+
+INFER float scalar_product(float a, float b, float c)
+{
+    return (a + b) * c;
+}
+
+INFER double scalar_sum(double a, double b, double c)
+{
+    return a + b + c;
+}
+
+INFER double widen_scalar(float a)
+{
+    return a;
 }

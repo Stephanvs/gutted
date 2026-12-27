@@ -104,7 +104,7 @@ priv fn recover_stack(
     let found: Vec<Trouble> = []
     let f = gutted.ir.Function.new(address)
     let saved: Vec<i64> = []
-    let extra: Map<u64, Vec<u8>> = Map.new()
+    let extra: Map<u64, VariadicLayout> = Map.new()
     // Only the last round has all the code, so only that one is shown.
     for round in 0..MOST_ROUNDS {
         found.clear()
@@ -113,14 +113,20 @@ priv fn recover_stack(
             troubles.append_cloned(found)
             return .None
         }
-        f = stack_stages(move lifted, home, rules, mut saved, mut troubles, stages, mut shown)?
-        if alternative.is_some() && !has_integer_return(mut lens, f, convention) {
+        // A leaf may spill incoming scalar lanes before the first arithmetic
+        // instruction. Preserve those stores until their uses can be checked.
+        let keep_lanes = entry.is_none() && lifted.calls.is_empty() && mode is .Decompile
+        let scratch = keep_lanes && alternative.is_some() && discarded_spills(mut lens, lifted, convention)
+        f = stack_stages(move lifted, home, rules, mut saved, mut troubles, stages, mut shown, keep_lanes)?
+        let integer = alternative.is_some() && has_integer_return(mut lens, f, convention)
+        if alternative.is_some() && (!integer || scratch) {
             let candidate = alternative?
             let slots: Vec<i64> = []
             let warnings: Vec<Trouble> = []
             let snapshots: Vec<(str, gutted.ir.Function)> = []
-            let result = stack_stages(move candidate, convention, rules, mut slots, mut warnings, stages, mut snapshots)
-            if result is .Some(other) && (supported_float_return(other) || returns_pool_scalar(mut lens, other)) {
+            let result = stack_stages(move candidate, home, rules, mut slots, mut warnings, stages, mut snapshots, keep_lanes)
+            if result is .Some(other) && (supported_float_return(other) || returns_pool_scalar(mut lens, other)) &&
+                (!integer || scalar_spill_result(other, convention, rules)) {
                 f = result?
                 saved = move slots
                 shown = move snapshots
@@ -128,7 +134,7 @@ priv fn recover_stack(
         }
         if !find_jumps(mut lens, f, mut jumps) {
             if !(mode is .Decompile) || !extra.is_empty() || round + 1 == MOST_ROUNDS { break }
-            extra = stack_formats(mut lens, f, convention)
+            extra = variadic_layouts(mut lens, f, convention)
             if extra.is_empty() { break }
             continue
         }
@@ -141,7 +147,7 @@ priv fn recover_stack(
 /// Run both possible ABI results through the same rewrites. Only the selected one is shown.
 priv fn stack_stages(
     move f: gutted.ir.Function, convention: Convention, rules: gutted.ir.Rules, mut saved: Vec<i64>,
-    mut troubles: Vec<Trouble>, stages: Stages, mut shown: Vec<(str, gutted.ir.Function)>,
+    mut troubles: Vec<Trouble>, stages: Stages, mut shown: Vec<(str, gutted.ir.Function)>, keep_lanes: bool = false,
 ) -> Option<gutted.ir.Function> {
     checked("lift", f, mut troubles)?
     if stages is .One(.Lift) | .All { shown.push(("lift", f.clone())) }
@@ -151,7 +157,7 @@ priv fn stack_stages(
     saved = [0]
     for _ in 0..MOST_ROUNDS {
         record_saves(f, convention, mut saved)
-        if !promote_stack(mut f, convention, saved) { break }
+        if !promote_stack(mut f, convention, saved, keep_lanes) { break }
         f = f.simplify(rules)
     }
     checked("stack", f, mut troubles)?
@@ -303,8 +309,16 @@ priv fn reads_table(f: gutted.ir.Function, pointer: gutted.ir.ValueId) -> bool {
     false
 }
 
+/// A format describes the required storage, but cannot supply a missing value.
+priv fn known_double(f: gutted.ir.Function, parameters: [gutted.ir.Input], arg: gutted.ir.ValueId) -> bool {
+    if f.width(arg) != 8 || f.op(arg) is .Unknown { return false }
+    if !(f.op(arg) is .Input) { return true }
+    let place = f.inputs[f.values[arg.index].number]
+    parameters.any({ input => input == place })
+}
+
 /// Says where the format or calling convention leaves arguments unaccounted for.
-priv fn note_open_arguments(mut lens: gutted.model.Lens, convention: Convention, f: gutted.ir.Function, mut troubles: Vec<Trouble>) {
+priv fn note_open_arguments(mut lens: gutted.model.Lens, convention: Convention, f: gutted.ir.Function, parameters: [gutted.ir.Input], mut troubles: Vec<Trouble>) {
     if prototype_at(mut lens, gutted.model.Address.new(f.address)) is .Some(own) && own.variadic { troubles.push(Trouble { at: f.address, what: "this function takes variable arguments, which are not supported" }) }
     for block in f.order() {
         for effect in f.blocks[block.index].effects {
@@ -316,12 +330,22 @@ priv fn note_open_arguments(mut lens: gutted.model.Lens, convention: Convention,
             let args = f.args(effect).to_vec()
             let wanted = print_format(mut lens, target, known.parameters.len(), f, args)
             let given = args.len() - std.num.min(known.parameters.len(), args.len())
-            if wanted is .Some(format) && format.floating {
-                troubles.push(Trouble { at: site.instruction, what: "the format requires a floating-point argument, which is not supported" })
-                continue
-            }
             if wanted is .Some(format) && !format.understood {
                 troubles.push(Trouble { at: site.instruction, what: "the format does not establish the order of the variable arguments" })
+                continue
+            }
+            if wanted is .Some(format) && format.floating {
+                if site.double_arguments == 0 {
+                    troubles.push(Trouble { at: site.instruction, what: "the format requires a floating-point argument whose storage is unknown" })
+                } else {
+                    for i in format.doubles {
+                        let at = known.parameters.len() + i
+                        if at >= args.len() || !site.is_double_argument(at) || !known_double(f, parameters, args[at]) {
+                            troubles.push(Trouble { at: site.instruction, what: "the value of a floating-point argument is unknown" })
+                            break
+                        }
+                    }
+                }
                 continue
             }
             let is_short = if wanted is .Some(format) { format.widths.len() > given } else { convention.variadic_on_stack || args.len() >= convention.arguments.len() }
@@ -367,12 +391,15 @@ priv fn Decompiler.render(d: Decompiler, mut lens: gutted.model.Lens, address: u
         return Decompiled { text: gutted.model.Text {}, tree: Tree {}, troubles: move troubles }
     }
     let parameters: Vec<gutted.ir.Input> = []
-    if prototype_at(mut lens, gutted.model.Address.new(address)) is .Some(known) &&
-        bind_signature(d.convention, known) is .Ok(bound) && bound.has_float_parameters {
-        parameters = [input for (input, _) in bound.arguments]
+    if prototype_at(mut lens, gutted.model.Address.new(address)) is .Some(known) {
+        if bind_signature(d.convention, known) is .Ok(bound) && bound.has_float_parameters {
+            parameters = [input for (input, _) in bound.arguments]
+        }
+    } else {
+        parameters = float_inputs(f, d.convention)
     }
     note_missing_values(d, parameters, f, mut troubles)
-    note_open_arguments(mut lens, d.convention, f, mut troubles)
+    note_open_arguments(mut lens, d.convention, f, parameters, mut troubles)
     let (tree, origins) = make_tree(mut lens, d.convention, d.shows_texts, saved, move f, d.argument_names, d.processor.id.contains(":BE:"), parameters)
     for expression in tree.expressions {
         if expression.form is .Call { name: "frame_address", at: .None, .. } {
