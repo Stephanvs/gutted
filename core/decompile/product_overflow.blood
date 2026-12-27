@@ -1,0 +1,106 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct ProductFactors {
+    left: gutted.ir.ValueId
+    right: gutted.ir.ValueId
+    signed: bool
+}
+
+/// Both factors must have been widened the same way, far enough that the
+/// multiplication itself cannot have wrapped before the comparison.
+priv fn widened_factors(plan: Plan, product: gutted.ir.ValueId) -> Option<ProductFactors> {
+    let f = plan.f
+    if plan.is_named[product.index] || !(f.op(product) is .Mul) { return .None }
+    let (a, b) = (f.arg(product, 0), f.arg(product, 1))
+    if plan.is_named[a.index] || plan.is_named[b.index] { return .None }
+    if !(f.op(a) is .ZeroExtend | .SignExtend) || f.op(a) != f.op(b) { return .None }
+    let (left, right) = (f.arg(a, 0), f.arg(b, 0))
+    if f.width(left) != f.width(right) || f.width(product) < 2 * f.width(left) { return .None }
+    .Some(.{ left, right, signed: f.op(a) is .SignExtend })
+}
+
+/// The IR builder can distribute truncation over multiplication.
+priv fn same_low_product(plan: Plan, low: gutted.ir.ValueId, factors: ProductFactors) -> bool {
+    let f = plan.f
+    if plan.is_named[low.index] || !(f.op(low) is .Mul) { return false }
+    let (x, y) = (f.arg(low, 0), f.arg(low, 1))
+    x == factors.left && y == factors.right || x == factors.right && y == factors.left
+}
+
+/// A true result denotes an overflow test, false a test that the product fits.
+priv fn product_bound(op: gutted.ir.Op, at: u32, bound: u64, maximum: u64) -> Option<bool> {
+    if op is .Eq | .Ne {
+        if maximum != 0 || bound != 0 { return .None }
+        return .Some(op is .Ne)
+    }
+    if !(op is .Less | .LessEqual) { return .None }
+    // p <= max and p < max + 1 are the same test. The opposite has p on the right.
+    let next = (op is .Less) == (at == 0)
+    if next {
+        if maximum == std.u64.MAX || bound != maximum + 1 { return .None }
+    } else if bound != maximum { return .None }
+    .Some(at == 1)
+}
+
+priv fn checked_high_word(plan: Plan, id: gutted.ir.ValueId, at: u32, factors: ProductFactors) -> Option<(ProductFactors, bool)> {
+    let f = plan.f
+    let op = f.op(id)
+    let other = f.arg(id, 1 - at)
+    if !factors.signed { return .Some((factors, product_bound(op, at, f.constant(other)?, 0)?)) }
+    // A negative product that fits has an all-ones high half.
+    let width = f.width(factors.left)
+    if !(op is .Eq | .Ne) || f.width(other) != width || plan.is_named[other.index] || !(f.op(other) is .Sar) { return .None }
+    if f.constant(f.arg(other, 1)) != .Some(8 * width.to_u64() - 1) { return .None }
+    if !same_low_product(plan, f.arg(other, 0), factors) { return .None }
+    .Some((factors, op is .Ne))
+}
+
+priv fn checked_product(plan: Plan, id: gutted.ir.ValueId, at: u32) -> Option<(ProductFactors, bool)> {
+    let f = plan.f
+    let op = f.op(id)
+    let (part, other) = (f.arg(id, at), f.arg(id, 1 - at))
+    if plan.is_named[part.index] { return .None }
+    if f.op(part) is .MulHigh | .SignedMulHigh {
+        let factors = ProductFactors { left: f.arg(part, 0), right: f.arg(part, 1), signed: f.op(part) is .SignedMulHigh }
+        return checked_high_word(plan, id, at, factors)
+    }
+    if f.op(part) is .Mul {
+        let factors = widened_factors(plan, part)?
+        let width = f.width(factors.left)
+        if !factors.signed && f.constant(other) is .Some(bound) {
+            return .Some((factors, product_bound(op, at, bound, gutted.ir.mask_of(width))?))
+        }
+        // The entire product must equal the extension of its low word.
+        if !(op is .Eq | .Ne) || plan.is_named[other.index] || f.op(other) != f.op(f.arg(part, 0)) { return .None }
+        let low = f.arg(other, 0)
+        if f.width(low) != width || plan.is_named[low.index] { return .None }
+        if !(f.op(low) is .Truncate && f.arg(low, 0) == part) && !same_low_product(plan, low, factors) { return .None }
+        return .Some((factors, op is .Ne))
+    }
+    // An explicit high half must retain every bit above the narrow type.
+    let high = if f.op(part) is .Truncate { f.arg(part, 0) } else { part }
+    if plan.is_named[high.index] || !(f.op(high) is .Shr | .Sar | .And) { return .None }
+    let factors = widened_factors(plan, f.arg(high, 0))?
+    let width = f.width(factors.left)
+    let amount = f.constant(f.arg(high, 1))?
+    if f.op(high) is .And {
+        if factors.signed || high != part || f.width(high) > 8 || amount != (gutted.ir.mask_of(f.width(high)) ^ gutted.ir.mask_of(width)) { return .None }
+    } else if f.width(part) < width || amount != 8 * width.to_u64() { return .None }
+    checked_high_word(plan, id, at, factors)
+}
+
+pub fn Expresser.product_overflow(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    if !(e.plan.f.op(id) is .Eq | .Ne | .Less | .LessEqual) { return .None }
+    for at in 0u32..2 {
+        let .Some((factors, overflow)) = checked_product(e.plan, id, at) else { continue }
+        let origin = e.plan.f.values[id.index].origin
+        let of = CType.integer(e.plan.f.width(factors.left), factors.signed)
+        let left = e.convert(e.read(factors.left), of)
+        let right = e.convert(e.read(factors.right), of)
+        let result = e.tree.express(.AddressOf(e.number(0, of)), of.pointer(), origin)
+        let check = e.tree.express(.Call { name: "__builtin_mul_overflow", at: .None, arguments: [left, right, result] }, BOOL, origin)
+        return .Some(if overflow { check } else { e.negate(check) })
+    }
+    .None
+}
