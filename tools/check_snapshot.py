@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory, TemporaryFile
+from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,9 +56,18 @@ def run_suite(folder, commit, commands, *, parallel_checks=()):
 
     def run(stage, command, lock_stage=None):
         print(f"Running {stage} on {commit}", flush=True)
-        subprocess.run(command, cwd=folder, check=True)
-        if lock.read_bytes() != pinned:
-            raise ValueError(f"{lock_stage or stage} changed package.lock")
+        start = perf_counter()
+        try:
+            subprocess.run(command, cwd=folder, check=True)
+            if lock.read_bytes() != pinned:
+                raise ValueError(f"{lock_stage or stage} changed package.lock")
+        except (subprocess.SubprocessError, OSError, ValueError) as error:
+            elapsed = perf_counter() - start
+            detail = (f"exit status {error.returncode}" if isinstance(error, subprocess.CalledProcessError)
+                      else " ".join(str(error).splitlines()))
+            print(f"[{stage}] FAILED in {elapsed:.1f}s ({detail})", file=sys.stderr, flush=True)
+            raise
+        print(f"[{stage}] passed in {perf_counter() - start:.1f}s", flush=True)
 
     for stage, command in commands:
         run(stage, command)

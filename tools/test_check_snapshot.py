@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Barrier, Event
+from threading import Barrier, Event, local
 import unittest
 from unittest.mock import patch
 
@@ -133,27 +133,80 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn(f"Passed snapshot check for {COMMIT}", output)
 
     def test_default_revision_and_native_suite(self):
-        status, output = self.invoke()
+        with patch.object(check_snapshot, "perf_counter", side_effect=[10, 10.5, 20, 21.5]):
+            status, output = self.invoke()
         self.assertEqual(status, 0, output)
         self.assertEqual(self.revision, "HEAD^{commit}")
         self.assertEqual(self.runs, [["pkg", "fetch"], ["test"]])
+        self.assertEqual(output.splitlines(), [
+            f"Testing commit {COMMIT}",
+            f"Running blood pkg on {COMMIT}",
+            "[blood pkg] passed in 0.5s",
+            f"Running blood test on {COMMIT}",
+            "[blood test] passed in 1.5s",
+            f"Passed snapshot check for {COMMIT}",
+        ])
 
     def test_exit_status_and_cleanup_on_failure(self):
         for stage in ("pkg", "test"):
-            with self.subTest(stage=stage):
+            with self.subTest(stage=stage), \
+                    patch.object(check_snapshot, "perf_counter", side_effect=[10, 10.5, 20, 20.5]):
                 status, output = self.invoke("--", "-k", "one", fail=stage)
                 self.assertEqual(status, 17)
                 self.assertEqual(self.runs[-1][0], stage)
                 self.assertIn(f"Testing commit {COMMIT}", output)
+                self.assertIn(f"[blood {stage}] FAILED in 0.5s (exit status 17)", output)
                 self.assertIn("Snapshot check failed", output)
 
     def test_changed_lock_fails_before_success_or_further_commands(self):
         for stage in ("pkg", "test"):
-            with self.subTest(stage=stage):
+            with self.subTest(stage=stage), \
+                    patch.object(check_snapshot, "perf_counter", side_effect=[10, 10.5, 20, 20.5]):
                 status, output = self.invoke(rewrite=stage)
                 self.assertEqual(status, 1)
-                self.assertIn("changed package.lock", output)
+                self.assertIn(f"[blood {stage}] FAILED in 0.5s (blood {stage} changed package.lock)", output)
+                self.assertNotIn(f"[blood {stage}] passed", output)
                 self.assertEqual(self.runs[-1][0], stage)
+
+    def test_parallel_stage_result_is_flushed_while_peer_is_still_running(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), TemporaryDirectory() as temp:
+                folder = Path(temp)
+                (folder / "package.lock").write_bytes(b"locked")
+                both_started = Barrier(2, timeout=5)
+                outcome_flushed = Event()
+                clock = local()
+                outcome = "[fast] FAILED in 0.5s (exit status 17)" if fail else "[fast] passed in 0.5s"
+
+                class CompletionOutput(StringIO):
+                    def flush(self):
+                        super().flush()
+                        if outcome in self.getvalue().splitlines():
+                            outcome_flushed.set()
+
+                def clock_tick():
+                    now = getattr(clock, "now", 10.0)
+                    clock.now = now + 0.5
+                    return now
+
+                def command(argv, cwd, check):
+                    both_started.wait()
+                    if argv[-1] == "slow":
+                        self.assertTrue(outcome_flushed.wait(timeout=5), "fast outcome was never flushed")
+                    elif fail:
+                        raise subprocess.CalledProcessError(17, argv)
+
+                group = [("slow", ["fixture", "slow"]), ("fast", ["fixture", "fast"])]
+                result = self.assertRaises(subprocess.CalledProcessError) if fail else nullcontext()
+                out, errors = (StringIO(), CompletionOutput()) if fail else (CompletionOutput(), StringIO())
+                with patch.object(check_snapshot, "perf_counter", clock_tick), \
+                        patch.object(check_snapshot.subprocess, "run", command), \
+                        redirect_stdout(out), redirect_stderr(errors), result as raised:
+                    check_snapshot.run_suite(folder, COMMIT, [], parallel_checks=group)
+                self.assertIn("[slow] passed in 0.5s", out.getvalue())
+                self.assertIn(outcome, (errors if fail else out).getvalue())
+                if fail:
+                    self.assertEqual(raised.exception.returncode, 17)
 
     def test_isolated_native_and_workflow_commands_can_overlap(self):
         browser = Path(__file__).resolve()
