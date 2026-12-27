@@ -11,6 +11,7 @@ priv fn undo_division(mut b: Builder, op: Op, width: u8, args: [ValueId], origin
         .MulHigh => undo_high(mut b, width, args[0], args[1], 0, origin),
         .Add => undo_signed(mut b, width, args, origin),
         .Sar | .And | .Sub => undo_power(mut b, op, width, args, origin),
+        .Select => undo_power_choice(mut b, width, args, origin),
         .Less => undo_divisible(mut b, args, origin),
         _ => .None,
     }
@@ -67,13 +68,12 @@ priv fn undo_high(mut b: Builder, width: u8, x: ValueId, fraction: ValueId, shif
 }
 
 /// The tested number and the two arms in negative, nonnegative order.
-priv fn sign_arms(f: Function, id: ValueId) -> Option<(ValueId, ValueId, ValueId)> {
-    if !(f.op(id) is .Select) { return .None }
-    let asked = f.arg(id, 0)
+priv fn sign_arms(f: Function, args: [ValueId]) -> Option<(ValueId, ValueId, ValueId)> {
+    let asked = args[0]
     let is_below = f.op(asked) is .SignedLess && f.constant(f.arg(asked, 1)) == .Some(0)
     if !is_below && !(f.op(asked) is .SignedLessEqual && f.constant(f.arg(asked, 0)) == .Some(0)) { return .None }
     let x = f.arg(asked, if is_below { 0 } else { 1 })
-    .Some((x, f.arg(id, if is_below { 1 } else { 2 }), f.arg(id, if is_below { 2 } else { 1 })))
+    if is_below { .Some((x, args[1], args[2])) } else { .Some((x, args[2], args[1])) }
 }
 
 /// A mask of k low ones when x is negative, zero otherwise.
@@ -83,7 +83,7 @@ priv fn power_bias(f: Function, x: ValueId, bias: ValueId, low: u64) -> bool {
     if narrow && mask_of(f.width(bias)) != low { return false }
     let top = 8 * width.to_u64() - 1
     if f.op(bias) is .Select {
-        let .Some((tested, yes, no)) = sign_arms(f, bias) else { return false }
+        let .Some((tested, yes, no)) = sign_arms(f, f.args(bias)) else { return false }
         return tested == x && f.constant(yes) == .Some(low) && f.constant(no) == .Some(0)
     }
     // A choice between one and zero is already a comparison.
@@ -119,7 +119,8 @@ priv fn rounded_up(f: Function, id: ValueId, width: u8, low: u64) -> Option<Valu
         }
         return .None
     }
-    let (x, sum, plain) = sign_arms(f, id)?
+    if f.op(id) != .Select { return .None }
+    let (x, sum, plain) = sign_arms(f, f.args(id))?
     if x != plain || f.width(x) != f.width(id) || f.op(sum) != .Add || f.arg(sum, 0) != x || f.constant(f.arg(sum, 1)) != .Some(low) { return .None }
     .Some(x)
 }
@@ -134,6 +135,54 @@ priv fn rounding_origins(mut f: Function, id: ValueId, x: ValueId, origin: Origi
         whole = rounding_origins(mut f, part, x, whole)
     }
     whole
+}
+
+/// A nonempty low mask whose successor still fits as a positive signed divisor.
+priv fn power_mask(width: u8, low: u64) -> bool {
+    low != 0 && low < mask_of(width) >> 1 && low & (low + 1) == 0
+}
+
+priv fn negated_input(f: Function, id: ValueId) -> Option<ValueId> {
+    match f.op(id) {
+        .Mul if f.constant(f.arg(id, 1)) == .Some(mask_of(f.width(id))) => .Some(f.arg(id, 0)),
+        .Sub if f.constant(f.arg(id, 0)) == .Some(0) => .Some(f.arg(id, 1)),
+        _ => .None,
+    }
+}
+
+/// Clang on AArch64 selects between x & mask and -((-x) & mask).
+/// Testing -x instead of x swaps the arms except at zero and the signed minimum.
+/// Both have zero low bits, so either arm gives the correct remainder there.
+priv fn undo_power_choice(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if !(width is 1 | 2 | 4 | 8) || b.f.width(args[1]) != width || b.f.width(args[2]) != width { return .None }
+    let (tested, below, above) = sign_arms(b.f, args)?
+    let reversed = b.f.op(below) is .And | .ZeroExtend
+    let (plain, negative) = if reversed { (below, above) } else { (above, below) }
+    let magnitude = negated_input(b.f, negative)?
+    if b.f.op(plain) != b.f.op(magnitude) || b.f.width(magnitude) != width { return .None }
+    let (x, low) = match b.f.op(plain) {
+        .And => {
+            let mask = b.f.constant(b.f.arg(plain, 1))?
+            if b.f.constant(b.f.arg(magnitude, 1)) != .Some(mask) || negated_input(b.f, b.f.arg(magnitude, 0))? != b.f.arg(plain, 0) { return .None }
+            (b.f.arg(plain, 0), mask)
+        },
+        .ZeroExtend => {
+            // The builder pushes truncation through negation, so only the
+            // retained bytes are negated before widening back to the result.
+            let part = b.f.arg(plain, 0)
+            let other = b.f.arg(magnitude, 0)
+            if b.f.op(part) != .Truncate || b.f.width(part) != b.f.width(other) || negated_input(b.f, other)? != part { return .None }
+            (b.f.arg(part, 0), mask_of(b.f.width(part)))
+        },
+        _ => return .None,
+    }
+    if b.f.width(x) != width || !power_mask(width, low) { return .None }
+    if reversed {
+        if negated_input(b.f, tested)? != x { return .None }
+    } else if tested != x { return .None }
+    let whole = origin
+    for arg in args { whole = rounding_origins(mut b.f, arg, x, whole) }
+    .Some(b.make(.SignedRem, width, [x, b.constant(width, low + 1, NOWHERE)], 0, whole))
 }
 
 /// For a positive power of two d, shifting the biased number recovers x / d.
@@ -154,7 +203,7 @@ priv fn undo_power(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: O
         },
         _ => return .None,
     }
-    if low == 0 || low >= mask_of(width) >> 1 || low & (low + 1) != 0 { return .None }
+    if !power_mask(width, low) { return .None }
     let x = rounded_up(b.f, sum, width, low)?
     if op is .Sub && !power_bias(b.f, x, args[1], low) { return .None }
     let whole = rounding_origins(mut b.f, args[0], x, origin)
