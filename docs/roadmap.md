@@ -86,6 +86,15 @@ python -B tools/plan_work.py --jobs 64 --avoid-edits --briefs |
 
 Each brief reserves its Blood implementation and a separate test file. Start by reproducing the missing behavior with that test. If a change also requires a shared interface, agree on the interface with the other owners and reserve the additional file before editing. The integrator runs the combined tests, recompiles the recovered sample functions and updates the feature tables. A passing example alone does not close a feature.
 
+For the core decompiler, work in this order when two changes need the same files.
+
+1. Reproduce incorrect results on a small compiled function. Check the original and recovered C at both optimization levels, including writes through pointers. Keep the failing input as a regression test.
+2. Settle shared representations first. For example, a function returning two registers needs a result model shared by the ABI binder, the intermediate representation and the C writer. Assign one owner to that change. Other contributors can prepare independent caller, callee and target fixtures against the agreed interface.
+3. Run independent recovery changes together. A range proof, an imported helper and a switch transformation can each have an owner and an interpreter test. Recheck instruction links and declarations when combining them. Test multi-function exports together as well as individually.
+4. Expand the target matrix after the common path passes. For each new calling convention, check argument order, spills, return registers and the behavior of stripped functions with and without supplied declarations.
+
+When a brief passes but the inventory row still has gaps, replace its acceptance criterion with the next missing case before selecting another batch. Keep the earlier tests in the file claims. Count completed inventory rows separately from merged changes.
+
 The planner reads every row in the [inventory](README.md) and joins it to the [work items](../tools/work_items). Each item lists the behavior to verify for each feature, required work, file claims and focused checks. An item becomes ready after all features in its prerequisites are done. By default the planner selects ready items in name order and skips overlapping files and directories. A path ending in `/` claims that directory and its descendants.
 
 Use `--order coverage` to prioritize work that covers several unfinished features or removes the last prerequisite for another item. Each unfinished feature in the item and those directly unlocked items contributes one point. Ties favor more unfinished features in the item itself, then its name. The score estimates how much work becomes available. It makes no prediction about how long an item will take.
