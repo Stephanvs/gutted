@@ -186,7 +186,7 @@ gut export html main --callees --syntax --hide-casts --show-convention --line-co
 | `--hide-casts` | Hide integer and pointer casts for reading. Keep conversions to floating-point types and the parentheses needed to group operands. |
 | `--numbers MODE` | Choose `natural` (default), `decimal`, `hex`, `octal`, `binary` or `char`. Binary literals use the C23 `0b` prefix. |
 | `--case-labels MODE` | Use any of the same modes for all `case` labels in this request. By default they follow `--numbers`. |
-| `--literal N=MODE` | In `decompile`, override `--numbers` and `--case-labels` for the Nth printed integer token. Count from 1. Use any mode accepted by `--numbers`. |
+| `--literal N=MODE` | In `decompile`, override `--numbers` and `--case-labels` for the Nth printed integer token. Count from 1. Choose any `--numbers` mode, `negate`, `complement`, `enum:NAME` or `field:NAME`. |
 | `--integer-suffixes` | Show `u` on unsigned 32-bit literals and `ll` or `ull` on 64-bit integers, even for small values. |
 | `--show-convention` | Add a C comment with the calling convention from the prototype or the compiler specification's default name. An unknown convention stays blank. This label does not change how a C compiler passes arguments. |
 | `--comments KINDS` | Select `all` (default), `none` or a comma-separated list of `header`, `before`, `beside` and `after`. The assembly pane still includes listing comments. |
@@ -198,6 +198,23 @@ In the Linux x86-64 control flow sample, `--numbers decimal --case-labels hex` g
 To print just the zero in `gcd` as hexadecimal, run `gut decompile gcd --literal 1=hex`. The condition reads `while (b != 0x0)`. Omit `--literal` to restore the usual formatting. Choose `--literal 1=natural` to use the writer's default for that token even when `--numbers` specifies another base.
 
 For a longer function, run `gut --json decompile NAME` and count the `Number` spans in order. Each switch label counts once. Two occurrences of the same value count separately. A signed minimum written as a subtraction still occupies one span. Digits inside names, comments and quoted strings do not count. An index beyond the last span produces an error with the available count.
+
+### Give a literal a symbolic meaning
+
+In the Linux x86-64 `control_flow-O0` sample, the eleventh number in `main` is the second argument of `gcd`. The following requests show four ways to read the same value, 84. The two example type declarations are saved project edits. The display choices last for just one request.
+
+```sh
+gut paste-types "enum Bits { ReadBit = 4, ModeBit = 80 };"
+gut paste-types "struct Packet { char bytes[84]; int answer; };"
+gut decompile main --literal 11=enum:Bits
+gut decompile main --literal 11=field:Packet
+gut decompile main --literal 11=negate
+gut decompile main --literal 11=complement
+```
+
+The enum prints `ReadBit | ModeBit`. An exact member takes precedence over a combination. All bits must be accounted for. A name already used in the function is ambiguous. The structure prints `offsetof(struct Packet, answer)` because `answer` starts at byte 84. Padding, bit fields and offsets inside a member are refused. Use `gut layout "struct Packet"` to check a member's position. Include `<stddef.h>` and the declarations if you reuse the expression in C.
+
+Both expressions retain a cast to the printed integer type. The other two requests produce `(-(-84ll))` and `(~(-85ll))`. The signed minimum cannot be negated in its own type. Choose its complement instead. Named spans link to their type and keep the original instruction address. The syntax tree and later requests still contain the original value.
 
 **Hidden casts can change the meaning of C code.** In `main`, `((int64_t *)local_40)[3]` reads as `local_40[3]` with `--hide-casts`. The hidden pointer type determines how many bytes the index skips. Omit the option to see the casts again, particularly before reusing exported C. Declarations, compound literals, `NULL` and recovery warnings remain visible. The syntax tree in `gut tree` and `export html --syntax` keeps the recovered types and casts.
 
