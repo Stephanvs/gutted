@@ -108,6 +108,28 @@ Offsets start at the outer record. Both `data.pair` and `data.raw` begin at byte
 
 The `bits` column gives a bit field's first bit and width, as in `3:6`. Count from the low bit of the displayed bytes in target byte order. Arrays occupy one row and pointers stop expansion. Use `--depth 0` for just direct members, or choose up to 16 nested levels. The default is 4. Use `--hex` for hexadecimal offsets and byte counts. A layout is limited to 10,000 rows and 2 MiB of formatted text.
 
+## Inspect an expanded header
+
+With the project open, use the [sample header](#import-a-c-header) to see the tokens the C parser receives. Neither command imports any declarations.
+
+```sh
+gut preprocess-header sample.h
+gut --output expanded.h preprocess-header sample.h
+```
+
+The output expands includes and macros for the project target, omits inactive conditional branches and preserves active `#pragma pack` directives. Spacing is normalized. Choose a new file for `--output` to preserve literal characters in quoted text. The terminal escapes control characters. Preprocessing errors identify the original file and line and leave the destination untouched.
+
+## Inspect parameter locations
+
+After importing `sample.h` into the Linux x86-64 control flow sample, run `gut argument-storage gcd`.
+
+```text
+1  a  uint32_t  RDI
+2  b  uint32_t  RSI
+```
+
+The rows follow declaration order. A stack address such as `[RSP + 0x8]` uses the stack pointer at function entry. The command needs a stored prototype. It uses the project calling convention for supported integer, enum and pointer parameters. It marks uncertain locations explicitly, including arguments after a parameter whose storage it cannot determine. Variadic prototypes and nondefault calling conventions have limited support.
+
 ## View a type as bits or source
 
 After importing `sample.h`, inspect the bits and export declarations for its record and typedef.

@@ -109,6 +109,8 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `analyze` | Run an analysis again, or choose which ones run | [analysis](analysis/README.md) |
 | **Use other knowledge** | | |
 | `import types FILE`, `import symbols FILE` | Read a C header, a type library, a PDB or DWARF data | [types](types/README.md), [symbols](symbols/README.md) |
+| `preprocess-header FILE` | Inspect include and macro expansion before importing types | [expanded headers](types/README.md#inspect-an-expanded-header) |
+| `argument-storage PLACE` | Show parameter types and entry registers or stack offsets | [parameter locations](types/README.md#inspect-parameter-locations) |
 | `signatures make`, `signatures apply` | Recognize the functions of known libraries | [signatures](signatures/README.md) |
 | `compare SOURCE` | Find matching, ambiguous and unmatched functions across two projects | [comparison](comparison/README.md) |
 | `diff SOURCE OLD NEW` | Read two functions side by side and see which instructions changed | [comparison](comparison/README.md#compare-two-functions) |
@@ -263,7 +265,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `export ir` | [Save optimized SSA graphs as JSON](decompiler/README.md#export-optimized-ir) for a selection, its callees or the whole project |
 | `program-graph` | [Draw every known call or only calls between selected functions](graphs/README.md#draw-a-program-call-graph) |
 | `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Bound a neighborhood with `--incoming-depth`, `--outgoing-depth` and `--max-nodes`. |
-| `--output PATH` before `graph`, `program-graph`, `type-graph` or `type-source` | Save the result to a new file in any supported format. Existing files are preserved. |
+| `--output PATH` before `graph`, `program-graph`, `type-graph`, `type-source` or `preprocess-header` | Save the result to a new file in any supported format. Existing files are preserved. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
 | Other commands above | Planned |

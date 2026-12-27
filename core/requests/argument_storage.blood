@@ -1,0 +1,98 @@
+namespace gutted
+
+priv const MOST_STORAGE_PARAMETERS: u64 = 10_000
+
+priv fn check_argument_storage() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Argument storage lookup cancelled." } }
+}
+
+priv fn argument_storage_limit() -> Refusal {
+    Refusal.bad_input("Argument storage exceeds $MOST_STORAGE_PARAMETERS parameters or 2 MiB of output.", "Use a smaller prototype.")
+}
+
+priv fn argument_word_size(program: gutted.model.Program, of: gutted.model.Type, word: u32) -> Option<u64> {
+    let size = if (try call_word(program, of, word)).ok() is .Some(simple) { simple.size.to_u64() }
+        else if stored_type(program, of) is .Some(.Named(id)) && program.declaration(id) is .Some(record) && record.value.shape is .Enum { size, .. } {
+            size.to_u64()
+        } else { return .None }
+    if size <= word.to_u64() && (size is 1 | 2 | 4 | 8) { .Some(size) } else { .None }
+}
+
+priv fn storage_restriction(session: Session, prototype: gutted.model.Prototype) -> Option<str> {
+    let .Some(abi) = session.knowledge.convention else { return .Some("unknown (no calling convention)") }
+    if session.knowledge.processor.is_none() { return .Some("unknown (no processor)") }
+    if !prototype.convention.is_empty() && prototype.convention != abi.name { return .Some("unsupported (calling convention ${prototype.convention})") }
+    if prototype.variadic { return .Some("unsupported (variadic prototype)") }
+    if !(prototype.result is .Void) && argument_word_size(session.program, prototype.result, session.target.pointer.to_u32()).is_none() {
+        return .Some("unknown (result type may change argument locations)")
+    }
+    .None
+}
+
+/// A suffix of stack slots is available only after the simple register slots are exhausted.
+priv fn argument_entry_location(
+    processor: gutted.processors.Processor, abi: gutted.library.Convention, index: u64, width: u64,
+) -> Result<str, str> {
+    if index < abi.arguments.len() {
+        let register = abi.arguments[index]
+        if width > register.size.to_u64() { return .Err("unsupported (register slot is too small)") }
+        if abi.arguments[..index].any({ earlier =>
+            earlier.space == register.space && (if earlier.offset <= register.offset { register.offset - earlier.offset < earlier.size.to_u64() }
+                else { earlier.offset - register.offset < register.size.to_u64() })
+        }) {
+            return .Err("unknown (overlapping register slots)")
+        }
+        return .Ok(processor.register_name(register) ?? "unknown (unnamed register)")
+    }
+    let .Some((base, stride)) = abi.stack_arguments else { return .Err("unknown (no stack argument slots)") }
+    if width > stride { return .Err("unsupported (stack slot is too small)") }
+    if width != stride && (processor.is_big_endian() || processor.id.ends_with(":AppleSilicon")) {
+        return .Err("unsupported (stack placement of a narrow argument)")
+    }
+    let slot = index - abi.arguments.len()
+    if slot > (std.u64.MAX - base) / stride { return .Err("unknown (stack offset overflow)") }
+    let offset = base + slot * stride
+    let stack = processor.register_name(abi.stack_pointer) ?? return .Err("unknown (unnamed stack pointer)")
+    .Ok("[$stack + ${hex_text(offset)}]")
+}
+
+priv fn argument_storage(session: Session, place: str) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_argument_storage()?
+    let resolved = session.place(place)?
+    let program = session.program
+    let at = if program.prototype_at(resolved).is_some() { resolved } else { function_containing(session, resolved)? }
+    let known = program.prototype_at(at) ?? fail Refusal {
+        reason: .NotFound, message: "There is no stored prototype at ${session.address_text(at)}."
+        hint: "Use 'gut retype' to declare the function first."
+    }
+    let prototype = known.value
+    if prototype.parameters.len() > MOST_STORAGE_PARAMETERS { fail argument_storage_limit() }
+    let page = new_bounded_table(["parameter", "name", "type", "storage"])
+    let about = Option.Some(gutted.model.Slot.Prototype(at))
+    let restriction = storage_restriction(session, prototype)
+    let earlier_unknown = false
+    for i in 0..prototype.parameters.len() {
+        check_argument_storage()?
+        let parameter = prototype.parameters[i]
+        let location = if restriction is .Some(why) { why.clone() }
+            else if earlier_unknown { "unknown (earlier parameter)" }
+            else if session.knowledge.processor is .Some(processor) && session.knowledge.convention is .Some(abi) {
+                if argument_word_size(program, parameter.of, session.target.pointer.to_u32()) is .Some(width) {
+                    match move argument_entry_location(processor, abi, i, width) {
+                        .Ok(value) => move value,
+                        .Err(why) => { earlier_unknown = true; move why },
+                    }
+                } else {
+                    earlier_unknown = true
+                    if stored_type(program, parameter.of) is .Some(.Unknown { .. }) { "unknown (parameter type)" }
+                    else { "unsupported (parameter type)" }
+                }
+            } else { "unknown (no calling convention)" }
+        let cells: Vec<gutted.model.Text> = [
+            cell("${i + 1}", .Number, about), cell(parameter.name, .Name, about),
+            cell(type_text(program, parameter.of, ""), .Type, about), cell(location, .Text, .None),
+        ]
+        if !add_bounded_row(mut page, move cells)? { fail argument_storage_limit() }
+    }
+    .Table(move page.table)
+}
