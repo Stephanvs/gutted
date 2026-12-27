@@ -1,12 +1,15 @@
 """Check converter-generated offline graph viewers in a Chromium browser."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import html
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import current_thread
 
 from graph_filters_probe import PROBE as FILTERS
 from graph_navigation_probe import PROBE as NAVIGATION
@@ -19,6 +22,8 @@ from graph_overview_probe import PROBE as OVERVIEW
 from graph_move_probe import PROBE as MOVE
 from graph_bends_probe import PROBE as BENDS
 from graph_relayout_probe import PROBE as RELAYOUT
+from graph_groups_probe import PROBE as GROUPS
+from graph_type_styles_probe import FIXTURE as STYLE_FIXTURE, LABELS, PROBE as TYPE_STYLES
 from graph_traces_probe import LOOP_FIXTURE, LOOP_PROBE, PROBE as TRACES
 
 
@@ -249,19 +254,22 @@ EXPLORER_CHECKS = r"""
 }
 """
 
-FIXTURES = {"drawing": DRAWING, "small": SMALL, "empty": EMPTY, "explorer": EXPLORER, "loops": LOOP_FIXTURE}
+FIXTURES = {"drawing": DRAWING, "small": SMALL, "empty": EMPTY, "explorer": EXPLORER, "loops": LOOP_FIXTURE,
+            "styles": STYLE_FIXTURE}
 PROBES = {
     "desktop": ("drawing", INTERACTIVE, False),
     "narrow": ("drawing", 'check(innerWidth === 390, "use a 390px viewport");\n' + INTERACTIVE + RESIZE, True),
     "small": ("small", SMALL_CHECKS, False),
     "empty": ("empty", EMPTY_CHECKS, False),
     "overlapping-loops": ("loops", LOOP_PROBE, False),
+    "type-labels": ("styles", LABELS, False),
 }
 for _name, _checks in {
     "selection": SELECTION, "filters": FILTERS, "navigation": NAVIGATION,
     "colors": COLORS, "display": DISPLAY, "history": HISTORY, "lasso": LASSO,
     "overview": OVERVIEW, "traces": TRACES,
     "move": MOVE, "bends": BENDS, "relayout": RELAYOUT,
+    "groups": GROUPS, "type-styles": TYPE_STYLES,
 }.items():
     PROBES["explorer-" + _name] = ("explorer", EXPLORER_CHECKS.replace("/* explorer checks */", _checks), False)
 
@@ -307,18 +315,40 @@ def browse(folder, browser, name, page, checks, *, framed=False):
         browser, "--headless=new", "--disable-background-networking", "--no-default-browser-check",
         "--no-first-run", "--disable-extensions", "--disable-sync", "--disable-component-update",
         "--disable-gpu", "--hide-scrollbars", "--host-resolver-rules=MAP * ~NOTFOUND",
-        f"--user-data-dir={folder / 'browser-profile'}", "--window-size=1280,860",
+        f"--user-data-dir={folder / 'browser-profile'}", f"--disk-cache-dir={folder / 'browser-cache'}",
+        "--window-size=1280,860",
         "--virtual-time-budget=5000", "--dump-dom", path.as_uri(),
     ])
     body = re.search(r"<body\b[^>]*>", dom)
     result = body and re.search(r'data-graph-probe="([^"]*)"', body[0])
     status = html.unescape(result[1]) if result else "browser returned no test result"
-    if not re.fullmatch(r"PASS [1-9]\d*", status):
-        raise RuntimeError(f"{name} failed\n{status}")
-    print(f"{name} passed {status.split()[1]} browser checks.")
+    passed = re.fullmatch(r"PASS ([1-9]\d*)", status)
+    if not passed:
+        raise RuntimeError(status)
+    return int(passed[1])
 
 
-def main():
+def browse_all(folder, browser, probes, jobs):
+    def check(name, page, checks, framed):
+        worker = folder / current_thread().name
+        worker.mkdir(exist_ok=True)
+        return browse(worker, browser, name, page, checks, framed=framed)
+
+    failures = []
+    with ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="browser") as pool:
+        pending = [(probe[0], pool.submit(check, *probe)) for probe in probes]
+        for name, task in pending:
+            try:
+                passed = task.result()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                failures.append(f"[{name}] {error}")
+            else:
+                print(f"{name} passed {passed} browser checks.", flush=True)
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("graph", type=Path, nargs="?", help="path to the standalone graph converter")
     parser.add_argument("--browser", type=Path, help="path to a headless Chromium executable")
@@ -326,7 +356,11 @@ def main():
     modes.add_argument("--list", action="store_true", help="list probe names and exit")
     modes.add_argument("--only", choices=PROBES, nargs="+", action="extend", metavar="NAME",
                        help="run only the named probes (repeatable)")
-    args = parser.parse_args()
+    parser.add_argument("--jobs", type=int, default=min(3, os.cpu_count() or 1),
+                        help="maximum concurrent browsers (default up to 3, use 1 to run serially)")
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
     if args.list:
         print(*PROBES, sep="\n")
         return
@@ -340,12 +374,14 @@ def main():
     with TemporaryDirectory(prefix="gutted graph view ") as temp:
         folder = Path(temp).resolve()
         pages = {}
+        probes = []
         for name, (fixture, checks, framed) in PROBES.items():
             if name not in selected:
                 continue
             if fixture not in pages:
                 pages[fixture] = convert(folder, graph, fixture, FIXTURES[fixture])
-            browse(folder, browser, name, pages[fixture], checks, framed=framed)
+            probes.append((name, pages[fixture], checks, framed))
+        browse_all(folder, browser, probes, args.jobs)
 
 
 if __name__ == "__main__":

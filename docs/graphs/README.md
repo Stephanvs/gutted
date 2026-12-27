@@ -197,6 +197,12 @@ With a node selected, choose **Incoming** or **Outgoing** and **Go** to center a
 
 Use **Full node** with a single selected block to read its entire label, including lines that the drawing clips. Press **Escape** to return. For an irregular selection, enable **Lasso selection** and drag on the background. The lasso adds visible nodes whose centers lie inside the outline. Press **Escape** to cancel a drag.
 
+### Group nodes
+
+Select one or more ungrouped nodes and choose **Group selected** under **Groups**. One node represents the group and keeps its connections to the rest of the graph. Select the group and choose **Expand group** to see its members. Select a member and choose **Collapse group** to fold it again.
+
+With a group or one of its members selected, enter a **Group description** and choose **Set label**. Apply an empty description to restore the member count. Use **Expand all** or **Collapse all** to change every group. Choose **Dissolve** to remove the selected group and restore its members to the graph.
+
 ### Trace the flow through a graph
 
 Select one or more nodes and choose **Into selection**, **From selection** or **Both directions** under **Trace paths**. These modes follow visible edges as far as they go. To see the routes between two nodes, select the first and choose **Selection to hover**. Point to the second node. The viewer highlights the connecting routes, including cycles along the way. **Select trace** keeps the last highlighted route when the pointer leaves the graph for the controls.
@@ -211,13 +217,19 @@ Choose **Run force layout** for one pass. Tune **Attraction**, **Repulsion**, **
 
 Enable **Live** to run a force pass when the visible graph changes. It stops after the pass settles unless **Keep live layout running** is checked. **Relayout after filtering** runs a pass only when filtering changes which nodes or edges are visible. **Animate** shows motion during a pass. **Lock layout** stops force motion and disables dragging and bend edits.
 
-Use **Reset graph** to restore the initial colors, positions, pins, filters and edge bends. Layout edits and settings last only while the HTML page is open.
+Use **Reset graph** to restore the initial colors, positions, pins, filters and edge bends. Reset also clears groups you created.
 
 ### Adjust the drawing
 
 Use the **Overview map** to find your position in a large graph. Drag its frame to pan or click another part of the map to center it. **Magnifier** doubles the scale under the pointer while the rest of the graph stays in place. Below 40% zoom the viewer can replace detailed nodes with colored boxes. Disable **Simplify when zoomed out** to keep their labels visible.
 
-Open **Colors** to paint selected nodes, reuse a recent color or select other visible nodes with the same fill. Edge, highlight, selection and background colors are independent. These settings last until the page closes. **Print graph** fits the drawing on the printed page and restores the current view when the print dialog closes.
+Open **Colors** to paint selected nodes, reuse a recent color or select other visible nodes with the same fill. Edge, highlight, selection and background colors are independent.
+
+In **Styles by kind**, choose a **Node kind**, set its **Fill** and **Shape**, and choose **Set node style**. To recolor edges, choose an **Edge kind**, set its **Color**, and choose **Set edge style**. Colors set on individual nodes or edges take precedence over kind colors. Use **Restore node style** or **Restore edge style** to clear the style for the chosen kind.
+
+Under **Node labels**, set **Characters per line** or **Lines per node**. Lines that exceed the character limit end in an ellipsis. Leave a field blank for no limit or use **Clear limits** to remove both. Search and **Full node** still use the original text.
+
+Groups, layout edits and drawing settings apply to the open HTML page. Reload the file to start from the exported view. **Print graph** fits the drawing on the printed page and restores the current view when the print dialog closes.
 
 ## What it covers
 
