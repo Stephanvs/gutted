@@ -75,6 +75,17 @@ python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs -
 python -B tools/related_work.py struct-members --limit 5
 ```
 
+For a batch focused on the Blood decompiler, select up to ten of the `decompile-*` briefs. This PowerShell example asks the planner for a wider selection before filtering it. It prints assignments without starting workers.
+
+```powershell
+python -B tools/plan_work.py --jobs 64 --avoid-edits --briefs |
+    ConvertFrom-Json |
+    Where-Object { $_.id -like 'decompile-*' } |
+    Select-Object -First 10
+```
+
+Each brief reserves its Blood implementation and a separate test file. Start by reproducing the missing behavior with that test. If a change also requires a shared interface, agree on the interface with the other owners and reserve the additional file before editing. The integrator runs the combined tests, recompiles the recovered sample functions and updates the feature tables. A passing example alone does not close a feature.
+
 The planner reads every row in the [inventory](README.md) and joins it to the [work items](../tools/work_items). Each item lists the behavior to verify for each feature, required work, file claims and focused checks. An item becomes ready after all features in its prerequisites are done. By default the planner selects ready items in name order and skips overlapping files and directories. A path ending in `/` claims that directory and its descendants.
 
 Use `--order coverage` to prioritize work that covers several unfinished features or removes the last prerequisite for another item. Each unfinished feature in the item and those directly unlocked items contributes one point. Ties favor more unfinished features in the item itself, then its name. The score estimates how much work becomes available. It makes no prediction about how long an item will take.
