@@ -154,6 +154,62 @@ def elapsed_seconds(windows):
     return elapsed
 
 
+def is_ancestor(root, earlier, later):
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", "--", earlier, later],
+                            cwd=root, capture_output=True)
+    if result.returncode not in (0, 1):
+        raise ValueError(result.stderr.decode("utf-8", errors="replace").strip())
+    return result.returncode == 0
+
+
+def feature_bounds(root, latest):
+    by_start = sorted(latest, key=lambda row: (row[1], row[0], row[2]["name"]))
+    base, *other_bases = dict.fromkeys(batch["base"] for _, _, batch in by_start)
+    rev, *other_revs = dict.fromkeys(batch["rev"] for _, _, batch in latest)
+    # Commit ancestry takes precedence when overlapping batches finish out of
+    # commit order. Recorded start and end times break ties across branches.
+    for candidate in other_bases:
+        if is_ancestor(root, candidate, base):
+            base = candidate
+    for candidate in other_revs:
+        if is_ancestor(root, rev, candidate):
+            rev = candidate
+    return base, rev
+
+
+def inventory_metrics(root, latest, elapsed):
+    changes = [batch["features"] for _, _, batch in latest]
+    gained = {feature for change in changes for feature in change["newly_done"]}
+    regressed = {feature for change in changes for feature in change["regressed"]}
+    completed, lost = [], []
+    if gained or regressed:
+        try:
+            base, rev = feature_bounds(root, latest)
+            before = feature_statuses(root, base)
+            after = before if rev == base else feature_statuses(root, rev)
+        except (OSError, ValueError):
+            completed, lost = None, None
+        else:
+            shared = before.keys() & after.keys()
+            completed = sorted(feature for feature in gained & shared
+                               if before[feature] != "done" and after[feature] == "done")
+            lost = sorted(feature for feature in regressed & shared
+                          if before[feature] == "done" and after[feature] != "done")
+    completed_count = len(completed) if completed is not None else None
+    lost_count = len(lost) if lost is not None else None
+    net = completed_count - lost_count if completed_count is not None else None
+    return {
+        "completed_features": completed,
+        "completed_feature_count": completed_count,
+        "lost_features": lost,
+        "lost_feature_count": lost_count,
+        "net_completed_count": net,
+        "net_completed_per_elapsed_hour": net * 3600 / elapsed if elapsed and net is not None else None,
+        "regressed_features": sorted(regressed),
+        "regressed_feature_count": len(regressed),
+    }
+
+
 def report(root):
     batches = []
     for path in (root / "build" / "delivery").glob("batch-*.json"):
@@ -177,6 +233,7 @@ def report(root):
         "accepted": accepted,
         "accepted_count": len(accepted),
         "accepted_per_elapsed_hour": len(accepted) * 3600 / elapsed if elapsed else None,
+        **inventory_metrics(root, latest, elapsed),
         **metrics,
     }
 
@@ -199,6 +256,16 @@ def print_report(result):
     workflow_label = "workflow" if accepted_count == 1 else "workflows"
     print(f"{batch_count} {batch_label}, {hours} elapsed {hour_label}, "
           f"{accepted_count} distinct accepted {workflow_label}, {rate:.2f} accepted per elapsed hour")
+    regression_count = result["regressed_feature_count"]
+    regression_label = "regression" if regression_count == 1 else "regressions"
+    regressions = f"{regression_count} unique {regression_label} recorded"
+    feature_rate = result["net_completed_per_elapsed_hour"]
+    if feature_rate is None:
+        print(f"Inventory feature throughput unavailable, {regressions}")
+    else:
+        print(f"Inventory features {result['completed_feature_count']} completed, "
+              f"{result['lost_feature_count']} lost, {result['net_completed_count']} net, "
+              f"{feature_rate:.2f} net completions per elapsed hour, {regressions}")
     for key, label in OPTIONAL_METRICS:
         metric = result[key]
         if metric["batches_reported"]:
@@ -217,7 +284,9 @@ def main(argv=None, root=ROOT):
     record_batch = commands.add_parser("record", help="save a completed batch under build/delivery")
     show = commands.add_parser(
         "report", help=f"summarize the latest {LIMIT} batches by end time",
-        description="Count overlapping time windows and repeated workflow names once.",
+        description="Count overlapping time windows and repeated workflow names once. Net feature completions "
+                    "subtract losses from gains. Both require a recorded status change and a feature present at "
+                    "the selected Git endpoints.",
     )
     for command in (diff, record_batch):
         command.add_argument("--base", required=True, help="starting Git commit")

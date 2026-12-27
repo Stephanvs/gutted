@@ -151,4 +151,6 @@ python -B tools/delivery.py record layouts --base BASE --rev REV --start 2026-01
 python -B tools/delivery.py report --json
 ```
 
-The report uses the latest ten local records in `build/delivery/`. It counts overlapping intervals once and reports inventory changes separately. Record measured wait, rework, agent time and cost when available. Compare batches of similar difficulty and inspect regressions before adding workers. More compiler capacity helps when verification holds up integration. More agent capacity helps when independent work is ready and the existing contributors are busy.
+The report uses the latest ten local records in `build/delivery/`. It counts overlapping intervals once and reports distinct accepted workflows separately from completed inventory rows. For each recorded completion or regression, it compares that feature at the first and last Git revisions in the window. A feature must exist at both revisions. Net completions count rows that reached done, less rows that lost done status. A regression followed by a recovery still appears in the regression count and earns no extra completion. If the required Git history is missing, the report leaves the completion rate unavailable.
+
+Record measured wait, rework, agent time and cost when available. Compare batches of similar difficulty and inspect regressions before adding workers. More compiler capacity helps when verification holds up integration. More agent capacity helps when independent work is ready and the existing contributors are busy.
