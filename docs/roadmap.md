@@ -90,6 +90,9 @@ python -B tools/check_work.py struct-bytes --base BASE
 python -B tools/check_work.py struct-bytes --files core/requests/record_bytes.blood
 python -B tools/check_work.py struct-bytes struct-members --gut ./gut --jobs 3
 python -B tools/check_work.py offline-call-tree-expansion type-bit-layout --gut ./gut --browser /usr/bin/chromium
+blood build gutted.tools.graph.main -o build/graph
+python -B tools/check_work.py offline-graph-selection --graph build/graph --browser /usr/bin/chromium
+python -B tools/check_work.py offline-graph-viewport graph-ir-data-flow --gut ./gut --graph build/graph --browser /usr/bin/chromium
 python -B tools/check_work.py --validate
 ```
 
@@ -97,7 +100,9 @@ The runner combines the declared workflows and runs each once. Give the check au
 
 Use `python -B tools/check_report.py --list` to find browser checks. Prefix each name with `report:` in the manifest, for example `"report:calls-expansion"`. Pass the path to a Chromium browser with `--browser` when running those items. You can select browser and CLI workflows together against the same executable.
 
-Keep the final checks on a single commit. Use [the snapshot runner](../README.md#work-on-gutted) to run the full native suite and CLI workflows in isolated copies while development continues. Record a feature as done only after its acceptance checks pass.
+Use `python -B tools/check_graph_view.py --list` for the standalone graph viewer. Prefix each name with `graph:` in a manifest and pass the graph converter with `--graph`. A selection that contains only graph probes needs just the converter and browser. The runner checks each requested executable before it launches any tests.
+
+Keep the final checks on a single commit. Use [the snapshot runner](../README.md#work-on-gutted) to run the full native suite and CLI workflows in isolated copies while development continues. Include the graph viewer with `python -B tools/check_snapshot.py --workflows --browser /usr/bin/chromium --graph-viewer`. Record a feature as done only after its acceptance checks pass.
 
 The [native layout check](../tools/workflow_struct_reference.py) compiles a small C fixture and checks member offsets, widths and total sizes after grouping, moving, nesting and unpacking fields. It reports a skip on hosts without a matching sample or a C compiler (`clang` or `cc`).
 

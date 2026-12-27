@@ -1,7 +1,8 @@
-"""List or run the CLI workflows and report probes declared for selected work items."""
+"""List or run the CLI workflows, report probes, and graph probes for selected work items."""
 
 import argparse
 from collections.abc import Iterable
+from importlib import import_module
 import os
 from pathlib import Path
 import subprocess
@@ -13,7 +14,7 @@ from plan_work import plan_work, read_features, read_work_items, valid_path
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
-REPORT_PREFIX = "report:"
+PROBE_MODULES = {"report": "check_report", "graph": "check_graph_view"}
 
 
 def read_work() -> dict:
@@ -27,33 +28,54 @@ def workflows_for(work: dict, names: Iterable[str]) -> list[str]:
         if name not in work:
             raise ValueError(f"unknown work id {name!r}")
         for workflow in work[name]["workflows"]:
-            if workflow.startswith(REPORT_PREFIX):
-                from check_report import PROBES
-                probe = workflow.removeprefix(REPORT_PREFIX)
-                if probe not in PROBES:
-                    raise ValueError(f"{name}: unknown report probe {probe!r}; see check_report.py --list")
+            kind, separator, probe = workflow.partition(":")
+            if separator and kind in PROBE_MODULES:
+                module = PROBE_MODULES[kind]
+                if probe not in import_module(module).PROBES:
+                    raise ValueError(f"{name}: unknown {kind} probe {probe!r}; see {module}.py --list")
             elif workflow not in CHECKS:
                 raise ValueError(f"{name}: unknown CLI workflow {workflow!r}; see check_cli.py --list")
             workflows[workflow] = None
     return list(workflows)
 
 
-def run_workflows(workflows: list[str], gut: Path, browser: Path | None, jobs: int | None) -> int:
-    cli = [name for name in workflows if not name.startswith(REPORT_PREFIX)]
-    probes = [name.removeprefix(REPORT_PREFIX) for name in workflows if name.startswith(REPORT_PREFIX)]
+def require_file(path: Path | None, flag: str, checks: str) -> Path:
+    if path is None:
+        raise ValueError(f"{flag} is required to run {checks}")
+    if not path.is_file():
+        raise ValueError(f"Cannot find {path}")
+    return path.resolve()
+
+
+def run_workflows(
+    workflows: list[str], *, gut: Path | None, graph: Path | None, browser: Path | None, jobs: int | None,
+) -> int:
+    cli = [name for name in workflows if ":" not in name]
+    reports = [name.removeprefix("report:") for name in workflows if name.startswith("report:")]
+    graphs = [name.removeprefix("graph:") for name in workflows if name.startswith("graph:")]
+    if cli or reports:
+        gut = require_file(gut, "--gut", "CLI workflows or report probes")
+    if graphs:
+        graph = require_file(graph, "--graph", "graph probes")
+    if reports or graphs:
+        browser = require_file(browser, "--browser", "report probes" if reports else "graph probes")
+
+    commands = []
     options = ["--jobs", str(jobs)] if jobs is not None else []
-    gut = gut.resolve()
-    if probes:
-        if browser is None:
-            raise ValueError("--browser is required to run report probes")
-        browser = browser.resolve()
-        if cli:
-            options.extend(["--browser", str(browser), "--report-only", *probes])
-        else:
-            command = [sys.executable, "-B", TOOLS / "check_report.py", gut, browser, *options, "--only", *probes]
-            return subprocess.run(command, cwd=ROOT).returncode
-    command = [sys.executable, "-B", TOOLS / "check_cli.py", gut, *options, "--only", *cli]
-    return subprocess.run(command, cwd=ROOT).returncode
+    if cli:
+        if reports:
+            options.extend(["--browser", str(browser), "--report-only", *reports])
+        commands.append(["check_cli.py", gut, *options, "--only", *cli])
+    elif reports:
+        commands.append(["check_report.py", gut, browser, *options, "--only", *reports])
+    if graphs:
+        commands.append(["check_graph_view.py", graph, "--browser", browser, "--only", *graphs])
+
+    status = 0
+    for script, *args in commands:
+        result = subprocess.run([sys.executable, "-B", TOOLS / script, *args], cwd=ROOT)
+        status = status or result.returncode
+    return status
 
 
 def changed_files(base: str) -> set[str]:
@@ -92,20 +114,22 @@ def audit_files(paths: Iterable[str], claims: Iterable[str]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work_ids", nargs="*", metavar="WORK_ID", help="work item IDs from plan_work.py")
-    parser.add_argument("--gut", type=Path, help="execute the workflows with this built gut executable")
-    parser.add_argument("--browser", type=Path, help="path to Chrome or Chromium when running report probes")
+    parser.add_argument("--gut", type=Path, help="path to the built gut executable for CLI workflows and report probes")
+    parser.add_argument("--graph", type=Path, help="path to the built converter for graph probes")
+    parser.add_argument("--browser", type=Path, help="path to Chrome or Chromium when running report or graph probes")
     parser.add_argument("--jobs", type=int, help="maximum concurrent workflows")
     audit = parser.add_mutually_exclusive_group()
     audit.add_argument("--files", nargs="+", action="extend", metavar="PATH", help="audit these repository-relative files")
     audit.add_argument("--base", metavar="REV",
                        help="audit changes from this revision plus staged, unstaged, and untracked files")
-    parser.add_argument("--dry-run", action="store_true", help="list workflows without running them, even with --gut")
+    parser.add_argument("--dry-run", action="store_true", help="list workflows without running them")
     parser.add_argument("--validate", action="store_true", help="validate all declared workflow names and exit")
     args = parser.parse_args()
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
     if args.validate:
-        if args.work_ids or args.gut or args.browser or args.jobs or args.files or args.base is not None or args.dry_run:
+        if (args.work_ids or args.gut or args.graph or args.browser or args.jobs
+                or args.files or args.base is not None or args.dry_run):
             parser.error("--validate must be used on its own")
     elif not args.work_ids:
         parser.error("at least one WORK_ID is required unless you use --validate")
@@ -123,24 +147,26 @@ def main() -> int:
                     if work[dependency]["state"] != "done":
                         raise ValueError(f"{name}: unfinished prerequisite {dependency!r}")
             registry = f"{len(CHECKS)} CLI workflows"
-            if any(name.startswith(REPORT_PREFIX) for name in workflows):
-                registry += " and registered report probes"
+            kinds = [kind for kind in PROBE_MODULES if any(name.startswith(f"{kind}:") for name in workflows)]
+            if kinds:
+                registry += f" and registered {' and '.join(kinds)} probes"
             print(f"Validated {len(work)} work items against {registry}.")
             return 0
         missing = [name for name in names if not work[name]["workflows"]]
-        if missing and args.gut:
-            raise ValueError(f"these work items declare no CLI workflows: {', '.join(missing)}")
+        requested_run = args.gut or args.graph
+        if missing and requested_run:
+            raise ValueError(f"these work items declare no acceptance workflows: {', '.join(missing)}")
         if args.files is not None or args.base is not None:
             paths = args.files if args.files is not None else changed_files(args.base)
             claims = {path for name in names for path in work[name]["files"]}
             audit_files(paths, claims)
             print(f"Checked ownership of {len(set(paths))} paths.")
         if missing:
-            print(f"No CLI workflows registered for: {', '.join(missing)}")
+            print(f"No acceptance workflows registered for: {', '.join(missing)}")
         print(f"Workflows: {' '.join(workflows)}", flush=True)
-        if not args.gut or args.dry_run:
+        if not requested_run or args.dry_run:
             return 0
-        return run_workflows(workflows, args.gut, args.browser, args.jobs)
+        return run_workflows(workflows, gut=args.gut, graph=args.graph, browser=args.browser, jobs=args.jobs)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

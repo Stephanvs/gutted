@@ -101,7 +101,8 @@ class PlanWorkTests(unittest.TestCase):
     def test_feature_status_controls_completion_and_dependencies(self):
         self.write_work("dependent", "analysis.c", requires=["mixed"])
         self.write_work("complete", "analysis.d")
-        self.write_work("mixed", requires=["complete"], workflows=["dump", "report:calls-pages"], features={
+        workflows = ["dump", "report:calls-pages", "graph:viewport"]
+        self.write_work("mixed", requires=["complete"], workflows=workflows, features={
             "analysis.a": CRITERION, "analysis.g": "The sample still loads.",
         })
 
@@ -118,7 +119,7 @@ class PlanWorkTests(unittest.TestCase):
         self.assertEqual(mixed["state"], "ready")
         self.assertEqual(mixed["requires"], ["complete"])
         self.assertEqual(mixed["files"], ["core/mixed.blood"])
-        self.assertEqual(mixed["workflows"], ["dump", "report:calls-pages"])
+        self.assertEqual(mixed["workflows"], workflows)
         self.assertEqual(mixed["title"], "Implement mixed")
         self.assertEqual(mixed["features"], {
             "analysis.a": CRITERION, "analysis.g": "The sample still loads.",
@@ -277,6 +278,8 @@ class PlanWorkTests(unittest.TestCase):
             ({"workflows": ["invalid-workflow"]}, "workflows"),
             ({"workflows": ["report:"]}, "workflows"),
             ({"workflows": ["report:../calls"]}, "workflows"),
+            ({"workflows": ["graph:"]}, "workflows"),
+            ({"workflows": ["graph:../viewport"]}, "workflows"),
         ]:
             with self.subTest(overrides=overrides):
                 self.write_work("alpha", **overrides)

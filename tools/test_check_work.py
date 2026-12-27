@@ -32,6 +32,18 @@ if __name__ == "__main__":
     Path("invoked-report.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
     sys.exit(8)
 """
+CHECK_GRAPH = """\
+import json
+from pathlib import Path
+import sys
+
+PROBES = ("viewport", "selection")
+
+if __name__ == "__main__":
+    invocation = {"args": sys.argv[1:], "after_cli": Path("invoked.json").is_file()}
+    Path("invoked-graph.json").write_text(json.dumps(invocation), encoding="utf-8")
+    sys.exit(9)
+"""
 
 
 class CheckWorkTests(unittest.TestCase):
@@ -46,6 +58,7 @@ class CheckWorkTests(unittest.TestCase):
             copyfile(TOOLS / name, self.tools / name)
         self.write("tools/check_cli.py", CHECK_CLI)
         self.write("tools/check_report.py", CHECK_REPORT)
+        self.write("tools/check_graph_view.py", CHECK_GRAPH)
         self.write("docs/analysis/features.tsv", "id\tstatus\nanalysis.a\tplanned\nanalysis.b\tplanned\n")
         self.write_work("a", ["core/a.blood", "core/a/"], ["reading", "navigation"])
         self.write_work("b", ["core/b/"], ["navigation", "prototype"])
@@ -85,6 +98,7 @@ class CheckWorkTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.root / "invoked.json").exists())
         self.assertFalse((self.root / "invoked-report.json").exists())
+        self.assertFalse((self.root / "invoked-graph.json").exists())
         return result.stderr
 
     def test_lists_workflows_without_running_and_deduplicates(self):
@@ -96,6 +110,7 @@ class CheckWorkTests(unittest.TestCase):
                 self.assertFalse((self.root / "invoked.json").exists())
 
     def test_runs_selected_workflows_with_gut_and_returns_runner_exit_status(self):
+        self.write("path with spaces/gut.exe")
         result = self.invoke("a", "b", "--gut", "path with spaces/gut.exe", "--jobs", "2")
         self.assertEqual(result.returncode, 7, result.stderr)
         invocation = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
@@ -157,6 +172,63 @@ class CheckWorkTests(unittest.TestCase):
         self.write("gut.exe")
         self.assert_rejected("--browser is required to run report probes", "a", "--gut", "gut.exe")
 
+    def test_runs_graph_only_without_gut_and_deduplicates_probes(self):
+        self.write_work("a", ["core/a/"], ["graph:selection"])
+        self.write_work("b", ["core/b/"], ["graph:viewport", "graph:selection"])
+        self.write("graph folder/graph.exe")
+        self.write("chrome.exe")
+        result = self.invoke("a", "b", "--graph", "graph folder/graph.exe", "--browser", "chrome.exe", "--jobs", "2")
+        self.assertEqual(result.returncode, 9, result.stderr)
+        invocation = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))
+        self.assertEqual(invocation["args"], [
+            str((self.root / "graph folder/graph.exe").resolve()),
+            "--browser", str((self.root / "chrome.exe").resolve()), "--only", "selection", "viewport",
+        ])
+        self.assertFalse(invocation["after_cli"])
+        self.assertFalse((self.root / "invoked.json").exists())
+        self.assertFalse((self.root / "invoked-report.json").exists())
+
+    def test_graph_probes_run_after_cli_and_reports_with_all_required_files(self):
+        self.write_work("a", ["core/a/"], ["reading", "report:copy-context", "graph:viewport"])
+        for path in ("gut.exe", "graph.exe", "chrome.exe"):
+            self.write(path)
+        result = self.invoke("a", "--gut", "gut.exe", "--graph", "graph.exe", "--browser", "chrome.exe")
+        self.assertEqual(result.returncode, 7, result.stderr)
+        invocation = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
+        self.assertEqual(invocation, [
+            str((self.root / "gut.exe").resolve()), "--browser", str((self.root / "chrome.exe").resolve()),
+            "--report-only", "copy-context", "--only", "reading",
+        ])
+        invocation = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))
+        self.assertEqual(invocation["args"][-2:], ["--only", "viewport"])
+        self.assertTrue(invocation["after_cli"])
+        self.assertFalse((self.root / "invoked-report.json").exists())
+
+    def test_graph_probes_validate_all_required_paths_before_launch(self):
+        self.write_work("a", ["core/a/"], ["graph:viewport"])
+        for path in ("gut.exe", "graph.exe", "chrome.exe"):
+            self.write(path)
+        self.assert_rejected("--browser is required to run graph probes", "a", "--graph", "graph.exe")
+        self.assert_rejected("--gut is required", "a", "b", "--graph", "graph.exe", "--browser", "chrome.exe")
+        self.assert_rejected("--graph is required", "a", "b", "--gut", "gut.exe", "--browser", "chrome.exe")
+        self.assert_rejected("Cannot find missing.exe", "a", "b", "--gut", "gut.exe", "--graph", "missing.exe",
+                             "--browser", "chrome.exe")
+
+    def test_lists_and_validates_graph_probes_without_running_them(self):
+        self.write_work("a", ["core/a/"], ["graph:viewport", "graph:selection"])
+        for options in ((), ("--graph", "missing.exe", "--dry-run")):
+            with self.subTest(options=options):
+                result = self.invoke("a", *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Workflows: graph:viewport graph:selection", result.stdout)
+                self.assertFalse((self.root / "invoked-graph.json").exists())
+        result = self.invoke("--validate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("registered graph probes", result.stdout)
+        self.write_work("a", ["core/a/"], ["graph:missing-probe"])
+        self.assert_rejected("a: unknown graph probe 'missing-probe'", "--validate")
+        self.assert_rejected("a: unknown graph probe 'missing-probe'", "a")
+
     def test_validates_all_declared_workflows(self):
         result = self.invoke("--validate")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -171,8 +243,8 @@ class CheckWorkTests(unittest.TestCase):
         self.assert_rejected("at least one WORK_ID is required")
         self.assert_rejected("unknown work id 'missing'", "a", "missing")
         self.write_work("b", ["core/b/"], [])
-        self.assert_rejected("declare no CLI workflows", "b", "--gut", "gut.exe")
-        self.assert_rejected("declare no CLI workflows", "a", "b", "--gut", "gut.exe")
+        self.assert_rejected("declare no acceptance workflows", "b", "--gut", "gut.exe")
+        self.assert_rejected("declare no acceptance workflows", "a", "b", "--gut", "gut.exe")
         self.assertEqual(self.invoke("b", "--files", "core/b/test.blood").returncode, 0)
 
     def test_completed_work_needs_evidence_and_completed_prerequisites(self):

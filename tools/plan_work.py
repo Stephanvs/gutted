@@ -115,7 +115,7 @@ def read_work_item(path: Path) -> WorkItem:
             if not WORK_ID.fullmatch(dependency):
                 raise ValueError(f"invalid required work id {dependency!r}")
         for workflow in data["workflows"]:
-            if not workflow.isidentifier() and not re.fullmatch(rf"report:{WORD_ID}", workflow):
+            if not workflow.isidentifier() and not re.fullmatch(rf"(?:report|graph):{WORD_ID}", workflow):
                 raise ValueError(f"invalid name in workflows: {workflow!r}")
         return WorkItem(**data)
     except ValueError as error:

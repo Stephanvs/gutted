@@ -30,6 +30,10 @@ class SnapshotTests(unittest.TestCase):
         self.folders = {}
         archives = []
         rendezvous = Barrier(2, timeout=5) if overlap else None
+        scripts = {
+            "tools/check_cli.py": b"workflow from the commit",
+            "tools/check_graph_view.py": b"graph probes from the commit",
+        }
 
         def revision(command, **kwargs):
             self.revision = command[-1]
@@ -42,7 +46,8 @@ class SnapshotTests(unittest.TestCase):
                 with tarfile.open(fileobj=stdout, mode="w") as archive:
                     add(archive, "package.lock", b"locked")
                     add(archive, "core/tests.blood", b"committed")
-                    add(archive, "tools/check_cli.py", b"workflow from the commit")
+                    for name, data in scripts.items():
+                        add(archive, name, data)
                 return
             self.folders.setdefault(cwd, []).append(list(map(str, argv)))
             self.runs.append(argv[1:])
@@ -58,14 +63,14 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(owner.read_text(encoding="utf-8"), str(cwd))
             if rendezvous and argv[1] in ("test", "check"):
                 rendezvous.wait()
-            if argv[1] == fail:
+            if fail in argv[1:3]:
                 raise subprocess.CalledProcessError(17, argv)
             if argv[1] == "build":
                 (cwd / argv[-1]).write_bytes(b"built here")
             if argv[1] == "-B":
-                self.assertEqual((cwd / argv[2]).read_bytes(), b"workflow from the commit")
+                self.assertEqual((cwd / argv[2]).read_bytes(), scripts[argv[2]])
                 self.assertEqual((cwd / argv[3]).read_bytes(), b"built here")
-            if argv[1] == rewrite:
+            if rewrite in argv[1:3]:
                 (cwd / "package.lock").write_bytes(b"changed")
 
         output = StringIO()
@@ -154,6 +159,34 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn("changed package.lock", output)
         self.assertEqual(self.runs[-1], ["lint"])
 
+    def test_graph_viewer_runs_after_cli_workflows_in_the_same_store(self):
+        browser = str(Path(__file__).resolve())
+        status, output = self.invoke("--workflows-only", "--browser", browser, "--graph-viewer")
+        self.assertEqual(status, 0, output)
+        self.assertEqual(len(self.folders), 1)
+        self.assertEqual(self.runs[-3:], [
+            ["-B", "tools/check_cli.py", "build/gut.exe", "--browser", browser],
+            ["build", "gutted.tools.graph.main", "-o", "build/graph.exe"],
+            ["-B", "tools/check_graph_view.py", "build/graph.exe", "--browser", browser],
+        ])
+        self.assertEqual([line for line in output.splitlines() if line.startswith("Running ")][-3:], [
+            f"Running CLI workflows on {COMMIT}",
+            f"Running blood build gutted.tools.graph.main on {COMMIT}",
+            f"Running graph viewer probes on {COMMIT}",
+        ])
+
+    def test_graph_viewer_propagates_probe_failures_and_checks_the_lock(self):
+        options = ("--workflows", "--browser", str(Path(__file__).resolve()), "--graph-viewer")
+        status, output = self.invoke(*options, fail="tools/check_graph_view.py")
+        self.assertEqual(status, 17, output)
+        self.assertIn("Running graph viewer probes", output)
+        self.assertNotIn("Passed snapshot check", output)
+
+        status, output = self.invoke(*options, rewrite="gutted.tools.graph.main")
+        self.assertEqual(status, 1, output)
+        self.assertIn("blood build gutted.tools.graph.main changed package.lock", output)
+        self.assertNotIn("Running graph viewer probes", output)
+
     def test_workflows_without_filters_runs_all_checks(self):
         status, output = self.invoke("--workflows")
         self.assertEqual(status, 0, output)
@@ -169,6 +202,8 @@ class SnapshotTests(unittest.TestCase):
             ["--workflows", "--workflows-only"], ["--workflows-only", "--", "-k", "entry"],
             ["--report-only", "coverage-view"], ["--workflows", "--report-only", "coverage-view"],
             ["--workflows-only", "--report-only", "coverage-view"],
+            ["--graph-viewer"], ["--graph-viewer", "--browser", sys.executable],
+            ["--workflows", "--graph-viewer"], ["--workflows-only", "--graph-viewer"],
         ]:
             with self.subTest(args=args), redirect_stderr(StringIO()) as errors, \
                     patch("check_snapshot.subprocess.check_output", side_effect=AssertionError("unexpected Git call")):

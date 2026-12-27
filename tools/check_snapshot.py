@@ -54,15 +54,14 @@ def run_suite(folder, commit, blood, commands):
     pinned = lock.read_bytes()
     # A fresh Blood store has no accepted head for --frozen test. Check the
     # committed lock before running any tests and again before reporting success.
-    for command in [[blood, "pkg", "fetch"], *commands]:
-        stage = f"blood {command[1]}" if command[0] == blood else "CLI workflows"
+    for stage, command in [("blood pkg", [blood, "pkg", "fetch"]), *commands]:
         print(f"Running {stage} on {commit}", flush=True)
         subprocess.run(command, cwd=folder, check=True)
         if lock.read_bytes() != pinned:
             raise ValueError(f"{stage} changed package.lock")
 
 
-def check(root, revision, test_args, workflows=None):
+def check(root, revision, test_args, workflows=None, *, graph_browser=None):
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
         cwd=root, text=True,
@@ -77,18 +76,27 @@ def check(root, revision, test_args, workflows=None):
         snapshot(root, commit, folder)
         suites = {}
         if test_args is not None:
-            suites[folder] = [[blood, "test", *test_args]]
+            suites[folder] = [("blood test", [blood, "test", *test_args])]
         if workflows is not None:
             cli = folder
             if suites:
                 # Copy only tracked files, before either compiler can create a store.
                 cli = shutil.copytree(folder, folder.with_name("workflows"))
             (cli / "build").mkdir()
-            suites[cli] = [
-                [blood, "check"], [blood, "lint"],
-                [blood, "build", "gutted.cli.main", "-o", "build/gut.exe"],
-                [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows],
+            steps = [
+                ("blood check", [blood, "check"]),
+                ("blood lint", [blood, "lint"]),
+                ("blood build", [blood, "build", "gutted.cli.main", "-o", "build/gut.exe"]),
+                ("CLI workflows", [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows]),
             ]
+            if graph_browser is not None:
+                steps.extend([
+                    ("blood build gutted.tools.graph.main",
+                     [blood, "build", "gutted.tools.graph.main", "-o", "build/graph.exe"]),
+                    ("graph viewer probes", [sys.executable, "-B", "tools/check_graph_view.py", "build/graph.exe",
+                                             "--browser", str(graph_browser)]),
+                ])
+            suites[cli] = steps
         with ThreadPoolExecutor(max_workers=len(suites)) as pool:
             tasks = [pool.submit(run_suite, path, commit, blood, steps) for path, steps in suites.items()]
             for task in as_completed(tasks):
@@ -102,7 +110,9 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--workflows", action="store_true", help="also check, lint, build and test the CLI in parallel")
     modes.add_argument("--workflows-only", action="store_true", help="check, lint, build and test the CLI without native tests")
-    parser.add_argument("--browser", type=Path, help="Chromium executable for offline report checks")
+    parser.add_argument("--browser", type=Path, help="Chromium executable for offline browser checks")
+    parser.add_argument("--graph-viewer", action="store_true",
+                        help="build the graph converter and run its browser probes after CLI workflows")
     parser.add_argument("--jobs", type=int, help="maximum concurrent CLI workflows")
     parser.add_argument("--only", metavar="NAME", nargs="+", action="extend", help="select CLI workflows (repeatable)")
     parser.add_argument("--report-only", metavar="NAME", nargs="+", action="extend", help="select browser probes (repeatable)")
@@ -113,15 +123,19 @@ def main(argv=None):
     if args.workflows_only and args.tests:
         parser.error("--workflows-only cannot be combined with native test arguments")
     run_cli = args.workflows or args.workflows_only
+    if args.graph_viewer and (not run_cli or not args.browser):
+        parser.error("--graph-viewer requires --browser with either --workflows or --workflows-only")
     if not run_cli and (args.browser or args.jobs is not None or args.only or args.report_only):
         parser.error("CLI and browser options require --workflows or --workflows-only")
     if args.report_only and not args.browser:
         parser.error("--report-only requires --browser")
     options = []
+    browser = None
     if args.browser:
         if not args.browser.is_file():
             parser.error(f"Cannot find {args.browser}")
-        options += ["--browser", str(args.browser.resolve())]
+        browser = args.browser.resolve()
+        options += ["--browser", str(browser)]
     if args.jobs is not None:
         if args.jobs < 1:
             parser.error("--jobs must be positive")
@@ -131,7 +145,8 @@ def main(argv=None):
     if args.report_only:
         options += ["--report-only", *args.report_only]
     try:
-        check(ROOT, args.rev, None if args.workflows_only else args.tests[1:], options if run_cli else None)
+        check(ROOT, args.rev, None if args.workflows_only else args.tests[1:], options if run_cli else None,
+              graph_browser=browser if args.graph_viewer else None)
     except subprocess.CalledProcessError as error:
         print(f"Snapshot check failed, {error}", file=sys.stderr)
         return error.returncode
