@@ -1,0 +1,137 @@
+namespace gutted
+
+priv fn incomplete_graph_ir(at: gutted.model.Address, warnings: [gutted.decompile.Trouble]) -> Refusal {
+    let detail = if !warnings.is_empty() {
+        " At ${gutted.model.Address.new(warnings[0].at)}: ${warnings[0].what}."
+    } else { "" }
+    Refusal {
+        reason: .CannotDecompile, message: "Could not recover complete optimized IR at $at.$detail"
+        hint: "Use 'gut disassemble $at' to read the instructions."
+    }
+}
+
+/// Both IR graphs describe the same optimized SSA stage as `gut export ir`.
+priv fn graph_ir(session: Session, at: gutted.model.Address) -> (gutted.model.Address, gutted.ir.Function) fails { Refusal } {
+    let entry = function_containing(session, at)?
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_for(processor, session.knowledge.convention, entry)?
+    let lens = gutted.model.Lens.new(session.program)
+    let warnings: Vec<gutted.decompile.Trouble> = []
+    let .Some(f) = engine.at_stage(mut lens, entry.offset(), mut warnings, .Optimized) else {
+        fail incomplete_graph_ir(entry, warnings)
+    }
+    if !warnings.is_empty() || f.blocks.is_empty() { fail incomplete_graph_ir(entry, warnings) }
+    provide { gutted.analysis.Monitor.Silent } { check_ir_size(f, warnings)? }
+    (entry, move f)
+}
+
+priv struct IrControlGraph {
+    graph: gutted.graph.Graph = .{}
+    nodes: Vec<Option<gutted.graph.NodeId>>
+    bytes_left: u64 = MOST_GRAPH_NAME_BYTES
+}
+
+priv fn ir_control_limit() -> Refusal {
+    Refusal.bad_input("Optimized IR control flow exceeds the limit of $MOST_GRAPH_EDGES edges or 4 MiB of labels.", "Choose a smaller function.")
+}
+
+priv fn IrControlGraph.write(mut result: IrControlGraph, mut out: str, part: str) fails { Refusal } {
+    if part.len() > result.bytes_left { fail ir_control_limit() }
+    result.bytes_left -= part.len()
+    out.push(part)
+}
+
+priv fn IrControlGraph.edge(
+    mut result: IrControlGraph, from: gutted.graph.NodeId, to: gutted.ir.BlockId, kind: gutted.graph.EdgeKind, text: str,
+) fails { Refusal } {
+    if result.graph.edges.len() >= MOST_GRAPH_EDGES || text.len() > result.bytes_left { fail ir_control_limit() }
+    let target = result.nodes[to.index] ?? fail Refusal.bad_input("An optimized IR transfer has no reachable destination.", "")
+    result.bytes_left -= text.len()
+    result.graph.edges.push(.{ from, to: target, kind, text: text.clone() })
+}
+
+priv fn IrControlGraph.operation(mut result: IrControlGraph, f: gutted.ir.Function, id: gutted.ir.ValueId, mut text: str) fails { Refusal } {
+    let v = f.values[id.index]
+    result.write(mut text, "\n  v${id.index}:${v.width} = ${v.op.name()}")?
+    match v.op {
+        .Call => if f.calls[v.number].target is .Some(target) { result.write(mut text, " ${hex_text(target)}")? },
+        .Named => {
+            let name = f.names[v.number]
+            if name.len() > result.bytes_left { fail ir_control_limit() }
+            result.write(mut text, " ${escape_control_characters(name)}")?
+        },
+        _ => {},
+    }
+    for arg in f.args(id) {
+        let part = if f.constant(arg) is .Some(value) { hex_text(value) } else { "v${arg.index}" }
+        result.write(mut text, " $part")?
+    }
+}
+
+/// Read the terminator itself. The IR's target list deliberately collapses
+/// repeated destinations, which would lose case and branch labels here.
+priv fn IrControlGraph.terminator(
+    mut result: IrControlGraph, f: gutted.ir.Function, from: gutted.graph.NodeId, end: gutted.ir.End, mut text: str,
+) fails { Refusal } {
+    match end {
+        .Jump(to) => {
+            result.write(mut text, "\n  go to ${to.index}")?
+            result.edge(from, to, .Jump, "jump")?
+        },
+        .Branch { condition, yes, no } => {
+            result.write(mut text, "\n  if v${condition.index} go to ${yes.index}, else to ${no.index}")?
+            result.edge(from, yes, .Branch, "true")?
+            result.edge(from, no, .FallThrough, "false")?
+        },
+        .Switch { index, table, other } => {
+            result.write(mut text, "\n  switch v${index.index}:")?
+            let cases = f.tables[table]
+            for i in 0..cases.values.len() {
+                let number = cases.values[i]
+                let to = cases.targets[i]
+                result.write(mut text, " $number to ${to.index},")?
+                result.edge(from, to, .Branch, "case $number")?
+            }
+            result.write(mut text, " else to ${other.index}")?
+            result.edge(from, other, .Branch, "default")?
+        },
+        .Return { value } => {
+            if value is .Some(id) { result.write(mut text, "\n  return v${id.index}")? }
+            else { result.write(mut text, "\n  return")? }
+        },
+        .Stop => result.write(mut text, "\n  stop")?,
+    }
+}
+
+priv fn build_ir_control_graph(f: gutted.ir.Function, name: str) -> gutted.graph.Graph fails { Refusal } {
+    if f.blocks.is_empty() { fail incomplete_graph_ir(gutted.model.Address.new(f.address), []) }
+    let order = f.order()
+    if order.len() > MOST_GRAPH_EDGES + 1 || name.len() > MOST_GRAPH_NAME_BYTES { fail ir_control_limit() }
+    let (_, live) = f.live_values(order)
+    let result = IrControlGraph { nodes: Vec.filled(f.blocks.len(), .None) }
+    let title = ""
+    result.write(mut title, "Optimized IR control flow of ${escape_control_characters(name)}")?
+    result.graph.title = move title
+    for i in 0..order.len() { result.nodes[order[i].index] = .Some(.{ index: i }) }
+    for id in order {
+        let block = f.blocks[id.index]
+        let from = gutted.graph.NodeId { index: result.graph.nodes.len() }
+        let kind: gutted.graph.NodeKind = if id == gutted.ir.ENTRY { .Entry }
+            else if block.end is .Return { .. } { .Return }
+            else if block.end is .Switch { .. } { .Switch }
+            else { .Block }
+        let text = ""
+        result.write(mut text, "block ${id.index}")?
+        for phi in block.phis { if live[phi.index] { result.operation(f, phi, mut text)? } }
+        for effect in block.effects { if live[effect.index] { result.operation(f, effect, mut text)? } }
+        result.terminator(f, from, block.end, mut text)?
+        result.graph.nodes.push(.{ kind, text: move text, key: .Some(.{ space: f.address, value: id.index.to_u64() }) })
+        if id == gutted.ir.ENTRY { result.graph.entries.push(from) }
+    }
+    move result.graph
+}
+
+priv fn ir_control_graph(session: Session, at: gutted.model.Address) -> gutted.graph.Graph fails { Refusal } {
+    let (entry, f) = graph_ir(session, at)?
+    build_ir_control_graph(f, session.name_of(entry))?
+}

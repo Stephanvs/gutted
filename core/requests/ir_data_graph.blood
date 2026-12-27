@@ -1,0 +1,137 @@
+namespace gutted
+
+priv struct IrDataGraph {
+    graph: gutted.graph.Graph
+    values: Map<u32, gutted.graph.NodeId>
+    matches: Map<gutted.ir.OriginId, bool>
+    label_bytes: u64 = MOST_GRAPH_NAME_BYTES
+    origin_work: u64 = MOST_IR_WORK
+}
+
+priv fn ir_data_limit() -> Refusal {
+    Refusal.bad_input("The IR data-flow graph exceeds its node, edge, label or origin work limit.", "Choose a smaller function or graph one instruction.")
+}
+
+priv fn ir_data_node(mut drawn: IrDataGraph, kind: gutted.graph.NodeKind, text: str) -> gutted.graph.NodeId fails { Refusal } {
+    if drawn.graph.nodes.len() >= MOST_GRAPH_EDGES || text.len() > drawn.label_bytes { fail ir_data_limit() }
+    drawn.label_bytes -= text.len()
+    let node = gutted.graph.NodeId { index: drawn.graph.nodes.len() }
+    drawn.graph.nodes.push(.{ kind, text: text.clone() })
+    node
+}
+
+priv fn ir_data_edge(mut drawn: IrDataGraph, from: gutted.graph.NodeId, to: gutted.graph.NodeId, text: str) fails { Refusal } {
+    if drawn.graph.edges.len() >= MOST_GRAPH_EDGES || text.len() > drawn.label_bytes { fail ir_data_limit() }
+    drawn.label_bytes -= text.len()
+    drawn.graph.edges.push(.{ from, to, kind: .DataFlow, text: text.clone() })
+}
+
+priv fn ir_data_value(mut drawn: IrDataGraph, f: gutted.ir.Function, id: gutted.ir.ValueId) -> gutted.graph.NodeId fails { Refusal } {
+    if drawn.values.lookup(id.index) is .Some(known) { return known }
+    let node = ir_data_node(mut drawn, .IrValue, "v${id.index}:${f.width(id)}")?
+    drawn.values.insert(id.index, node)
+    node
+}
+
+priv fn ir_data_at(
+    mut drawn: IrDataGraph, f: gutted.ir.Function, origin: gutted.ir.OriginId, focus: Option<gutted.model.Address>,
+) -> bool fails { Refusal } {
+    let .Some(at) = focus else { return true }
+    let first = f.first_address(origin) ?? return false
+    if first >= at.offset() { return first == at.offset() }
+    if drawn.matches.lookup(origin) is .Some(known) { return known }
+    if drawn.origin_work == 0 { fail ir_data_limit() }
+    let sites = f.addresses(origin)
+    if sites.len() > drawn.origin_work { fail ir_data_limit() }
+    drawn.origin_work -= sites.len()
+    let matched = sites.contains(at.offset())
+    drawn.matches.insert(origin, matched)
+    matched
+}
+
+priv fn assemble_ir_data(
+    f: gutted.ir.Function, title: str, focus: Option<gutted.model.Address>,
+) -> gutted.graph.Graph fails { Refusal } {
+    if title.len() > MOST_GRAPH_NAME_BYTES { fail ir_data_limit() }
+    let drawn = IrDataGraph {
+        graph: gutted.graph.Graph.new(title), values: Map.new(), matches: Map.new(), label_bytes: MOST_GRAPH_NAME_BYTES - title.len(),
+    }
+    let order = f.order()
+    let (_, live) = f.live_values(order)
+    let owners: Vec<Option<u32>> = Vec.filled(f.values.len(), .None)
+    for block in order {
+        for phi in f.blocks[block.index].phis { owners[phi.index] = .Some(block.index) }
+        for effect in f.blocks[block.index].effects { owners[effect.index] = .Some(block.index) }
+    }
+    for index in 0..live.len() {
+        if !live[index] || !ir_data_at(mut drawn, f, f.values[index].origin, focus)? { continue }
+        let id = gutted.ir.ValueId { index: index.to_u32() }
+        let definition = ir_value(f, id, owners[index])?
+        if focus.is_some() { definition.at = focus }
+        let operation = ir_data_node(mut drawn, .IrOperation, "op ${ir_value_text(definition)}")?
+        if definition.width != 0 {
+            let output = ir_data_value(mut drawn, f, id)?
+            ir_data_edge(mut drawn, operation, output, "definition")?
+        }
+        let operands = f.args(id)
+        for slot in 0..operands.len() {
+            let input = ir_data_value(mut drawn, f, f.settled(operands[slot]))?
+            ir_data_edge(mut drawn, input, operation, ir_slot(slot.to_u32(), ir_predecessor(f, id, owners[index], slot)))?
+        }
+    }
+    for block in order {
+        let b = f.blocks[block.index]
+        let id = b.end.reads() ?? continue
+        if !ir_data_at(mut drawn, f, b.end_origin, focus)? { continue }
+        let label = match b.end {
+            .Branch { .. } => "branch condition",
+            .Switch { .. } => "switch index",
+            .Return { .. } => "return value",
+            .Jump(_) | .Stop => continue,
+        }
+        let site = if focus.is_some() { focus } else { ir_origin(f, b.end_origin) }
+        let operation = ir_data_node(mut drawn, .IrOperation, "b${block.index} $label ${ir_site(site)}")?
+        let input = ir_data_value(mut drawn, f, f.settled(id))?
+        ir_data_edge(mut drawn, input, operation, label)?
+    }
+    move drawn.graph
+}
+
+/// A code cover can start before the requested byte and hold several instructions.
+priv fn check_ir_data_instruction(session: Session, entry: gutted.model.Address, at: gutted.model.Address) fails { Refusal } {
+    let invalid = Refusal.bad_input("$at is not an instruction start.", "Choose an address from 'gut disassemble $entry'.")
+    let found = session.program.cover_at(at) ?? fail invalid
+    let .Code { context, .. } = found.value else { fail invalid }
+    let processor = session.knowledge.processor ?? fail no_processor()
+    let instruction = gutted.processors.Instruction.new()
+    let code: Vec<u8> = Vec.filled(LONGEST_INSTRUCTION, 0)
+    let from = found.begins
+    let limit = found.extent.last().offset()
+    for _ in 0..MOST_LINES {
+        let available = std.num.min(limit - from.offset(), LONGEST_INSTRUCTION - 1) + 1
+        let count = session.program.read(from, mut code[..available])
+        let mode = if context.is_empty() { default_context(session, from) } else { gutted.processors.Context.from_words(context) }
+        if (try processor.decode(code[..count], from.offset(), mode, mut instruction)).is_err() { fail invalid }
+        let width = instruction.length().to_u64()
+        if width == 0 || width > count { fail invalid }
+        if from == at { return }
+        from = from.plus(width) ?? fail invalid
+        if from > at { fail invalid }
+    }
+    fail ir_data_limit()
+}
+
+priv fn ir_data_graph(session: Session, at: gutted.model.Address, focused: bool) -> gutted.graph.Graph fails { Refusal } {
+    let (entry, f) = graph_ir(session, at)?
+    let name = escape_control_characters(session.name_of(entry))
+    let title = if focused { "IR data flow at $at in $name" } else { "IR data flow of $name" }
+    let graph = assemble_ir_data(f, title, if focused { .Some(at) } else { .None })?
+    if focused && graph.nodes.is_empty() {
+        check_ir_data_instruction(session, entry, at)?
+        fail Refusal {
+            reason: .NotFound, message: "No optimized IR operations originate at $at."
+            hint: "Use 'gut graph ir-data $entry' to see data flow for the whole function."
+        }
+    }
+    move graph
+}
