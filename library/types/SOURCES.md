@@ -26,8 +26,10 @@ added during normalization. The `_Noreturn` annotations come from declarations.
   the object size. The macOS control flow sample uses `__snprintf_chk`.
 * The [LSB interface for `__stack_chk_fail`](https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/baselib---stack-chk-fail-1.html)
   takes no arguments and never returns. The Linux and macOS samples both use it.
-* The `libgcc_s` entries in `posix.tsv` describe the soft-float, parity and
-  population-count helpers. The declarations use `int` for 32-bit integer
+* The `warn` and `warnx` declarations follow the BSD
+  [err.h interface](https://man.openbsd.org/warn.3). The first argument is the format.
+* The `libgcc_s` entries in `posix.tsv` describe the soft-float, parity, population-count,
+  first-set-bit and redundant sign-bit helpers. The declarations use `int` for 32-bit integer
   operands and results and `long long` for 64-bit ones on both targets.
   [GCC soft-float routines](https://gcc.gnu.org/onlinedocs/gccint/Soft-float-library-routines.html)
   · [GCC integer routines](https://gcc.gnu.org/onlinedocs/gccint/Integer-library-routines.html)
