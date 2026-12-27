@@ -118,6 +118,10 @@ gut graph flow countdown --format json --layout layered
 gut --output gcd.html graph flow gcd --format html --layout layered
 gut --output calls.html program-graph main gcd --format html
 gut --output link.html type-graph "struct Link" --format html
+gut --output callers.svg graph neighborhood copy_twice --format svg --layout exploration
+gut --output all-functions.svg program-graph --format svg --layout polar
+gut --output calls-balanced.svg graph calls main --format svg --layout balanced
+gut --output link-balloon.html type-graph "struct Link" --format html --layout balloon
 gut --output gcd.graph graph flow gcd --format text
 blood run gutted.tools.graph.main -- gcd.graph converted.html --layout layered
 gut graph calls countdown
@@ -146,11 +150,15 @@ Call and reference graphs allow up to 10,000 edges and 65,536 lookup steps. Call
 
 The command writes DOT by default. Choose `--format svg` for an image, `json` for nodes and edges, `csv` for an edge list, or `adjacency` for one CSV row per node. The other formats are `graphml`, `gml`, `gdl` and Gutted's own `text` format.
 
-Choose `--format html` on `graph`, `program-graph` or `type-graph` to save a self-contained offline viewer. Pass `--layout` to choose `layered`, `tree`, `radial`, `circle` or `force`. Put the global `--output PATH` before the command to save the HTML file. The standalone converter also writes HTML when its output path ends in `.html`.
+Choose `--format html` on `graph`, `program-graph` or `type-graph` to save a self-contained offline viewer. Put the global `--output PATH` before the command to save the HTML file. The standalone converter also writes HTML when its output path ends in `.html`.
 
 Use `matrix` for a square matrix of directed edge counts. Each row represents a source node, each column a destination, in the same order as the JSON nodes. `dimacs` writes a DIMACS shortest-path file with a `p sp` header and one unit-cost arc per edge. Node numbers start at 1. Both formats preserve self-loops and parallel edges and omit names. The matrix allows up to 2,000 nodes, and both formats allow up to 400,000 edges within the graph construction limits above.
 
-`--layout` accepts `layered`, `tree`, `radial`, `circle` or `force`. SVG uses the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
+`--layout` accepts `layered`, `tree`, `radial`, `circle`, `force`, `levels`, `exploration`, `polar`, `balloon` or `balanced`. SVG and HTML use the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
+
+`levels` places one row per directed distance from each component's root. Predecessors sit above the root and successors below it. A node reachable in both directions takes its shorter distance, with ties on the outgoing side. `exploration` puts incoming nodes to the left and outgoing nodes to the right, in breadth-first discovery order.
+
+`polar` divides branches into angular sectors and sets their radii to leave room along each path. `balloon` arranges child subtrees around each parent in separate rings. `balanced` approximates shortest-path distances with weighted springs. It supports components of up to 512 nodes and can also stop at the layout step limit. A layout that reaches a limit is refused, so the requested output file is left untouched.
 
 Open the SVG in a browser and hover over a node to see its number, kind, key when present, and up to eight lines of its label. Each line shows up to 120 characters, even when the box clips it. Hover over an arrow to see the reference kind, the numbered endpoints and the edge label. Edge numbers distinguish parallel arrows, including arrows whose labels match.
 
@@ -161,10 +169,13 @@ Use the Linux x86-64 `control_flow-O0` sample to compare the optimized represent
 ```sh
 gut --output blocks.html graph ir-flow gcd --format html
 gut --output values.html graph ir-data gcd --format html
+gut --output combined.html graph ir-combined gcd --format html --layout levels
 gut graph ir-uses 0x1001f55 --format json
 ```
 
 `ir-flow` shows reachable blocks, their phi functions, effects and terminating transfers. Each switch case keeps its own edge even when several cases reach the same block. `ir-data` connects operations to the values they define and labels each use by operand slot. A phi operand also identifies its predecessor block.
+
+`ir-combined` puts optimized operations and reachable blocks in one graph. It retains data dependencies and orders each block's phi functions and effects, then connects them to terminators and transfers. Branch edges are labeled `true` and `false`. Switch edges keep their case values and default label, including when cases share a destination.
 
 `ir-uses` takes an exact instruction address. The example shows the operations associated with the division in `gcd` and their direct inputs and outputs. A single instruction can contribute to several optimized operations. If no operations survive at that address, the command reports that result. Incomplete recovery produces a diagnostic.
 
