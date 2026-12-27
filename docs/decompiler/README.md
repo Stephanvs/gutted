@@ -88,6 +88,8 @@ Without a prototype, Gutted can infer `float` and `double` parameters of a leaf 
 
 On Windows x64, each of the first four argument positions has an integer register and a floating-point register. For example, an integer in `ECX` followed by a double in `XMM1` identifies the order `(int, double)`. Pointer types still come from memory accesses. Supply a prototype if a position is missing, both registers claim the same position, or the code uses floating-point bits as integers. System V x86-64 and AArch64 allocate the two register banks independently, so mixed inputs there still need a prototype to establish their order.
 
+After all four Windows x64 positions or all eight floating-point registers on Linux x86-64 and AArch64 are in use, Gutted follows consecutive eight-byte argument slots on the stack. It distinguishes a floating-point operand from an integer converted to floating point. Packed stack arguments on Darwin arm64 still require a prototype.
+
 For a function with no calls or declared result, Gutted checks the scalar return register on every returning path. If arithmetic changes precision, it checks both widths and requires a single consistent result. For example, a single-precision sum widened to `double` keeps the rounding step before the cast. On x86-64 and AArch64 it can also recognize a function that returns a single read-only `float` or `double` directly from memory. This uses the width of the load and the return register when the file only supplies the size of the object. Conflicting exits, stores or a plausible integer result can prevent recovery. Nondefault calling conventions, fused arithmetic and extended precision still need work.
 
 ## Trace a constant to an instruction

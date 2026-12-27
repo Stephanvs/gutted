@@ -1,51 +1,85 @@
 namespace gutted.decompile
 
-priv fn float_lane(f: gutted.ir.Function, abi: Convention, id: gutted.ir.ValueId) -> bool {
-    f.op(id) is .Input && f.inputs[f.values[id.index].number] is .Register(offset) && abi.float_arguments.contains(offset)
+/// Locations give source order. The value IDs record which incoming values
+/// have floating-point uses, including those passed in ordinary stack slots.
+priv struct InputLayout {
+    places: Vec<gutted.ir.Input> = []
+    floating: Set<gutted.ir.ValueId> = Set.new()
 }
 
-/// Require a complete prefix with one live register per position. Only a
-/// shared-slot ABI orders integer and floating-point registers relative to
-/// each other. The discarded-spill check still requires a pure FP leaf.
-priv fn float_inputs(f: gutted.ir.Function, abi: Convention, allow_mixed: bool = false) -> Vec<gutted.ir.Input> {
-    if abi.float_arguments.is_empty() || !f.calls.is_empty() || !f.inputs.any({ input =>
-        input is .Register(offset) && abi.float_arguments.contains(offset)
-    }) { return [] }
-    let order = f.order()
-    let (values, live) = f.live_values(order)
-    let lanes: Set<u64> = Set.new()
-    let shared = allow_mixed && abi.shared_slots && abi.float_arguments.len() == abi.arguments.len()
-    let floating = false
+/// Each live input must have a consistent interpretation. A stack argument
+/// has no register class to tell us whether its bits represent a float.
+priv fn input_uses(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], live: [bool]) -> Option<Set<gutted.ir.ValueId>> {
+    let floating: Set<gutted.ir.ValueId> = Set.new()
+    let raw: Set<gutted.ir.ValueId> = Set.new()
     for block in order {
         let body = f.blocks[block.index]
-        if body.end.reads() is .Some(id) && float_lane(f, abi, id) { return [] }
+        if body.end.reads() is .Some(id) && f.op(id) is .Input { let _ = raw.insert(id) }
         // live_values visits the arms of a phi separately from its consumers.
         for phi in body.phis {
-            if live[phi.index] && f.args(phi).any({ arg => float_lane(f, abi, arg) }) { return [] }
+            if !live[phi.index] { continue }
+            for arg in f.args(phi) { if f.op(arg) is .Input { let _ = raw.insert(arg) } }
         }
     }
     for id in values {
         let op = f.op(id)
-        if op is .Input {
-            let .Register(offset) = f.inputs[f.values[id.index].number] else { return [] }
-            if !(f.width(id) is 4 | 8) || !lanes.insert(offset) { return [] }
-            if abi.float_arguments.contains(offset) { floating = true }
-            else if !shared || !abi.arguments.contains(offset) { return [] }
-        } else {
-            let expects_float = op.is_float() && op != .FloatFromInt
-            for arg in f.args(id) {
-                if f.op(arg) is .Input && float_lane(f, abi, arg) != expects_float { return [] }
+        for arg in f.args(id) {
+            if !(f.op(arg) is .Input) { continue }
+            if op.is_float() && op != .FloatFromInt {
+                if raw.contains(arg) { return .None }
+                let _ = floating.insert(arg)
+            } else {
+                if floating.contains(arg) { return .None }
+                let _ = raw.insert(arg)
             }
         }
     }
-    if !floating { return [] }
-    let inputs: Vec<gutted.ir.Input> = []
+    if floating.is_empty() { return .None }
+    .Some(move floating)
+}
+
+/// Require a complete prefix with one live input per position. Only a
+/// shared-slot ABI orders integer and floating-point registers relative to
+/// each other. Stack arguments follow the exhausted register bank.
+priv fn float_inputs(f: gutted.ir.Function, abi: Convention, registers_only: bool = false) -> Option<InputLayout> {
+    if abi.float_arguments.is_empty() || !f.calls.is_empty() || !f.inputs.any({ input =>
+        input is .Register(offset) && abi.float_arguments.contains(offset) || input is .Stack(_)
+    }) { return .None }
+    let order = f.order()
+    let (values, live) = f.live_values(order)
+    let floating = input_uses(f, order, values, live)?
+    let lanes: Set<u64> = Set.new()
+    let stack: Set<i64> = Set.new()
+    let shared = !registers_only && abi.shared_slots && abi.float_arguments.len() == abi.arguments.len()
+    for id in values {
+        if !(f.op(id) is .Input) { continue }
+        if !(f.width(id) is 4 | 8) || !shared && !floating.contains(id) { return .None }
+        match f.inputs[f.values[id.index].number] {
+            .Register(offset) => {
+                let bank = if floating.contains(id) { abi.float_arguments } else { abi.arguments }
+                if !bank.contains(offset) || !lanes.insert(offset) { return .None }
+            },
+            // Darwin arm64 packs arguments at their natural alignment.
+            .Stack(offset) if !registers_only && !abi.variadic_on_stack => {
+                if !stack.insert(offset) { return .None }
+            },
+            _ => return .None,
+        }
+    }
+    let places: Vec<gutted.ir.Input> = []
     for at in 0..abi.float_arguments.len() {
         let offset = abi.float_arguments[at]
-        if lanes.contains(offset) { inputs.push(.Register(offset)) }
-        else if shared && lanes.contains(abi.arguments[at]) { inputs.push(.Register(abi.arguments[at])) }
+        if lanes.contains(offset) { places.push(.Register(offset)) }
+        else if shared && lanes.contains(abi.arguments[at]) { places.push(.Register(abi.arguments[at])) }
         else { break }
     }
     // Both registers claiming one slot, or a gap, leaves a lane unmatched.
-    if inputs.len() == lanes.len() { move inputs } else { [] }
+    if places.len() != lanes.len() || !stack.is_empty() && places.len() != abi.float_arguments.len() { return .None }
+    if places.len() + stack.len() > MOST_PARAMETERS { return .None }
+    for at in 0..stack.len() {
+        let offset = (abi.stack_arguments + at * 8).to_i64()
+        if !stack.contains(offset) { return .None }
+        places.push(.Stack(offset))
+    }
+    .Some(InputLayout { places: move places, floating: move floating })
 }
