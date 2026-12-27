@@ -504,3 +504,31 @@ EXAMPLE int format_spills(char *out, size_t count, int tag, double value)
     return snprintf(out, count, "%d%d%d%d%d%d%g%g%g%g%g%g%g%g%g%d",
                     1, 2, 3, 4, 5, 6, value, value, value, value, value, value, value, value, value, tag);
 }
+
+EXAMPLE int float_array_arithmetic(const float *input, float *output)
+{
+    output[0] = input[0];
+    output[1] = input[1] + input[2];
+    output[2] = input[2] - input[3];
+    output[3] = input[3] * input[0];
+    return 0;
+}
+
+EXAMPLE int double_array_arithmetic(const double *input, double *output)
+{
+    output[0] = input[0];
+    output[1] = input[1] + input[2];
+    output[2] = input[2] - input[3];
+    output[3] = input[3] * input[0];
+    return 0;
+}
+
+EXAMPLE int is_positive_zero(const float *p)
+{
+    return __builtin_bit_cast(uint32_t, *p) == 0;
+}
+
+EXAMPLE uint64_t double_exponent(const double *p)
+{
+    return (__builtin_bit_cast(uint64_t, *p) >> 52) & 2047;
+}

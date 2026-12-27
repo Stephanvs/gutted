@@ -4,6 +4,9 @@
 #include <string.h>
 
 #include "functions.c"
+/* The pseudocode uses these helpers at integer representation boundaries. */
+static uint32_t float_bits(float x) { return __builtin_bit_cast(uint32_t, x); }
+static uint64_t double_bits(double x) { return __builtin_bit_cast(uint64_t, x); }
 #include <recovered.h>
 
 static uint64_t state = 88172645463325252ull;
@@ -35,6 +38,8 @@ static struct {
     unsigned values[64];
     uint8_t bytes[640];
     char text[128];
+    float float_input[6], float_output[6];
+    double double_input[6], double_output[6];
 } original, copy;
 
 static unsigned comparisons;
@@ -227,6 +232,23 @@ int main(void)
         FLOATING(int64_t, forwarded_sum, arg, single, wide);
         FLOATING(int64_t, stack_difference, single, 2., 3., 4., 5., 6., 7., 8., wide, arg);
         FLOATING(int64_t, forward_difference, single, 2., 3., 4., 5., 6., 7., 8., wide, arg);
+
+        /* Leave a guard element on each side of both input and output arrays. */
+        original.float_input[1] = single;
+        original.double_input[1] = wide;
+        for (int j = 1; j < 4; j++) {
+            original.float_input[j + 1] = singles[(i + j) % 5];
+            original.double_input[j + 1] = doubles[(i + j) % 5];
+        }
+        copy = original;
+        check("float_array_arithmetic", i,
+              float_array_arithmetic(original.float_input + 1, original.float_output + 1),
+              recovered_float_array_arithmetic(copy.float_input + 1, copy.float_output + 1));
+        check("double_array_arithmetic", i,
+              double_array_arithmetic(original.double_input + 1, original.double_output + 1),
+              recovered_double_array_arithmetic(copy.double_input + 1, copy.double_output + 1));
+        SCALAR(is_positive_zero, &single);
+        SCALAR(double_exponent, &wide);
 
         size_t text_size = i % (sizeof original.text / 2 + 1);
         ARRAY(format_double, text, text_size, i % 21 - 10, i % 7, wide, arg);
