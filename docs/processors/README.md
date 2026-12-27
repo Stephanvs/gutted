@@ -21,6 +21,17 @@ From the repository root, run `blood run gutted.tools.processor_compatibility.ma
 
 The full workflow suite also compares the results with the XML manifests and checks diagnostics using temporary copies with missing and damaged files. These checks cover installation and configuration. Instruction decoding and execution need separate reference cases.
 
+### Compare an existing Ghidra instruction corpus
+
+The `oracle` tool compares decoded text, lengths and p-code with saved reference output. Its main score includes available flow and operand rows. It reports known [processor corrections](../../library/CHANGES.txt) and program results separately.
+
+```sh
+blood build gutted.tools.oracle.main -o build/oracle.exe
+build/oracle.exe library/Processors CORPUS --legacy-definitions GHIDRA/Ghidra/Processors
+```
+
+By default a reference file with no matching language fails the check. Some corpora include retired processor IDs. The optional `--legacy-definitions` path lets the tool compare those random instruction rows against the original definitions. The language must appear exactly once with `deprecated="true"` under `data/languages/old`. Installed IDs always take precedence. Historical matches get their own score and do not add languages to Gutted.
+
 ## Compile and test a definition
 
 The [SLEIGH compiler](../../core/sleigh/compile.blood) reads the instruction rules and generates a table for the decoder. The [library](../../library/README.md) includes Ghidra definitions, documented corrections to them and Gutted's own SM83 definition.

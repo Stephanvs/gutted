@@ -34,6 +34,7 @@ class SnapshotTests(unittest.TestCase):
             "tools/check_cli.py": b"workflow from the commit",
             "tools/check_graph_view.py": b"graph probes from the commit",
             "tools/check_processor_compatibility.py": b"processor checks from the commit",
+            "tools/check_oracle_legacy.py": b"legacy checks from the commit",
         }
 
         def revision(command, **kwargs):
@@ -194,6 +195,8 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn(["test"], self.runs)
         self.assertIn(["build", "gutted.tools.processor_compatibility.main", "-o", "build/processors.exe"], self.runs)
         self.assertIn(["-B", "tools/check_processor_compatibility.py", "build/processors.exe"], self.runs)
+        self.assertIn(["build", "gutted.tools.oracle.main", "-o", "build/oracle.exe"], self.runs)
+        self.assertIn(["-B", "tools/check_oracle_legacy.py", "build/oracle.exe"], self.runs)
         self.assertIn(["-B", "tools/check_cli.py", "build/gut.exe"], self.runs)
 
     def test_workflow_options_are_validated_before_resolving_a_commit(self):

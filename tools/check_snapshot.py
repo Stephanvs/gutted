@@ -94,6 +94,10 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None):
                      [blood, "build", "gutted.tools.processor_compatibility.main", "-o", "build/processors.exe"]),
                     ("processor compatibility", [sys.executable, "-B", "tools/check_processor_compatibility.py",
                                                  "build/processors.exe"]),
+                    ("blood build gutted.tools.oracle.main",
+                     [blood, "build", "gutted.tools.oracle.main", "-o", "build/oracle.exe"]),
+                    ("legacy processor references", [sys.executable, "-B", "tools/check_oracle_legacy.py",
+                                                     "build/oracle.exe"]),
                 ])
             steps.append(("CLI workflows", [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows]))
             if graph_browser is not None:
