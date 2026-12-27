@@ -33,6 +33,14 @@ For a whole project use `gut export html --limit 25`. The page shows the command
 
 To inspect the memory behind a line, run [`gut dump gcd --count 16 --marks`](../cli.md#inspect-program-and-file-bytes) in the original project. Use `gut dump "file-offset(gcd)" --count 16` to compare it with the original file.
 
+### Browse with a keyboard and screen reader
+
+Press Alt+1 to focus the current result or the first row on the page. If the list is empty, Alt+1 focuses the quick filter. Tab and Shift+Tab move between controls, with one stop for the result rows on each page. In the results, ↑ and ↓ move focus, Home and End reach the first and last results across pages, and Page Up and Page Down move by 100 results. In **Table view**, ← and → highlight and scroll to a cell while the row keeps focus. Press Enter to open the focused result.
+
+Press `/` to focus the quick filter. While typing, ↑ and ↓ follow matches and keep focus in the field. Enter opens a match and moves focus to its row. Escape clears the quick search and leaves focus in the field. In the **Browse by** and **Layout** groups, use ← or → to focus a button, Home or End to reach either edge, and Enter or Space to activate it.
+
+In a screen reader's landmarks, go to **Code browser** and find **Browse this export**. The result region is named **Function results**, **String use results** or **Import use results**. The report announces counts, page ranges and empty results as you filter or page. **Pseudocode listing** and **Assembly listing** expose numbered lines and mark the current line. **Report location and shortcuts** contains the status for the current function and code position. In **Settings**, **Find a setting** announces matching groups or an empty result as you type.
+
 ### Read startup tips and release notes
 
 When browser storage is available, a **Release notes** notice appears above the results once per bundled version. Choose **Read release notes** to open the full notes. To reopen them, choose **Release notes** in **Commands**.
@@ -40,6 +48,12 @@ When browser storage is available, a **Release notes** notice appears above the 
 By default, the **Tip of the day** advances when you open the report. Choose **Next tip** to advance again or **Dismiss** to hide the current tip. To turn tips off, open **Settings** → **Startup guidance**, clear **Show startup tips**, and choose **Apply**.
 
 The report includes the notes and tips. The browser stores your tip preference, the next tip, and the versions you have seen. If browser storage is unavailable, those choices apply only in the open tab.
+
+### Review the message log
+
+Open **Commands** and choose **Message log**, or choose **Log** in the toolbar. The log records report commands, status messages, decompiler warnings and report errors. Clear **Follow newest** to read earlier entries. Clear **Show timestamps** to hide the UTC times. Choose **Clear** to empty the log.
+
+Choose **Copy** to copy entries as displayed. If clipboard access fails, the report selects the text for manual copying. **Save log** downloads `gutted-message-log.txt` with timestamps and levels. **Load log** appends entries from a local UTF-8 text file up to 256 KiB and restores timestamps and levels from a saved log. The tab keeps up to 500 of the newest entries within 256 KiB of log text. Reloading clears the log.
 
 ### Preview a call or a number
 
@@ -64,8 +78,11 @@ Press Alt+2 to focus pseudocode or Alt+3 for assembly. The footer shows the curs
 | Move by | Keys |
 |---|---|
 | Character or line | ← and → move by character. ↑ and ↓ skip folded lines and cross page boundaries. |
+| Word | Ctrl+← and Ctrl+→, or ⌘+← and ⌘+→, move between word starts. |
 | Screen | Page Up and Page Down move by a screen. Ctrl+↑ and Ctrl+↓ jump to the top and bottom visible lines. |
 | Line or listing | Home and End go to the ends of a line. Ctrl+Home and Ctrl+End go to the ends of the current function's listing. |
+
+Press Enter to select the token at the cursor or follow its link.
 
 Use Alt+↑ or Alt+↓ to scroll a line without moving the cursor. Alt+Page Up and Alt+Page Down move the view by a screen within the current page. Alt+5 centers the selected line. To keep some context around the cursor, choose **Settings** → **Scrolling** and set a margin of 0 to 12 lines. The viewer reduces the margin when the pane is too short.
 

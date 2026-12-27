@@ -6,6 +6,16 @@ A program can hold millions of instructions, and only a few of them matter for t
 
 Open an [HTML export](../interface/README.md#find-text-and-run-commands). Press Alt+F to find text across the pseudocode and assembly of the current function. Enter advances and Shift+Enter goes back, including across page boundaries. To [find rows without hiding their neighbors](../interface/README.md#filter-sort-and-share-results), choose **Highlight in place** in the sidebar filter and step through matches with the arrow keys.
 
+### Pin Find results and reuse queries
+
+In **Split** view for `gcd`, press Alt+F, search for `a % b;`, and choose **Pin results**. Return to **Search**, look for `DIV`, and pin that result too. Use **Rename tab** and **Save title** to name a pin. You can keep up to eight pinned tabs and use titles of up to 64 characters.
+
+A pin saves the query, case and regex settings, and the address ranges captured by **In selection**. Each tab has its own current match and marked matches. Find recomputes results in the current function and visible panes when you switch tabs, change functions, or change the layout or **Bytes** setting. When you return to a pin, Find restores its match and marks if they still appear at the saved positions in the same function. Find accepts up to 256 UTF-16 code units per query and shows up to 4,096 matches.
+
+With a Find tab focused, use ← and → to switch tabs, Home to go to **Search**, and End to go to the last tab. Delete closes the focused pin. **Close tab** closes the active pin. With the query field focused, use Enter and Shift+Enter to step through that tab's matches. While editing a title, Enter saves and Escape cancels. Elsewhere in Find, Escape closes the bar and clears its highlights.
+
+Choose a query from **Recent searches** to run it again in **Search** with its saved case, regex, and address scope. Find starts at the first new match and keeps up to 12 recent searches. Pins and recent searches last for the open report, so you can close Find and reopen it with Alt+F.
+
 ### Select address ranges
 
 In **Assembly**, click one instruction mnemonic and Shift-click another to select the bytes between them, including both instructions. With assembly focused, use Shift+↑ or Shift+↓ to extend the range. Ctrl-click or Cmd-click adds a separate instruction. Hold Ctrl or Cmd with Shift to add a range.
