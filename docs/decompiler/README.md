@@ -30,7 +30,9 @@ An imported compiler helper such as `__udivdi3` can appear as an unsigned divisi
 
 An integer or floating-point load from a complete, read-only scalar in the file can appear as a literal. The original load remains visible in `gut ir NAME`. Mutable regions, volatile declarations, incomplete mappings and relocations keep the memory access visible.
 
-A quoted string requires readable, file-backed, immutable bytes through its terminating zero. Consecutive stores that initialize a local buffer can appear as `__builtin_memcpy(local_8, "hello", 6)`. The count includes the terminator. The compiler can write the tail first, load words from read-only memory or overlap writes that agree on every shared byte. Recovery requires printable ASCII, complete coverage from the start of one buffer and a terminator within 256 bytes. The original loads and stores remain in the IR.
+A string read from the program requires readable, file-backed, immutable bytes through its terminating zero. Gutted also recognizes strings that a function builds in a local buffer or writes through a declared, writable `char *` parameter. For example, two stores can appear as `__builtin_memcpy(buf, "hello", 6)`. The count includes the terminator. The original loads and stores remain in the IR.
+
+The compiler can write the tail first, copy 16 bytes at once from read-only data or overlap writes that agree on every shared byte. A single four- or eight-byte integer store to the stack needs another clue. The next call must take that buffer as a character pointer. Recovery accepts printable ASCII and ordinary ASCII whitespace, with no gaps from the buffer's start through a terminator within 256 bytes. An intervening call, an indexed destination or an unknown pointer type keeps the individual writes visible.
 
 Typed boolean constants print as `true` and `false` in the default number style.
 
