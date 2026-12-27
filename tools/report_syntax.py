@@ -124,3 +124,23 @@ click('#syntax');
 check(!items().length && el('syntax-warning').textContent === 'No source available' &&
     el('syntax-copy').disabled && el('syntax-assembly').disabled, 'show a refusal without stale nodes or actions');
 """
+
+# Wider fallback fonts on Linux can make navigation and layout controls compete
+# for space even when the ordinary 390px fixture fits on a development machine.
+WIDE_CONTROLS = r"""
+const nav = one('.tools nav'), layout = one('.tools .group');
+// Exercise the widest toolbar state, including the conditional repeat button.
+el('copy-again').disabled = false;
+for (const button of nav.querySelectorAll('button')) button.style.minWidth = '34px';
+for (const button of layout.querySelectorAll('button')) button.style.minWidth = '62px';
+const bounds = node => node.getBoundingClientRect();
+for (const node of [nav, layout, el('name'), el('address'), el('sync'), ...nav.children, ...layout.children]) {
+    const rect = bounds(node);
+    check(rect.width > 0 && rect.left >= 0 && rect.right <= innerWidth,
+          'keep every toolbar control visible with wide fallback fonts: ' + (node.id || node.tagName));
+}
+check(bounds(nav).bottom <= bounds(el('name')).top && bounds(el('name')).right <= bounds(el('address')).left,
+      'navigation, function name and address have separate space');
+check(bounds(el('source')).height > 0 && bounds(el('assembly')).height > 0, 'leave room for both code panes');
+"""
+EXTRA_PROBES = {"syntax-wide-controls": ("syntax", WIDE_CONTROLS, "390,844")}
