@@ -1,0 +1,167 @@
+namespace gutted.load.tar
+
+priv const BLOCK: u64 = 512
+priv const MOST_HEADERS: u64 = 65_536
+priv const LONGEST_NAME: u64 = 4096
+priv const NAME_BYTES: u64 = 8 * 1024 * 1024
+priv const METADATA_BYTES: u64 = 8 * 1024 * 1024
+
+/// A damaged first header can still carry the USTAR or GNU signature. Older
+/// archives have no magic, so require a plausible name, size and checksum.
+pub fn is_tar(file: [u8]) -> bool {
+    if file.len() >= 263 && file[257..262].eq(b"ustar") && (file[262] == 0 || file[262] == ' ') { return true }
+    file.len() >= BLOCK && file[0] != 0 && stored_size(file[..BLOCK]).is_some() && checksum_ok(file[..BLOCK])
+}
+
+priv fn number(bytes: [u8], base: u64) -> Option<u64> {
+    if bytes.is_empty() { return .None }
+    let value: u64 = 0
+    for byte in bytes {
+        if byte < '0' { return .None }
+        let digit = (byte - '0').to_u64()
+        if digit >= base || value > (std.u64.MAX - digit) / base { return .None }
+        value = value * base + digit
+    }
+    .Some(value)
+}
+
+priv fn octal(field: [u8]) -> Option<u64> {
+    let first: u64 = 0
+    let end = field.len()
+    while first < end && field[first] == ' ' { first += 1 }
+    while end > first && (field[end - 1] == 0 || field[end - 1] == ' ') { end -= 1 }
+    number(field[first..end], 8)
+}
+
+priv fn stored_size(header: [u8]) -> Option<u64> {
+    // GNU uses the high bit for binary sizes. No negative or wider-than-u64 size fits.
+    if header[124] & 0x80 == 0 { return octal(header[124..136]) }
+    if !header[124..128].eq(b"\x80\0\0\0") { return .None }
+    gutted.load.Fields.new(header, true).number(128, 8)
+}
+
+priv fn checksum_ok(header: [u8]) -> bool {
+    let expected = octal(header[148..156]) ?? return false
+    let sum: u64 = 0
+    let high: u64 = 0
+    for i in 0..BLOCK {
+        let byte = if i >= 148 && i < 156 { 32u8 } else { header[i] }
+        sum += byte.to_u64()
+        if byte >= 128 { high += 1 }
+    }
+    // Some historical writers added signed bytes.
+    sum == expected || sum == expected + 256 * high
+}
+
+priv fn field(bytes: [u8]) -> [u8] { bytes[..bytes.find_byte(0, bytes.len(), 0)] }
+
+priv fn header_name(header: [u8]) -> str {
+    let name = std.text.from_utf8_lossy(field(header[..100]))
+    // GNU stores other fields where POSIX USTAR stores the prefix.
+    if !name.is_empty() && header[257..263].eq(b"ustar\0") && header[345] != 0 {
+        let prefix = std.text.from_utf8_lossy(field(header[345..500]))
+        return "$prefix/$name"
+    }
+    name
+}
+
+priv struct Attributes {
+    path: Option<str> = .None
+    size: Option<u64> = .None
+}
+
+priv fn long_name(bytes: [u8]) -> Option<str> {
+    if bytes.is_empty() || bytes.len() > LONGEST_NAME || bytes.find_byte(0, bytes.len(), 0) != bytes.len() { return .None }
+    let name = std.text.from_utf8_lossy(bytes)
+    if name.len() > LONGEST_NAME { .None } else { .Some(move name) }
+}
+
+/// Each PAX length counts its own decimal digits, the space and the final LF.
+/// A value can itself contain a newline, so only the length locates the next key.
+priv fn pax(data: [u8], mut values: Attributes, mut records: u64) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        if records == 0 { return false }
+        records -= 1
+        let space = data.find_byte(at, data.len(), ' ')
+        if space == data.len() { return false }
+        let length = number(data[at..space], 10) ?? return false
+        if length > data.len() - at { return false }
+        let end = at + length
+        if end <= space + 3 || data[end - 1] != '\n' { return false }
+        let equals = data.find_byte(space + 1, end - 1, '=')
+        if equals == space + 1 || equals == end - 1 { return false }
+        let key = data[space + 1..equals]
+        let value = data[equals + 1..end - 1]
+        if key.eq(b"path") {
+            if value.is_empty() { values.path = .None }
+            else { values.path = .Some(long_name(value) ?? return false) }
+        } else if key.eq(b"size") {
+            if value.is_empty() { values.size = .None }
+            else { values.size = .Some(number(value, 10) ?? return false) }
+        } else if key.starts_with(b"GNU.sparse.") || key.eq(b"SCHILY.realsize") {
+            // Sparse data is not one contiguous range of the original file.
+            return false
+        }
+        at = end
+    }
+    true
+}
+
+/// Keep only ranges of complete regular files. Names are selectors, never paths to open.
+pub fn read(file: [u8]) -> gutted.load.Contents {
+    let archive = gutted.load.Contents { members: [] }
+    let names = NAME_BYTES
+    let metadata = METADATA_BYTES
+    let records = MOST_HEADERS
+    let global = Attributes {}
+    let local = Attributes {}
+    let pending = false
+    let at: u64 = 0
+    for index in 0..=MOST_HEADERS {
+        if file.len() - at < BLOCK { break }
+        let start = at + BLOCK
+        let header = file[at..start]
+        if header[0] == 0 && header.all({ byte => byte == 0 }) {
+            if !pending && file.len() - start >= BLOCK && file[start..start + BLOCK].all({ byte => byte == 0 }) { return archive }
+            break
+        }
+        if index == MOST_HEADERS || !checksum_ok(header) { break }
+        let kind = header[156]
+        let extension = kind is 'x' | 'X' | 'g' | 'L' | 'K'
+        let stored = stored_size(header) ?? break
+        let size = if extension { stored } else { local.size ?? global.size ?? stored }
+        let padding = (BLOCK - size % BLOCK) % BLOCK
+        if size > file.len() - start || padding > file.len() - start - size { break }
+        let end = start + size
+        if extension {
+            if size > metadata { break }
+            metadata -= size
+            let data = file[start..end]
+            if kind == 'g' {
+                if !pax(data, mut global, mut records) { break }
+            } else {
+                pending = true
+                if kind == 'L' || kind == 'K' {
+                    let name = long_name(field(data)) ?? break
+                    if kind == 'L' { local.path = .Some(move name) }
+                } else if !pax(data, mut local, mut records) { break }
+            }
+        } else {
+            if kind == 'S' { break }
+            if kind == 0 || kind == '0' {
+                let name = local.path.clone() ?? global.path.clone() ?? header_name(header)
+                if name.is_empty() || name.len() > LONGEST_NAME || name.len() > names { break }
+                names -= name.len()
+                if !name.ends_with("/") {
+                    archive.members.push(.{ name: move name, offset: start, size })
+                }
+            }
+            local = Attributes {}
+            pending = false
+        }
+        at = end + padding
+    }
+    archive.damage = .Some(at)
+    archive
+}
