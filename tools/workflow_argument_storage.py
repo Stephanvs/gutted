@@ -60,7 +60,7 @@ def verify(executable, folder, sample, function, entry, locations):
     if function == "gcd":
         row, = storage("digits")
         check.assertEqual(row[:3], ("1", "ratio", "double"))
-        check.assertTrue(row[3].startswith("unsupported ("), row)
+        check.assertEqual(row[3], "XMM0_Qa")
         check.assertEqual(storage("countdown"), [])
     gut("argument-storage", "missing_argument_storage_function", refusal="NotFound")
     check.assertEqual(project_files(), before)

@@ -150,7 +150,7 @@ After importing `sample.h` into the Linux x86-64 control flow sample, run `gut a
 2  b  uint32_t  RSI
 ```
 
-The rows follow declaration order. A stack address such as `[RSP + 0x8]` uses the stack pointer at function entry. The command needs a stored prototype. It uses the project calling convention for supported integer, enum and pointer parameters. It marks uncertain locations explicitly, including arguments after a parameter whose storage it cannot determine. Variadic prototypes and nondefault calling conventions have limited support.
+The rows follow declaration order. A stack address such as `[RSP + 0x8]` uses the stack pointer at function entry. The command needs a stored prototype. It uses the project calling convention for supported integer, enum, pointer, `float` and `double` parameters. For fixed signatures, the rows identify a floating-point register by its low eight-byte lane, such as `XMM0_Qa` or `d0`. A `float` occupies the low four bytes. On Windows x64 the fifth argument follows the four home slots at `[RSP + 0x28]`. It marks uncertain locations explicitly, including arguments after a parameter whose storage it cannot determine. Variadic prototypes and nondefault calling conventions have limited support.
 
 ## View a type as bits or source
 
