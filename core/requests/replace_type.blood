@@ -1,0 +1,241 @@
+namespace gutted
+
+@derive(Eq, Ord)
+priv struct ReplacementStorage {
+    form: ReplacementForm
+    size: u64 = 0
+    alignment: u64 = 0
+}
+
+@derive(Eq, Ord)
+priv enum ReplacementForm {
+    Pointee, Void, Integer, Signed, Character, Boolean, Floating, Enum, SignedEnum
+    Pointer { to: ReplacementStorage }
+    Array { count: u64, element: ReplacementStorage }
+    Record { union: bool, fields: Vec<ReplacementField> }
+    Prototype { convention: str, variadic: bool, result: ReplacementStorage, parameters: Vec<ReplacementStorage> }
+}
+
+@derive(Eq, Ord)
+priv struct ReplacementField { offset: u64, bit_first: u8, bit_count: u8, bit_field: bool, storage: ReplacementStorage }
+
+priv struct ReplacementCheck {
+    sizes: gutted.types.Sizes
+    default_convention: str
+    steps: u64 = 0
+}
+
+priv fn replacement_limit() -> Refusal {
+    Refusal.bad_input("Type replacement exceeds its declaration or storage scan limit.", "Choose smaller types.")
+}
+
+priv fn ReplacementCheck.step(mut work: ReplacementCheck, depth: u64) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if work.steps % 256 == 0 { check_stored_cancelled()? }
+    if depth > 64 || work.steps >= MOST_TYPE_GRAPH_STEPS { fail replacement_limit() }
+    work.steps += 1
+}
+
+priv fn replacement_unsized() -> Refusal { Refusal.bad_input("A declaration has no known ABI storage layout.", "") }
+
+priv fn ReplacementCheck.scalar(work: ReplacementCheck, of: gutted.model.Type, move form: ReplacementForm) -> ReplacementStorage fails { Refusal } {
+    let layout = (try work.sizes.measure(of)).ok() ?? fail replacement_unsized()
+    if layout.size == 0 { fail replacement_unsized() }
+    .{ form: move form, size: layout.size, alignment: layout.alignment }
+}
+
+priv fn ReplacementCheck.prototype(
+    mut work: ReplacementCheck, program: gutted.model.Program, prototype: gutted.model.Prototype, depth: u64,
+) -> ReplacementStorage needs { gutted.analysis.Monitor } fails { Refusal } {
+    if prototype.parameters.len() > MOST_STORAGE_PARAMETERS || prototype.convention.len() > LONGEST_NAME { fail replacement_limit() }
+    let result = work.of(program, prototype.result, false, false, depth)?
+    let parameters: Vec<ReplacementStorage> = []
+    for parameter in prototype.parameters { parameters.push(work.of(program, parameter.of, false, false, depth)?) }
+    let convention = if prototype.convention.is_empty() { work.default_convention.clone() } else { prototype.convention.clone() }
+    .{ form: .Prototype { convention: move convention, variadic: prototype.variadic, result: move result, parameters: move parameters } }
+}
+
+priv fn ReplacementCheck.of(
+    mut work: ReplacementCheck, program: gutted.model.Program, of: gutted.model.Type, indirect: bool, field: bool, depth: u64,
+) -> ReplacementStorage needs { gutted.analysis.Monitor } fails { Refusal } {
+    work.step(depth)?
+    let next = depth + 1
+    match of {
+        .Const(inner) | .Volatile(inner) => return work.of(program, inner, indirect, field, next)?,
+        .Named(id) => {
+            if program.declaration(id) is .Some(known) {
+                if known.value.shape is .Alias(inner) { return work.of(program, inner, indirect, field, next)? }
+                if !indirect { return work.shape(program, known.value.shape, field, next)? }
+            }
+            if indirect { return .{ form: .Pointee } }
+            fail replacement_unsized()
+        },
+        .Pointer(inner) => {
+            // A member's pointer value is independent of its pointee. In
+            // particular, a callback field can return its containing record.
+            let to: ReplacementStorage = if field { .{ form: .Pointee } } else { work.of(program, inner, true, false, next)? }
+            return work.scalar(of, .Pointer(move to))?
+        },
+        .Array { of: inner, count } => {
+            let item = work.of(program, inner, indirect, field, next)?
+            let width = (try item.size.checked_mul(count)).ok() ?? fail replacement_unsized()
+            if !indirect && item.alignment == 0 { fail replacement_unsized() }
+            let alignment = item.alignment
+            return .{ size: width, alignment, form: .Array { count, element: move item } }
+        },
+        .Function(prototype) => return work.prototype(program, prototype, next)?,
+        _ => (),
+    }
+    if indirect { return .{ form: .Pointee } }
+    let form: ReplacementForm = match of {
+        .Integer { signed, .. } => if signed && !field { .Signed } else { .Integer },
+        .Character(_) => if field { .Integer } else { .Character },
+        .Bool => if field { .Integer } else { .Boolean },
+        .Float(_) => .Floating,
+        .Void => return .{ form: .Void },
+        _ => fail replacement_unsized(),
+    }
+    work.scalar(of, move form)?
+}
+
+priv fn replacement_field_end(field: gutted.model.Field, width: u64, big: bool) -> u64 fails { Refusal } {
+    let .Some(bits) = field.bits else { return width }
+    if bits.count == 0 { return 0 }
+    let low = bits.first.to_u64() / 8
+    let high = (bits.first.to_u64() + bits.count.to_u64() + 7) / 8
+    if high > width { fail replacement_unsized() }
+    if big { width - low } else { high }
+}
+
+priv fn ReplacementCheck.record(
+    mut work: ReplacementCheck, program: gutted.model.Program, size: u64, fields: [gutted.model.Field], union: bool, depth: u64,
+) -> ReplacementStorage needs { gutted.analysis.Monitor } fails { Refusal } {
+    if fields.len() > MAX_RECORD_FIELDS { fail replacement_limit() }
+    let layout: Vec<ReplacementField> = []
+    let alignment: u64 = 1
+    for field in fields {
+        let storage = work.of(program, field.of, false, true, depth)?
+        if storage.alignment == 0 || field.offset > size || union && field.offset != 0 ||
+            replacement_field_end(field, storage.size, work.sizes.target.big_endian)? > size - field.offset { fail replacement_unsized() }
+        // Stored records have offsets and widths, so infer their alignment from
+        // the member layouts using the same bounds as the C reader.
+        if !(field.name.is_empty() && field.bits.is_some() && work.sizes.target.rules is .SystemV) {
+            let member_alignment = storage.alignment
+            while member_alignment > 1 && (field.offset % member_alignment != 0 || size % member_alignment != 0) { member_alignment /= 2 }
+            alignment = std.num.max(alignment, member_alignment)
+        }
+        let bits = field.bits ?? gutted.model.Bits { first: 0, count: 0 }
+        layout.push(.{ offset: field.offset, bit_first: bits.first, bit_count: bits.count, bit_field: field.bits.is_some(), storage: move storage })
+    }
+    layout.sort()
+    // Alternate members with the same typed storage cannot change a union's ABI.
+    if union { layout.dedup() }
+    .{ form: .Record { union, fields: move layout }, size, alignment }
+}
+
+priv fn ReplacementCheck.shape(
+    mut work: ReplacementCheck, program: gutted.model.Program, shape: gutted.model.Shape, field: bool, depth: u64,
+) -> ReplacementStorage needs { gutted.analysis.Monitor } fails { Refusal } {
+    work.step(depth)?
+    let next = depth + 1
+    match shape {
+        .Alias(of) => work.of(program, of, false, field, next)?,
+        .Struct { size, fields } => work.record(program, size, fields, false, next)?,
+        .Union { size, fields } => work.record(program, size, fields, true, next)?,
+        .Enum { size, signed, members } => {
+            if members.len() > MAX_ENUM_MEMBERS { fail replacement_limit() }
+            let form: ReplacementForm = if field { .Integer } else if signed { .SignedEnum } else { .Enum }
+            work.scalar(.Integer { size, signed }, move form)?
+        },
+    }
+}
+
+/// Adding a union alternative can change which registers carry a value,
+/// even when the size and alignment stay fixed. Only a value crossing a
+/// function boundary needs this extra restriction. Inspect callbacks too.
+priv struct UnionCalls {
+    id: gutted.model.TypeId
+    seen: Set<gutted.model.TypeId> = Set.new()
+    scan: RecordDependencyScan = .{}
+    steps: u64 = 0
+}
+
+priv fn UnionCalls.inspect(
+    mut calls: UnionCalls, program: gutted.model.Program, of: gutted.model.Type, argument: bool = false, depth: u64 = 0,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    spend_type_use(mut calls.steps)?
+    if depth > MOST_NESTING { fail replacement_limit() }
+    if argument && declaration_reaches(program, of, calls.id, false, mut calls.seen, mut calls.scan)? {
+        fail Refusal.bad_input("Adding these union members could change how a function passes or returns the union by value.", "")
+    }
+    // Named types are scanned once at their declarations.
+    match of {
+        .Pointer(inner) | .Const(inner) | .Volatile(inner) | .Array { of: inner, .. } =>
+            calls.inspect(program, inner, false, depth + 1)?,
+        .Function(signature) => calls.signature(program, signature, depth + 1)?,
+        _ => (),
+    }
+}
+
+priv fn UnionCalls.signature(
+    mut calls: UnionCalls, program: gutted.model.Program, signature: gutted.model.Prototype, depth: u64 = 0,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    calls.inspect(program, signature.result, true, depth)?
+    for parameter in signature.parameters { calls.inspect(program, parameter.of, true, depth)? }
+}
+
+priv fn check_union_calls(session: Session, id: gutted.model.TypeId) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let calls = UnionCalls { id }
+    let program = session.program
+    let places = type_use_places(session, mut calls.steps)?
+    for at in places.prototypes {
+        if program.prototype_at(at) is .Some(known) { calls.signature(program, known.value)? }
+    }
+    for candidate in places.declarations {
+        let known = program.declaration(candidate) ?? continue
+        match known.value.shape {
+            .Alias(inner) => calls.inspect(program, inner)?,
+            .Struct { fields, .. } | .Union { fields, .. } => for field in fields { calls.inspect(program, field.of)? },
+            .Enum { .. } => (),
+        }
+    }
+    for at in places.covers {
+        let found = program.cover_at(at) ?? continue
+        if found.value is .Data { of, .. } { calls.inspect(program, of)? }
+    }
+    for local in places.locals {
+        if program.local_type(local) is .Some(known) { calls.inspect(program, known.value)? }
+    }
+}
+
+priv fn validate_type_replacement(
+    session: Session, source: gutted.model.Declaration, destination: gutted.model.Declaration, combining: bool = false,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    let from = gutted.model.TypeId.of(source.name)
+    let to = gutted.model.TypeId.of(destination.name)
+    if from == to { fail Refusal.bad_input("A type cannot replace itself.", "Choose a different type.") }
+    if type_kind(source.shape) != type_kind(destination.shape) {
+        fail Refusal.bad_input("The source and replacement must have the same declaration kind.", "")
+    }
+    let program = session.program
+    check_declaration_cycle(program, destination, from)?
+    check_declaration_cycle(program, destination, to)?
+    let default_convention = if session.knowledge.convention is .Some(abi) { abi.name.clone() } else { "" }
+    let work = ReplacementCheck { sizes: .{ target: session.target }, default_convention: move default_convention }
+    let before = work.shape(program, source.shape, false, 0)?
+    let after = work.shape(program, destination.shape, false, 0)?
+    if before.size != after.size { fail Refusal.bad_input("The replacement must have the same object size.", "") }
+    if before.alignment != after.alignment { fail Refusal.bad_input("The replacement must have the same ABI alignment.", "") }
+    if combining && destination.shape is .Union { .. } {
+        let existing = program.declaration(to) ?? fail Refusal.not_found(destination.name)
+        let previous = work.shape(program, existing.value.shape, false, 0)?
+        if previous.size != after.size || previous.alignment != after.alignment {
+            fail Refusal.bad_input("The combined union must preserve the destination's size and ABI alignment.", "")
+        }
+        if before.form != after.form { check_union_calls(session, from)? }
+        if previous.form != after.form { check_union_calls(session, to)? }
+    } else if before.form != after.form {
+        fail Refusal.bad_input("The replacement has incompatible ABI storage, enum signedness or a different prototype convention.", "")
+    }
+    check_stored_cancelled()?
+}

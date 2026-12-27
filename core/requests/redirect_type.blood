@@ -1,0 +1,114 @@
+namespace gutted
+
+@derive(Copy)
+priv struct TypeRedirectScan { wanted: gutted.model.TypeId, steps: u64 = 0 }
+
+/// A named reference is a stored edge. Alias definitions have their own slots,
+/// so changing one never rewrites the uses that name the alias itself.
+priv fn TypeRedirectScan.direct_reference(
+    mut search: TypeRedirectScan, of: gutted.model.Type, depth: u64 = 0,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    spend_type_use(mut search.steps)?
+    if depth > MOST_NESTING { fail Refusal.bad_input("A type use exceeds the nesting limit of $MOST_NESTING.", "") }
+    match of {
+        .Named(id) => id == search.wanted,
+        .Pointer(inner) | .Const(inner) | .Volatile(inner) | .Array { of: inner, .. } =>
+            search.direct_reference(inner, depth + 1)?,
+        .Function(prototype) => search.direct_signature(prototype, depth + 1)?,
+        _ => false,
+    }
+}
+
+priv fn TypeRedirectScan.direct_signature(
+    mut search: TypeRedirectScan, prototype: gutted.model.Prototype, depth: u64 = 0,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if search.direct_reference(prototype.result, depth)? { return true }
+    for parameter in prototype.parameters {
+        if search.direct_reference(parameter.of, depth)? { return true }
+    }
+    false
+}
+
+priv fn TypeRedirectScan.direct_shape(
+    mut search: TypeRedirectScan, shape: gutted.model.Shape,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    match shape {
+        .Alias(of) => search.direct_reference(of)?,
+        .Struct { fields, .. } | .Union { fields, .. } => {
+            for field in fields { if search.direct_reference(field.of)? { return true } }
+            false
+        },
+        .Enum { .. } => false,
+    }
+}
+
+priv fn check_type_redirect_layer(writing: gutted.model.LayerId, by: gutted.model.LayerId, description: str) fails { Refusal } {
+    // Layer IDs are ordered strongest first, including ties in strength.
+    if by < writing { fail Refusal.bad_input("Cannot redirect $description from a stronger layer.", "") }
+}
+
+priv fn add_type_redirect(
+    mut edits: Vec<gutted.model.Edit>, mut remaining: u64, move fact: gutted.model.Fact,
+) fails { Refusal } {
+    let edit = gutted.model.Edit.Say(move fact)
+    let bytes = std.json.encode(edit).len() + 1
+    if bytes > remaining { fail type_edit_limit() }
+    remaining -= bytes
+    edits.push(move edit)
+}
+
+priv fn redirect_type_uses(
+    session: Session, writing: gutted.model.LayerId, source: gutted.model.TypeId, destination: gutted.model.TypeId,
+) -> Vec<gutted.model.Edit> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    let search = TypeRedirectScan { wanted: source }
+    let places = type_use_places(session, mut search.steps)?
+    let edits: Vec<gutted.model.Edit> = []
+    let remaining = MAX_STORED_OUTPUT - 2
+    let program = session.program
+
+    for id in places.declarations {
+        spend_type_use(mut search.steps)?
+        if id == source || id == destination { continue }
+        let known = program.declaration(id) ?? continue
+        if !search.direct_shape(known.value.shape)? { continue }
+        check_type_redirect_layer(writing, known.by, "a type declaration")?
+        if known.value.name.len() > remaining { fail type_edit_limit() }
+        let shape = remap_type_shape(known.value.shape, source, destination)?
+        add_type_redirect(mut edits, mut remaining, .Type { declaration: .{ name: known.value.name.clone(), shape: move shape } })?
+    }
+
+    let seen_data: Set<gutted.model.Address> = Set.new()
+    for at in places.covers {
+        spend_type_use(mut search.steps)?
+        let found = program.cover_at(at) ?? continue
+        let .Data { size, of } = found.value else { continue }
+        if !seen_data.insert(found.begins) || !search.direct_reference(of)? { continue }
+        if gutted.model.Extent.new(found.begins, size) != .Some(found.extent) {
+            fail Refusal.bad_input("Cannot redirect a partial or split data cover at ${found.begins}.", "Expose the whole data cover before replacing its type.")
+        }
+        check_type_redirect_layer(writing, found.by, "a data cover")?
+        let mapped = remap_type_value(of, source, destination)?
+        add_type_redirect(mut edits, mut remaining, .Cover { at: found.begins, cover: .Data { size, of: move mapped } })?
+    }
+
+    for at in places.prototypes {
+        spend_type_use(mut search.steps)?
+        let known = program.prototype_at(at) ?? continue
+        if !search.direct_signature(known.value)? { continue }
+        check_type_redirect_layer(writing, known.by, "a prototype")?
+        let prototype = remap_type_prototype(known.value, source, destination)?
+        add_type_redirect(mut edits, mut remaining, .Prototype { at, prototype: move prototype })?
+    }
+
+    for local in places.locals {
+        spend_type_use(mut search.steps)?
+        let known = program.local_type(local) ?? continue
+        if !search.direct_reference(known.value)? { continue }
+        check_type_redirect_layer(writing, known.by, "a local type")?
+        let of = remap_type_value(known.value, source, destination)?
+        add_type_redirect(mut edits, mut remaining, .LocalType { local, of: move of })?
+    }
+    check_stored_cancelled()?
+    move edits
+}
