@@ -47,11 +47,49 @@ priv fn only_entry(f: gutted.ir.Function, parents: [u32], block: gutted.ir.Block
 @derive(Copy)
 priv struct ExactValue { id: gutted.ir.ValueId, number: u64, origin: gutted.ir.OriginId }
 
+@derive(Copy)
+priv enum RangeRelation {
+    Equal
+    Different
+    Ordered { signed: bool, upper: bool, inclusive: bool }
+}
+
+@derive(Copy)
+priv struct RangeTest {
+    id: gutted.ir.ValueId
+    number: u64
+    relation: RangeRelation
+    origin: gutted.ir.OriginId
+}
+
+priv const MOST_RANGE_TESTS: u64 = 64
+
+priv fn range_test(f: gutted.ir.Function, check: gutted.ir.ValueId, holds: bool) -> Option<RangeTest> {
+    let op = f.op(check)
+    if !(op is .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual) { return .None }
+    let (left, right) = (f.arg(check, 0), f.arg(check, 1))
+    let reversed = f.constant(left).is_some()
+    let (id, limit) = if reversed { (right, left) } else { (left, right) }
+    let width = f.width(id)
+    if !(width is 1 | 2 | 4 | 8) || f.width(limit) != width || f.op(id) is .Constant | .Unknown { return .None }
+    let number = f.constant(limit)?
+    let relation: RangeRelation = match op {
+        .Eq | .Ne => if (op is .Eq) == holds { .Equal } else { .Different },
+        _ => .Ordered {
+            signed: op is .SignedLess | .SignedLessEqual,
+            upper: reversed != holds,
+            inclusive: (op is .LessEqual | .SignedLessEqual) == holds,
+        },
+    }
+    .Some(RangeTest { id, number, relation, origin: f.values[check.index].origin })
+}
+
 /// Facts are local to the dominated path or one arm of a conditional expression.
 priv struct Known {
     conditions: Vec<(gutted.ir.ValueId, bool)>
     counters: Set<gutted.ir.ValueId>
     numbers: Vec<ExactValue> = []
+    ranges: Vec<RangeTest> = []
 }
 
 priv fn Known.assume(mut known: Known, f: gutted.ir.Function, condition: gutted.ir.ValueId, holds: bool) {
@@ -59,6 +97,9 @@ priv fn Known.assume(mut known: Known, f: gutted.ir.Function, condition: gutted.
     let parts: Vec<(gutted.ir.ValueId, bool)> = []
     split_fact(f, (condition, holds), mut parts, 0)
     for (check, truth) in parts {
+        if known.ranges.len() < MOST_RANGE_TESTS && range_test(f, check, truth) is .Some(bound) && !(bound.relation is .Equal) {
+            known.ranges.push(bound)
+        }
         let op = f.op(check)
         if !(op is .Eq | .Ne) || (op is .Eq) != truth { continue }
         let at: u32 = if f.constant(f.arg(check, 1)).is_some() { 1 } else { 0 }
@@ -71,6 +112,91 @@ priv fn Known.and(known: Known, f: gutted.ir.Function, condition: gutted.ir.Valu
     let more = known.clone()
     more.assume(f, condition, holds)
     more
+}
+
+priv fn compare_in_range(mut b: gutted.ir.Builder, check: gutted.ir.ValueId, tests: [RangeTest]) -> Option<gutted.ir.ValueId> {
+    if tests.is_empty() { return .None }
+    let asked = range_test(b.f, check, true)?
+    if asked.relation is .Ordered { signed, .. } {
+        return compare_in_order(mut b, asked, tests, signed)
+    }
+    // Equality can use either ordering. Each interval uses just one of them.
+    if compare_in_order(mut b, asked, tests, false) is .Some(result) { return .Some(result) }
+    compare_in_order(mut b, asked, tests, true)
+}
+
+priv fn compare_in_order(mut b: gutted.ir.Builder, asked: RangeTest, tests: [RangeTest], signed: bool) -> Option<gutted.ir.ValueId> {
+    let width = b.f.width(asked.id)
+    // Flipping the sign bit puts signed values in order in the same unsigned interval.
+    let sign = if signed { gutted.ir.sign_of(width) } else { 0 }
+    let mask = gutted.ir.mask_of(width)
+    let (low, high) = (0u64, mask)
+    let (low_origin, high_origin) = (gutted.ir.NOWHERE, gutted.ir.NOWHERE)
+    let excluded: Map<u64, gutted.ir.OriginId> = Map.new()
+    let found = false
+    for bound in tests {
+        if bound.id != asked.id { continue }
+        let number = bound.number ^ sign
+        match bound.relation {
+            .Ordered { signed: order, upper, inclusive } if order == signed => {
+                found = true
+                if upper {
+                    if !inclusive && number == 0 { return .None }
+                    let end = if inclusive { number } else { number - 1 }
+                    if end < high {
+                        high = end
+                        high_origin = bound.origin
+                    }
+                } else {
+                    if !inclusive && number == mask { return .None }
+                    let start = if inclusive { number } else { number + 1 }
+                    if start > low {
+                        low = start
+                        low_origin = bound.origin
+                    }
+                }
+            },
+            .Different => {
+                found = true
+                excluded.insert(number, bound.origin)
+            },
+            _ => {},
+        }
+    }
+    if !found || low > high { return .None }
+    while excluded.lookup(low) is .Some(origin) {
+        if low == high { return .None }
+        low += 1
+        low_origin = b.f.join_origins(low_origin, origin)
+    }
+    while excluded.lookup(high) is .Some(origin) {
+        if low == high { return .None }
+        high -= 1
+        high_origin = b.f.join_origins(high_origin, origin)
+    }
+    let number = asked.number ^ sign
+    let (holds, proof) = match asked.relation {
+        .Ordered { upper: true, inclusive, .. } => {
+            if high < number || inclusive && high == number { (true, high_origin) }
+            else if low > number || !inclusive && low == number { (false, low_origin) }
+            else { return .None }
+        },
+        .Ordered { inclusive, .. } => {
+            if low > number || inclusive && low == number { (true, low_origin) }
+            else if high < number || !inclusive && high == number { (false, high_origin) }
+            else { return .None }
+        },
+        .Equal | .Different => {
+            let equal = asked.relation is .Equal
+            if number < low { (!equal, low_origin) }
+            else if number > high { (!equal, high_origin) }
+            else if excluded.lookup(number) is .Some(origin) { (!equal, origin) }
+            else if low == high { (equal, b.f.join_origins(low_origin, high_origin)) }
+            else { return .None }
+        },
+    }
+    let origin = b.f.join_origins(asked.origin, proof)
+    .Some(b.constant(1, if holds { 1 } else { 0 }, origin))
 }
 
 /// A switch can have several labels on a single edge, including the default label.
@@ -175,6 +301,7 @@ priv fn refine(mut b: gutted.ir.Builder, id: gutted.ir.ValueId, facts: Known, de
         for (tested, holds) in facts.conditions {
             if tested == id { return b.constant(1, if holds { 1 } else { 0 }, v.origin) }
         }
+        if compare_in_range(mut b, id, facts.ranges) is .Some(result) { return result }
     }
     let args = b.f.args(id).to_vec()
     if ask_members(mut b, id, facts) is .Some(members) { return members }
