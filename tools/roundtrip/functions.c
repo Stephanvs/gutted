@@ -158,6 +158,21 @@ EXAMPLE int stack_string_runs(void)
     return count_runs(text);
 }
 
+EXAMPLE void clear_seven(char *out)
+{
+    __builtin_memset(out, 0, 7);
+}
+
+EXAMPLE void fill_letters(char *out)
+{
+    __builtin_memset(out, 'A', 28);
+}
+
+EXAMPLE void fill_ones(char *out)
+{
+    __builtin_memset(out, 255, 48);
+}
+
 EXAMPLE int sort_words(int *a, int n)
 {
     int swaps = 0;

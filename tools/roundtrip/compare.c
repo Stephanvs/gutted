@@ -58,6 +58,19 @@ static void check(const char *name, int sample, int64_t expected, int64_t actual
                                         __builtin_bit_cast(bits, recovered_##name(__VA_ARGS__)))
 #define ARRAY(name, field, ...) check(#name, i, name(original.field, __VA_ARGS__), recovered_##name(copy.field, __VA_ARGS__))
 
+/* Vary both alignment and guard bytes without changing the numeric test sequence. */
+static void check_buffer(const char *name, int sample, void (*expected)(char *), void (*actual)(char *))
+{
+    int offset = 1 + sample % 64;
+    memset(original.text, 128 + (sample / 64) % 64, sizeof original.text);
+    copy = original;
+    expected(original.text + offset);
+    actual(copy.text + offset);
+    check(name, sample, 0, 0);
+}
+
+#define BUFFER(name) check_buffer(#name, i, name, recovered_##name)
+
 static void numeric_text(char *s)
 {
     static const char *samples[] = {
@@ -132,24 +145,12 @@ int main(void)
         check("count_runs", i, count_runs(original.text), recovered_count_runs(copy.text));
         check("stack_string_runs", i, stack_string_runs(), recovered_stack_string_runs());
 
-        int text_offset = 1 + i % 64;
-        memset(original.text, 0xAA, sizeof original.text);
-        copy = original;
-        copy_short_string(original.text + text_offset);
-        recovered_copy_short_string(copy.text + text_offset);
-        check("copy_short_string", i, 0, 0);
-
-        memset(original.text, 0xAA, sizeof original.text);
-        copy = original;
-        copy_overlap_string(original.text + text_offset);
-        recovered_copy_overlap_string(copy.text + text_offset);
-        check("copy_overlap_string", i, 0, 0);
-
-        memset(original.text, 0xAA, sizeof original.text);
-        copy = original;
-        copy_vector_string(original.text + text_offset);
-        recovered_copy_vector_string(copy.text + text_offset);
-        check("copy_vector_string", i, 0, 0);
+        BUFFER(copy_short_string);
+        BUFFER(copy_overlap_string);
+        BUFFER(copy_vector_string);
+        BUFFER(clear_seven);
+        BUFFER(fill_letters);
+        BUFFER(fill_ones);
 
         n = next() % 30;
         for (int j = 0; j < n; j++)
