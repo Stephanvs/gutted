@@ -1,0 +1,100 @@
+namespace gutted.decompile
+
+priv fn precision_tree(move f: gutted.ir.Function) -> (Tree, gutted.ir.Function) {
+    assert f.faults() == []
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0], result: 1, stack_pointer: 2, kept: [], popped: 0, stack_arguments: 0 }
+    let program = gutted.model.Program.new([], [])
+    make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+}
+
+priv fn precision_round_trip(bits: u64, width: u8, intermediate: u8, raw: bool = false) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(64)
+    let first = f.push(.Constant, width, [], bits, f.one_origin(64))
+    let inner = f.push(.FloatFromFloat, intermediate, [first], 0, f.one_origin(68))
+    let outer = f.push(.FloatFromFloat, width, [inner], 0, f.one_origin(72))
+    let result = if raw {
+        let mask = f.push(.Constant, width, [], 1, gutted.ir.NOWHERE)
+        f.push(.Xor, width, [outer, mask], 0, f.one_origin(76))
+    } else { outer }
+    if !raw { f.float_result = .Some(width) }
+    f.blocks.push(.{ effects: [inner, outer], end: .Return { value: .Some(result) } })
+    move f
+}
+
+test "C removes a widening round trip for normal float literals and both signed zeros" {
+    for (bits, literal) in [
+        (0x3DCC_CCCDu64, "0.1f"), (0x7F7F_FFFF, "3.4028235e38f"), (0, "0.0f"), (0x8000_0000, "-0.0f"),
+    ] {
+        let (tree, source) = precision_tree(precision_round_trip(bits, 4, 8))
+        assert tree.result == CType.floating(4)
+        let text = tree.write_c(source).text
+        assert text.contains(literal) && !text.contains("(double)") && !text.contains("(float)")
+        assert tree.expressions.any({ exp => exp.form is .Number(value) && value == bits
+            && exp.of == CType.floating(4) && source.first_address(exp.origin) == .Some(64) })
+        let effects = source.blocks[0].effects
+        assert [source.op(effect) for effect in effects] == [gutted.ir.Op.FloatFromFloat, .FloatFromFloat]
+        assert [source.first_address(source.values[effect.index].origin) for effect in effects] == [Option.Some(68u64), .Some(72u64)]
+    }
+}
+
+test "C removes the widening pair but keeps the original integer to float conversion" {
+    let f = gutted.ir.Function.new(64)
+    let input = f.input(.Register(0), 4)
+    let first = f.push(.FloatFromInt, 4, [input], 0, f.one_origin(64))
+    let wide = f.push(.FloatFromFloat, 8, [first], 0, f.one_origin(68))
+    let narrowed = f.push(.FloatFromFloat, 4, [wide], 0, f.one_origin(72))
+    f.blocks.push(.{ effects: [first, wide, narrowed], end: .Return { value: .Some(narrowed) } })
+    f.float_result = .Some(4)
+    let (tree, source) = precision_tree(move f)
+    let text = tree.write_c(source).text
+    assert tree.result == CType.floating(4) && !text.contains("(double)") && text.split("(float)").len() == 2
+    assert tree.expressions.any({ exp => exp.form is .Cast(_) && exp.of == CType.floating(4) && source.first_address(exp.origin) == .Some(64) })
+}
+
+test "C keeps a narrowing float round trip that can lose double precision" {
+    let (tree, source) = precision_tree(precision_round_trip(0x3FF0_0000_0000_0001, 8, 4))
+    assert tree.result == CType.floating(8)
+    let text = tree.write_c(source).text
+    assert text.contains("(float)1.0000000000000002") && text.contains("(double)")
+}
+
+test "C keeps the precision of double arithmetic between float conversions" {
+    let f = gutted.ir.Function.new(64)
+    let first = f.push(.Constant, 4, [], 0x3DCC_CCCD, f.one_origin(64))
+    let wide = f.push(.FloatFromFloat, 8, [first], 0, f.one_origin(68))
+    let right = f.push(.Constant, 8, [], 0x3FF4_0000_0000_0000, gutted.ir.NOWHERE)
+    let sum = f.push(.FloatAdd, 8, [wide, right], 0, f.one_origin(72))
+    let narrowed = f.push(.FloatFromFloat, 4, [sum], 0, f.one_origin(76))
+    f.blocks.push(.{ effects: [wide, sum, narrowed], end: .Return { value: .Some(narrowed) } })
+    f.float_result = .Some(4)
+    let (tree, source) = precision_tree(move f)
+    assert tree.result == CType.floating(4)
+    let text = tree.write_c(source).text
+    assert text.contains("(float)") && text.contains("(double)0.1f") && text.contains(" + 1.25")
+    assert tree.expressions.any({ exp => exp.form is .Binary { operator: .Add, .. }
+        && exp.of == CType.floating(8) && source.first_address(exp.origin) == .Some(72) })
+}
+
+test "C preserves casts for subnormals and raw bits for a signaling NaN payload" {
+    let subnormal = scalar_body(precision_round_trip(1, 4, 8), gutted.model.Program.new([], []))
+    assert subnormal.contains("(double)1e-45f") && subnormal.contains("(float)")
+    let (tree, source) = precision_tree(precision_round_trip(0x7F80_0123, 4, 8, true))
+    assert !tree.result.is_float()
+    let text = tree.write_c(source).text
+    assert text.contains("float_from_bits(0x7f800123u)") && text.contains("float_bits(") && text.contains(" ^ ")
+    assert text.contains("(double)") && text.contains("(float)")
+}
+
+test "C keeps a widening that also supplies another reader" {
+    let f = gutted.ir.Function.new(64)
+    let address = f.input(.Register(0), 8)
+    let first = f.push(.Constant, 4, [], 0x3F80_0000, f.one_origin(64))
+    let wide = f.push(.FloatFromFloat, 8, [first], 0, f.one_origin(68))
+    let narrowed = f.push(.FloatFromFloat, 4, [wide], 0, f.one_origin(72))
+    let store = f.push(.Store, 0, [address, wide], 0, f.one_origin(76))
+    f.blocks.push(.{ effects: [wide, narrowed, store], end: .Return { value: .Some(narrowed) } })
+    f.float_result = .Some(4)
+    let (tree, source) = precision_tree(move f)
+    let text = tree.write_c(source).text
+    assert tree.result == CType.floating(4) && text.contains("(double)1.0f") && text.contains("(float)")
+}
