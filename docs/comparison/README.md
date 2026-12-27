@@ -41,6 +41,27 @@ The second command compares two six-byte bodies. Each range selects entries, so 
 
 Gutted groups matches after restricting both sets of entries. A pair can be unique in the selection and ambiguous in the full program. Check the unrestricted result before transferring an annotation. The `transfer` command always checks the full projects. In JSON, `Comparison.page.scope` records the ranges and minimum length. `--unique` and `--unmatched` select different rows and cannot be combined.
 
+### Track function matches across builds
+
+Use the two Linux projects above. The destination project keeps the review, and `control_flow-O0` supplies the source functions. Run either comparison method to add candidates. Then compare `gcd` with the optimized function at `0x1001ad0`, record the pair, and accept it after reviewing the diff.
+
+```sh
+gut --project control_flow-O2 track control_flow-O0 --run bytes
+gut --project control_flow-O2 track control_flow-O0 --run mnemonics
+gut --project control_flow-O2 diff control_flow-O0 gcd 0x1001ad0
+gut --project control_flow-O2 pair control_flow-O0 gcd 0x1001ad0 --tag reviewed
+gut --project control_flow-O2 pair control_flow-O0 gcd 0x1001ad0 --decision accept
+gut --project control_flow-O2 track control_flow-O0 --source-at gcd --state accepted --tag reviewed
+```
+
+Both `pair` and the address filters take local function names or entry addresses from the project on their side. Omit `--decision` to create an open manual pair or edit an existing pair's tag. A comparison run adds all candidate pairings from ambiguous groups, including the jump stubs in the mnemonic comparison above. Each row shows its recorded evidence, which can include `manual`, `bytes` and `mnemonics`. Runs add evidence to existing pairs, preserve review decisions and tags, and skip functions already in accepted pairs on their respective sides.
+
+Use `--decision accept` to reserve both functions for a pair. If either function already has an accepted match on that side, use `--decision replace` to reopen conflicting accepted pairs and accept this one. Open alternatives that share either endpoint then appear as `blocked`, even when filters hide the accepted pair. Rejected alternatives keep their `rejected` state. On an existing pair, use `--decision open` to reopen it, `reject` to reject it, or `remove` to delete it. Use `--tag LABEL` to set a tag of 1–64 UTF-8 bytes after trimming or `--untag` to clear it.
+
+Run comparisons separately from listing. Use `track` without `--run` to list pairs, optionally with `--source-at`, `--destination-at`, `--state open|accepted|rejected|blocked` or an exact, case-sensitive `--tag`. Use `--limit` from 1 to 1,000 and pass the returned cursor to `--after` with the same filters. JSON returns the filtered total, current rows and next cursor in `Tracking.page`.
+
+The destination stores each review under the source project name and the identities of the two original files. Keep using the same source name when you resume. If a tracked entry no longer represents a local function, restore that function before continuing. Each review holds up to 4,096 pairs and 2 MiB per journal entry. Undo and redo operate on entire changes, including a comparison run that adds many candidates. Reviewing pairs leaves annotations unchanged. To copy an eligible annotation, [review and apply a transfer](#review-and-copy-an-annotation).
+
 ### Match symbols or defined data
 
 Use the same two Linux projects to find items that moved. Both commands are read-only and require completed analyses for the same processor variant.
