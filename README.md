@@ -177,11 +177,11 @@ When edits would interrupt a long native run, use `python -B tools/check_snapsho
 Add `--workflows` to check, lint and build the CLI while the native tests run. The two processes use separate copies of the same archive, each with its own Blood store. You can keep editing the checkout. The command succeeds only if both suites pass and their package locks remain unchanged.
 
 ```sh
-python -B tools/check_snapshot.py --rev HEAD --workflows --browser PATH_TO_CHROMIUM --jobs 6
+python -B tools/check_snapshot.py --rev HEAD --workflows --tooling --browser PATH_TO_CHROMIUM --jobs 6
 python -B tools/check_snapshot.py --workflows --only discovery diff_records -- -k "discovery" -k "record diff"
 ```
 
-`--jobs` limits concurrent CLI workflows. `--only` selects CLI checks. Arguments after `--` go to `blood test`. The first line tests every workflow and the offline reports. The second runs a focused selection in both suites.
+`--jobs` limits concurrent CLI workflows. `--only` selects CLI checks. Arguments after `--` go to `blood test`. The first line tests every workflow and the offline reports. With `--tooling`, a separate copy of the same commit runs the Python unit tests, validates work assignments and checks generated bindings while the Blood suites run. The second runs a focused selection in both suites.
 
 If another worker already covers native tests for the same commit, use `--workflows-only` for a single isolated CLI build. Add `--report-only` with a browser to exercise just the affected report views. Use `--rev` with the same commit ID on both workers.
 

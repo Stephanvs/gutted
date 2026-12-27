@@ -1,4 +1,4 @@
-"""Run Blood tests against an isolated archive of a trusted local commit."""
+"""Run project checks against isolated copies of a trusted local commit."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -49,19 +49,17 @@ def snapshot(root, commit, folder):
             unpack(archive, folder)
 
 
-def run_suite(folder, commit, blood, commands):
+def run_suite(folder, commit, commands):
     lock = folder / "package.lock"
     pinned = lock.read_bytes()
-    # A fresh Blood store has no accepted head for --frozen test. Check the
-    # committed lock before running any tests and again before reporting success.
-    for stage, command in [("blood pkg", [blood, "pkg", "fetch"]), *commands]:
+    for stage, command in commands:
         print(f"Running {stage} on {commit}", flush=True)
         subprocess.run(command, cwd=folder, check=True)
         if lock.read_bytes() != pinned:
             raise ValueError(f"{stage} changed package.lock")
 
 
-def check(root, revision, test_args, workflows=None, *, graph_browser=None, graph_jobs=None):
+def check(root, revision, test_args, workflows=None, *, graph_browser=None, graph_jobs=None, tooling=False):
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
         cwd=root, text=True,
@@ -71,19 +69,32 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
     if not executable:
         raise FileNotFoundError("Cannot find blood on PATH")
     blood = Path(executable).absolute()
+    # A fresh Blood store has no accepted head for --frozen test.
+    fetch = ("blood pkg", [blood, "pkg", "fetch"])
     with TemporaryDirectory(prefix="gut-test-") as temp:
         folder = Path(temp).resolve() / ("workflows" if test_args is None else "native")
         snapshot(root, commit, folder)
         suites = {}
+        if tooling:
+            tooling_folder = shutil.copytree(folder, folder.with_name("tooling"))
+            python = [sys.executable, "-B"]
+            suites[tooling_folder] = [
+                ("Python unit tests", [*python, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"]),
+                ("work planner validation", [*python, "tools/plan_work.py", "--check"]),
+                ("acceptance workflow validation", [*python, "tools/check_work.py", "--validate"]),
+                ("request generator check", [*python, "tools/request_json.py", "--check"]),
+                ("structure command generator check", [*python, "tools/struct_commands.py", "--check"]),
+            ]
         if test_args is not None:
-            suites[folder] = [("blood test", [blood, "test", *test_args])]
+            suites[folder] = [fetch, ("blood test", [blood, "test", *test_args])]
         if workflows is not None:
             cli = folder
-            if suites:
+            if test_args is not None:
                 # Copy only tracked files, before either compiler can create a store.
                 cli = shutil.copytree(folder, folder.with_name("workflows"))
             (cli / "build").mkdir()
             steps = [
+                fetch,
                 ("blood check", [blood, "check"]),
                 ("blood lint", [blood, "lint"]),
                 ("blood build", [blood, "build", "gutted.cli.main", "-o", "build/gut.exe"]),
@@ -112,7 +123,7 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
                 ])
             suites[cli] = steps
         with ThreadPoolExecutor(max_workers=len(suites)) as pool:
-            tasks = [pool.submit(run_suite, path, commit, blood, steps) for path, steps in suites.items()]
+            tasks = [pool.submit(run_suite, path, commit, steps) for path, steps in suites.items()]
             for task in as_completed(tasks):
                 task.result()
     print(f"Passed snapshot check for {commit}", flush=True)
@@ -124,6 +135,7 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--workflows", action="store_true", help="also check, lint, build and test the CLI in parallel")
     modes.add_argument("--workflows-only", action="store_true", help="check, lint, build and test the CLI without native tests")
+    parser.add_argument("--tooling", action="store_true", help="run Python unit tests and validators in parallel")
     parser.add_argument("--browser", type=Path, help="Chromium executable for offline browser checks")
     parser.add_argument("--graph-viewer", action="store_true",
                         help="build the graph converter and run its browser probes after CLI workflows")
@@ -160,7 +172,7 @@ def main(argv=None):
         options += ["--report-only", *args.report_only]
     try:
         check(ROOT, args.rev, None if args.workflows_only else args.tests[1:], options if run_cli else None,
-              graph_browser=browser if args.graph_viewer else None, graph_jobs=args.jobs)
+              graph_browser=browser if args.graph_viewer else None, graph_jobs=args.jobs, tooling=args.tooling)
     except subprocess.CalledProcessError as error:
         print(f"Snapshot check failed, {error}", file=sys.stderr)
         return error.returncode

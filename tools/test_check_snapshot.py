@@ -15,6 +15,13 @@ from unittest.mock import patch
 import check_snapshot
 
 COMMIT = "4bc1405f" * 5
+TOOLING_STEPS = [
+    ["-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"],
+    ["-B", "tools/plan_work.py", "--check"],
+    ["-B", "tools/check_work.py", "--validate"],
+    ["-B", "tools/request_json.py", "--check"],
+    ["-B", "tools/struct_commands.py", "--check"],
+]
 
 
 def add(archive, name, data=b"", kind=tarfile.REGTYPE):
@@ -25,16 +32,20 @@ def add(archive, name, data=b"", kind=tarfile.REGTYPE):
 
 
 class SnapshotTests(unittest.TestCase):
-    def invoke(self, *args, fail=None, rewrite=None, overlap=False):
+    def invoke(self, *args, fail=None, rewrite=None, overlap=0):
         self.runs = []
         self.folders = {}
         archives = []
-        rendezvous = Barrier(2, timeout=5) if overlap else None
+        rendezvous = Barrier(overlap, timeout=5) if overlap else None
+        tooling_scripts = {step[1] for step in TOOLING_STEPS if step[1] != "-m"}
+        unit_fixture = "tools/test_snapshot_probe.py"
         scripts = {
             "tools/check_cli.py": b"workflow from the commit",
             "tools/check_graph_view.py": b"graph probes from the commit",
             "tools/check_processor_compatibility.py": b"processor checks from the commit",
             "tools/check_oracle_legacy.py": b"legacy checks from the commit",
+            unit_fixture: b"Python unit tests from the commit",
+            **{name: f"{name} from the commit".encode() for name in tooling_scripts},
         }
 
         def revision(command, **kwargs):
@@ -57,19 +68,26 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual((cwd / "package.lock").read_bytes(), b"locked")
             self.assertFalse((cwd / ".git").exists())
             owner = cwd / ".blood/owner"
-            if argv[1] == "pkg":
+            unit_tests = argv[1:3] == ["-B", "-m"]
+            tooling = unit_tests or (argv[1] == "-B" and argv[2] in tooling_scripts)
+            if tooling:
+                self.assertFalse((cwd / ".blood").exists())
+                self.assertFalse((cwd / "build").exists())
+                script = unit_fixture if unit_tests else argv[2]
+                self.assertEqual((cwd / script).read_bytes(), scripts[script])
+            elif argv[1] == "pkg":
                 self.assertFalse((cwd / ".blood").exists())
                 (cwd / ".blood").mkdir()
                 owner.write_text(str(cwd), encoding="utf-8")
             else:
                 self.assertEqual(owner.read_text(encoding="utf-8"), str(cwd))
-            if rendezvous and argv[1] in ("test", "check"):
+            if rendezvous and (argv[1] in ("test", "check") or unit_tests):
                 rendezvous.wait()
             if fail in argv[1:3]:
                 raise subprocess.CalledProcessError(17, argv)
             if argv[1] == "build":
                 (cwd / argv[-1]).write_bytes(b"built here")
-            if argv[1] == "-B":
+            if argv[1] == "-B" and not tooling:
                 self.assertEqual((cwd / argv[2]).read_bytes(), scripts[argv[2]])
                 self.assertEqual((cwd / argv[3]).read_bytes(), b"built here")
             if rewrite in argv[1:3]:
@@ -122,7 +140,7 @@ class SnapshotTests(unittest.TestCase):
         relative = os.path.relpath(browser) if browser.drive == Path.cwd().drive else str(browser)
         status, output = self.invoke("--rev", "HEAD~3", "--workflows", "--browser", relative, "--jobs", "3",
                                      "--only", "dump", "reading", "--only", "navigation", "--", "-k", "call sites",
-                                     overlap=True)
+                                     overlap=2)
         self.assertEqual(status, 0, output)
         self.assertEqual(self.revision, "HEAD~3^{commit}")
         self.assertIn(f"Passed snapshot check for {COMMIT}", output)
@@ -139,6 +157,49 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(cli[cli.index("--jobs") + 1], "3")
         start = cli.index("--only") + 1
         self.assertEqual(cli[start:start + 3], ["dump", "reading", "navigation"])
+
+    def test_native_workflows_and_tooling_overlap_in_three_private_copies(self):
+        status, output = self.invoke("--rev", "HEAD~3", "--tooling", "--workflows", "--only", "dump",
+                                     "--", "-k", "metrics", overlap=3)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(self.revision, "HEAD~3^{commit}")
+        self.assertIn(f"Passed snapshot check for {COMMIT}", output)
+        self.assertEqual(len(self.folders), 3)
+        self.assertCountEqual([[command[1:] for command in commands] for commands in self.folders.values()], [
+            [["pkg", "fetch"], ["test", "-k", "metrics"]],
+            [["pkg", "fetch"], ["check"], ["lint"], ["build", "gutted.cli.main", "-o", "build/gut.exe"],
+             ["-B", "tools/check_cli.py", "build/gut.exe", "--only", "dump"]],
+            TOOLING_STEPS,
+        ])
+        tooling = next(commands for commands in self.folders.values() if commands[0][1:3] == ["-B", "-m"])
+        self.assertEqual(tooling, [[sys.executable, *args] for args in TOOLING_STEPS])
+
+    def test_tooling_preserves_native_and_workflows_only_selection(self):
+        for options, blood_stage, absent_stage in [
+            ((), "test", "check"),
+            (("--workflows-only", "--only", "dump"), "check", "test"),
+        ]:
+            with self.subTest(options=options):
+                status, output = self.invoke("--tooling", *options, overlap=2)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(len(self.folders), 2)
+                suites = [[command[1:] for command in commands] for commands in self.folders.values()]
+                self.assertIn(TOOLING_STEPS, suites)
+                self.assertIn([blood_stage], self.runs)
+                self.assertNotIn([absent_stage], self.runs)
+
+    def test_tooling_aborts_on_validator_failure_or_lock_change(self):
+        for index, step in enumerate(TOOLING_STEPS):
+            for fault, expected, message in [("fail", 17, "Snapshot check failed"),
+                                             ("rewrite", 1, "changed package.lock")]:
+                with self.subTest(step=step, fault=fault):
+                    status, output = self.invoke("--tooling", **{fault: step[1]})
+                    self.assertEqual(status, expected, output)
+                    self.assertIn(message, output)
+                    self.assertNotIn("Passed snapshot check", output)
+                    tooling = next(commands for commands in self.folders.values()
+                                   if commands[0][1:3] == ["-B", "-m"])
+                    self.assertEqual(tooling, [[sys.executable, *args] for args in TOOLING_STEPS[:index + 1]])
 
     def test_workflows_only_uses_one_store_and_selects_browser_probes(self):
         browser = str(Path(__file__).resolve())
