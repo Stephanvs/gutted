@@ -313,6 +313,18 @@ class SnapshotTests(unittest.TestCase):
                     f"Running graph viewer probes on {COMMIT}",
                 ])
 
+    def test_full_snapshot_gives_the_longer_cli_and_report_suite_the_spare_workers(self):
+        browser = str(Path(__file__).resolve())
+        for jobs in (2, 6, 12):
+            with self.subTest(jobs=jobs):
+                status, output = self.invoke("--workflows-only", "--browser", browser, "--graph-viewer",
+                                             "--jobs", str(jobs), acceptance_overlap=True)
+                self.assertEqual(status, 0, output)
+                self.assertCountEqual(self.runs[-2:], [
+                    ["-B", "tools/check_cli.py", "build/gut.exe", "--browser", browser, "--jobs", str(jobs - 1)],
+                    ["-B", "tools/check_graph_view.py", "build/graph.exe", "--browser", browser, "--jobs", "1"],
+                ])
+
     def test_graph_and_cli_report_probes_overlap_with_a_shared_worker_budget(self):
         browser = str(Path(__file__).resolve())
         options = ("--workflows-only", "--browser", browser, "--graph-viewer", "--only", "reading", "dump",

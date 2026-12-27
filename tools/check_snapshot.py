@@ -121,7 +121,8 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
                 ("blood lint", [blood, "lint"]),
                 ("blood build", [blood, "build", "gutted.cli.main", "-o", "build/gut.exe"]),
             ]
-            if "--only" not in workflows and "--report-only" not in workflows:
+            full = "--only" not in workflows and "--report-only" not in workflows
+            if full:
                 steps.extend([
                     ("blood build gutted.tools.processor_compatibility.main",
                      [blood, "build", "gutted.tools.processor_compatibility.main", "-o", "build/processors.exe"]),
@@ -136,7 +137,9 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
             graph_budget = graph_jobs
             overlap = graph_browser is not None and graph_jobs is not None and graph_jobs > 1
             if overlap:
-                graph_budget = min(3, graph_jobs // 2)
+                # The full CLI and report suite outlasts even serial graph
+                # probes. Reserve its workers for the duration of the run.
+                graph_budget = 1 if full else min(3, graph_jobs // 2)
                 cli_budget = str(graph_jobs - graph_budget)
                 if "--jobs" in cli_options:
                     cli_options[cli_options.index("--jobs") + 1] = cli_budget
