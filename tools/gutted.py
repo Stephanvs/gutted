@@ -1407,7 +1407,7 @@ class Gutted(CliClient):
             'case_labels\n'
             '    Override --numbers for switch labels: natural, decimal, hex, octal, binary or char\n'
             'literal\n'
-            '    Override one integer token in printed order, starting at 1 (e.g. 3=hex). Modes match --numbers\n'
+            '    Override one integer token in printed order (e.g. 3=hex). Use a --numbers mode, negate, complement, enum:NAME or field:NAME\n'
             'integer_suffixes\n'
             '    Mark unsigned 32-bit and all 64-bit integer literals with C suffixes\n'
             'line_comments\n'
