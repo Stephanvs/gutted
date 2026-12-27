@@ -255,6 +255,8 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
     let extents: Vec<FrameExtent> = Vec.filled(starts.len(), FrameExtent {})
     let counters = rising_counters(f)
     let parents = f.dominators(order)
+    let positions = Vec.filled(f.blocks.len(), std.u32.MAX)
+    for at in 0..order.len() { positions[order[at].index] = at.to_u32() }
     // The blocks that read or write through each address.
     let users: Map<gutted.ir.ValueId, Vec<(u32, u8)>> = Map.new()
     for block in order {
@@ -279,7 +281,7 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
             if object == starts.len() || starts[object] != start { continue }
             let size: Option<i64> = if f.op(id) is .Add && !others.contains(id) && users.lookup(id) is .Some(uses) {
                 let (index, _) = index_and_distance(f, f.arg(id, 1 - at.to_u32()))
-                reach_with_index(f, parents, counters, index, uses)
+                reach_with_index(f, parents, positions, counters, index, uses)
             } else { .None }
             if distance != 0 { extents[object].displaced = true }
             if size is .Some(size) {
@@ -308,7 +310,7 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
 
 /// The bytes from the start of an object that accesses with this index can touch, if the index has a limit in all
 /// blocks that use it.
-priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gutted.ir.ValueId>, index: gutted.ir.ValueId, users: [(u32, u8)]) -> Option<i64> {
+priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], positions: [u32], counters: Set<gutted.ir.ValueId>, index: gutted.ir.ValueId, users: [(u32, u8)]) -> Option<i64> {
     let (wide_number, scale) = match f.op(index) {
         .Mul => (f.arg(index, 0), f.constant(f.arg(index, 1))?),
         .Shl => {
@@ -323,11 +325,12 @@ priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gu
     if f.op(number) is .SignExtend | .ZeroExtend { number = f.arg(number, 0) }
     let bits = f.bits(number)
     let sign_clear = bits < 8 * f.width(number).to_u32()
-    let bit_limit = if bits <= 16 && (!signed || sign_clear) { (1u64 << bits) - 1 } else { 0x1_0000 }
+    let bit_limit = if bits <= 16 && (!signed || sign_clear) { (1u64 << bits) - 1 } else { UNKNOWN_FRAME_INDEX }
     let nonnegative = sign_clear || counters.contains(number)
+    let index_values = FrameIndexValues { narrow: number, wide: wide_number, sign_extended: signed }
     let most: i64 = 0
     for user in users {
-        let highest = if bit_limit == 0 { 0 } else { std.num.min(bit_limit, limit_of(f, parents, user.0, number, wide_number, nonnegative)) }
+        let highest = if bit_limit == 0 { 0 } else { std.num.min(bit_limit, limit_of(f, parents, positions, user.0, index_values, nonnegative)) }
         if highest > 0xFFFF || scale > 0xFFFF { return .None }
         let limit = highest * scale
         if limit > (gutted.ir.mask_of(f.width(index)) >> 1) { return .None }
@@ -336,40 +339,86 @@ priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gu
     .Some(most)
 }
 
-/// Collect the bounds that hold on the path to this access. Sign extension preserves signed comparisons.
-priv fn limit_of(f: gutted.ir.Function, parents: [u32], block: u32, number: gutted.ir.ValueId, extended: gutted.ir.ValueId, known_nonnegative: bool) -> u64 {
-    let sign_extended = f.op(extended) is .SignExtend
-    let cap = if sign_extended { std.num.min(0xFFFFu64, gutted.ir.sign_of(f.width(number)) - 1) } else { 0xFFFF }
+priv const UNKNOWN_FRAME_INDEX: u64 = 0x1_0000
+
+@derive(Copy)
+priv struct FrameIndexValues { narrow: gutted.ir.ValueId, wide: gutted.ir.ValueId, sign_extended: bool }
+
+@derive(Copy)
+priv struct FrameIndexBounds { upper: u64 = UNKNOWN_FRAME_INDEX, signed_upper: u64 = UNKNOWN_FRAME_INDEX, nonnegative: bool }
+
+priv fn FrameIndexBounds.limit(bounds: FrameIndexBounds) -> u64 {
+    if bounds.nonnegative { std.num.min(bounds.upper, bounds.signed_upper) } else { bounds.upper }
+}
+
+/// A conditional edge can bound either SSA value. Sign extension preserves signed comparisons.
+priv fn FrameIndexBounds.on_edge(bounds: FrameIndexBounds, f: gutted.ir.Function, values: FrameIndexValues, from: u32, to: u32) -> FrameIndexBounds {
+    let .Branch { condition, yes, no } = f.blocks[from].end else { return bounds }
+    if yes == no || (yes.index != to && no.index != to) { return bounds }
+    let .Some(bound) = range_test(f, condition, yes.index == to) else { return bounds }
+    if bound.id != values.narrow && bound.id != values.wide { return bounds }
+    let .Ordered { signed, upper, inclusive } = bound.relation else { return bounds }
+    let wide = bound.id != values.narrow
+    let shares_sign = !wide || values.sign_extended
+    let width = f.width(bound.id)
+    let more = bounds
+    if !upper {
+        if signed && shares_sign && gutted.ir.signed(bound.number, width) >= (if inclusive { 0 } else { -1 }) { more.nonnegative = true }
+        return more
+    }
+    if (signed && bound.number >= gutted.ir.sign_of(width)) || (!inclusive && bound.number == 0) { return bounds }
+    let limit = if inclusive { bound.number } else { bound.number - 1 }
+    let cap = if !wide && values.sign_extended { std.num.min(0xFFFFu64, gutted.ir.sign_of(width) - 1) } else { 0xFFFF }
+    if limit > cap { return bounds }
+    // A zero-extended value is already nonnegative in its wider type.
+    if signed && shares_sign { more.signed_upper = std.num.min(more.signed_upper, limit) }
+    else { more.upper = std.num.min(more.upper, limit) }
+    more
+}
+
+priv fn limit_of(f: gutted.ir.Function, parents: [u32], positions: [u32], block: u32, values: FrameIndexValues, nonnegative: bool) -> u64 {
     let at = block
-    let highest = 0x1_0000u64
-    let signed_highest = 0x1_0000u64
-    let nonnegative = known_nonnegative
+    let bounds = FrameIndexBounds { nonnegative }
+    let merge: Option<u32> = .None
     for _ in 0u32..64 {
         let below = at
         at = parents[below]
         if at == below { break }
-        let .Branch { condition, yes, no } = f.blocks[at].end else { continue }
-        if yes == no || (yes.index != below && no.index != below) ||
-            f.blocks[below].before.len() != 1 || f.blocks[below].before[0].index != at { continue }
-        let .Some(bound) = range_test(f, condition, yes.index == below) else { continue }
-        if bound.id != number && bound.id != extended { continue }
-        let .Ordered { signed, upper, inclusive } = bound.relation else { continue }
-        let wide = bound.id != number
-        let shares_sign = !wide || sign_extended
-        let width = f.width(bound.id)
-        if !upper {
-            if signed && shares_sign && gutted.ir.signed(bound.number, width) >= (if inclusive { 0 } else { -1 }) { nonnegative = true }
+        let before = f.blocks[below].before
+        if before.len() == 1 && before[0].index == at {
+            bounds = bounds.on_edge(f, values, at, below)
+            if bounds.limit() == 0 { return 0 }
+        } else if before.len() > 1 && merge.is_none() {
+            merge = .Some(below)
+        }
+    }
+    let .Some(join) = merge else { return bounds.limit() }
+    incoming_index_limit(f, positions, join, values, bounds)
+}
+
+/// Each route to the merge must prove its own limit. A backward edge may carry a new value through a phi.
+priv fn incoming_index_limit(f: gutted.ir.Function, positions: [u32], join: u32, values: FrameIndexValues, bounds: FrameIndexBounds) -> u64 {
+    let fallback = bounds.limit()
+    let open: Vec<(u32, FrameIndexBounds)> = [(join, bounds)]
+    let largest: u64 = 0
+    let remaining: u32 = 64
+    while open.try_pop() is .Some((to, along)) {
+        let limit = along.limit()
+        if limit < fallback {
+            largest = std.num.max(largest, limit)
             continue
         }
-        if (signed && bound.number >= gutted.ir.sign_of(width)) || (!inclusive && bound.number == 0) { continue }
-        let limit = if inclusive { bound.number } else { bound.number - 1 }
-        if limit > (if wide { 0xFFFF } else { cap }) { continue }
-        // A zero-extended value is already nonnegative in its wider type.
-        if signed && shares_sign { signed_highest = std.num.min(signed_highest, limit) }
-        else { highest = std.num.min(highest, limit) }
-        if highest == 0 || (nonnegative && signed_highest == 0) { break }
+        let before = f.blocks[to].before
+        if before.is_empty() { return fallback }
+        for from in before {
+            if remaining == 0 { return fallback }
+            remaining -= 1
+            if positions[from.index] == std.u32.MAX { continue }
+            if positions[from.index] >= positions[to] { return fallback }
+            open.push((from.index, along.on_edge(f, values, from.index, to)))
+        }
     }
-    if nonnegative { std.num.min(highest, signed_highest) } else { highest }
+    largest
 }
 
 /// Removes stores of registers that hold nothing to the frame. Compilers push any register to make room.
