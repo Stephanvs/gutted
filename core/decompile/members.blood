@@ -23,56 +23,77 @@ priv fn scalar_member(of: gutted.model.Type) -> Option<gutted.model.Type> {
 }
 
 /// Bound the work and the amount of an unfamiliar declaration copied into a single function.
-/// Copy only scalar names and representations, never a nested aggregate or callback.
-priv fn member_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<(Record, Vec<(u64, gutted.model.Type)>)> {
+/// Copy only field names and shallow type references before following any declaration.
+priv fn member_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<(Record, Vec<(u64, gutted.model.Type, bool)>)> {
     let declaration = lens.declaration_view(tag)?
     let .Struct { size, fields } = declaration.shape else { return .None }
-    if fields.is_empty() || fields.len() > 256 || declaration.name.is_empty() || declaration.name.len() > 256 { return .None }
+    if fields.is_empty() || fields.len() > 256 || size > std.i64.MAX.to_u64() || declaration.name.is_empty() || declaration.name.len() > 256 { return .None }
     let record = Record { name: identifier(declaration.name), size, fields: [], declaration: .Some(tag) }
     let names: Set<str> = Set.new()
-    let types: Vec<(u64, gutted.model.Type)> = []
+    let types: Vec<(u64, gutted.model.Type, bool)> = []
     for field in fields {
         if field.bits.is_some() || field.name.is_empty() || field.name.len() > 256 || record.names.contains(field.offset) { return .None }
         let name = identifier(field.name)
         if !names.insert(name.clone()) { return .None }
-        types.push((field.offset, scalar_member(field.of)?))
+        types.push((field.offset, scalar_member(field.of)?, field.of is .Named(_)))
         record.names.insert(field.offset, move name)
     }
     .Some((move record, move types))
 }
 
-/// Only accept a layout the C compiler will reproduce with natural alignment, including tail padding.
+priv struct PendingLayouts {
+    definitions: Map<gutted.model.TypeId, (u32, u64)> = Map.new()
+    active: Vec<gutted.model.TypeId> = []
+    remaining: u64 = 256
+}
+
+/// Only accept layouts C will reproduce with natural alignment, including tail padding.
+/// By-value children are emitted before their parents.
 priv fn named_record(
     mut lens: gutted.model.Lens, mut aliases: Map<gutted.model.TypeId, Option<Alias>>, tag: gutted.model.TypeId,
-) -> Option<Record> {
+    mut records: Vec<Record>, defined: Map<gutted.model.TypeId, (u32, u64)>, mut pending: PendingLayouts,
+) -> Option<(u32, u64)> {
+    if defined.lookup(tag) is .Some(layout) { return .Some(layout) }
+    if pending.definitions.lookup(tag) is .Some(layout) { return .Some(layout) }
+    if pending.active.len() == 8 || pending.active.contains(tag) || pending.remaining == 0 { return .None }
     let (record, types) = member_layout(mut lens, tag)?
+    if types.len() > pending.remaining { return .None }
+    pending.remaining -= types.len()
+    pending.active.push(tag)
     let next: u64 = 0
     let alignment: u64 = 1
-    for (offset, field) in types {
+    for (offset, field, direct_name) in types {
         let resolved = representation(mut lens, mut aliases, field) ?? field.clone()
-        let of = model_type(scalar_member(resolved)?, 0).ok()?
-        let width = of.size().to_u64()
-        if width == 0 || width > 8 { return .None }
-        next = (next + width - 1) / width * width
-        if offset != next { return .None }
+        let (of, width, align) = if direct_name && resolved is .Named(child) {
+            let (index, align) = named_record(mut lens, mut aliases, child, mut records, defined, mut pending)?
+            (CType { base: .Record(index) }, records[index].size, align)
+        } else {
+            let scalar = model_type(scalar_member(resolved)?, 0).ok()?
+            let width = scalar.size().to_u64()
+            if width == 0 || width > 8 { return .None }
+            (scalar, width, width)
+        }
+        next = (next + align - 1) / align * align
+        if offset != next || next > record.size || width > record.size - next { return .None }
         record.fields.push((offset, of))
         next += width
-        alignment = std.num.max(alignment, width)
+        alignment = std.num.max(alignment, align)
     }
     if (next + alignment - 1) / alignment * alignment != record.size { return .None }
-    .Some(move record)
+    let index = records.len().to_u32()
+    records.push(move record)
+    let _ = pending.active.try_pop()
+    pending.definitions.insert(tag, (index, alignment))
+    .Some((index, alignment))
 }
 
 /// Collect the evidence before changing any types. A single conflicting use disqualifies this base.
-priv fn Typing.member_types(t: Typing, f: gutted.ir.Function, record: Record, accesses: [MemoryUse]) -> Option<Map<u32, CType>> {
+priv fn Typing.member_types(t: Typing, f: gutted.ir.Function, record: u32, accesses: [MemoryUse]) -> Option<Map<u32, CType>> {
     let loads: Map<u32, CType> = Map.new()
     for access in accesses {
         if access.is_indexed || access.offset < 0 { return .None }
-        let offset = access.offset.to_u64()
-        let at = record.fields.view_of().partition_point { field => field.0 < offset }
-        if at == record.fields.len() || record.fields[at].0 != offset { return .None }
-        let of = record.fields[at].1
-        if of.size() != access.size { return .None }
+        let path = field_path(t.records, record, access.offset.to_u64(), access.size)?
+        let of = path[path.len() - 1].1
         if f.op(access.value) is .Constant { continue }
         let class = t.find(access.value)
         let facts = t.facts[class]
@@ -93,21 +114,24 @@ priv fn name_records(
         let _ = candidates.remove(at)
         let _ = candidates.remove(t.leader[at])
     }
-    let defined: Map<gutted.model.TypeId, u32> = Map.new()
+    let defined: Map<gutted.model.TypeId, (u32, u64)> = Map.new()
     let rejected: Set<gutted.model.TypeId> = Set.new()
     for id in values {
         let .Some(tag) = candidates.lookup(id.index) else { continue }
         if f.width(id) != 8 || t.facts[id.index].accesses.is_empty() || t.facts[id.index].declared.is_some() || rejected.contains(tag) { continue }
-        let index = defined.lookup(tag) ?? {
-            let .Some(record) = named_record(mut lens, mut aliases, tag) else { let _ = rejected.insert(tag); continue }
-            t.records.push(move record)
-            (t.records.len() - 1).to_u32()
+        let start = t.records.len()
+        let pending = PendingLayouts {}
+        let found: Option<(u32, Map<u32, CType>)> = .None
+        if named_record(mut lens, mut aliases, tag, mut t.records, defined, mut pending) is .Some((index, _)) {
+            if t.member_types(f, index, t.facts[id.index].accesses) is .Some(loads) { found = .Some((index, move loads)) }
+        } else {
+            let _ = rejected.insert(tag)
         }
-        let .Some(loads) = t.member_types(f, t.records[index], t.facts[id.index].accesses) else {
-            if !defined.contains(tag) { let _ = t.records.try_pop() }
+        let .Some((index, loads)) = found else {
+            while t.records.len() > start { let _ = t.records.try_pop() }
             continue
         }
-        defined.insert(tag, index)
+        pending.definitions.for_each { id, layout => defined.insert(id, layout) }
         t.facts[id.index].record = .Some(index)
         loads.for_each { class, of => t.facts[class].declared = .Some(of) }
     }
