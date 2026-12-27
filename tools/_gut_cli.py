@@ -1,6 +1,7 @@
 """Subprocess transport for the generated Gutted CLI client."""
 
 import json
+import os
 import subprocess
 from collections.abc import Sequence
 from os import PathLike, fspath
@@ -128,7 +129,7 @@ def _failure(stderr: bytes, returncode: int, partial: list[JsonValue]) -> Gutted
 
 
 class CliClient:
-    """Run the CLI using UTF-8 JSON and an optional project working directory."""
+    """Run the CLI using UTF-8 JSON with optional working directory, cache, and library paths."""
 
     def __init__(
         self,
@@ -136,6 +137,8 @@ class CliClient:
         project: str | PathLike[str] | None = None,
         *,
         cwd: str | PathLike[str] | None = None,
+        cache: str | PathLike[str] | None = None,
+        library: str | PathLike[str] | None = None,
         suggest: bool = False,
         timeout: float | None = None,
     ) -> None:
@@ -151,6 +154,8 @@ class CliClient:
         if suggest:
             self._prefix.append("--suggest")
         self._cwd = None if cwd is None else _path(cwd, "cwd")
+        self._cache = None if cache is None else _path(cache, "cache")
+        self._library = None if library is None else _path(library, "library")
         self._timeout = timeout
 
     def _invoke(
@@ -167,7 +172,12 @@ class CliClient:
         if output is not None:
             argv.extend(("--output", _path(output, "output")))
         argv.extend((command, *option_args, "--", *positional_args))
-        result = subprocess.run(argv, cwd=self._cwd, timeout=self._timeout, capture_output=True)
+        environment = os.environ.copy()
+        if self._cache is not None:
+            environment["GUT_CACHE"] = self._cache
+        if self._library is not None:
+            environment["GUT_LIBRARY"] = self._library
+        result = subprocess.run(argv, cwd=self._cwd, env=environment, timeout=self._timeout, capture_output=True)
 
         partial: list[JsonValue] = []
         if command == "identify":

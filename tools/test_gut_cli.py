@@ -1,9 +1,12 @@
 """Exercise the local Gutted CLI client with fixture subprocess responses."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -66,6 +69,53 @@ class GutCliTests(unittest.TestCase):
         self.assertEqual(argv[command + 1:], ["--append", "--", name, comment])
         self.assertEqual(Path(kwargs["cwd"]), self.root)
         self.assertEqual(kwargs["timeout"], 2.75)
+
+    def test_concurrent_clients_keep_environment_overrides_and_working_directories_separate(self):
+        first_cwd = self.root / "first project"
+        second_cwd = self.root / "second project"
+        cache = Path("relative cache")
+        library = Path("relative library.gut")
+        first = _gut_cli.CliClient(self.executable, cwd=first_cwd, cache=cache, library=library)
+        second = _gut_cli.CliClient(self.executable, cwd=second_cwd, cache="")
+        barrier = Barrier(2, timeout=5)
+        finish = self.run.side_effect
+
+        def finish_together(argv, **kwargs):
+            barrier.wait()
+            return finish(argv, **kwargs)
+
+        self.run.side_effect = finish_together
+        ambient = {"GUT_CACHE": "ambient cache", "GUT_LIBRARY": "ambient library", "GUT_CLI_TEST": "inherited"}
+        with patch.dict(os.environ, ambient):
+            parent_environment = os.environ.copy()
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                first_reply = executor.submit(first._invoke, "overview")
+                second_reply = executor.submit(second._invoke, "overview")
+                self.assertEqual(first_reply.result(), DONE)
+                self.assertEqual(second_reply.result(), DONE)
+            self.assertEqual(dict(os.environ), parent_environment)
+
+        self.assertEqual(self.run.call_count, 2)
+        environments = {Path(call.kwargs["cwd"]): call.kwargs["env"] for call in self.run.call_args_list}
+        self.assertEqual(environments[first_cwd], {
+            **parent_environment, "GUT_CACHE": str(cache), "GUT_LIBRARY": str(library),
+        })
+        self.assertEqual(environments[second_cwd], {**parent_environment, "GUT_CACHE": ""})
+        self.assertIsNot(environments[first_cwd], environments[second_cwd])
+
+    def test_omitted_paths_inherit_the_environment_at_each_invocation(self):
+        for value in ("first", "second"):
+            with patch.dict(os.environ, {"GUT_CACHE": value, "GUT_LIBRARY": value, "GUT_CLI_TEST": value}):
+                self.client._invoke("overview")
+                _, kwargs = self.invocation()
+                self.assertEqual(kwargs["env"], os.environ.copy())
+
+    def test_invalid_cache_and_library_types_are_refused_at_construction(self):
+        for option in ("cache", "library"):
+            for value in (b"bytes path", 42):
+                with self.subTest(option=option, value=value), self.assertRaisesRegex(TypeError, option):
+                    _gut_cli.CliClient(self.executable, **{option: value})
+        self.run.assert_not_called()
 
     def test_repeated_options_keep_order_and_literals_and_omit_disabled_options(self):
         result = self.client._invoke("find-types", options=(
