@@ -273,7 +273,7 @@ click('#filter-cancel');
 
 RANGE_CHECKS = r"""
 const namesOfRows = () => all('.item span:first-child').map(node => node.textContent);
-const storageKey = id => 'gutted.filter.v1:' + location.pathname + ':' + id;
+const storageKey = filterStorageKey;
 const stored = id => JSON.parse(localStorage.getItem(storageKey(id)));
 const remember = el('filter-remember'), notice = el('filter-message');
 const change = (control,value) => {
@@ -316,7 +316,15 @@ check(namesOfRows().join() === functions[1].name && one('.item small mark').text
       'adjacent 64-bit addresses remain distinct across decimal and hex');
 newRule('at','between','0xfffffffffffffffe..18446744073709551615');
 click('#filter-apply');
-check(namesOfRows().join() === functions.slice(0,2).map(row => row.name).join(), 'include both endpoints');
+const inclusiveNames = functions.slice(0,2).map(row => row.name).join();
+check(namesOfRows().join() === inclusiveNames, 'include both endpoints');
+click('#filter-options');
+const reversed = one('#filter-conditions input');
+reversed.value = '0xffffffffffffffff..0xfffffffffffffffe';
+click('#filter-apply');
+check(el('filter-dialog').open && !reversed.validity.valid && namesOfRows().join() === inclusiveNames,
+      'reject reversed bounds without changing a previously applied numeric filter');
+click('#filter-cancel');
 search('gcd');
 check(namesOfRows().join() === 'gcd' && !stored('names'), 'quick query intersects the range without opting in');
 original.forEach((address,i) => { functions[i].at = address; });
@@ -400,6 +408,130 @@ try {
 }
 """
 
+TYPED_FILTER = r"""
+const displayed = () => all('.item > span:first-child').map(cell => cell.textContent);
+const remembered = mode => localStorage.getItem(filterStorageKey(mode));
+const filterDialog = el('filter-dialog');
+function typedRule(key,comparison,bounds,query='',persist=false) {
+    click('#filter-options');
+    click('#filter-reset');
+    click('#filter-add');
+    const [column,match,value] = el('filter-conditions').lastElementChild.children;
+    check(Array.from(column.options).some(option => option.value === key),'offer the ' + key + ' column');
+    column.value = key;
+    column.dispatchEvent(new Event('change'));
+    check(Array.from(match.options).some(option => option.value === comparison),'offer ' + comparison + ' for ' + key);
+    match.value = comparison;
+    match.dispatchEvent(new Event('change'));
+    value.value = bounds;
+    el('filter-search').value = query;
+    el('filter-remember').checked = persist;
+    return value;
+}
+"""
+
+DATE_CHECKS = TYPED_FILTER + r"""
+click('#strings');
+const row = views.strings.rows[0];
+const days = ['2000-02-29','2024-02-28','2024-02-29','2024-03-01','2024-03-02',
+    '1900-02-29','2023-02-29','2024-2-29','2024-02-29T00:00:00Z','before 2024-02-29'];
+const quoted = values => values.map(value => '"' + value + '"').join();
+views.strings.rows = days.map(day => ({...row,text:'"' + day + '"'}));
+search('');
+const inclusive = '2024-02-29..2024-03-01';
+const range = typedRule('date','between',inclusive,'',true);
+const hint = el(range.getAttribute('aria-describedby'));
+check(hint?.textContent.includes('YYYY-MM-DD') && el('filter-apply').getBoundingClientRect().bottom <= innerHeight &&
+      one('#filter-dialog .content').scrollWidth <= one('#filter-dialog .content').clientWidth,
+      'date format is explained and range controls fit the dialog');
+click('#filter-apply');
+const matches = quoted(['2024-02-29','2024-03-01']);
+const saved = remembered('strings');
+check(!filterDialog.open && displayed().join() === matches && JSON.parse(saved)?.conditions[0].text === inclusive,
+      'apply and remember an inclusive range across leap day and the month boundary');
+
+click('#filter-options');
+const bounds = one('#filter-conditions input');
+for (const bad of ['2024-03-01..2024-02-29','1900-02-29..2024-03-01','2023-02-29..2024-03-01','0000-01-01..2024-03-01',
+        '2024-02-29..2024-04-31','2024-2-29..2024-03-01','2024-02-29..','2024-02-29T00:00:00Z..2024-03-01']) {
+    bounds.value = bad;
+    bounds.dispatchEvent(new Event('input'));
+    click('#filter-apply');
+    check(filterDialog.open && !bounds.validity.valid && document.activeElement === bounds &&
+          displayed().join() === matches && remembered('strings') === saved,
+          'reject ' + bad + ' and preserve the applied rows and browser copy');
+}
+click('#filter-cancel');
+for (const [mode,value,wanted] of [
+    ['date','2000-02-29',['2000-02-29']],
+    ['min','2024-03-01',['2024-03-01','2024-03-02']],
+    ['max','2024-02-28',['2000-02-29','2024-02-28']],
+]) {
+    typedRule('date',mode,value);
+    click('#filter-apply');
+    check(displayed().join() === quoted(wanted),'match ' + mode + ' with strict dates and inclusive bounds');
+}
+check(!remembered('strings'),'turning off Remember removes the browser copy');
+"""
+
+REOPEN_CHECKS = TYPED_FILTER + r"""
+const phaseKey = 'gutted.test.filter-reopen:' + location.pathname;
+const phase = sessionStorage.getItem(phaseKey);
+const ownKey = filterStorageKey('names');
+const prefix = 'gutted.filter.v2:' + location.pathname + ':';
+const identity = ownKey.slice(prefix.length,-':names'.length);
+check(ownKey.startsWith(prefix) && ownKey.endsWith(':names') && identity.length > 0,
+      'remembered filters are scoped by the current report path, identity and table');
+const otherKey = prefix + identity + '-other:names';
+function reopen(next) {
+    sessionStorage.setItem(phaseKey,next);
+    document.body.dataset.result = 'Reload did not reach phase ' + next;
+    location.reload();
+}
+if (!phase) {
+    typedRule('at','number',functions[0].at,'gcd',true);
+    click('#filter-apply');
+    check(displayed().join() === 'gcd','save the function search with an exact address rule');
+    localStorage.setItem(otherKey,JSON.stringify({...JSON.parse(remembered('names')),search:'main',conditions:[]}));
+    click('#strings');
+    const pair = views.strings.rows.find(row => row.text === '"%s%s"');
+    typedRule('storage','number',pair.storage,'copy_twice',true);
+    click('#filter-apply');
+    check(displayed().join() === '"%s%s"','save a different remembered string filter');
+    click('#imports');
+    typedRule('site','between','0x100214f..0x100216e','snprintf',true);
+    click('#filter-apply');
+    check(displayed().join() === 'snprintf,snprintf','save both inclusive import call sites');
+    reopen('restore');
+    return;
+}
+if (phase === 'restore') {
+    check(el('query').value === 'gcd' && displayed().join() === 'gcd', 'reopen with the remembered function filter');
+    click('#strings');
+    check(el('query').value === 'copy_twice' && displayed().join() === '"%s%s"', 'restore the separate string filter');
+    click('#imports');
+    check(el('query').value === 'snprintf' && displayed().join() === 'snprintf,snprintf', 'restore the separate import filter');
+    click('#filter-options');
+    const [column,mode,bounds] = el('filter-conditions').lastElementChild.children;
+    check(column.value === 'site' && mode.value === 'between' && bounds.value === '0x100214f..0x100216e' &&
+          el('filter-remember').checked,'reopen the dialog with the restored typed comparison and Remember enabled');
+    click('#filter-cancel');
+    click('#names');
+    click('#filter-options');
+    el('filter-remember').checked = false;
+    click('#filter-apply');
+    check(!remembered('names') && remembered('strings') && remembered('imports'), 'forget only the active table');
+    reopen('forgotten');
+    return;
+}
+check(phase === 'forgotten' && el('query').value === '' && displayed().length === functions.length &&
+      JSON.parse(localStorage.getItem(otherKey)).search === 'main',
+      'with no saved filter for this identity, reopening ignores the other report’s record at the same path');
+click('#strings');
+check(el('query').value === 'copy_twice' && displayed().join() === '"%s%s"', 'the other table still restores after opting out');
+sessionStorage.removeItem(phaseKey);
+"""
+
 REGEX_CHECKS = r"""
 const names = () => all('.item span:first-child').map(node => node.textContent);
 const find = el('filter-search'), match = el('filter-match'), warning = el('filter-message');
@@ -412,7 +544,7 @@ el('filter-remember').checked = true;
 click('#filter-apply');
 check(names().join() === 'gcd,main' && all('.item mark').map(node => node.textContent).join() === 'gcd,main',
       'match alternatives without changing the displayed case');
-const stored = () => JSON.parse(localStorage.getItem('gutted.filter.v1:' + location.pathname + ':names'));
+const stored = () => JSON.parse(localStorage.getItem(filterStorageKey('names')));
 for (const bad of ['[a', '(?=a)', 'a{700}', 'a'.repeat(257)]) {
     search(bad);
     check(!warning.hidden && !one('.item') && stored().search === '^(GCD|main)$',
@@ -534,7 +666,7 @@ value.value = 'gcd';
 el('filter-action').value = 'mark';
 el('filter-remember').checked = true;
 click('#filter-apply');
-const storage = 'gutted.filter.v1:' + location.pathname + ':names';
+const storage = filterStorageKey('names');
 const before = localStorage.getItem(storage);
 keyOn(one('.filter-hit'),'Delete');
 check(total.textContent === '0 / 10' && !one('.filter-hit') && el('next').disabled && el('prev').disabled,
@@ -594,4 +726,7 @@ EXTRA_PROBES = {
     "filter-regex-narrow": ("functions", REGEX_CHECKS, "390,844"),
     "filter-ranges": ("functions", RANGE_CHECKS),
     "filter-ranges-narrow": ("functions", RANGE_CHECKS, "390,844"),
+    "filter-dates": ("functions", DATE_CHECKS),
+    "filter-dates-narrow": ("functions", DATE_CHECKS, "390,844"),
+    "filter-reopen": ("functions", REOPEN_CHECKS),
 }
