@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from time import sleep
 from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,6 +96,18 @@ def recover(folder, executable, sample, address, digest):
     return body(address), body("push") if sample == "linux-x86_64/data_types-O0" else None
 
 
+def remove_runner(path):
+    # Windows can retain an executable mapping briefly after the child exits.
+    for attempt in range(7):
+        try:
+            path.unlink()
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) != 32 or attempt == 6:
+                raise
+            sleep(0.025 * (2 ** attempt))
+
+
 def verify(folder, executable):
     sums = (ROOT / "samples/bin/SHA256SUMS").read_text(encoding="utf-8").splitlines()
     digests = {name: digest for digest, name in (line.split() for line in sums)}
@@ -127,7 +140,10 @@ def verify(folder, executable):
     runner = folder / ("compare.exe" if os.name == "nt" else "compare")
     for level in ("-O0", "-O2"):
         subprocess.run([*flags, level, "average.c", "-o", runner], cwd=folder, check=True, timeout=60)
-        subprocess.run([runner], cwd=folder, check=True, timeout=10)
+        try:
+            subprocess.run([runner], cwd=folder, check=True, timeout=10)
+        finally:
+            remove_runner(runner)
     print(f"Type-checked push and matched {len(FIXTURES)} recovered list averages to the original C at -O0 and -O2.")
 
 
