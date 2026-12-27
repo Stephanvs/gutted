@@ -230,6 +230,11 @@ int main(void)
         FLOATING(int32_t, scalar_product, single, (float)wide, 0.25f);
         FLOATING(int64_t, scalar_sum, wide, 0.5, (double)single);
         FLOATING(int64_t, widen_scalar, single);
+        FLOATING(int64_t, widen_sum, single, (float)wide);
+        FLOATING(int32_t, narrow_sum, wide, 0x1.000001p+0);
+        FLOATING(int64_t, rounded_sum, wide, single);
+        FLOATING(int64_t, nine_doubles, single, 2., 3., 4., 5., 6., 7., 8., wide);
+        FLOATING(int32_t, ten_floats, single, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f, (float)arg, (float)wide);
         FLOATING(int64_t, mixed_sum, arg, single, wide);
         FLOATING(int32_t, converted_sum, wide, arg, single);
         FLOATING(int64_t, forwarded_sum, arg, single, wide);

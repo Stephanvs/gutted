@@ -548,3 +548,28 @@ INFER double widen_scalar(float a)
 {
     return a;
 }
+
+INFER double widen_sum(float a, float b)
+{
+    return a + b;
+}
+
+INFER float narrow_sum(double a, double b)
+{
+    return (float)(a + b);
+}
+
+INFER double rounded_sum(double a, double b)
+{
+    return (double)((float)a + (float)b);
+}
+
+INFER double nine_doubles(double a, double b, double c, double d, double e, double f, double g, double h, double i)
+{
+    return a + b - c + d - e + f - g + h - i;
+}
+
+INFER float ten_floats(float a, float b, float c, float d, float e, float f, float g, float h, float i, float j)
+{
+    return a + b - c + d - e + f - g + h - i + j;
+}
