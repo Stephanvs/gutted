@@ -16,7 +16,11 @@ check(links.length >= 3 && links.length === original.spans.filter(s => s.ink ===
 check(links.every(link => definitions.has(link.textContent) &&
       link.hash === '#' + main.listing.at + '/source/' + definitions.get(link.textContent)),
       'each goto targets its own definition');
-const jump = links.find(link => link.textContent === 'label_10');
+// Block numbers change when the decompiler combines branches. Exercise
+// two different destinations and verify each against its definition span.
+const jump = links[0];
+const scoped = links.find(link => link.textContent !== jump.textContent)?.textContent;
+check(scoped && definitions.has(scoped), 'two distinct local destinations');
 await navigate(() => jump.click());
 const here = () => one('#source .active .marked.Label');
 check(here()?.textContent === jump.textContent && !here().closest('.row').hidden &&
@@ -31,13 +35,15 @@ await navigate(() => press(']',true));
 check(here()?.textContent === jump.textContent, 'revisit the same label');
 click('[data-layout=assembly]');
 press('g');
-el('jump-field').value = 'main::label_36';
+el('jump-field').value = 'main::' + scoped;
 el('jump-field').dispatchEvent(new Event('input'));
 const choice = one('#jump-list [aria-selected=true]');
-check(choice?.textContent.includes('Code label in main') && el('jump-preview').textContent.startsWith('label_36:'),
+check(choice?.textContent.includes('Code label in main') && el('jump-preview').textContent.startsWith(scoped + ':'),
       'scoped destination previews the definition');
 await navigate(() => choice.click());
-check(!el('source').hidden && here()?.textContent === 'label_36', 'jump reveals the hidden code pane');
+check(!el('source').hidden && here()?.textContent === scoped &&
+      location.hash === '#' + main.listing.at + '/source/' + definitions.get(scoped),
+      'jump reveals the hidden code pane at the selected definition');
 
 // Keep a fake definition inside a comment, then cross the 400-line page boundary.
 const prefix = '/* 測試 label_1: */', code = prefix + '\ngoto label_1;\n'.padEnd(414,'\n') + 'label_1:;';
