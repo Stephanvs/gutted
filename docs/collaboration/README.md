@@ -4,6 +4,22 @@ This area covers how analysis results are stored, protected and shared. A person
 
 The full list of features is in [features.tsv](features.tsv). The evidence for each one is in [sources.tsv](sources.tsv).
 
+## Merge project notes
+
+Use [the notepad comparison](../comparison/README.md#compare-project-notepads) to choose which lines to take from another local project. The first column is the change number. It stays the same across pages.
+
+```sh
+gut --project later diff-notepad earlier
+gut --project later merge-notepad earlier --take 1 --take 2
+gut --project later merge-notepad earlier --take 1 --take 2 --apply TOKEN
+```
+
+For example, if change 1 shows a source line with `-` and change 2 shows its replacement with `+`, taking both restores the source version. Taking only change 1 inserts that line and keeps the replacement too. Retained destination lines and inserted source lines keep their respective line endings. Gutted refuses a selection that would put another line after an unterminated line.
+
+The preview shows the current and proposed notes. Replace `TOKEN` with the value it prints after checking the result. If either project's history or the selection changes, review it again. The merge writes one change to the destination. Use `gut --project later undo` to reverse it.
+
+To replace the whole note, use `--all` in place of the `--take` options. This copies the source exactly, even when only line endings differ. An empty source clears the destination.
+
 ## What it covers
 
 - **Databases.** Saving, packing, upgrading and repairing the file that holds one analyzed program. A setting can keep the details of its author out of the file.

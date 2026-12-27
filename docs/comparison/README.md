@@ -233,7 +233,7 @@ gut --project control_flow-O2 diff-notepad control_flow-O0 --limit 1
 gut --project control_flow-O2 diff-notepad control_flow-O0 --limit 1 --after 1
 ```
 
-This example removes line 1 from the source and adds line 1 from the destination. Line numbers start at 1 on each side. The terminal prints removed lines with `-` and added lines with `+`, quotes and escapes the text, and marks a final line without a newline. LF and CRLF count as equivalent line endings. In JSON, `DiffNotepad.page.rows` gives each changed line's `source` or `destination` number, `text` and `terminated` flag.
+This example removes line 1 from the source and adds line 1 from the destination. Line numbers start at 1 on each side. The terminal prints removed lines with `-` and added lines with `+`, quotes and escapes the text, and marks a final line without a newline. LF and CRLF count as equivalent line endings. In JSON, `DiffNotepad.page.rows` gives each changed line's `source` or `destination` number, `text` and `terminated` flag. The first column (`ordinal` in JSON) numbers the differences across all pages. Use it to [merge selected changes](../collaboration/README.md#merge-project-notes).
 
 The totals cover the full comparison. `--limit` accepts 1 through 1,000 changed lines and defaults to 1,000. Pass the returned decimal cursor to `--after` with the same project notes. Each notepad may contain up to 65,536 UTF-8 bytes. After matching common lines at the start and end, the product of the remaining line counts must be at most 4,194,304.
 

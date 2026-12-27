@@ -86,6 +86,9 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `type-library FILE` | Browse a local type catalog using the program's layout rules | [type libraries](types/README.md#browse-and-compare-local-type-libraries) |
 | `compare-libraries LEFT RIGHT` | Compare two catalogs and locate the first difference in each changed definition | [type libraries](types/README.md#browse-and-compare-local-type-libraries) |
 | `find-types` | Search stored declarations by name, kind, member, size, offset or enum value | [type search](types/README.md#find-a-type) |
+| `notepad [--text TEXT]` | Read or replace a project's notes, append with `--append`, or remove with `--clear` | [project notes](disassembly/README.md#keep-project-notes) |
+| `diff-notepad SOURCE` | Show numbered differences between two project notepads | [note comparison](comparison/README.md#compare-project-notepads) |
+| `merge-notepad SOURCE` | Preview selected changes with `--take` or copy the full note with `--all`, then confirm with `--apply` | [note merging](collaboration/README.md#merge-project-notes) |
 | `diff-notes SOURCE` | Compare comments, bookmarks and personal labels at the same addresses | [annotation differences](comparison/README.md#compare-annotations-by-address) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `dump PLACE` | Show bytes as numbers and text | [program and file bytes](#inspect-program-and-file-bytes) |
@@ -103,7 +106,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `find-listing QUERY` | Search individual fields of rendered listings by text or regular expression | [listing search](search/README.md#search-the-formatted-listing) |
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |
-| `bookmark PLACE TEXT [ALSO...] [--group NAME]` | Mark one or more places with a description | [search](search/README.md#bookmark-a-place) |
+| `bookmark PLACE TEXT [ALSO...] [--group NAME] [--kind KIND]` | Mark places as note, info, analysis or error | [search](search/README.md#bookmark-a-place) |
 | `remove bookmark PLACE [ALSO...]` | Remove the selected bookmarks in a single undoable change | [search](search/README.md#bookmark-a-place) |
 | `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
 | `comment PLACE TEXT [--position KIND] [--append]` | Set a function header or annotate an item before, beside or after it | [comments](disassembly/README.md#annotate-a-program) |
@@ -223,7 +226,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `overview` | Report file and memory properties, counts and analysis problems |
 | `check-coverage` | [Check instruction and data coverage](analysis/README.md#check-instruction-and-data-coverage) against a minimum percentage |
 | `list unreferenced` | [Find function entries without known references](search/README.md#find-unreferenced-functions) |
-| `bookmark`, `list bookmarks`, `remove bookmark` | Save, find and remove [project bookmarks](search/README.md#bookmark-a-place) |
+| `notepad`, `diff-notepad`, `merge-notepad` | Edit project notes and [review a line-by-line merge](collaboration/README.md#merge-project-notes) |
+| `bookmark`, `list bookmarks`, `remove bookmark` | Save, filter by `--bookmark-kind` and remove [project bookmarks](search/README.md#bookmark-a-place) |
 | `emulate` | [Evaluate a function](emulation/README.md) on supported Linux ELF targets and report its return value or stop reason |
 | `list`, `show`, `references`, `disassemble` | Inspect project facts, references and instructions |
 | `dump` | [Inspect program and file bytes](#inspect-program-and-file-bytes) as numbers and text, with optional coverage marks |

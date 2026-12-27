@@ -1,4 +1,4 @@
-"""Verify project notepad edits, journal replay, and paged line differences."""
+"""Verify notepad edits, journal replay, paged line differences, and reviewed merges."""
 
 import argparse
 import json
@@ -40,11 +40,13 @@ def reference_diff(earlier, later):
             j += 1
         elif i < len(left) and (j == len(right) or remaining[i + 1][j] >= remaining[i][j + 1]):
             text, terminated = left[i]
-            rows.append(dict(source=i + 1, destination=None, text=text, terminated=terminated))
+            rows.append(dict(ordinal=len(rows) + 1, source=i + 1, destination=None,
+                             text=text, terminated=terminated))
             i += 1
         else:
             text, terminated = right[j]
-            rows.append(dict(source=None, destination=j + 1, text=text, terminated=terminated))
+            rows.append(dict(ordinal=len(rows) + 1, source=None, destination=j + 1,
+                             text=text, terminated=terminated))
             j += 1
     same = remaining[0][0]
     return dict(same=same, removed=len(left) - same, added=len(right) - same, rows=rows, more=None)
@@ -87,6 +89,28 @@ def verify(folder, executable):
 
     def files():
         return {p.relative_to(folder): p.read_bytes() for p in folder.glob("*.gut/**/*") if p.is_file()}
+
+    def merge(*options, token=None, refused=False):
+        before = files()
+        if token is not None:
+            options += ("--apply", token)
+        answer = command("later", "merge-notepad", "earlier", *options, refused=refused)
+        after = files()
+        if token is None or refused:
+            check.assertEqual(after, before)
+        else:
+            check.assertEqual({p: data for p, data in after.items() if p.parts[0] == "earlier.gut"},
+                              {p: data for p, data in before.items() if p.parts[0] == "earlier.gut"})
+        if token is None and not refused:
+            return answer["MergeNotepad"]["preview"]
+
+    def review(*options, current, proposed):
+        preview = merge(*options)
+        token = preview["token"]
+        check.assertIsInstance(token, str)
+        check.assertTrue(token)
+        check.assertEqual(preview, dict(current=current, proposed=proposed, token=token, suggestion=False))
+        return token
 
     for name in ("earlier", "later"):
         sample = folder / name
@@ -142,8 +166,8 @@ def verify(folder, executable):
     write("later", later)
     expected = reference_diff(earlier, later)
     check.assertEqual(expected["rows"][:2], [
-        dict(source=2, destination=None, text="one", terminated=True),
-        dict(source=None, destination=3, text="one", terminated=True),
+        dict(ordinal=1, source=2, destination=None, text="one", terminated=True),
+        dict(ordinal=2, source=None, destination=3, text="one", terminated=True),
     ])
     before = files()
     check.assertEqual(diff(), expected)
@@ -179,7 +203,47 @@ def verify(folder, executable):
     check.assertEqual(diff("--limit", "1000"), page_of(expected, 0, 1000))
     check.assertEqual(diff("--limit", "1000", "--after", "1000"), page_of(expected, 1000, 1000))
     check.assertEqual(files(), before)
-    print("Verified notepad persistence, journal replay, byte limits, deterministic line diffs, and paging.")
+
+    source = "heading\r\n  café\r\nkeep\r\nend"
+    current = "heading\nlocal only\r\nkeep\nstay  \r\nend"
+    proposed = "heading\n  café\r\nkeep\nstay  \r\nend"
+    write("earlier", source)
+    write("later", current)
+    selection = ("--take", "2", "--take", "1")
+    token = review(*selection, current=current, proposed=proposed)
+    merge("--take", "1", token=token, refused=True)
+    for options in [(), ("--take", "1", "--take", "1"), ("--take", "0"), ("--take", "4"),
+                    ("--all", "--take", "1")]:
+        merge(*options, refused=True)
+
+    # These edits leave the proposed result unchanged and keep the selected ordinals valid.
+    source = "heading\r\n  café\r\nkeep\nend"
+    write("earlier", source)
+    merge(*selection, token=token, refused=True)
+    token = review(*selection, current=current, proposed=proposed)
+    current = "heading\nchanged locally\nkeep\nstay  \r\nend"
+    write("later", current)
+    merge(*selection, token=token, refused=True)
+    token = review(*selection, current=current, proposed=proposed)
+    merge(*selection, token=token)
+    check.assertEqual((read("earlier"), read("later")), (source, proposed))
+    command("later", "undo")
+    check.assertEqual(read("later"), current)
+    command("later", "redo")
+    check.assertEqual(read("later"), proposed)
+
+    token = review("--all", current=proposed, proposed=source)
+    merge("--all", token=token)
+    check.assertEqual((read("earlier"), read("later")), (source, source))
+    merge("--all", refused=True)
+
+    # An unterminated source line cannot be inserted ahead of a retained destination line.
+    write("earlier", "anchor\nsource tail")
+    write("later", "anchor\r\ndestination tail")
+    merge("--take", "1", refused=True)
+    review("--take", "1", "--take", "2", current="anchor\r\ndestination tail",
+           proposed="anchor\r\nsource tail")
+    print("Verified notepad persistence, byte limits, paged line diffs, and previewed merges with undo and redo.")
 
 
 if __name__ == "__main__":
