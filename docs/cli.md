@@ -91,6 +91,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `diagnose [FUNCTION] [--problems]` | Compare instruction counts with source size and inspect warnings | [diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) |
 | `metrics [FUNCTION]` | Count bytes, blocks, edges, complexity, callers and callees | [function metrics](graphs/README.md#measure-functions) |
 | `call-tree FUNCTION [--callers\|--callees] [--depth N]` | Trace each branch in call order, with recursion and import markers | [call trees](graphs/README.md#read-a-call-tree) |
+| `call-paths START [STOP...] END` | Find distinct call sites between each pair of stops, with optional exclusions and shortest paths | [call paths](graphs/README.md#find-call-paths) |
 | `name-history PLACE`, `search-old-names NAME` | Read visible renames or look up a former spelling | [symbol history](symbols/README.md#follow-a-rename) |
 | `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |

@@ -10,6 +10,31 @@ Use `gut metrics gcd` on the Linux x86-64 control flow sample. Its 46 bytes form
 
 Run `gut --json metrics --limit 50 > metrics.json` for a page of functions in address order. Each row contains address, name, byte size, blocks, edges, complexity, callers and callees. Use the returned `more` address with `--after`. If a graph cannot be built, the page shows `unknown` in its graph columns. Run `gut metrics FUNCTION` to see the reason.
 
+## Find call paths
+
+Open `samples/bin/linux-x86_64/control_flow-O0` and try these queries.
+
+```sh
+gut call-paths main puts --shortest
+gut call-paths main countdown puts --max-paths 1
+gut call-paths puts main --reverse --exclude countdown
+gut call-paths main puts --depth 1
+```
+
+Each row gives the leg number, its endpoints, the search direction and status, then the call count and route. The addresses in brackets identify individual call sites. In the first example, the shortest route has two calls.
+
+```text
+1  main  puts  forward  found  2  main -[0x1002240]-> countdown -[0x1001e43]-> puts
+```
+
+Supply 2 to 32 ordered names or addresses. Each consecutive pair is a separate leg. A missing leg leaves the results of the other legs visible. Repeating a stop includes the zero-call route. Repeat `--exclude` to omit functions from every leg. A required stop cannot also be excluded.
+
+`--shortest` keeps one minimum-length route per leg. To limit only the leg from `countdown` to `puts`, run `gut call-paths main countdown puts --shortest-leg 2`. You can repeat `--shortest-leg`. Leg numbers refer to the original input order, including on a reverse retry.
+
+Otherwise, separate call sites give separate routes. `--max-paths` defaults to 100 per leg and accepts 1 to 1,000. `--depth` limits calls per route to 0 through 64, with a default of 64.
+
+`no route` means the search finished without a match in the known call graph. A `depth limit`, `path limit` or `search limit` row means the search may have omitted routes. Only when every forward leg reports `no route` does `--reverse` retry the stops in reverse order. In the third example, excluding `countdown` leaves the route from `main` through `copy_twice` to `puts`.
+
 ## Read a call tree
 
 ```sh

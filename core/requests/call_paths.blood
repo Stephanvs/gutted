@@ -1,0 +1,175 @@
+namespace gutted
+
+priv const MOST_CALL_PATH_STOPS: u64 = 32
+priv const MOST_CALL_PATH_EXCLUSIONS: u64 = 256
+priv const MOST_CALL_PATHS: u64 = 1000
+
+priv struct CallPathOptions {
+    search: gutted.graph.SearchOptions
+    shortest: Vec<bool>
+    max_paths: u64
+}
+
+priv fn check_call_paths_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Call path search cancelled." } }
+}
+
+priv fn call_path_address(session: Session, place: str) -> gutted.model.Address fails { Refusal } {
+    if place.is_empty() || place.len() > 8192 { fail Refusal.bad_input("Give a function name or address of 1 to 8192 bytes.", "") }
+    let at = call_target(session, session.place(place)?)
+    if session.program.function_at(at).is_some() || session.program.import_at(at).is_some() { return at }
+    call_target(session, function_containing(session, at)?)
+}
+
+/// A library entry without a known caller may not have a function mark. Keep
+/// that requested stop as an isolated node so that it still has a result row.
+priv fn call_path_node(
+    session: Session, mut graph: gutted.graph.Graph, mut nodes: Map<gutted.graph.Key, gutted.graph.NodeId>,
+    at: gutted.model.Address, mut remaining: u64,
+) -> gutted.graph.NodeId fails { Refusal } {
+    let key = graph_key(at)
+    if nodes.lookup(key) is .Some(id) { return id }
+    let name = session.name_of(at)
+    if name.len() > remaining { fail call_path_report_limit() }
+    let text = escape_control_characters(name)
+    if text.len() > remaining { fail call_path_report_limit() }
+    remaining -= text.len()
+    let id = gutted.graph.NodeId { index: graph.nodes.len() }
+    graph.nodes.push(.{ kind: function_kind(session, at), text: move text, key: .Some(key) })
+    nodes.insert(key, id)
+    id
+}
+
+priv fn call_path_routes(
+    links: gutted.graph.Links, from: gutted.graph.NodeId, to: gutted.graph.NodeId, options: CallPathOptions, leg_number: u64,
+) -> gutted.graph.Routes {
+    if options.shortest[leg_number - 1] {
+        let legs = links.legs([from, to], options.search)
+        let leg = legs[0]
+        // A depth limit can hide longer routes without affecting the shortest one.
+        if leg.shortest is .Some(route) { return .{ routes: [route.clone()], stopped: .None } }
+        return .{ routes: [], stopped: leg.stopped }
+    }
+    if from != to { return links.routes(from, to, options.max_paths, options.search) }
+    let cycles = links.routes(from, to, options.max_paths - 1, options.search)
+    let routes: Vec<gutted.graph.Route> = [.{ nodes: [from], edges: [] }]
+    routes.append_move(move cycles.routes)
+    .{ routes: move routes, stopped: cycles.stopped }
+}
+
+priv fn call_path_report_limit() -> Refusal {
+    Refusal.bad_input("The call path report exceeds 2 MiB.", "Use --shortest, reduce --max-paths or split the stops into smaller requests.")
+}
+
+priv fn call_path_text(graph: gutted.graph.Graph, route: gutted.graph.Route) -> str fails { Refusal } {
+    let start = graph.nodes[route.nodes[0].index].text
+    if start.len() > MAX_STORED_OUTPUT { fail call_path_report_limit() }
+    let text = start.clone()
+    for i in 0..route.edges.len() {
+        let site = graph.edges[route.edges[i].index].text
+        let next = graph.nodes[route.nodes[i + 1].index].text
+        if site.len() + next.len() + 8 > MAX_STORED_OUTPUT - text.len() { fail call_path_report_limit() }
+        text.push(" -[$site]-> $next")
+    }
+    text
+}
+
+priv fn add_call_path_row(mut page: BoundedTable, heading: [gutted.model.Text], status: str, calls: str, path: str) fails { Refusal } {
+    let cells = heading.to_vec()
+    cells.push(cell(status, .Text, .None))
+    cells.push(cell(calls, .Number, .None))
+    cells.push(cell(path, .Text, .None))
+    let added = add_bounded_row(mut page, move cells) catch { _ => fail call_path_report_limit() }
+    if !added { fail call_path_report_limit() }
+}
+
+priv fn call_path_rows(
+    graph: gutted.graph.Graph, links: gutted.graph.Links, stops: [gutted.graph.NodeId], options: CallPathOptions, backwards: bool,
+) -> (Table, bool) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let page = new_bounded_table(["leg", "from", "to", "direction", "status", "calls", "path"])
+    let direction = if backwards { "reverse" } else { "forward" }
+    let empty = true
+    for i in 1..stops.len() {
+        check_call_paths_cancelled()?
+        let from = stops[i - 1]
+        let to = stops[i]
+        let leg_number = if backwards { stops.len() - i } else { i }
+        let result = call_path_routes(links, from, to, options, leg_number)
+        check_call_paths_cancelled()?
+        let source = graph.nodes[from.index].text
+        let target = graph.nodes[to.index].text
+        if source.len() + target.len() > MAX_STORED_OUTPUT { fail call_path_report_limit() }
+        let heading: Vec<gutted.model.Text> = [
+            cell("$i", .Number, .None), cell(source, .Name, .None), cell(target, .Name, .None), cell(direction, .Text, .None),
+        ]
+        if !result.routes.is_empty() || result.stopped.is_some() { empty = false }
+        for route in result.routes {
+            check_call_paths_cancelled()?
+            add_call_path_row(mut page, heading, "found", "${route.edges.len()}", call_path_text(graph, route)?)?
+        }
+        let status = match result.stopped {
+            .Some(.Depth) => "depth limit",
+            .Some(.Routes) => "path limit",
+            .Some(_) => "search limit",
+            .None if result.routes.is_empty() => "no route",
+            .None => continue,
+        }
+        add_call_path_row(mut page, heading, status, "", "")?
+    }
+    (move page.table, empty)
+}
+
+priv fn call_paths(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .CallPaths { stops, exclude, shortest, shortest_leg, depth, reverse, max_paths } = request else {
+        fail Refusal.bad_input("Expected a call path request.", "")
+    }
+    check_call_paths_cancelled()?
+    if stops.len() < 2 || stops.len() > MOST_CALL_PATH_STOPS {
+        fail Refusal.bad_input("Give between 2 and $MOST_CALL_PATH_STOPS call path stops.", "")
+    }
+    if exclude.len() > MOST_CALL_PATH_EXCLUSIONS { fail Refusal.bad_input("Exclude at most $MOST_CALL_PATH_EXCLUSIONS functions.", "") }
+    if depth > MOST_GRAPH_DEPTH { fail Refusal.bad_input("--depth must be between 0 and $MOST_GRAPH_DEPTH.", "") }
+    if max_paths == 0 || max_paths > MOST_CALL_PATHS { fail Refusal.bad_input("--max-paths must be between 1 and $MOST_CALL_PATHS.", "") }
+    let selected = Vec.filled(stops.len() - 1, shortest)
+    for number in shortest_leg {
+        if number == 0 || number >= stops.len() {
+            fail Refusal.bad_input("--shortest-leg must be between 1 and ${stops.len() - 1}.", "Number the legs in the original order of the stops.")
+        }
+        selected[number - 1] = true
+    }
+    let addresses: Vec<gutted.model.Address> = []
+    for place in stops {
+        check_call_paths_cancelled()?
+        addresses.push(call_path_address(session, place)?)
+    }
+    let excluded: Vec<gutted.model.Address> = []
+    for place in exclude {
+        check_call_paths_cancelled()?
+        let at = call_path_address(session, place)?
+        if addresses.contains(at) { fail Refusal.bad_input("Excluded function '$place' is also a required stop.", "") }
+        excluded.push(at)
+    }
+    excluded.sort()
+    excluded.dedup()
+
+    let graph = program_graph(session, [], false, .None)?
+    let nodes: Map<gutted.graph.Key, gutted.graph.NodeId> = Map.new()
+    for i in 0..graph.nodes.len() {
+        if i % 256 == 0 { check_call_paths_cancelled()? }
+        if graph.nodes[i].key is .Some(key) { nodes.insert(key, gutted.graph.NodeId { index: i }) }
+    }
+    let remaining = MOST_GRAPH_NAME_BYTES
+    let ordered: Vec<gutted.graph.NodeId> = []
+    for at in addresses { ordered.push(call_path_node(session, mut graph, mut nodes, at, mut remaining)?) }
+    let avoid: Vec<gutted.graph.NodeId> = []
+    for at in excluded { if nodes.lookup(graph_key(at)) is .Some(node) { avoid.push(node) } }
+    let options = CallPathOptions { search: .{ avoid: move avoid, max_depth: depth }, shortest: move selected, max_paths }
+    let links = graph.links()
+    let (page, empty) = call_path_rows(graph, links, ordered, options, false)?
+    if reverse && empty {
+        ordered.reverse()
+        let (opposite, _) = call_path_rows(graph, links, ordered, options, true)?
+        return .Table(move opposite)
+    }
+    .Table(move page)
+}
