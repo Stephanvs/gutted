@@ -102,3 +102,109 @@ test "boolean result evidence ignores unused call results and respects a float l
     assert (scalar.recovered_prototype().ok() ?? fail NotFound {}).result == .Float { size: 4 }
     assert source.contains("float check_state(void)") && source.contains("return 1.0f;")
 }
+
+priv fn result_width_joins(mut f: gutted.ir.Function, first: gutted.ir.ValueId, other: gutted.ir.ValueId, count: u64) -> gutted.ir.ValueId {
+    let selector = f.input(.Register(0), 8)
+    let value = first
+    let from = gutted.ir.ENTRY
+    f.blocks.push(.{})
+    for i in 0..count {
+        let left = gutted.ir.BlockId { index: f.blocks.len().to_u32() }
+        let right = gutted.ir.BlockId { index: left.index + 1 }
+        let join = gutted.ir.BlockId { index: right.index + 1 }
+        let limit = f.push(.Constant, 8, [], i, gutted.ir.NOWHERE)
+        let condition = f.push(.Ne, 1, [selector, limit], 0, gutted.ir.NOWHERE)
+        f.blocks[from.index].end = .Branch { condition, yes: left, no: right }
+        f.blocks.push(.{ before: [from], end: .Jump(join) })
+        f.blocks.push(.{ before: [from], end: .Jump(join) })
+        value = f.push(.Phi, 8, [value, other], 0, gutted.ir.NOWHERE)
+        f.blocks.push(.{ before: [left, right], phis: [value] })
+        from = join
+    }
+    f.blocks[from.index].end = .Return { value: .Some(value) }
+    value
+}
+
+priv fn settled_width_source(program: gutted.model.Program, move f: gutted.ir.Function) -> (u8, gutted.model.Type, str) fails { NotFound } {
+    settle_result(mut gutted.model.Lens.new(program), mut f, return_abi())
+    let .Return { value } = f.blocks[f.blocks.len() - 1].end else { fail NotFound {} }
+    let width: u8 = if value is .Some(id) { f.width(id) } else { 0 }
+    let (tree, source) = boolean_result_source(program, move f)
+    let signature = tree.recovered_prototype().ok() ?? fail NotFound {}
+    (width, signature.result.clone(), move source)
+}
+
+test "result width finds the widest written arm beyond seven joins and honors declarations" {
+    let program = boolean_result_program()
+    let f = gutted.ir.Function.new(64)
+    let wide = f.push(.Constant, 8, [], 0x1_0000_0000, gutted.ir.NOWHERE)
+    let small = f.push(.Constant, 8, [], 17, gutted.ir.NOWHERE)
+    let root = result_width_joins(mut f, wide, small, 10)
+    assert f.faults() == []
+    assert result_width(mut gutted.model.Lens.new(program), f, root, return_abi(), 0) == 8
+    let (width, recovered, source) = settled_width_source(program, f.clone())?
+    assert width == 8 && recovered == .Integer { size: 8, signed: true }
+    assert source.starts_with("int64_t check_state(")
+
+    says(mut program, "person", 1, [
+        .Prototype { at: at(64), prototype: .{ result: .Integer { size: 2, signed: false }, parameters: [.{ name: "selector", of: .Integer { size: 8, signed: true } }] } }
+    ])
+    let (declared_width, declared, declared_source) = settled_width_source(program, move f)?
+    assert declared_width == 2 && declared == .Integer { size: 2, signed: false }
+    assert declared_source.starts_with("uint16_t check_state(int64_t selector)")
+}
+
+test "result width ignores nested missing and untouched arms only when supported by a written value" {
+    let program = boolean_result_program()
+    let f = gutted.ir.Function.new(64)
+    let untouched = f.input(.Register(0), 8)
+    let missing = f.push(.Unknown, 8, [], 0, gutted.ir.NOWHERE)
+    let written = f.push(.Constant, 8, [], 17, gutted.ir.NOWHERE)
+    let root = result_width_joins(mut f, written, untouched, 10)
+    let first = f.blocks[3].phis[0]
+    f.set_args(first, [written, missing])
+    let (width, recovered, source) = settled_width_source(program, f.clone())?
+    assert width == 4 && recovered == .Integer { size: 4, signed: true }
+    assert source.starts_with("int check_state(")
+
+    f.set_args(first, [untouched, missing])
+    f.set_args(root, [f.arg(root, 0), written])
+    let (absent, no_result, no_source) = settled_width_source(program, f.clone())?
+    assert absent == 0 && no_result == .Void && no_source.starts_with("void check_state(")
+
+    f.set_args(first, [untouched, untouched])
+    f.set_args(root, [f.arg(root, 0), untouched])
+    assert result_width(mut gutted.model.Lens.new(program), f, root, return_abi(), 0) == UNTOUCHED
+}
+
+test "result width terminates on mutually recursive and shared phis" {
+    let program = boolean_result_program()
+    let f = gutted.ir.Function.new(64)
+    let untouched = f.input(.Register(0), 8)
+    let written = f.push(.Constant, 8, [], 17, gutted.ir.NOWHERE)
+    let condition = f.push(.Ne, 1, [untouched, written], 0, gutted.ir.NOWHERE)
+    let first = f.push(.Phi, 8, [], 0, gutted.ir.NOWHERE)
+    let second = f.push(.Phi, 8, [written, first], 0, gutted.ir.NOWHERE)
+    f.set_args(first, [untouched, second])
+    let loop_head = gutted.ir.BlockId { index: 1 }
+    let done = gutted.ir.BlockId { index: 2 }
+    f.blocks.push(.{ end: .Jump(loop_head) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, loop_head], phis: [first, second], end: .Branch { condition, yes: loop_head, no: done } })
+    f.blocks.push(.{ before: [loop_head], end: .Return { value: .Some(first) } })
+    assert f.faults() == []
+    let (width, recovered, source) = settled_width_source(program, f.clone())?
+    assert width == 4 && recovered == .Integer { size: 4, signed: true }
+    assert source.starts_with("int check_state(")
+
+    // Both arms of every outer join read the same inner value.
+    let root = first
+    for _ in 0..64 { root = f.push(.Phi, 8, [root, root], 0, gutted.ir.NOWHERE) }
+    assert result_width(mut gutted.model.Lens.new(program), f, root, return_abi(), 0) == 4
+    f.set_args(second, [untouched, first])
+    assert result_width(mut gutted.model.Lens.new(program), f, root, return_abi(), 0) == UNTOUCHED
+
+    let missing = f.push(.Unknown, 8, [], 0, gutted.ir.NOWHERE)
+    f.set_args(first, [written, second])
+    f.set_args(second, [missing, first])
+    assert result_width(mut gutted.model.Lens.new(program), f, first, return_abi(), 0) == 0
+}
