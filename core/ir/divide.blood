@@ -10,7 +10,7 @@ priv fn undo_division(mut b: Builder, op: Op, width: u8, args: [ValueId], origin
         .Shr => undo_unsigned(mut b, width, args, origin),
         .MulHigh => undo_high(mut b, width, args[0], args[1], 0, origin),
         .Add => undo_signed(mut b, width, args, origin),
-        .Sar => undo_power(mut b, width, args, origin),
+        .Sar | .And | .Sub => undo_power(mut b, op, width, args, origin),
         .Less => undo_divisible(mut b, args, origin),
         _ => .None,
     }
@@ -66,23 +66,103 @@ priv fn undo_high(mut b: Builder, width: u8, x: ValueId, fraction: ValueId, shif
     .Some(b.make(.Div, 8, [x, b.constant(8, d, origin)], 0, origin))
 }
 
-/// `(x < 0 ? x + 7 : x) >> 3` is x / 8.
-priv fn undo_power(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
-    let shift = b.f.constant(args[1])?
-    if width < 4 || width > 8 || shift == 0 || shift >= 8 * width.to_u64() - 1 { return .None }
-    let x = rounded_up(b.f, args[0], (1u64 << shift) - 1)?
-    .Some(b.make(.SignedDiv, width, [x, b.constant(width, 1u64 << shift, origin)], 0, origin))
-}
-
-/// The x in `x < 0 ? x + more : x`.
-priv fn rounded_up(f: Function, id: ValueId, more: u64) -> Option<ValueId> {
+/// The tested number and the two arms in negative, nonnegative order.
+priv fn sign_arms(f: Function, id: ValueId) -> Option<(ValueId, ValueId, ValueId)> {
     if !(f.op(id) is .Select) { return .None }
     let asked = f.arg(id, 0)
     let is_below = f.op(asked) is .SignedLess && f.constant(f.arg(asked, 1)) == .Some(0)
     if !is_below && !(f.op(asked) is .SignedLessEqual && f.constant(f.arg(asked, 0)) == .Some(0)) { return .None }
-    let (sum, x) = (f.arg(id, if is_below { 1 } else { 2 }), f.arg(id, if is_below { 2 } else { 1 }))
-    if f.arg(asked, if is_below { 0 } else { 1 }) != x || !(f.op(sum) is .Add) || f.arg(sum, 0) != x || f.constant(f.arg(sum, 1)) != .Some(more) { return .None }
+    let x = f.arg(asked, if is_below { 0 } else { 1 })
+    .Some((x, f.arg(id, if is_below { 1 } else { 2 }), f.arg(id, if is_below { 2 } else { 1 })))
+}
+
+/// A mask of k low ones when x is negative, zero otherwise.
+priv fn power_bias(f: Function, x: ValueId, bias: ValueId, low: u64) -> bool {
+    let width = f.width(x)
+    let narrow = f.width(bias) != width
+    if narrow && mask_of(f.width(bias)) != low { return false }
+    let top = 8 * width.to_u64() - 1
+    if f.op(bias) is .Select {
+        let .Some((tested, yes, no)) = sign_arms(f, bias) else { return false }
+        return tested == x && f.constant(yes) == .Some(low) && f.constant(no) == .Some(0)
+    }
+    // A choice between one and zero is already a comparison.
+    if low == 1 && comparison_byte(f, bias) is .Some(flag) {
+        return f.op(flag) is .SignedLess && f.arg(flag, 0) == x && f.constant(f.arg(flag, 1)) == .Some(0)
+    }
+    let sign = match f.op(bias) {
+        .And if f.constant(f.arg(bias, 1)) == .Some(low) => f.arg(bias, 0),
+        .Shr if f.constant(f.arg(bias, 1)) == .Some(top + 1 - low.popcount()) => {
+            if low == 1 && f.arg(bias, 0) == x { return true }
+            f.arg(bias, 0)
+        },
+        // A byte-aligned mask becomes a truncation and a zero extension.
+        .ZeroExtend => {
+            let part = f.arg(bias, 0)
+            if f.op(part) != .Truncate || mask_of(f.width(part)) != low { return false }
+            f.arg(part, 0)
+        },
+        .Truncate if narrow => f.arg(bias, 0),
+        _ => return false,
+    }
+    f.op(sign) is .Sar && f.width(sign) == width && f.arg(sign, 0) == x && f.constant(f.arg(sign, 1)) == .Some(top)
+}
+
+/// Adding d - 1 on the negative side compensates for arithmetic shifts rounding down.
+priv fn rounded_up(f: Function, id: ValueId, width: u8, low: u64) -> Option<ValueId> {
+    if f.op(id) is .Add {
+        for at in 0u32..2 {
+            // A truncation can move inside the sum when only its low bytes survive.
+            let part = f.arg(id, at)
+            let x = if f.width(id) == width { part } else if f.op(part) is .Truncate { f.arg(part, 0) } else { continue }
+            if f.width(x) == width && power_bias(f, x, f.arg(id, 1 - at), low) { return .Some(x) }
+        }
+        return .None
+    }
+    let (x, sum, plain) = sign_arms(f, id)?
+    if x != plain || f.width(x) != f.width(id) || f.op(sum) != .Add || f.arg(sum, 0) != x || f.constant(f.arg(sum, 1)) != .Some(low) { return .None }
     .Some(x)
+}
+
+/// Only walk the matched rounding operations. The dividend and pooled constants
+/// can have unrelated instruction addresses of their own.
+priv fn rounding_origins(mut f: Function, id: ValueId, x: ValueId, origin: OriginId) -> OriginId {
+    if id == x || f.op(id) is .Constant { return origin }
+    let whole = f.join_origins(origin, f.values[id.index].origin)
+    for at in 0..f.values[id.index].count {
+        let part = f.arg(id, at)
+        whole = rounding_origins(mut f, part, x, whole)
+    }
+    whole
+}
+
+/// For a positive power of two d, shifting the biased number recovers x / d.
+/// Clearing its low bits gives x / d * d, keeping them and removing the bias gives x % d.
+priv fn undo_power(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if !(width is 1 | 2 | 4 | 8) || b.f.width(args[0]) != width || b.f.width(args[1]) != width { return .None }
+    let (sum, low) = match op {
+        .Sar => {
+            let shift = b.f.constant(args[1])?
+            if shift == 0 || shift >= 8 * width.to_u64() - 1 { return .None }
+            (args[0], (1u64 << shift) - 1)
+        },
+        .And => (args[0], mask_of(width) ^ b.f.constant(args[1])?),
+        .Sub if b.f.op(args[0]) is .And => (b.f.arg(args[0], 0), b.f.constant(b.f.arg(args[0], 1))?),
+        .Sub if b.f.op(args[0]) is .ZeroExtend => {
+            let part = b.f.arg(args[0], 0)
+            (without_truncate(b.f, part), mask_of(b.f.width(part)))
+        },
+        _ => return .None,
+    }
+    if low == 0 || low >= mask_of(width) >> 1 || low & (low + 1) != 0 { return .None }
+    let x = rounded_up(b.f, sum, width, low)?
+    if op is .Sub && !power_bias(b.f, x, args[1], low) { return .None }
+    let whole = rounding_origins(mut b.f, args[0], x, origin)
+    if op is .Sub { whole = rounding_origins(mut b.f, args[1], x, whole) }
+    let size = b.constant(width, low + 1, NOWHERE)
+    if op is .Sub { return .Some(b.make(.SignedRem, width, [x, size], 0, whole)) }
+    let quotient = b.make(.SignedDiv, width, [x, size], 0, whole)
+    if op is .And { .Some(b.make(.Mul, width, [quotient, size], 0, whole)) } else { .Some(quotient) }
 }
 
 /// A signed division adds one when the number is negative: `(p >> shift) + (p >>> 63)`, where p is the product.

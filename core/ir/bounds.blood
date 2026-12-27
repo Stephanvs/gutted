@@ -1,0 +1,137 @@
+namespace gutted.ir
+
+/// Every set bit in `ones` is required. No bit outside `possible` can be set.
+/// The two intervals also capture correlations that masks alone lose, such as
+/// the replicated sign bit of a widened byte.
+@derive(Copy)
+priv struct IntegerBounds {
+    ones: u64, possible: u64
+    low: u64, high: u64
+    least: i64, greatest: i64
+}
+
+priv fn bit_bounds(width: u8, ones: u64, possible: u64) -> IntegerBounds {
+    let sign = sign_of(width)
+    // For the signed minimum prefer a set sign bit and clear lower bits.
+    // For the maximum prefer a clear sign bit and set lower bits.
+    let least = signed(ones | (possible & sign), width)
+    let greatest = signed(possible & ((sign - 1) | ones), width)
+    IntegerBounds { ones, possible, low: ones, high: possible, least, greatest }
+}
+
+/// Bound the walk even on shared subexpressions. Only commit the origins if
+/// the proof succeeds, since most comparisons have overlapping ranges.
+priv struct BoundProof { origins: [OriginId; 24], used: u32 }
+
+priv fn integer_bounds(f: Function, id: ValueId, depth: u32, mut proof: BoundProof) -> IntegerBounds {
+    let v = f.values[id.index]
+    let width = v.width
+    let mask = mask_of(width)
+    if depth == 0 || proof.used >= proof.origins.len() { return bit_bounds(width, 0, mask) }
+    proof.origins[proof.used] = v.origin
+    proof.used += 1
+    if v.op.compares() { return bit_bounds(width, 0, 1) }
+    match v.op {
+        .Constant => return bit_bounds(width, v.number, v.number),
+        .And | .Or | .Xor => {
+            let a = integer_bounds(f, f.arg(id, 0), depth - 1, mut proof)
+            let b = integer_bounds(f, f.arg(id, 1), depth - 1, mut proof)
+            if v.op is .And { return bit_bounds(width, a.ones & b.ones, a.possible & b.possible) }
+            if v.op is .Or { return bit_bounds(width, a.ones | b.ones, a.possible | b.possible) }
+            let ones = (a.ones & (mask ^ b.possible)) | (b.ones & (mask ^ a.possible))
+            let possible = (a.possible & (mask ^ b.ones)) | (b.possible & (mask ^ a.ones))
+            return bit_bounds(width, ones, possible)
+        },
+        .Select => {
+            let a = integer_bounds(f, f.arg(id, 1), depth - 1, mut proof)
+            let b = integer_bounds(f, f.arg(id, 2), depth - 1, mut proof)
+            return IntegerBounds {
+                ones: a.ones & b.ones, possible: a.possible | b.possible,
+                low: std.num.min(a.low, b.low), high: std.num.max(a.high, b.high),
+                least: std.num.min(a.least, b.least), greatest: std.num.max(a.greatest, b.greatest),
+            }
+        },
+        .ZeroExtend | .Truncate | .SignExtend | .Shl | .Shr | .Sar => {
+            let x = f.arg(id, 0)
+            let from = f.width(x)
+            if !(from is 1 | 2 | 4 | 8) { return bit_bounds(width, 0, mask) }
+            let count = if v.count == 2 {
+                let amount = integer_bounds(f, f.arg(id, 1), depth - 1, mut proof)
+                if amount.low != amount.high { return bit_bounds(width, 0, mask) }
+                amount.low
+            } else { 0u64 }
+            let a = integer_bounds(f, x, depth - 1, mut proof)
+            // These operations only copy or clear bits. Reuse the IR's exact
+            // shift semantics, including counts at or beyond the word size.
+            let ones = fold(v.op, width, from, a.ones, count, 0) ?? 0
+            let possible = fold(v.op, width, from, a.possible, count, 0) ?? mask
+            let result = bit_bounds(width, ones, possible)
+            if v.op is .SignExtend | .Sar {
+                let shift = std.num.min(count, 8 * from.to_u64() - 1).to_i64()
+                result.least = a.least >> shift
+                result.greatest = a.greatest >> shift
+            }
+            if v.op is .ZeroExtend && from < width {
+                result.low = a.low
+                result.high = a.high
+                result.least = a.low.to_i64()
+                result.greatest = a.high.to_i64()
+            }
+            return result
+        },
+        .PopCount | .LeadingZeros => {
+            let from = f.width(f.arg(id, 0))
+            if from is 1 | 2 | 4 | 8 {
+                let bits = 8 * from.to_u64()
+                let result = bit_bounds(width, 0, 2 * bits - 1)
+                result.high = bits
+                result.greatest = bits.to_i64()
+                return result
+            }
+        },
+        // Never follow a phi through a back edge or assume arithmetic cannot wrap.
+        _ => {},
+    }
+    bit_bounds(width, 0, mask)
+}
+
+priv fn compare_bounds(op: Op, a: IntegerBounds, b: IntegerBounds) -> Option<bool> {
+    match op {
+        .Eq | .Ne => {
+            if a.high < b.low || b.high < a.low || a.greatest < b.least || b.greatest < a.least ||
+                (a.ones & b.possible) != a.ones || (b.ones & a.possible) != b.ones { return .Some(op is .Ne) }
+            if a.low == a.high && a.low == b.low && b.low == b.high { return .Some(op is .Eq) }
+        },
+        .Less => {
+            if a.high < b.low { return .Some(true) }
+            if a.low >= b.high { return .Some(false) }
+        },
+        .LessEqual => {
+            if a.high <= b.low { return .Some(true) }
+            if a.low > b.high { return .Some(false) }
+        },
+        .SignedLess => {
+            if a.greatest < b.least { return .Some(true) }
+            if a.least >= b.greatest { return .Some(false) }
+        },
+        .SignedLessEqual => {
+            if a.greatest <= b.least { return .Some(true) }
+            if a.least > b.greatest { return .Some(false) }
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn bounded_comparison(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if width != 1 || args.len() != 2 || !(op is .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual) { return .None }
+    let bytes = b.f.width(args[0])
+    if !(bytes is 1 | 2 | 4 | 8) || b.f.width(args[1]) != bytes { return .None }
+    let proof = BoundProof { origins: [NOWHERE; 24], used: 0 }
+    let left = integer_bounds(b.f, args[0], 6, mut proof)
+    let right = integer_bounds(b.f, args[1], 6, mut proof)
+    let holds = compare_bounds(op, left, right)?
+    let whole = origin
+    for at in 0..proof.used { whole = b.f.join_origins(whole, proof.origins[at]) }
+    .Some(b.constant(1, if holds { 1 } else { 0 }, whole))
+}
