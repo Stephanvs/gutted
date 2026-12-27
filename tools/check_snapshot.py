@@ -50,7 +50,7 @@ def snapshot(root, commit, folder):
             unpack(archive, folder)
 
 
-def run_suite(folder, commit, commands, *, parallel_checks=()):
+def run_suite(folder, commit, commands, *, parallel_checks=(), native_jobs=None):
     lock = folder / "package.lock"
     pinned = lock.read_bytes()
 
@@ -58,7 +58,12 @@ def run_suite(folder, commit, commands, *, parallel_checks=()):
         print(f"Running {stage} on {commit}", flush=True)
         start = perf_counter()
         try:
-            subprocess.run(command, cwd=folder, check=True)
+            options = {}
+            if stage == "blood test" and native_jobs is not None:
+                # The CLI compiler and the graph converter share this process.
+                # Only the native test process gets this worker budget.
+                options["env"] = {**os.environ, "BLOOD_JOBS": str(native_jobs)}
+            subprocess.run(command, cwd=folder, check=True, **options)
             if lock.read_bytes() != pinned:
                 raise ValueError(f"{lock_stage or stage} changed package.lock")
         except (subprocess.SubprocessError, OSError, ValueError) as error:
@@ -79,7 +84,8 @@ def run_suite(folder, commit, commands, *, parallel_checks=()):
                 task.result()
 
 
-def check(root, revision, test_args, workflows=None, *, graph_browser=None, graph_jobs=None, tooling=False):
+def check(root, revision, test_args, workflows=None, *, graph_browser=None, graph_jobs=None, tooling=False,
+          native_jobs=None):
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
         cwd=root, text=True,
@@ -162,7 +168,8 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
                     steps.append(graph_check)
             suites[cli] = steps
         with ThreadPoolExecutor(max_workers=len(suites)) as pool:
-            tasks = [pool.submit(run_suite, path, commit, steps, parallel_checks=parallel_checks if path == cli else ())
+            tasks = [pool.submit(run_suite, path, commit, steps, parallel_checks=parallel_checks if path == cli else (),
+                                 native_jobs=native_jobs)
                      for path, steps in suites.items()]
             for task in as_completed(tasks):
                 task.result()
@@ -180,6 +187,7 @@ def main(argv=None):
     parser.add_argument("--graph-viewer", action="store_true",
                         help="build the graph converter and run its browser probes alongside CLI workflows with --jobs > 1")
     parser.add_argument("--jobs", type=int, help="maximum concurrent CLI workflows and browser probes")
+    parser.add_argument("--native-jobs", type=int, help="Blood test worker count (1 to 64, default inherited)")
     parser.add_argument("--only", metavar="NAME", nargs="+", action="extend", help="select CLI workflows (repeatable)")
     parser.add_argument("--report-only", metavar="NAME", nargs="+", action="extend", help="select browser probes (repeatable)")
     parser.add_argument("tests", nargs=argparse.REMAINDER, help="pass test options after --")
@@ -188,6 +196,11 @@ def main(argv=None):
         parser.error("put blood test arguments after --")
     if args.workflows_only and args.tests:
         parser.error("--workflows-only cannot be combined with native test arguments")
+    if args.native_jobs is not None:
+        if args.workflows_only:
+            parser.error("--native-jobs cannot be combined with --workflows-only")
+        if not 1 <= args.native_jobs <= 64:
+            parser.error("--native-jobs must be between 1 and 64")
     run_cli = args.workflows or args.workflows_only
     if args.graph_viewer and (not run_cli or not args.browser):
         parser.error("--graph-viewer requires --browser with either --workflows or --workflows-only")
@@ -212,7 +225,8 @@ def main(argv=None):
         options += ["--report-only", *args.report_only]
     try:
         check(ROOT, args.rev, None if args.workflows_only else args.tests[1:], options if run_cli else None,
-              graph_browser=browser if args.graph_viewer else None, graph_jobs=args.jobs, tooling=args.tooling)
+              graph_browser=browser if args.graph_viewer else None, graph_jobs=args.jobs, tooling=args.tooling,
+              native_jobs=args.native_jobs)
     except subprocess.CalledProcessError as error:
         print(f"Snapshot check failed, {error}", file=sys.stderr)
         return error.returncode

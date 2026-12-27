@@ -37,6 +37,8 @@ class SnapshotTests(unittest.TestCase):
     def invoke(self, *args, fail=None, rewrite=None, overlap=0, acceptance_overlap=False, graph_first=False):
         self.runs = []
         self.folders = {}
+        self.run_environments = []
+        caller_jobs = os.environ.get("BLOOD_JOBS")
         archives = []
         rendezvous = Barrier(overlap, timeout=5) if overlap else None
         acceptance = Barrier(2, timeout=5) if acceptance_overlap else None
@@ -65,7 +67,8 @@ class SnapshotTests(unittest.TestCase):
                     future.add_done_callback(lambda _: graph_finished.set())
                 return future
 
-        def command(argv, cwd, check=False, stdout=None):
+        def command(argv, cwd, check=False, stdout=None, env=None):
+            self.assertEqual(os.environ.get("BLOOD_JOBS"), caller_jobs)
             if argv[0] == "git":
                 self.assertEqual(argv[1:], ["archive", "--format=tar", COMMIT])
                 archives.append(argv[-1])
@@ -77,6 +80,9 @@ class SnapshotTests(unittest.TestCase):
                 return
             self.folders.setdefault(cwd, []).append(list(map(str, argv)))
             self.runs.append(argv[1:])
+            effective = os.environ if env is None else env
+            self.run_environments.append((argv[1:], effective.get("BLOOD_JOBS"),
+                                          effective.get("SNAPSHOT_TEST_MARKER")))
             self.assertEqual((cwd / "core/tests.blood").read_bytes(), b"committed")
             self.assertEqual((cwd / "package.lock").read_bytes(), b"locked")
             self.assertFalse((cwd / ".git").exists())
@@ -146,6 +152,65 @@ class SnapshotTests(unittest.TestCase):
             "[blood test] passed in 1.5s",
             f"Passed snapshot check for {COMMIT}",
         ])
+
+    def test_native_jobs_sets_only_the_test_subprocess_environment(self):
+        for value in ("1", "64"):
+            with self.subTest(value=value), patch.dict(os.environ, BLOOD_JOBS="19", SNAPSHOT_TEST_MARKER="inherited"):
+                status, output = self.invoke("--native-jobs", value, "--", "-k", "call sites")
+                self.assertEqual(status, 0, output)
+                self.assertEqual(self.run_environments, [
+                    (["pkg", "fetch"], "19", "inherited"),
+                    (["test", "-k", "call sites"], value, "inherited"),
+                ])
+                self.assertEqual(os.environ["BLOOD_JOBS"], "19")
+
+    def test_omitting_native_jobs_preserves_the_caller_environment(self):
+        for caller_jobs in (None, "19"):
+            with self.subTest(caller_jobs=caller_jobs), patch.dict(os.environ, SNAPSHOT_TEST_MARKER="inherited"):
+                if caller_jobs is None:
+                    os.environ.pop("BLOOD_JOBS", None)
+                else:
+                    os.environ["BLOOD_JOBS"] = caller_jobs
+                status, output = self.invoke()
+                self.assertEqual(status, 0, output)
+                self.assertEqual(self.run_environments, [
+                    (["pkg", "fetch"], caller_jobs, "inherited"),
+                    (["test"], caller_jobs, "inherited"),
+                ])
+                self.assertEqual(os.environ.get("BLOOD_JOBS"), caller_jobs)
+
+    def test_native_jobs_does_not_change_other_workflow_or_tooling_environments(self):
+        browser = str(Path(__file__).resolve())
+        with patch.dict(os.environ, BLOOD_JOBS="19", SNAPSHOT_TEST_MARKER="inherited"):
+            status, output = self.invoke("--native-jobs", "3", "--workflows", "--tooling", "--graph-viewer",
+                                         "--browser", browser, "--jobs", "4", "--only", "dump",
+                                         "--report-only", "coverage-view", overlap=3, acceptance_overlap=True)
+            self.assertEqual(status, 0, output)
+            self.assertEqual(os.environ["BLOOD_JOBS"], "19")
+        overrides = [command for command, jobs, _ in self.run_environments if jobs == "3"]
+        self.assertEqual(overrides, [["test"]])
+        for command, jobs, marker in self.run_environments:
+            with self.subTest(command=command):
+                self.assertEqual(jobs, "3" if command == ["test"] else "19")
+                self.assertEqual(marker, "inherited")
+        self.assertIn(TOOLING_STEPS[0], self.runs)
+        self.assertCountEqual([command[1] for command in self.runs
+                               if command[0] == "-B" and command[1] in ACCEPTANCE_RUNNERS], ACCEPTANCE_RUNNERS)
+
+    def test_invalid_native_jobs_are_rejected_before_accessing_git(self):
+        for options in [
+            ("--native-jobs", "0"), ("--native-jobs", "65"), ("--native-jobs", "-1"),
+            ("--native-jobs", "bad"), ("--workflows-only", "--native-jobs", "3"),
+        ]:
+            with self.subTest(options=options), redirect_stderr(StringIO()) as errors, \
+                    patch.object(check_snapshot.subprocess, "check_output") as git_resolve, \
+                    patch.object(check_snapshot.subprocess, "run") as subprocess_run:
+                with self.assertRaises(SystemExit) as refused:
+                    check_snapshot.main(options)
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn("--native-jobs", errors.getvalue())
+                git_resolve.assert_not_called()
+                subprocess_run.assert_not_called()
 
     def test_exit_status_and_cleanup_on_failure(self):
         for stage in ("pkg", "test"):
