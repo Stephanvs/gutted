@@ -16,6 +16,8 @@ Use `gut comment gcd "Greatest common divisor" --position header` to annotate th
 
 The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
+Declared `float *` and `double *` types survive calls and returns, even if the body only forwards a pointer. An indexed load through `const float *source` can appear as `source[1]`. An integer test of the same bytes uses `float_bits(source[1])`, so a comparison with zero can distinguish positive and negative zero.
+
 An explicit `void *` parameter keeps its declaration. When the body reads integers through `const void *values`, the output can show `((const int *)values)[i]`. A store through a pointer to a read-only object gets an explicit cast. The writer preserves `const` on the target of a single pointer. It still omits `volatile`, qualifiers on the pointer itself and qualifiers inside multiple levels of indirection.
 
 When a parameter or local points to a known structure, Gutted can print a scalar access as `group->bonus`. It checks the offsets, alignment, widths and signedness against the program's declarations. Conflicting layouts, bit fields, indexed accesses and partial reads can leave the generic pointer expression in place.
