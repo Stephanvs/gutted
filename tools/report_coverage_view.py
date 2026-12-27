@@ -95,7 +95,123 @@ check(one('#entry-evidence summary').textContent.includes('0x1001960') &&
       'missing evidence replaces stale counts, trials and references without implying zero');
 """
 
+OVERVIEW_NAVIGATION = r"""
+check(report.functions.length === 1 && el('name').textContent === 'gcd', 'use the single-function coverage export');
+await navigate(() => { location.hash = '#0x1001f40/0x1001f55'; });
+click('[data-layout=source]');
+click('#coverage');
+const dialog = el('coverage-dialog');
+const strip = el('address-overview');
+const readout = el('overview-location');
+const functionsOnStrip = Array.from(strip.querySelectorAll('button.overview-segment[data-kind=Function]'));
+const exported = functionsOnStrip.find(segment => segment.dataset.start === '0x1001f40');
+const omitted = functionsOnStrip.find(segment => segment !== exported);
+check(dialog.open && exported && omitted && strip.querySelector('[data-kind=Data]'),
+      'the mapped strip distinguishes data and includes both exported and omitted code');
+const current = location.hash;
+omitted.click();
+check(dialog.open && location.hash === current && readout.textContent.includes(omitted.dataset.start) &&
+      /outside.*export/i.test(readout.textContent), 'describe omitted code at its address and keep the report in place');
+await navigate(() => exported.click());
+check(!dialog.open && el('name').textContent === 'gcd' && el('assembly').offsetHeight &&
+      el('status').textContent === exported.dataset.start && one('#assembly .active')?.textContent.includes('PUSH'),
+      'activate the exported function address and show its assembly from source-only layout');
+"""
+
+OVERVIEW_FIXTURE = r"""
+const first = '#2a:0x20000000000001', start = '#2a:0x20000000000002', last = '#2a:0x20000000000005';
+const padding = '#2a:0x20000000000006', undefinedStart = '#2a:0x20000000000007';
+const distant = '#2a:0x200000000f0001', imported = 'external:0x20000000000001';
+const segment = (kind,start,last=start) => ({kind,start,last});
+report.coverage.overview = {
+    regions: [
+        {name:'Bank <img data-test-overview>', space:'bank', start:first, last:undefinedStart, segments:[
+            segment('Data',first), segment('Function',start,last), segment('Padding',padding),
+            segment('Undefined',undefinedStart),
+        ]},
+        {name:'Far bank', space:'bank', start:distant, last:distant, segments:[segment('Data',distant)]},
+        {name:'External imports', space:'external', start:imported, last:imported, segments:[segment('Import',imported)]},
+    ],
+    truncated:false,
+};
+click('#coverage');
+const strip = el('address-overview'), overviewReadout = el('overview-location');
+const overviewSegments = () => all('#address-overview button.overview-segment');
+const atOverview = at => overviewSegments().find(item => item.dataset.start === at);
+"""
+
+OVERVIEW_SPARSE = OVERVIEW_FIXTURE + r"""
+const regions = Array.from(strip.querySelectorAll('.overview-region'));
+check(regions.length === 3 && regions.every(row => row.querySelector('.overview-strip')) &&
+      regions[0].textContent.includes('Bank <img data-test-overview>') && !strip.querySelector('img') &&
+      regions[1].textContent.includes('Far bank') && regions[2].textContent.includes('External imports'),
+      'keep sparse mapped ranges and their literal names in separate rows');
+check(overviewSegments().map(item => item.dataset.start).join() === [first,start,padding,undefinedStart,distant,imported].join() &&
+      atOverview(first).dataset.kind === 'Data' && atOverview(imported).dataset.kind === 'Import',
+      'keep exact and distinct addresses, including equal offsets in different spaces');
+const range = atOverview(start);
+check(range.dataset.last === last, 'retain the inclusive endpoint above the safe integer limit');
+range.focus();
+check(document.activeElement === range && overviewReadout.textContent.includes(start) &&
+      overviewReadout.textContent.includes(last) && /function/i.test(overviewReadout.textContent),
+      'focusing a segment reports its exact qualified range and classification');
+range.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
+check(document.activeElement === atOverview(padding) && overviewReadout.textContent.includes(padding) &&
+      /padding/i.test(overviewReadout.textContent), 'move focus to the next classified segment with the keyboard');
+const importSegment = atOverview(imported);
+importSegment.dispatchEvent(new PointerEvent('pointerenter',{pointerType:'mouse'}));
+check(overviewReadout.textContent.includes(imported) && /import/i.test(overviewReadout.textContent),
+      'hovering an import preserves its exact address and space');
+const current = location.hash;
+const bounds = range.getBoundingClientRect();
+range.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1,
+    clientX:bounds.left + bounds.width * 0.875, clientY:bounds.top + bounds.height / 2}));
+check(location.hash === current && overviewReadout.textContent.includes(last) &&
+      /outside.*export/i.test(overviewReadout.textContent), 'map a mouse click to the exact high byte inside a segment');
+atOverview(distant).click();
+check(location.hash === current && el('coverage-dialog').open && overviewReadout.textContent.includes(distant) &&
+      /outside.*export/i.test(overviewReadout.textContent), 'report a distant outside-export address without navigating');
+check(el('coverage-dialog').scrollWidth <= el('coverage-dialog').clientWidth, 'fit the mapped overview in the dialog');
+"""
+
+OVERVIEW_LEGEND = OVERVIEW_FIXTURE + r"""
+const legend = el('overview-legend');
+const swatches = Array.from(legend.querySelectorAll('input[type=color][data-kind]'));
+const classifications = ['Data','Function','Import','Padding','Undefined'];
+check(swatches.map(input => input.dataset.kind).sort().join() === classifications.join() &&
+      swatches.every(input => {
+          const label = input.getAttribute('aria-label') ?? input.labels?.[0]?.textContent;
+          return label?.toLowerCase().includes(input.dataset.kind.toLowerCase());
+      }), 'label a color control for every overview classification');
+const fill = item => getComputedStyle(item).backgroundColor;
+const defaults = swatches.map(input => input.value);
+const original = overviewSegments().map(fill);
+const data = swatches.find(input => input.dataset.kind === 'Data');
+const functions = swatches.find(input => input.dataset.kind === 'Function');
+function change(input,value) {
+    input.value = value;
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+}
+change(data,'#123456');
+check(data.value === '#123456' && fill(atOverview(first)) === 'rgb(18, 52, 86)' &&
+      fill(atOverview(distant)) === 'rgb(18, 52, 86)' && fill(atOverview(imported)) === original[5],
+      'changing one legend color updates its segments throughout the strip');
+change(functions,'#a25476');
+check(fill(atOverview(start)) === 'rgb(162, 84, 118)' && fill(atOverview(first)) === 'rgb(18, 52, 86)',
+      'edit another classification independently');
+click('#close-coverage');
+click('#coverage');
+check(fill(atOverview(start)) === 'rgb(162, 84, 118)' && fill(atOverview(distant)) === 'rgb(18, 52, 86)',
+      'keep the chosen colors while the report stays open');
+click('#overview-reset');
+check(all('#overview-legend input[type=color][data-kind]').map(input => input.value).join() === defaults.join() &&
+      overviewSegments().map(fill).join() === original.join(), 'reset restores the legend controls and strip colors together');
+"""
+
 EXTRA_PROBES = {
     "coverage-entry-selection": ("coverage-selected", SELECTION, "390,844"),
     "coverage-entry-limits": (FIXTURE, LIMITS, "390,844"),
+    "coverage-overview-navigation": ("coverage-selected", OVERVIEW_NAVIGATION),
+    "coverage-overview-sparse": ("coverage-selected", OVERVIEW_SPARSE, "390,844"),
+    "coverage-overview-legend": ("coverage-selected", OVERVIEW_LEGEND, "390,844"),
 }

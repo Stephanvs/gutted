@@ -69,6 +69,8 @@ In `copy_twice`, the arrow on line 2 folds three local declarations together. Op
 
 Drag to select part of a line. Hold Alt and drag in either pane to select whole lines on the current page. For example, select the first two instructions of `gcd`, `PUSH RBP` and `MOV RBP,RSP`. The footer shows **2 addresses**. It counts distinct instruction addresses on every line the selection touches. One pseudocode line can refer to several instructions.
 
+To select exact byte ranges for Find, use the [address selection controls](../search/README.md#select-address-ranges).
+
 Ctrl+A or ⌘A selects the displayed code on the focused pane's current page, including lines outside the screen. Folded lines and hidden instruction bytes stay out of the selection. To copy across pages, use [Copy code](#copy-code).
 
 Use Alt with the wheel over a code pane to scroll sideways. Pseudocode line numbers start at 1 for each function and continue across pages. To hide them, clear **Pseudocode line numbers** under **Settings** → **Reading code**, then choose **Apply**.
@@ -156,6 +158,8 @@ Clipboard text uses tabs and optional headings. If the browser denies clipboard 
 
 Press **Alt+F** in `gcd` and type `a % b;`. The match spans several syntax tokens. Click `%` to check the associated instruction. Find searches one line at a time across every page of the visible panes in the current function. It skips hidden instruction bytes. Use **Aa** to match case. A search accepts 256 UTF-16 code units and shows the first 4,096 non-overlapping matches. Browsers without the CSS Highlight API mark matching lines.
 
+Turn on **In selection** to [search chosen address ranges and reuse matches as a selection](../search/README.md#find-in-selected-addresses).
+
 Turn on `.*` to search by regular expression. Try `return\s+a;` in `gcd`. Groups, alternatives, character classes, Unicode properties, anchors and greedy or lazy repeats work within a line. Empty matches are skipped. Backreferences and lookaround are unsupported. Each repeat bound is at most 256. If a pattern exceeds the work limit, simplify it or search a single pane. Turn off the same button to search for literal punctuation again.
 
 **Commands** lists the actions currently available in the report. Type part of a name or shortcut, then use the arrows and Enter. Reopen the list to repeat the most recent available action. A command that needs a selection, a bookmark or project coverage appears when that information is available.
@@ -229,6 +233,14 @@ The list covers string previews in the exported assembly. Long previews can be c
 In the same optimized report, choose **Imports** and search for `snprintf`. Two calls in `function_1001c20` lead to the same local stub at `0x1002060`. Select the first call to see the instruction at `0x1001c6e` or the second to see `0x1001c8a`. The stub has its own row for the jump to the imported function. Follow **used by** back to `main` at `0x1001f89`.
 
 The filter accepts a name, library, ordinal, version, address or calling function. The report lists uses visible in the exported instructions, including calls through a recognized stub outside the selection. Run `gut list imports` for the whole project's import table.
+
+### Browse mapped addresses
+
+On the unoptimized control flow sample, run `gut export html gcd --coverage > coverage-gcd.html` and open the file. Choose **Coverage** to see **Address overview**. Each mapped region has a strip colored by function, data, import, padding, or undefined bytes. The overview includes mapped regions beyond the exported function.
+
+Hover over a segment or focus it to read its exact addresses and classification. In a strip, ← and → move between segments, and Home and End go to its edges. Click a position on the strip to open the instruction at that address. Press Enter to open the first exported instruction in the focused segment. In this example, the function segment starting at `0x1001f40` leads to `PUSH RBP` in `gcd`. For a target outside the listing, the dialog reports the address and stays open.
+
+Change a color using its swatch in the legend. The strip updates in the open report. Choose **Reset colors** to restore the defaults. The overview reports when it reaches the export limits.
 
 ### Inspect unexplained bytes
 

@@ -2,6 +2,7 @@ namespace gutted
 
 priv const MOST_COVERAGE_DETAILS: u64 = 1000
 priv const MOST_COVERAGE_FACTS: u64 = 1_048_576
+priv const MOST_OVERVIEW_SEGMENTS: u64 = 8192
 
 /// Byte counts are decimal text so a browser can display the full 64-bit range.
 @derive(Eq, std.Json)
@@ -20,9 +21,35 @@ pub struct ReportCoverage {
     pub total: Option<ReportCounts> = .None
     pub region_count: u64 = 0
     pub regions: Vec<ReportRegion> = []
+    pub overview: ReportAddressOverview = ReportAddressOverview {}
     /// An unavailable trace is distinct from a completed search with no decisions.
     pub discovery: Option<ReportDiscovery> = .None
 }
+
+@derive(Eq, std.Json)
+pub struct ReportAddressOverview {
+    pub regions: Vec<ReportOverviewRegion> = []
+    pub truncated: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct ReportOverviewRegion {
+    pub name: str
+    pub space: str
+    pub start: gutted.model.Address
+    pub last: gutted.model.Address
+    pub segments: Vec<ReportOverviewSegment> = []
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct ReportOverviewSegment {
+    pub start: gutted.model.Address
+    pub last: gutted.model.Address
+    pub kind: ReportOverviewKind
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ReportOverviewKind { Function, Data, Import, Padding, Undefined }
 
 @derive(Eq, std.Json)
 pub struct ReportDiscovery {
@@ -68,11 +95,125 @@ priv fn report_discovery(trace: gutted.analysis.DiscoveryTrace) -> ReportDiscove
     ReportDiscovery { decisions: move decisions, truncated: trace.truncated || count < trace.decisions.len() }
 }
 
+priv struct OverviewBudget {
+    body: BodyScan
+    names: u64 = MOST_SOURCE_BYTES
+    segments: u64 = MOST_OVERVIEW_SEGMENTS
+    steps: u64 = MOST_COVERAGE_FACTS
+}
+
+@derive(Copy)
+priv struct OverviewCursor { index: u64 = 0, behind: u64 = 0 }
+
+/// A sweep retains the furthest end of intervals that have started, so shared bodies
+/// or overlapping fixups do not need to be expanded to individual bytes.
+priv fn next_overview_boundary(ranges: [(u64, u64)], offset: u64, limit: u64, mut cursor: OverviewCursor) -> u64 {
+    while cursor.index < ranges.len() && ranges[cursor.index].0 <= offset {
+        cursor.behind = std.num.max(cursor.behind, ranges[cursor.index].1)
+        cursor.index += 1
+    }
+    let end = if cursor.behind > offset { std.num.min(limit, cursor.behind) } else { limit }
+    if cursor.index < ranges.len() { std.num.min(end, ranges[cursor.index].0) } else { end }
+}
+
+priv fn overview_import_ranges(
+    session: Session, extent: gutted.model.Extent,
+) -> Vec<(u64, u64)> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let program = session.program
+    let first = extent.start
+    let last = extent.last()
+    let ranges: Vec<(u64, u64)> = []
+    let next: Option<gutted.model.Address> = .Some(first)
+    while next is .Some(from) && program.import_from(from) is .Some(at) && at <= last {
+        check_listing_cancelled()?
+        let offset = at.offset() - first.offset()
+        ranges.push((offset, offset + 1))
+        next = at.plus(1)
+    }
+    for (at, fixup) in program.fixups_in(extent) {
+        check_listing_cancelled()?
+        let to = fixup.to() ?? continue
+        if !is_import(to) && program.import_at(to).is_none() { continue }
+        let end = std.num.min(last.offset(), at.offset().saturating_add(fixup.size() - 1))
+        ranges.push((at.since(first) ?? 0, end - first.offset() + 1))
+    }
+    ranges.sort()
+    ranges
+}
+
+priv fn overview_cover(
+    session: Session, first: gutted.model.Address, at: gutted.model.Address, length: u64,
+) -> (ReportOverviewKind, u64) {
+    if session.program.cover_at(at) is .Some(cover) {
+        let kind: ReportOverviewKind = match cover.value {
+            .Data { .. } => .Data,
+            .Nothing(_) => .Padding,
+            _ => .Undefined,
+        }
+        return (kind, std.num.min(length, (cover.extent.last().since(first) ?? 0).saturating_add(1)))
+    }
+    (.Undefined, std.num.min(length, if cover_after(session, at) is .Some(next) { next.since(first) ?? length } else { length }))
+}
+
+priv fn overview_region(
+    session: Session, mapped: gutted.model.Visible<gutted.model.Region>, mut overview: ReportAddressOverview,
+    mut budget: OverviewBudget,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if overview.truncated { return }
+    let first = mapped.extent.start
+    let last = mapped.extent.last()
+    let space = if session.program.memory(first.space) is .Some(memory) { memory.value.name.clone() } else { "${first.space}" }
+    let names = mapped.value.name.len() + space.len()
+    if overview.regions.len() == MOST_COVERAGE_DETAILS || names > budget.names || budget.segments == 0 {
+        overview.truncated = true
+        return
+    }
+    budget.names -= names
+    let row = ReportOverviewRegion { name: mapped.value.name.clone(), space: move space, start: first, last }
+    let length = last.offset() - first.offset() + 1
+    let bodies = body_ranges(session, mapped.extent, mut budget.body)
+    bodies.sort()
+    let imports = overview_import_ranges(session, mapped.extent)?
+    let (body, imported) = (OverviewCursor {}, OverviewCursor {})
+    let offset: u64 = 0
+    let cover_kind = ReportOverviewKind.Undefined
+    let cover_end: u64 = 0
+    while offset < length {
+        if budget.steps == 0 { overview.truncated = true; break }
+        budget.steps -= 1
+        check_listing_cancelled()?
+        let at = first.space.at(first.offset() + offset)
+        if offset == cover_end {
+            let (kind, end) = overview_cover(session, first, at, length)
+            cover_kind = kind
+            cover_end = end
+        }
+        let body_end = next_overview_boundary(bodies, offset, length, mut body)
+        let import_end = next_overview_boundary(imports, offset, length, mut imported)
+        let end = std.num.min(cover_end, std.num.min(body_end, import_end))
+        let kind: ReportOverviewKind = if imported.behind > offset { ReportOverviewKind.Import }
+            else if cover_kind != .Undefined { cover_kind }
+            else if body.behind > offset { .Function } else { .Undefined }
+        let through = first.space.at(first.offset() + (end - 1))
+        if row.segments.len() > 0 && row.segments[row.segments.len() - 1].kind == kind {
+            row.segments[row.segments.len() - 1].last = through
+        } else {
+            if budget.segments == 0 { overview.truncated = true; break }
+            budget.segments -= 1
+            row.segments.push(.{ start: at, last: through, kind })
+        }
+        offset = end
+    }
+    if !row.segments.is_empty() { overview.regions.push(move row) }
+}
+
 priv fn coverage_for_entries(
     session: Session, mut functions: Vec<ReportFunction>,
 ) -> ReportCoverage needs { gutted.analysis.Monitor } fails { Refusal } {
     check_listing_cancelled()?
     let remaining = MOST_COVERAGE_FACTS
+    let overview_remaining = MOST_COVERAGE_FACTS
+    let overview_limited = false
     for layer in session.layers {
         let facts = session.program.layer(layer).facts
         for size in [facts.regions.len(), facts.bodies.len(), facts.cover.len(), facts.modes.len()] {
@@ -81,11 +222,17 @@ priv fn coverage_for_entries(
             }
             remaining -= size
         }
+        for size in [facts.imports.len(), facts.fixups.len()] {
+            if size > overview_remaining { overview_limited = true }
+            else { overview_remaining -= size }
+        }
     }
     let report = ReportCoverage {}
+    report.overview.truncated = overview_limited
     let reader = new_reader()
     let lens = gutted.model.Lens.new(session.program, MOST_COVERAGE_FACTS)
     let scan = BodyScan { from: gutted.model.Address.new(0), gap_limit: MOST_COVERAGE_DETAILS }
+    let overview_budget = OverviewBudget { body: BodyScan { from: gutted.model.Address.new(0) } }
     let total = Coverage {}
     let overflow = false
     let names = MOST_SOURCE_BYTES
@@ -93,6 +240,7 @@ priv fn coverage_for_entries(
     while next is .Some(start) && session.program.region_from(start) is .Some(mapped) {
         check_listing_cancelled()?
         next = gutted.model.next_address(mapped.extent.last())
+        overview_region(session, mapped, mut report.overview, mut overview_budget)?
         if !mapped.value.access.execute { continue }
         let counts = covered(session, mapped.extent, mut scan)
         if counts.bytes > std.u64.MAX - total.bytes { overflow = true }
