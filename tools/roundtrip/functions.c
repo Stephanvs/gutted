@@ -379,3 +379,40 @@ EXAMPLE uint64_t swap64(uint64_t x)
 {
     return __builtin_bswap64(x);
 }
+
+EXAMPLE int32_t divide_eight(int32_t x)
+{
+    return x / 8;
+}
+
+EXAMPLE int64_t remainder_256(int64_t x)
+{
+    return x % 256;
+}
+
+EXAMPLE int32_t signed_minimum(int32_t x, int32_t y)
+{
+    return x < y ? x : y;
+}
+
+EXAMPLE uint64_t unsigned_maximum(uint64_t x, uint64_t y)
+{
+    return x >= y ? x : y;
+}
+
+EXAMPLE int product_overflow32(uint32_t x, uint32_t y)
+{
+    return (uint64_t)x * y > UINT32_MAX;
+}
+
+EXAMPLE int product_overflow64(uint64_t x, uint64_t y)
+{
+    uint64_t result;
+    return __builtin_mul_overflow(x, y, &result);
+}
+
+EXAMPLE int signed_product_overflow64(int64_t x, int64_t y)
+{
+    int64_t result;
+    return __builtin_mul_overflow(x, y, &result);
+}

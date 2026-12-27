@@ -185,6 +185,13 @@ int main(void)
         SCALAR(rotate64, left);
         SCALAR(swap32, (uint32_t)left);
         SCALAR(swap64, left);
+        SCALAR(divide_eight, (int32_t)left);
+        SCALAR(remainder_256, (int64_t)left);
+        SCALAR(signed_minimum, (int32_t)left, (int32_t)right);
+        SCALAR(unsigned_maximum, left, right);
+        SCALAR(product_overflow32, (uint32_t)left, (uint32_t)right);
+        SCALAR(product_overflow64, left, right);
+        SCALAR(signed_product_overflow64, (int64_t)left, (int64_t)right);
 
         ARRAY(mix_store, values, i % 65, digits);
 
