@@ -2,73 +2,71 @@ namespace gutted.decompile
 
 priv struct StackString {
     offset: i64
-    stores: u64
+    last: gutted.ir.OriginId
     text: str
 }
 
-/// A read-only word copied into a frame buffer may have been named to keep
-/// the load ahead of a store. Once resolved to bits it can be printed inline.
-/// Preserve shared variables and any name or type that the user chose.
-priv fn inline_stack_constants(mut lens: gutted.model.Lens, mut e: Expresser, slots: [LocalSlots]) {
-    if !e.shows_texts || e.objects.is_empty() || e.readable.scalar_loads.is_empty() { return }
-    let uses = count_uses(e.plan.f)
-    let inline: Set<gutted.ir.ValueId> = Set.new()
-    for block in e.plan.order {
-        for id in e.plan.f.blocks[block.index].effects {
-            if e.plan.f.op(id) != .Store { continue }
-            let value = e.plan.f.arg(id, 1)
-            if !e.plan.is_named[value.index] || uses[value.index] != 1 || !e.readable.scalar_loads.contains(value) { continue }
-            let .Some(offset) = frame_offset(e.plan.f, e.plan.f.arg(id, 0)) else { continue }
-            if e.object_at(offset).is_none() { continue }
-            let .Some(local) = e.variables.of[value.index] else { continue }
-            if e.variables.values[local.index].len() != 1 || chosen_name(mut lens, slots[local.index]).is_some() ||
-                chosen_type(mut lens, slots[local.index]).is_some() { continue }
-            let _ = inline.insert(value)
-            e.plan.is_named[value.index] = false
-        }
-    }
-    if inline.is_empty() { return }
-    for block in e.plan.order { e.plan.blocks[block.index].retain { step => !inline.contains(step.value) } }
+priv struct StackWrite {
+    offset: i64
+    width: u64
+    bytes: [u8; 16]
 }
 
-priv fn stack_string_store(e: Expresser, step: Step) -> Option<(i64, u64, u64)> {
+/// Gather memory bytes in address order. A whole vector copy never interprets
+/// the individual lanes, even when the target is big endian.
+priv fn stack_write(mut lens: gutted.model.Lens, e: Expresser, slots: [LocalSlots], uses: [u32], id: gutted.ir.ValueId) -> Option<StackWrite> {
     let f = e.plan.f
-    if step.is_named || !(f.op(step.value) is .Store) || f.width(step.value) != 0 { return .None }
-    let address = f.arg(step.value, 0)
-    if f.width(address) != 8 { return .None }
+    let address = f.arg(id, 0)
+    if f.width(address) != 8 || f.width(id) != 0 || e.plan.is_named[id.index] { return .None }
     let offset = frame_offset(f, address)?
-    let value = f.arg(step.value, 1)
-    let width = f.width(value)
+    if e.object_at(offset).is_none() { return .None }
+    let value = f.arg(id, 1)
+    let width = f.width(value).to_u64()
+    let bytes: [u8; 16] = [0; 16]
+    if f.op(value) is .Load {
+        if uses[value.index] != 1 { return .None }
+        if e.plan.is_named[value.index] {
+            let local = e.variables.of[value.index]?
+            if e.variables.values[local.index].len() != 1 || chosen_name(mut lens, slots[local.index]).is_some() ||
+                chosen_type(mut lens, slots[local.index]).is_some() { return .None }
+        }
+        if width == 16 {
+            let at = gutted.model.Address.new(f.constant(f.arg(value, 0))?)
+            let mapping = text_mapping(mut lens, at)?
+            if !immutable_text_range(mut lens, at, mapping, width) || lens.read(at, mut bytes) != width || lens.was_limited() { return .None }
+            return .Some(StackWrite { offset, width, bytes })
+        }
+    } else if e.plan.is_named[value.index] { return .None }
     if !(width is 1 | 2 | 4 | 8) { return .None }
-    if e.plan.is_named[value.index] { return .None }
     let bits = f.constant(value) ?? e.readable.scalar_loads.lookup(value)?
-    if bits > gutted.ir.mask_of(width) { return .None }
-    .Some((offset, width.to_u64(), bits))
+    if bits > gutted.ir.mask_of(f.width(value)) { return .None }
+    for i in 0..width {
+        let shift = if e.big_endian { width - 1 - i } else { i }
+        bytes[i] = ((bits >> (8 * shift)) & 0xFF).to_u8()
+    }
+    .Some(StackWrite { offset, width, bytes })
 }
 
 /// Optimizers can store the tail first or reuse identical bytes in overlapping
 /// stores. Require complete coverage from the object's start through one NUL.
-priv fn stack_string(e: Expresser, block: u32, first_step: u64, first_effect: u64) -> Option<StackString> {
-    let steps = e.plan.blocks[block].view_of()
-    let effects = e.plan.f.blocks[block].effects.view_of()
-    let count = std.num.min(steps.len() - first_step, effects.len() - first_effect)
-    if count < 2 { return .None }
-    let (initial, _, _) = stack_string_store(e, steps[first_step])?
-    let (start, end, _) = e.object_at(initial)?
+priv fn stack_string(e: Expresser, writes: Map<gutted.ir.ValueId, StackWrite>, effects: [gutted.ir.ValueId]) -> Option<(StackString, u64)> {
+    let initial = writes.lookup(effects[0])?
+    let (start, end, _) = e.object_at(initial.offset)?
     // 0xff is outside the printable range and distinguishes holes from zeros.
     let bytes: [u8; 256] = [0xff; 256]
     let (covered, highest, length) = (0u64, 0u64, 0u64)
-    for at in 0..count {
-        let step = steps[first_step + at]
-        if step.value != effects[first_effect + at] { return .None }
-        let (offset, width, bits) = stack_string_store(e, step)?
-        let base = offset.wrapping_sub(start).to_u64()
-        if base > 256 - width || offset > std.i64.MAX - width.to_i64() || offset + width.to_i64() > end { return .None }
-        highest = std.num.max(highest, base + width)
+    for at in 0..effects.len {
+        let id = effects[at]
+        // A load between stores must supply the very next verified write.
+        if e.plan.f.op(id) is .Load && at + 1 < effects.len && writes.contains(effects[at + 1]) &&
+            e.plan.f.arg(effects[at + 1], 1) == id { continue }
+        let write = writes.lookup(id)?
+        let base = write.offset.wrapping_sub(start).to_u64()
+        if base > 256 - write.width || write.offset > std.i64.MAX - write.width.to_i64() || write.offset + write.width.to_i64() > end { return .None }
+        highest = std.num.max(highest, base + write.width)
         let before = covered
-        for i in 0..width {
-            let shift = if e.big_endian { width - 1 - i } else { i }
-            let byte = ((bits >> (8 * shift)) & 0xFF).to_u8()
+        for i in 0..write.width {
+            let byte = write.bytes[i]
             let index = base + i
             if bytes[index] != 0xff {
                 if bytes[index] != byte { return .None }
@@ -83,18 +81,52 @@ priv fn stack_string(e: Expresser, block: u32, first_step: u64, first_effect: u6
         }
         if before == covered || length != 0 && highest > length { return .None }
         if length != 0 && covered == length {
-            if at == 0 { return .None }
+            if at == 0 && initial.width != 16 { return .None }
             let text = std.text.from_utf8_lossy(bytes[..length - 1])
-            return .Some(StackString { offset: start, stores: at + 1, text: move text })
+            return .Some((StackString { offset: start, last: e.plan.f.values[id.index].origin, text: move text }, at + 1))
         }
     }
     .None
 }
 
-pub fn Expresser.copy_stack_string(mut e: Expresser, move string: StackString, first: gutted.ir.OriginId, last: gutted.ir.OriginId) -> StatementId {
+/// Match against the original effects, including loads read inline. Only hide
+/// a temporary from the C plan once a complete initializer consumes it.
+priv fn recover_stack_strings(mut lens: gutted.model.Lens, mut e: Expresser, slots: [LocalSlots]) {
+    if !e.shows_texts || e.objects.is_empty() { return }
+    let uses = count_uses(e.plan.f)
+    let hidden: Set<gutted.ir.ValueId> = Set.new()
+    for block in e.plan.order {
+        let effects = e.plan.f.blocks[block.index].effects.view_of()
+        let writes: Map<gutted.ir.ValueId, StackWrite> = Map.new()
+        for id in effects {
+            if e.plan.f.op(id) is .Store && stack_write(mut lens, e, slots, uses, id) is .Some(write) {
+                writes.insert(id, move write)
+            }
+        }
+        if writes.is_empty() { continue }
+        let at: u64 = 0
+        while at < effects.len() {
+            let first = effects[at]
+            let .Some((string, count)) = stack_string(e, writes, effects[at..]) else { at += 1; continue }
+            e.readable.stack_strings.insert(first, move string)
+            for id in effects[at..at + count] {
+                if id != first { let _ = hidden.insert(id) }
+                if e.plan.f.op(id) is .Store {
+                    let source = e.plan.f.arg(id, 1)
+                    if e.plan.f.op(source) is .Load { let _ = hidden.insert(source) }
+                }
+            }
+            at += count
+        }
+    }
+    if hidden.is_empty() { return }
+    for block in e.plan.order { e.plan.blocks[block.index].retain { step => !hidden.contains(step.value) } }
+}
+
+pub fn Expresser.copy_stack_string(mut e: Expresser, move string: StackString, first: gutted.ir.OriginId) -> StatementId {
     let destination = e.frame_address(string.offset, first)
     let count = e.number(string.text.len() + 1, CType.integer(8, false))
-    let source = e.tree.express(.Text { text: move string.text, address: .None }, CType { base: .Character, stars: 1 }, last)
+    let source = e.tree.express(.Text { text: move string.text, address: .None }, CType { base: .Character, stars: 1 }, string.last)
     let call = e.tree.express(.Call { name: "__builtin_memcpy", at: .None, arguments: [destination, source, count] }, ANY_POINTER, first)
     e.tree.state(.Do(call))
 }
