@@ -724,6 +724,18 @@ enum ViewerStatus : signed char { ViewerFailed = -1, ViewerReady = 2 };
         if fixture == "source-lines":
             from report_source_lines import with_source_lines
             return with_source_lines(page("functions"))
+        if fixture == "bookmark-kinds":
+            workspace = folder / "bookmark-kinds"
+            workspace.mkdir()
+            gut("open", SAMPLE, workspace=workspace)
+            for place, text, group, kind in (
+                ("gcd+0x15", "Remainder", "Arithmetic", "note"),
+                ("gcd", "Start", "Error", "analysis"),
+                ("gcd+0x18", "Review", "Analysis", "error"),
+                ("main", "Entry", "Functions", "info"),
+            ):
+                gut("bookmark", place, text, "--group", group, "--kind", kind, workspace=workspace)
+            return export(fixture, "gcd", "main", "--callees", "--bookmarks", workspace=workspace)
         if fixture in ("types", "types-default"):
             flags = ("--types",) if fixture == "types" else ()
             return export(fixture, "gcd", *flags, workspace=type_workspace())

@@ -60,21 +60,23 @@ In **Settings** → **Starting location**, choose the lowest function address, t
 ## Bookmark a place
 
 ```sh
-gut bookmark gcd+0x15 "Remainder" --group Arithmetic
-gut bookmark gcd "Review parameters" digits --group Functions
-gut list bookmarks --matching Arithmetic
-gut show "next-bookmark(gcd)"
-gut disassemble "previous-bookmark(digits)" --count 1
+gut bookmark gcd+0x15 "Remainder" --group Arithmetic --kind info
+gut bookmark gcd "Review parameters" digits --group Functions --kind analysis
+gut list bookmarks --matching Arithmetic --bookmark-kind info
+gut show "next-note-bookmark(gcd)"
+gut show "previous-info-bookmark(gcd, Review)"
+gut disassemble "next-analysis-bookmark(gcd)" --count 1
+gut show "previous-error-bookmark(digits)"
 gut show "next-bookmark(gcd, Functions)"
 gut remove bookmark gcd digits
 gut undo
 ```
 
-Each address has one bookmark. Repeat `gut bookmark` to change its description. Omitting `--group` keeps the existing group. An empty group clears it. Add more places after the description to mark them in one undoable change. Gutted checks every place before saving and ignores duplicates. One request accepts up to 1,000 places, 4,096 bytes of description and 256 bytes of group name.
+Each address has one bookmark. Repeat `gut bookmark` to change its description. The kind defaults to `note`. `--group` sets the group independently. Omitting `--group` keeps the existing group, and an empty group clears it. If you omit `--kind`, each existing bookmark keeps its kind and each new bookmark gets `note`. Add more places after the description to mark them in one undoable change. Gutted checks every place before saving and ignores duplicates. One request accepts up to 1,000 places, 4,096 bytes of description and 256 bytes of group name.
 
-Bookmarks survive renames and reanalysis. `gut list bookmarks` shows the current name, address, group, description and author. Use `--limit` and `--after` to page through them. Navigation skips the starting address and stays in the same address space. Supply a case-sensitive group name as the second argument of `next-bookmark` or `previous-bookmark` to skip other groups.
+Bookmarks survive renames and reanalysis. `gut list bookmarks` shows the current name, address, group, description and author. `--bookmark-kind KIND` accepts `note`, `info`, `analysis` or `error` and appends the kind as the last table column. Use `--limit` and `--after` to page through the results. Navigation skips the starting address and stays in the same address space. `next-bookmark` and `previous-bookmark` match every kind. Add `note-`, `info-`, `analysis-` or `error-` to restrict navigation by kind. Supply a case-sensitive group name after the address to skip other groups, as in `previous-info-bookmark(gcd, Review)`.
 
-Remove up to 1,000 bookmarks at once. If any address is invalid or lacks a bookmark, the entire selection stays intact. Repeated addresses count once and a single `gut undo` restores all the removed bookmarks. The [offline report](../interface/README.md#browse-an-offline-report) can include selected bookmarks.
+Remove up to 1,000 bookmarks at once. If any address is invalid or lacks a bookmark, the entire selection stays intact. Repeated addresses count once and a single `gut undo` restores all the removed bookmarks. The [offline report](../interface/README.md#browse-an-offline-report) can include selected bookmarks with `gut export html --bookmarks`. If any included bookmark has a nondefault kind, the report adds a kind filter to its bookmark jump menu.
 
 ## Search a project
 
