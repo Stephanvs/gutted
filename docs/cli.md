@@ -246,6 +246,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `fill-items PLACE COUNT` | Repeat a typed data item as separate items |
 | `type-graph NAME` | [Draw type dependencies](graphs/README.md#draw-a-type-graph) and follow pointers and embedded records |
 | `enum-members NAME` | [List enum constants](types/README.md#read-an-enum-value) in decimal, hex, octal, binary or character form |
+| `edit-enum NAME ACTION...` | [Edit named enum constants](types/README.md#read-an-enum-value) in one ordered, undoable batch |
 | `combine-enums TAG NAME NAME ...` | [Create a new enum](types/README.md#combine-enums) from the constants of two or more existing enums |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |

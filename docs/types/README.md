@@ -343,6 +343,23 @@ An exact match takes precedence, so 3 prints as `Both`. For `0x85`, Gutted combi
 
 Put `--` before a negative argument. Decimal values must fit the enum's signed or unsigned range. Hexadecimal input can specify the full bit pattern. In the signed three-byte `Delta`, both `-1` and `0xffffff` give `Lost`. The command supports enums from one through eight bytes and leaves the declaration unchanged.
 
+## Edit enum members
+
+After importing `wire.h`, pass one or more actions to `edit-enum`. Actions run from left to right, so later actions can use a name created or renamed earlier in the same command.
+
+```sh
+gut edit-enum Access add:Inspect=8 rename:Write=Store value:Store=5 'comment:Store=write access' delete:Both
+gut enum-members Access
+gut undo
+gut enum-members Access
+gut redo
+gut enum-members Access
+```
+
+The actions are `add:NAME=VALUE`, `rename:OLD=NEW`, `value:NAME=VALUE`, `comment:NAME=TEXT` and `delete:NAME`. Add appends a constant. Rename, value and comment changes keep its position. Delete removes it. Quote the whole comment action when its text contains spaces. The first `=` separates the name from its value or comment, and the rest of a comment is kept. An empty comment clears it.
+
+Names for added or renamed members must be C identifiers of at most 255 bytes. Values must fit the enum's declared signed or unsigned width. Use decimal values or `0x` hexadecimal bits, including the high bit for a signed enum. If any action has an unknown name, duplicate name, invalid value or invalid syntax, the whole batch is refused without a partial edit. A successful batch is one journal entry. `enum-members` shows the updated order and adds a `comment` column when any member has a nonempty comment.
+
 ## Combine enums
 
 After importing [wire.h](#use-integers-of-3-5-6-or-7-bytes), combine two declarations and inspect the new constants.
