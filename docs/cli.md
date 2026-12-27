@@ -230,6 +230,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `layout NAME` | [Inspect member offsets, sizes and padding](types/README.md#inspect-a-record-layout) in nested structures and unions |
 | `duplicate-type NAME COPY` | Make an independently editable [copy of a declaration](types/README.md#duplicate-a-type) |
 | `compare-types LEFT RIGHT` | [Compare two types in the same project](types/README.md#compare-two-types) side by side, including member offsets, bit widths and values |
+| `type-bit-layout NAME` | [Inspect each bit](types/README.md#view-a-type-as-bits-or-source) of a structure or union, including padding and overlapping fields. Page through bytes with `--limit` and `--after`. |
+| `type-source NAME...` | [Print C declarations or GNU assembler definitions](types/README.md#view-a-type-as-bits-or-source) with `--format c` or `--format asm`. Use `--output PATH` before the command to create an include file. |
 | `copy-type SOURCE NAME` | Bring a type and its dependencies into the current project from another [saved project](comparison/README.md) |
 | `struct-from-data PLACE SIZE TAG` | Define a structure from typed data in a byte range, keeping gaps and item names |
 | `make-array PLACE COUNT` | Group a typed data item and the following bytes into one array |
@@ -260,7 +262,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `export ir` | [Save optimized SSA graphs as JSON](decompiler/README.md#export-optimized-ir) for a selection, its callees or the whole project |
 | `program-graph` | [Draw every known call or only calls between selected functions](graphs/README.md#draw-a-program-call-graph) |
 | `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Bound a neighborhood with `--incoming-depth`, `--outgoing-depth` and `--max-nodes`. |
-| `--output PATH` before `graph`, `program-graph` or `type-graph` | Save the graph to a new file in any supported format. Existing files are preserved. |
+| `--output PATH` before `graph`, `program-graph`, `type-graph` or `type-source` | Save the result to a new file in any supported format. Existing files are preserved. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
 | Other commands above | Planned |

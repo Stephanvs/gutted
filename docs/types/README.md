@@ -108,6 +108,22 @@ Offsets start at the outer record. Both `data.pair` and `data.raw` begin at byte
 
 The `bits` column gives a bit field's first bit and width, as in `3:6`. Count from the low bit of the displayed bytes in target byte order. Arrays occupy one row and pointers stop expansion. Use `--depth 0` for just direct members, or choose up to 16 nested levels. The default is 4. Use `--hex` for hexadecimal offsets and byte counts. A layout is limited to 10,000 rows and 2 MiB of formatted text.
 
+## View a type as bits or source
+
+After importing `sample.h`, inspect the bits and export declarations for its record and typedef.
+
+```sh
+gut type-bit-layout Packet
+gut type-bit-layout Packet --limit 8
+gut type-bit-layout Packet --limit 8 --after 8
+gut type-source "struct Packet" Packet
+gut --output packet.inc type-source "struct Packet" Packet --format asm
+```
+
+The bit layout shows one byte per row, with columns for bits 7 through 0. Each bit names its member, says `padding` when unused, or lists overlapping members in declaration order. The default page has 256 bytes. Use `--after` with the next byte offset to continue. The command accepts exact stored names and record typedefs, and does not change the project.
+
+`type-source` writes C declarations by default. Give one or more exact stored type names. `--format asm` writes assembler `.equ` definitions for sizes, member offsets and enum values. `--output` writes to a new file and preserves an existing file. If a selected type cannot be rendered, the command writes nothing.
+
 ## Duplicate a type
 
 Use the exact stored name from `gut find-types`. The new name is a bare identifier. For example, after importing the header below, run `gut duplicate-type "struct Packet" Message` and inspect the new structure with `gut layout "struct Message"`. You can edit it without changing `struct Packet`. A pointer to the original structure inside its own definition becomes a pointer to the duplicate. Other named dependencies stay shared.

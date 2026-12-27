@@ -1,0 +1,144 @@
+namespace gutted
+
+@derive(Copy)
+priv struct BitLayoutMember {
+    field: u64
+    start: u64
+    end: u64
+    bits: Option<gutted.model.Bits>
+}
+
+priv fn check_bit_layout_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Bit layout cancelled." } }
+}
+
+/// The byte extent of a bit field is only the touched part of its storage unit.
+priv fn bit_layout_extent(
+    program: gutted.model.Program, mut sizes: gutted.types.Sizes, field: gutted.model.Field, remaining: u64,
+) -> Option<(u64, u64)> {
+    if field.bits is .Some(bits) && bits.count == 0 { return .Some((0, 0)) }
+    let of = stored_type(program, field.of)?
+    remember_stored_size(program, mut sizes, of)
+    let (start, width) = field_range(program, sizes, field)?
+    let skip = start - field.offset
+    if skip > remaining || width > remaining - skip { return .None }
+    .Some((skip, width))
+}
+
+priv fn bit_layout_members(
+    program: gutted.model.Program, target: gutted.types.Target, size: u64, fields: [gutted.model.Field],
+) -> Vec<BitLayoutMember> needs { gutted.analysis.Monitor } fails { Refusal } {
+    if fields.len() > MAX_RECORD_FIELDS { fail Refusal.bad_input("The record exceeds $MAX_RECORD_FIELDS members.", "") }
+    let members: Vec<BitLayoutMember> = []
+    let sizes = gutted.types.Sizes { target }
+    for i in 0..fields.len() {
+        if i % 256 == 0 { check_bit_layout_cancelled()? }
+        let field = fields[i]
+        let extent: Option<(u64, u64)> = if field.offset <= size {
+            bit_layout_extent(program, mut sizes, field, size - field.offset)
+        } else { .None }
+        let .Some((skip, width)) = extent else {
+            let label = if field.name.is_empty() { "<anonymous $i>" } else if field.name.len() > 4096 { "<member $i>" } else { field.name.clone() }
+            fail Refusal.bad_input("Member '$label' has no fixed bit extent within this record.", "Inspect the declaration with 'gut layout'.")
+        }
+        if width == 0 { continue }
+        let start = field.offset + skip
+        members.push(.{ field: i, start, end: start + width, bits: field.bits })
+    }
+    move members
+}
+
+/// The bits are numbered from the low bit of the whole storage unit. For a
+/// big-endian target the lowest touched byte is the last byte in memory.
+priv fn bit_layout_mask(member: BitLayoutMember, offset: u64, big: bool) -> u64 {
+    let .Some(bits) = member.bits else { return 0xff }
+    let first = bits.first.to_u64()
+    let byte = if big { member.end - offset - 1 } else { offset - member.start }
+    let base = (first / 8 + byte) * 8
+    let mask: u64 = 0
+    for bit in 0..8 {
+        if base + bit >= first && base + bit < first + bits.count.to_u64() { mask |= 1u64 << bit }
+    }
+    mask
+}
+
+priv fn bit_layout_row(
+    fields: [gutted.model.Field], members: [BitLayoutMember], active: [u64], id: gutted.model.TypeId, offset: u64, big: bool,
+) -> Option<Vec<gutted.model.Text>> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let bits: Vec<str> = ["" for _ in 0..8]
+    let remaining = MAX_STORED_OUTPUT
+    for i in 0..active.len() {
+        if i % 256 == 0 { check_bit_layout_cancelled()? }
+        let member = members[active[i]]
+        let mask = bit_layout_mask(member, offset, big)
+        let name = fields[member.field].name
+        if name.len() > remaining { return .None }
+        let label = if name.is_empty() { "<anonymous ${member.field}>" } else { name.clone() }
+        for bit in 0..8 {
+            if mask & (1u64 << bit) == 0 { continue }
+            let separator = if bits[bit].is_empty() { "" } else { " | " }
+            let size = separator.len() + label.len()
+            if size > remaining { return .None }
+            remaining -= size
+            bits[bit].push(separator)
+            bits[bit].push(label)
+        }
+    }
+    let about: Option<gutted.model.Slot> = .Some(.Type(id))
+    let cells: Vec<gutted.model.Text> = [cell("$offset", .Number, about)]
+    for column in 0..8 {
+        let value = bits[7 - column]
+        if value.is_empty() { cells.push(cell("padding", .Keyword, about)) }
+        else { cells.push(cell(value, .Name, about)) }
+    }
+    .Some(move cells)
+}
+
+priv fn type_bit_layout(
+    session: Session, name: str, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let skip = comparison_cursor(limit, after)?
+    check_bit_layout_cancelled()?
+    if name.is_empty() || name.len() > MAX_STORED_OUTPUT { fail Refusal.bad_input("Give a nonempty stored type name of at most 2 MiB.", "") }
+    let program = session.program
+    let requested = gutted.model.TypeId.of(name)
+    if !(program.declaration(requested) is .Some(found) && found.value.name == name) {
+        fail Refusal { reason: .NotFound, message: "There is no type '$name' in this program.", hint: "Use 'gut find-types' for the full type name." }
+    }
+    let bad = Refusal.bad_input("Expected a structure, union or alias of one.", "Use 'gut find-types --kind struct --kind union'.")
+    let .Some(.Named(id)) = stored_type(program, .Named(requested)) else { fail bad }
+    let record = program.declaration(id) ?? fail bad
+    match record.value.shape {
+        .Struct { size, fields } | .Union { size, fields } => bit_layout_page(session, id, fields, size, skip, limit)?,
+        _ => fail bad,
+    }
+}
+
+priv fn bit_layout_page(
+    session: Session, id: gutted.model.TypeId, fields: [gutted.model.Field], size: u64, skip: u64, limit: u64,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if skip > size { fail Refusal.bad_input("The cursor is past the end of the record ($size bytes).", "Leave out --after to start again.") }
+    let end = skip + std.num.min(limit, size - skip)
+    let members = bit_layout_members(session.program, session.target, size, fields)?
+    let starts = [(members[i].start, i) for i in 0..members.len() if members[i].end > skip && members[i].start < end]
+    let stops = [(members[start.1].end, start.1) for start in starts]
+    starts.sort()
+    stops.sort()
+    let next: u64 = 0
+    let expired: u64 = 0
+    let active: std.BTreeSet<u64> = std.BTreeSet.new()
+    let page = new_bounded_table(["offset", "bit 7", "bit 6", "bit 5", "bit 4", "bit 3", "bit 2", "bit 1", "bit 0"])
+    for offset in skip..end {
+        check_bit_layout_cancelled()?
+        while expired < stops.len() && stops[expired].0 <= offset { let _ = active.remove(stops[expired].1); expired += 1 }
+        while next < starts.len() && starts[next].0 <= offset { let _ = active.insert(starts[next].1); next += 1 }
+        let .Some(cells) = bit_layout_row(fields, members, active.to_vec_cloned(), id, offset, session.target.big_endian)? else {
+            if page.table.rows.is_empty() { fail Refusal.bad_input("A bit layout row exceeds the 2 MiB output limit.", "") }
+            break
+        }
+        if !add_bounded_row(mut page, move cells)? { break }
+    }
+    let shown = skip + page.table.rows.len()
+    if shown < size { page.table.more = .Some("$shown") }
+    .Table(move page.table)
+}
