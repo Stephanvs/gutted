@@ -1,0 +1,146 @@
+namespace gutted
+
+priv const TYPE_BOOKMARK_PREFIX: str = "gutted.type-bookmark:"
+priv const TYPE_BOOKMARK_BYTES: u64 = 4096
+priv const TYPE_BOOKMARK_SCAN: u64 = 65_536
+
+priv fn type_bookmark_name(name: str) fails { Refusal } {
+    if name.len() > LONGEST_NAME || name.trim().is_empty() || name.contains("\0") {
+        fail Refusal.bad_input("Use a nonblank type name of at most $LONGEST_NAME UTF-8 bytes with no NUL character.", "")
+    }
+}
+
+priv fn type_bookmark_available(program: gutted.model.Program, name: str) -> bool fails { Refusal } {
+    let known = program.declaration(gutted.model.TypeId.of(name)) ?? return false
+    if known.value.name != name {
+        fail Refusal { reason: .Ambiguous, message: "The type name '$name' shares an ID with '${known.value.name}'." }
+    }
+    true
+}
+
+priv fn type_bookmark_property(session: Session, key: str) -> Option<gutted.model.Known<gutted.model.Property>> fails { Refusal } {
+    let id = gutted.model.PropertyId.of(key)
+    for layer in session.layers {
+        if session.program.layer(layer).facts.properties.word(id, .{}) is .Some(property) && property.name != key {
+            fail Refusal { reason: .Ambiguous, message: "The bookmark key '$key' shares a property ID with '${property.name}'." }
+        }
+    }
+    session.program.property(key)
+}
+
+priv fn type_bookmark_names(session: Session, after: str) -> Vec<str> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let remaining = TYPE_BOOKMARK_SCAN
+    let bytes = MAX_STORED_OUTPUT
+    let oversized = false
+    for layer in session.layers {
+        check_stored_cancelled()?
+        let properties = session.program.layer(layer).facts.properties
+        if properties.len() > remaining { fail Refusal.bad_input("The type bookmark index exceeds $TYPE_BOOKMARK_SCAN property claims.", "") }
+        remaining -= properties.len()
+        properties.for_each { _, _, property =>
+            if !oversized && property.name.starts_with(TYPE_BOOKMARK_PREFIX) {
+                let name = property.name[TYPE_BOOKMARK_PREFIX.len()..]
+                if name > after && !seen.contains(name) {
+                    if name.len() > LONGEST_NAME || name.len() > bytes { oversized = true }
+                    else {
+                        bytes -= name.len()
+                        let _ = seen.insert(name.clone())
+                        names.push(name.clone())
+                    }
+                }
+            }
+        }
+        if oversized { fail Refusal.bad_input("The type bookmark index exceeds its name or text limit.", "") }
+    }
+    names.sort()
+    check_stored_cancelled()?
+    move names
+}
+
+priv fn list_type_bookmarks(session: Session, limit: u64, after: Option<str>) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    if after is .Some(cursor) { type_bookmark_name(cursor)? }
+    let rows = Rows { table: .{ columns: ["type", "description", "status"], rows: [] }, matching: "", limit, last: "" }
+    let widths: [u64; 3] = [0; 3]
+    let remaining = MAX_STORED_OUTPUT - std.json.encode(rows.table).len()
+    for name in type_bookmark_names(session, after ?? "")? {
+        check_stored_cancelled()?
+        let key = "$TYPE_BOOKMARK_PREFIX$name"
+        let saved = type_bookmark_property(session, key)? ?? continue
+        type_bookmark_name(name)?
+        if rows.table.rows.len() == limit {
+            rows.table.more = .Some(rows.last.clone())
+            break
+        }
+        if saved.value.value.len() > TYPE_BOOKMARK_BYTES {
+            fail Refusal.bad_input("The description for '$name' exceeds $TYPE_BOOKMARK_BYTES UTF-8 bytes.", "")
+        }
+        let available = type_bookmark_available(session.program, name)?
+        let about: Option<gutted.model.Slot> = if available { .Some(.Type(gutted.model.TypeId.of(name))) } else { .None }
+        let row = Row { cells: [
+            cell(name, .Type, about),
+            cell(saved.value.value, .Text, .Some(.Property(gutted.model.PropertyId.of(key)))),
+            cell(if available { "available" } else { "missing" }, .Keyword, .None),
+        ] }
+        let width: u64 = 0
+        for i in 0..row.cells.len() {
+            widths[i] = std.num.max(widths[i], escape_control_characters(row.cells[i].text).len())
+            width += widths[i] + 2
+        }
+        let bytes = std.json.encode(row).len() + 1
+        if bytes > remaining || width > MAX_STORED_OUTPUT / (rows.table.rows.len() + 1) {
+            if rows.table.rows.is_empty() { fail Refusal.bad_input("A type bookmark exceeds the 2 MiB output limit.", "") }
+            rows.table.more = .Some(rows.last.clone())
+            break
+        }
+        remaining -= bytes
+        let _ = append_row(mut rows, name, move row.cells)
+    }
+    .Table(move rows.table)
+}
+
+priv fn type_bookmark(
+    mut session: Session, author: Asker, name: Option<str>, text: Option<str>, clear: bool, limit: u64, after: Option<str>,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_stored_cancelled()?
+    if clear && text.is_some() { fail Refusal.bad_input("Choose only one of --text or --clear.", "") }
+    let .Some(wanted) = name else {
+        if clear || text.is_some() { fail Refusal.bad_input("--text and --clear require --name.", "") }
+        return Reply { answer: list_type_bookmarks(session, limit, after)? }
+    }
+    if limit != 100 || after.is_some() { fail Refusal.bad_input("--limit and --after apply only when listing type bookmarks.", "") }
+    type_bookmark_name(wanted)?
+    let key = "$TYPE_BOOKMARK_PREFIX$wanted"
+    let saved = type_bookmark_property(session, key)?
+    let no_bookmark = Refusal { reason: .NotFound, message: "There is no type bookmark for '$wanted'." }
+    let label = ""
+    let edits: Vec<gutted.model.Edit> = []
+    if clear {
+        if saved.is_none() { fail no_bookmark }
+        label = "Cleared the bookmark for type '$wanted'."
+        edits.push(.Deny(.Property(gutted.model.PropertyId.of(key))))
+    } else if text is .Some(description) {
+        if description.len() > TYPE_BOOKMARK_BYTES || description.trim().is_empty() || description.contains("\0") {
+            fail Refusal.bad_input("Use a nonblank description of at most $TYPE_BOOKMARK_BYTES UTF-8 bytes with no NUL character.", "")
+        }
+        if !type_bookmark_available(session.program, wanted)? {
+            fail Refusal { reason: .NotFound, message: "There is no type '$wanted' in this program.", hint: "Use 'gut list types' for the exact name." }
+        }
+        if saved is .Some(old) && old.value.value == description {
+            return Reply { answer: .Done("The bookmark for '$wanted' is unchanged.") }
+        }
+        label = "Bookmarked type '$wanted'."
+        edits.push(.Say(.Property(.{ name: key.clone(), value: description.clone() })))
+    } else {
+        if saved.is_none() { fail no_bookmark }
+        if !type_bookmark_available(session.program, wanted)? {
+            fail Refusal { reason: .NotFound, message: "The bookmarked type '$wanted' is missing.", hint: "Use --clear to remove its bookmark." }
+        }
+        return Reply { answer: show_type(session, wanted)? }
+    }
+    check_type_edit_entry(author, label, edits)?
+    check_stored_cancelled()?
+    change(mut session, author, label, move edits)
+}

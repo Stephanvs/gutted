@@ -335,6 +335,28 @@ The first search finds both `Packet` and `struct Packet`. The second requires fi
 
 Each type appears once in name order, with up to eight matching members and a count of the rest. Use `--limit` to request 1 to 1000 types per page. Repeat the same search with the printed `--after` number to continue.
 
+## Bookmark a type
+
+Use the exact stored name from `gut find-types`. This example creates and bookmarks a structure, lists saved type bookmarks, and opens the bookmarked type.
+
+```sh
+gut paste-types "struct BookmarkAlpha { unsigned tag; };"
+gut type-bookmark --name "struct BookmarkAlpha" --text "Review the tag field"
+gut type-bookmark
+gut type-bookmark --name "struct BookmarkAlpha"
+```
+
+With `--name` and `--text`, the command saves or replaces a description in one undoable edit. With `--name` alone, it opens the type only when a bookmark exists. `--clear` removes the bookmark and keeps the type.
+
+```sh
+gut type-bookmark --name "struct BookmarkAlpha" --clear
+gut undo
+```
+
+Without `--name`, `type-bookmark` lists bookmarks in type-name order. The table shows each type, its description and whether the declaration is `available` or `missing`. A bookmark remains listed if its type is removed. Clear it with the exact bookmarked name. Use `--limit` from 1 to 1000 (default 100) and `--after` with the exact type name from the previous page.
+
+The name must match a stored declaration exactly. A new bookmark requires an existing type and a nonblank description of at most 4096 UTF-8 bytes. `--text` and `--clear` require `--name` and cannot be used together. `--limit` and `--after` apply only when listing.
+
 ## Find uses of a type
 
 After importing `sample.h`, save and import this additional declaration:
@@ -472,6 +494,30 @@ gut layout "struct ObservedPair"
 ```
 
 `frame_prefix` starts at offset 0 and `field_4` starts at offset 4. The selected range must include each intersecting data item in full. Creation preserves the original data types, names, and bytes. `undo` removes the new declaration and `redo` restores it.
+
+## Match a structure to typed data
+
+Open the Linux x86-64 control-flow sample, define candidate structures, then type the first three bytes of the four-byte range at `0x10045d8`.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut paste-types "typedef unsigned short MatchWord; struct MatchA { unsigned short head; unsigned char tail; }; struct MatchB { unsigned char tail; unsigned short head; }; struct MatchC { MatchWord other_head; unsigned char other_tail; }; struct MatchD { short head; unsigned char tail; }; struct MatchE { unsigned int only; };"
+gut retype 0x10045d8 "unsigned short"
+gut retype 0x10045da "unsigned char"
+gut match-structures 0x10045d8 4
+```
+
+The table has `type`, `size` and `match` columns. On this target, all five structures are four bytes. `MatchA` and `MatchC` show `layout` because their member offsets and types match the typed data, even though their field names differ. The other rows show `size` because the range does not establish their layouts. `MatchC` uses the `MatchWord` alias, which resolves to the same field type.
+
+Apply a chosen same-size structure, then undo the change.
+
+```sh
+gut match-structures 0x10045d8 4 --apply MatchC
+gut layout "struct MatchC"
+gut undo
+```
+
+The selection must be a nonempty mapped data range in one address space. The command refuses code and selections that cut through existing data items. It lists structures with the selected size. A `layout` match requires typed data that establishes the candidate's field byte offsets, bit ranges and types. Member names do not affect the result. `--apply` accepts a same-size structure even when its row only says `size`. Applying it records one undoable data-type edit and leaves the bytes unchanged. Use `--limit` from 1 to 1000 (default 100) and `--after` with the decimal row count to page through matches.
 
 ## Type libraries and layout rules
 

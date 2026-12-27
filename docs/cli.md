@@ -252,6 +252,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `type-bit-layout NAME` | [Inspect each bit](types/README.md#view-a-type-as-bits-or-source) of a structure or union, including padding and overlapping fields. Page through bytes with `--limit` and `--after`. |
 | `type-source NAME...` or `type-source --all` | [Print C declarations or GNU assembler definitions](types/README.md#view-a-type-as-bits-or-source) with `--format c` or `--format asm`. Use `--output PATH` before the command to create an include file. |
 | `copy-type SOURCE NAME` | Bring a type and its dependencies into the current project from another [saved project](comparison/README.md) |
+| `type-bookmark [--name NAME] [--text DESCRIPTION \| --clear]` | [List or visit type bookmarks](types/README.md#bookmark-a-type), update a description or remove a bookmark |
+| `match-structures PLACE SIZE [--apply NAME]` | [Find same-size structures](types/README.md#match-a-structure-to-typed-data), compare their member layouts or apply one |
 | `struct-from-data PLACE SIZE TAG` | Define a structure from typed data in a byte range, keeping gaps and item names |
 | `make-array PLACE COUNT` | Group a typed data item and the following bytes into one array |
 | `fill-items PLACE COUNT` | Repeat a typed data item as separate items |

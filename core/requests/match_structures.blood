@@ -1,0 +1,220 @@
+namespace gutted
+
+priv struct StructureSelection {
+    fields: Vec<gutted.model.Field> = []
+    widths: Vec<u64> = []
+    remaining: u64 = MAX_STORED_OUTPUT
+    verify: bool
+}
+
+priv fn scan_structure_selection(
+    program: gutted.model.Program, range: gutted.model.Extent, writing: Option<gutted.model.LayerId>,
+) -> StructureSelection needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_data_mapping(program, range)?
+    if program.function_from(range.start) is .Some(entry) && range.contains(entry) || !program.functions_in(range).is_empty() {
+        fail Refusal.bad_input("The selection contains code.", "Choose data items only.")
+    }
+    let selected = StructureSelection { verify: writing.is_none() }
+    let at = range.start
+    while range.contains(at) {
+        check_stored_cancelled()?
+        let .Some(found) = program.cover_at(at) else {
+            let after = at.plus(1) ?? break
+            at = program.cover_claim_from(after) ?? break
+            continue
+        }
+        if found.value is .Code { .. } {
+            fail Refusal.bad_input("The selection contains code at $at.", "Choose data items only.")
+        }
+        if writing is .Some(layer) && found.by < layer {
+            fail Refusal.bad_input("A stronger cover at ${found.begins} would hide this edit.", "Choose an unblocked range.")
+        }
+        let whole = found.begins == at && found.extent.last() <= range.last() &&
+            gutted.model.Extent.new(at, found.value.size()) == .Some(found.extent)
+        if !whole && (found.value is .Data { .. } || writing == .Some(found.by)) {
+            fail Refusal.bad_input("The selection only partly covers the data item at ${found.begins}.", "Choose complete data items.")
+        }
+        if selected.verify && found.value is .Data { of, size } {
+            let bytes = std.json.encode(of).len()
+            if selected.fields.len() == MAX_RECORD_FIELDS || bytes > selected.remaining {
+                selected.verify = false
+            } else {
+                selected.remaining -= bytes
+                selected.widths.push(size)
+                selected.fields.push(.{ name: "", offset: at.offset() - range.start.offset(), of: of.clone() })
+            }
+        }
+        at = found.extent.last().plus(1) ?? break
+    }
+    move selected
+}
+
+/// Typedef names do not change a field's type. Preserve qualifiers, pointees and array bounds.
+priv fn same_structure_field_type(
+    program: gutted.model.Program, a: gutted.model.Type, b: gutted.model.Type, depth: u64 = 0,
+) -> bool {
+    if depth >= MOST_NESTING { return false }
+    let next = depth + 1
+    if a is .Named(id) && program.declaration(id) is .Some(known) && known.value.shape is .Alias(of) {
+        return same_structure_field_type(program, of, b, next)
+    }
+    if b is .Named(id) && program.declaration(id) is .Some(known) && known.value.shape is .Alias(of) {
+        return same_structure_field_type(program, a, of, next)
+    }
+    match (a, b) {
+        (.Unknown(_), _) | (_, .Unknown(_)) => false,
+        (.Pointer(x), .Pointer(y)) | (.Const(x), .Const(y)) | (.Volatile(x), .Volatile(y)) =>
+            same_structure_field_type(program, x, y, next),
+        (.Array { of: x, count: nx }, .Array { of: y, count: ny }) =>
+            nx == ny && same_structure_field_type(program, x, y, next),
+        (.Function(x), .Function(y)) => {
+            if x.parameters.len() != y.parameters.len() || x.variadic != y.variadic || x.convention != y.convention ||
+                !same_structure_field_type(program, x.result, y.result, next) { return false }
+            for i in 0..x.parameters.len() {
+                if !same_structure_field_type(program, x.parameters[i].of, y.parameters[i].of, next) { return false }
+            }
+            true
+        },
+        _ => a == b,
+    }
+}
+
+priv fn structure_field_order(
+    program: gutted.model.Program, sizes: gutted.types.Sizes, fields: [gutted.model.Field], size: u64,
+) -> Option<Vec<(u64, u64, u64)>> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let order: Vec<(u64, u64, u64)> = []
+    for i in 0..fields.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let field = fields[i]
+        let .Some((start, width)) = field_range(program, sizes, field) else { return .None }
+        if start > size || width > size - start { return .None }
+        let slice = if field.bits is .Some(bits) { 1 + bits.first.to_u64() * 256 + bits.count.to_u64() } else { 0u64 }
+        order.push((field.offset, slice, i))
+    }
+    order.sort()
+    .Some(move order)
+}
+
+priv fn evidence_fields(
+    program: gutted.model.Program, sizes: gutted.types.Sizes, move selected: StructureSelection, size: u64,
+) -> Vec<gutted.model.Field> needs { gutted.analysis.Monitor } fails { Refusal } {
+    if !selected.verify || selected.fields.is_empty() { return [] }
+    if selected.fields.len() == 1 && selected.fields[0].offset == 0 && selected.widths[0] == size &&
+        stored_type(program, selected.fields[0].of) is .Some(.Named(id)) &&
+        program.declaration(id) is .Some(known) && known.value.shape is .Struct { size: bytes, fields } {
+        if bytes != size || fields.len() > MAX_RECORD_FIELDS { return [] }
+        return [.{ name: "", offset: field.offset, of: field.of.clone(), bits: field.bits } for field in fields]
+    }
+    for i in 0..selected.fields.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let .Some((_, width)) = field_range(program, sizes, selected.fields[i]) else { return [] }
+        if width != selected.widths[i] { return [] }
+    }
+    move selected.fields
+}
+
+priv fn structure_layout_matches(
+    program: gutted.model.Program, sizes: gutted.types.Sizes, size: u64,
+    evidence: [gutted.model.Field], ordered: [(u64, u64, u64)], candidate: [gutted.model.Field],
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if evidence.is_empty() || ordered.len() != evidence.len() || candidate.len() != evidence.len() { return false }
+    let order = structure_field_order(program, sizes, candidate, size)? ?? return false
+    for i in 0..order.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let (offset, slice, index) = order[i]
+        let (at, bits, source) = ordered[i]
+        if offset != at || slice != bits || !same_structure_field_type(program, evidence[source].of, candidate[index].of) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn structure_matches_page(
+    session: Session, move selected: StructureSelection, size: u64, limit: u64, skip: u64,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let program = session.program
+    let declarations = program.declarations()
+    let sizes = stored_sizes(session.target, declarations)?
+    let evidence = evidence_fields(program, sizes, move selected, size)?
+    let ordered = structure_field_order(program, sizes, evidence, size)? ?? []
+    let page = new_bounded_table(["type", "size", "match"])
+    let count: u64 = 0
+    for i in 0..declarations.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        let (declaration, _) = declarations[i]
+        let .Struct { size: bytes, fields } = declaration.shape else { continue }
+        if bytes != size { continue }
+        count += 1
+        if count <= skip { continue }
+        if page.table.rows.len() == limit {
+            page.table.more = .Some("${count - 1}")
+            break
+        }
+        let layout = structure_layout_matches(program, sizes, size, evidence, ordered, fields)?
+        let about = gutted.model.Slot.Type(gutted.model.TypeId.of(declaration.name))
+        if !add_bounded_row(mut page, [
+            cell(declaration.name, .Type, .Some(about)),
+            cell("$size", .Number, .None),
+            cell(if layout { "layout" } else { "size" }, .Keyword, .None),
+        ])? {
+            page.table.more = .Some("${count - 1}")
+            break
+        }
+    }
+    if skip > count { fail Refusal.bad_input("The cursor is past the end of the matching structures.", "Leave out --after to start again.") }
+    .Table(move page.table)
+}
+
+priv fn apply_matching_structure(
+    mut session: Session, asker: Asker, range: gutted.model.Extent, size: u64, name: str,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let program = session.program
+    if name.is_empty() || name.len() > MAX_STORED_OUTPUT { fail Refusal.bad_input("Give a nonempty stored structure name of at most 2 MiB.", "") }
+    let full = name.clone()
+    let id = gutted.model.TypeId.of(full)
+    if program.declaration(id).is_none() {
+        full = "struct $name"
+        id = gutted.model.TypeId.of(full)
+    }
+    let known = program.declaration(id) ?? fail Refusal.not_found(name)
+    if known.value.name != full { fail Refusal.not_found(name) }
+    let .Struct { size: bytes, .. } = known.value.shape else {
+        fail Refusal.bad_input("'$full' is not a stored structure.", "Choose a type from 'gut match-structures'.")
+    }
+    if bytes != size {
+        fail Refusal.bad_input("$full is $bytes bytes and the selection is $size bytes.", "Choose a structure of the same size.")
+    }
+    let author = if asker.role is .Person { PERSON } else { ASSISTANT }
+    let writing = program.layer_of(author) ?? fail Refusal.bad_input("There is no journal for this author.", "")
+    let start = range.start
+    let slot = gutted.model.Slot.Cover(start)
+    for layer in session.layers {
+        if layer < writing && program.layer(layer).facts.denials.find(slot, .{}).is_some() {
+            fail Refusal.bad_input("A stronger claim excludes a data item at $start.", "Choose an unblocked range.")
+        }
+    }
+    let _ = scan_structure_selection(program, range, .Some(writing))?
+    let label = "Applied $full at ${session.address_text(start)}."
+    let edits: Vec<gutted.model.Edit> = [.Say(.Cover { at: start, cover: .Data { size, of: .Named(id) } })]
+    check_type_edit_entry(asker, label, edits)?
+    check_stored_cancelled()?
+    change(mut session, asker, label, move edits)
+}
+
+priv fn match_structures(
+    mut session: Session, asker: Asker, place: str, size: u64, apply: Option<str>, limit: u64, after: Option<str>,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_stored_cancelled()?
+    let skip = comparison_cursor(limit, after)?
+    let start = session.place(place)?
+    let range = gutted.model.Extent.new(start, size) ?? fail Refusal.bad_input(
+        "Expected a nonempty range within one address space.", "Check the starting address and byte count."
+    )
+    if apply is .Some(name) {
+        if limit != 100 || after.is_some() { fail Refusal.bad_input("--limit and --after apply only when listing structures.", "") }
+        return apply_matching_structure(mut session, asker, range, size, name)?
+    }
+    let selected = scan_structure_selection(session.program, range, .None)?
+    .{ answer: structure_matches_page(session, move selected, size, limit, skip)? }
+}
