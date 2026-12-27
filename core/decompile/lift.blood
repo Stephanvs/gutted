@@ -341,17 +341,24 @@ priv struct IndirectExit {
 
 /// AArch64 MOV can reach the lifter as OR with zero and an unshifted source.
 /// Find the copies and phis reachable from each branch target before checking their sources.
-priv fn incoming_links(f: gutted.ir.Function, register: u64, exits: [IndirectExit]) -> Set<gutted.ir.ValueId> {
-    let open: Vec<gutted.ir.ValueId> = [exit.target for exit in exits]
+priv fn incoming_links(
+    f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], reloaded: Set<gutted.ir.ValueId>,
+) -> (Set<gutted.ir.ValueId>, Vec<gutted.ir.ValueId>) {
+    let open = roots.to_vec()
     let seen: Set<gutted.ir.ValueId> = Set.new()
     let users: Map<gutted.ir.ValueId, Vec<gutted.ir.ValueId>> = Map.new()
     let links: Vec<gutted.ir.ValueId> = []
+    let loads: Vec<gutted.ir.ValueId> = []
     while open.try_pop() is .Some(id) {
         if !seen.insert(id) || f.width(id) != 8 { continue }
         let value = f.values[id.index]
         let args = f.args(id)
         let sources = match value.op {
             .Input if f.inputs[value.number] == .Register(register) => { links.push(id); continue },
+            .Load => {
+                if reloaded.contains(id) { links.push(id) } else { loads.push(id) }
+                continue
+            },
             .Phi => args,
             .Or if f.constant(args[0]) == .Some(0) => args[1..],
             .Or | .Shl | .Shr if f.constant(args[1]) == .Some(0) => args[..1],
@@ -378,16 +385,167 @@ priv fn incoming_links(f: gutted.ir.Function, register: u64, exits: [IndirectExi
         let _ = proven.remove(id)
         if users.get_view(id) is .Some(readers) { open.append_copy(readers) }
     }
-    move proven
+    (move proven, move loads)
+}
+
+@derive(Copy, Eq)
+priv enum StackAddress { Pending, At(i64), Other }
+
+/// A pre-simplification stack address can have several constant adjustments.
+priv fn stack_adjustment(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<(gutted.ir.ValueId, i64)> {
+    let op = f.op(id)
+    if !(op is .Add | .Sub) { return .None }
+    let a = f.arg(id, 0)
+    let b = f.arg(id, 1)
+    if f.constant(b) is .Some(displacement) {
+        return .Some((a, if op is .Sub { 0u64.wrapping_sub(displacement).to_i64() } else { displacement.to_i64() }))
+    }
+    if op is .Add { return .Some((b, f.constant(a)?.to_i64())) }
+    .None
+}
+
+priv fn propagate_stack_addresses(
+    mut offsets: Vec<StackAddress>, mut work: Vec<gutted.ir.ValueId>, users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>>,
+) {
+    while work.try_pop() is .Some(id) {
+        let .Some(readers) = users.get_view(id) else { continue }
+        for (user, adjustment) in readers.view_of() {
+            let next: StackAddress = if offsets[id.index] is .At(offset) { .At(offset.wrapping_add(adjustment)) } else { .Other }
+            let old = offsets[user.index]
+            if old == next || old is .Other { continue }
+            offsets[user.index] = if old is .Pending { next } else { .Other }
+            work.push(user)
+        }
+    }
+}
+
+/// Trace the entry SP through constant adjustments and joins that agree on their offset.
+priv fn lift_stack_addresses(f: gutted.ir.Function) -> Vec<StackAddress> {
+    let offsets: Vec<StackAddress> = Vec.filled(f.values.len(), .Pending)
+    let users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>> = Map.new()
+    let work: Vec<gutted.ir.ValueId> = []
+    for index in 0..f.values.len().to_u32() {
+        let id = gutted.ir.ValueId { index }
+        if f.width(id) != 8 { continue }
+        if is_stack_pointer(f, id) {
+            offsets[index] = .At(0)
+            work.push(id)
+        } else if f.op(id) is .Phi {
+            for arg in f.args(id) { users.push_entry(arg, (id, 0i64)) }
+        } else if stack_adjustment(f, id) is .Some((base, adjustment)) {
+            users.push_entry(base, (id, adjustment))
+        }
+    }
+    propagate_stack_addresses(mut offsets, mut work, users)
+    // A disconnected cycle supplies no stack address to a join.
+    for id in users.keys_view() {
+        if offsets[id.index] is .Pending { offsets[id.index] = .Other; work.push(id) }
+    }
+    propagate_stack_addresses(mut offsets, mut work, users)
+    move offsets
+}
+
+/// A stack address used as data lets an alias reach the saved link.
+priv fn private_link_slot(f: gutted.ir.Function, offsets: [StackAddress], roots: [gutted.ir.ValueId]) -> bool {
+    // P-code can compute unused flags from an SP adjustment. Only a value
+    // reaching an effect or a block exit can expose the address.
+    let (_, live) = f.live_values(f.order())
+    for index in 0..f.values.len().to_u32() {
+        if !live[index] || offsets[index] is .At(_) { continue }
+        let id = gutted.ir.ValueId { index }
+        let args = f.args(id)
+        let from = if f.op(id) is .Load | .Store { 1u64 } else { 0 }
+        for arg in args[from..] { if offsets[arg.index] is .At(_) { return false } }
+    }
+    for block in f.blocks {
+        if block.end.reads() is .Some(read) && offsets[read.index] is .At(_) { return false }
+    }
+    !roots.any({ id => offsets[id.index] is .At(_) })
+}
+
+/// Each path back from the load must encounter the same exact save first.
+priv fn reaching_link_save(
+    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, mut budget: u64,
+) -> Option<gutted.ir.ValueId> {
+    let open: Vec<(gutted.ir.BlockId, u64)> = [(block, before)]
+    let seen: Set<gutted.ir.BlockId> = Set.new()
+    let save: Option<gutted.ir.ValueId> = .None
+    while open.try_pop() is .Some((at, limit)) {
+        if budget == 0 { return .None }
+        budget -= 1
+        let body = f.blocks[at.index]
+        // The first visit is only the prefix up to the load. A backedge can reach the whole block.
+        if limit == body.effects.len() && !seen.insert(at) { continue }
+        let next = limit
+        let found = false
+        while next > 0 {
+            if budget == 0 { return .None }
+            budget -= 1
+            next -= 1
+            let effect = body.effects[next]
+            if f.op(effect) is .Call | .Named { return .None }
+            if f.op(effect) != .Store { continue }
+            let .At(start) = offsets[f.arg(effect, 0).index] else { return .None }
+            let size = f.width(f.arg(effect, 1)).to_i64()
+            if start > std.i64.MAX - size { return .None }
+            if start >= slot + 8 || start + size <= slot { continue }
+            if start != slot || size != 8 || (save.is_some() && save != .Some(effect)) { return .None }
+            save = .Some(effect)
+            found = true
+            break
+        }
+        if found { continue }
+        if body.before.is_empty() { return .None }
+        for predecessor in body.before { open.push((predecessor, f.blocks[predecessor.index].effects.len())) }
+    }
+    save
+}
+
+priv fn reloaded_links(
+    f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], loads: [gutted.ir.ValueId],
+) -> Set<gutted.ir.ValueId> {
+    let reloaded: Set<gutted.ir.ValueId> = Set.new()
+    let offsets = lift_stack_addresses(f)
+    let wanted: Set<gutted.ir.ValueId> = Set.new()
+    for load in loads { if offsets[f.arg(load, 0).index] is .At(slot) && slot <= -8 { let _ = wanted.insert(load) } }
+    if wanted.is_empty() || !private_link_slot(f, offsets, roots) { return move reloaded }
+    let pairs: Vec<(gutted.ir.ValueId, gutted.ir.ValueId)> = []
+    let budget = 4 * (f.values.len() + f.blocks.len())
+    for index in 0..f.blocks.len().to_u32() {
+        let block = gutted.ir.BlockId { index }
+        let effects = f.blocks[index].effects
+        for at in 0..effects.len() {
+            let load = effects[at]
+            if !wanted.contains(load) { continue }
+            let .At(slot) = offsets[f.arg(load, 0).index] else { continue }
+            if reaching_link_save(f, offsets, block, at, slot, mut budget) is .Some(save) { pairs.push((load, f.arg(save, 1))) }
+        }
+    }
+    if pairs.is_empty() { return move reloaded }
+    // The store must get the incoming link through registers alone.
+    let sources = [pair.1 for pair in pairs]
+    let (saved, _) = incoming_links(f, register, sources, Set.new())
+    for (load, source) in pairs { if saved.contains(source) { let _ = reloaded.insert(load) } }
+    move reloaded
 }
 
 /// Leaving blocks have no successors, so a deferred tail call cannot clobber any other block's registers.
 priv fn Lifter.finish_indirect_exits(mut l: Lifter, register: u64, exits: [IndirectExit]) {
-    let proven = incoming_links(l.f, register, exits)
+    let roots = [exit.target for exit in exits]
+    let (proven, loads) = incoming_links(l.f, register, roots, Set.new())
+    if l.f.calls.is_empty() && !loads.is_empty() {
+        let reloaded = reloaded_links(l.f, register, roots, loads)
+        if !reloaded.is_empty() {
+            let (checked, _) = incoming_links(l.f, register, roots, reloaded)
+            if roots.all({ id => checked.contains(id) }) { proven = move checked }
+        }
+    }
     for exit in exits {
         if proven.contains(exit.target) { l.f.blocks[exit.block.index].end_origin = exit.origin }
-        else { l.call(exit.block, .None, .Some(exit.target), exit.instruction, true, exit.origin) }
-        l.read_return(exit.block)
+        else {
+            l.call(exit.block, .None, .Some(exit.target), exit.instruction, true, exit.origin)
+            l.read_return(exit.block)
+        }
     }
     close_places(mut l.places, mut l.f)
 }
@@ -427,6 +585,7 @@ priv fn Lifter.fill(
             let has_targets = l.listing.jumps.get_view(op.address.offset) is .Some(targets) && !targets.is_empty()
             if returns && check_link && op.opcode is .BranchIndirect && !has_targets {
                 exits.push(IndirectExit { block, target: pointer, instruction: op.address.offset, origin })
+                l.read_return(block)
                 return
             }
             l.call(block, .None, .Some(pointer), op.address.offset, true, origin)
