@@ -118,6 +118,8 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `analyze` | Run an analysis again, or choose which ones run | [analysis](analysis/README.md) |
 | **Use other knowledge** | | |
 | `import types FILE`, `import symbols FILE` | Read a C header, a type library, a PDB or DWARF data | [types](types/README.md), [symbols](symbols/README.md) |
+| `paste-types TEXT` | Create the types defined by a block of C in one edit | [pasted declarations](types/README.md#paste-and-edit-c-declarations) |
+| `edit-declaration NAME [--text C] [--save]` | Inspect a declaration, preview its new layout or save the change | [declaration editing](types/README.md#paste-and-edit-c-declarations) |
 | `preprocess-header FILE` | Inspect include and macro expansion before importing types | [expanded headers](types/README.md#inspect-an-expanded-header) |
 | `argument-storage PLACE` | Show parameter types and entry registers or stack offsets | [parameter locations](types/README.md#inspect-parameter-locations) |
 | `signatures make`, `signatures apply` | Recognize the functions of known libraries | [signatures](signatures/README.md) |
@@ -237,6 +239,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `strings-report` | [Count or save string definitions](search/README.md#save-a-string-report) by address and text |
 | `list strings`, `list coverage` | Find [strings and their uses](disassembly/README.md#strings-and-typed-data-in-gutted) and check [how many executable bytes belong to functions](analysis/README.md#function-discovery-and-coverage) |
 | `import types`, `retype` | Import a [C header](types/README.md#import-a-c-header) or assign a type or prototype to a single place |
+| `paste-types`, `edit-declaration` | [Create or edit local types](types/README.md#paste-and-edit-c-declarations) and inspect offsets before saving |
 | `interpret PLACE KIND` | [Read an identifier, variable-length integer, timestamp, packed color or floating-point value](types/README.md#interpret-bytes-at-an-address) without editing the project |
 | `preview-values PLACE` | [Compare several readings](types/README.md#preview-several-readings) of the same bytes in the order you choose |
 | `enum-value NAME VALUE` | [Explain an integer](types/README.md#read-an-enum-value) using an enum's constants and any remaining bits |

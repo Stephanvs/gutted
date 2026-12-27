@@ -86,6 +86,28 @@ Use UTF-8 headers. Keep literal includes under the directory of the file you imp
 
 Check the import summary before you continue. Gutted keeps usable declarations even when others fail. It reports up to ten problems with file names and line numbers, then counts the rest. If there are no usable declarations, the project stays unchanged.
 
+## Paste and edit C declarations
+
+Use `paste-types` to create several related types without a header file. Pass the declarations as one argument. They can refer to each other or to existing project types.
+
+```sh
+gut paste-types "typedef unsigned short Port; struct Endpoint { unsigned char family; Port port; };"
+gut edit-declaration "struct Endpoint"
+gut edit-declaration "struct Endpoint" --text "struct Endpoint { unsigned char family; unsigned int id; Port port; };"
+```
+
+On Linux x86-64 the preview moves `port` from byte 2 to byte 8. The declaration is followed by C comments showing the record size and member offsets. With `--json`, read the editable C from `Declaration.preview.text` and the computed layout from `size` and `fields`.
+
+Use the exact name from `gut find-types`, including the tag keyword. To store the replacement, repeat the preview with `--save`.
+
+```sh
+gut edit-declaration "struct Endpoint" --text "struct Endpoint { unsigned char family; unsigned int id; Port port; };" --save
+gut layout "struct Endpoint"
+gut undo
+```
+
+Each paste or saved edit is one undoable change. Pasting refuses a repeated name, an object or standalone function, or a parser error anywhere in the input. Diagnostics refer to line numbers in `paste.h`. To type objects or functions at program addresses, use [header import](#import-a-c-header). A replacement must keep its name and declaration kind. Gutted refuses size changes that would invalidate existing typed data or another record containing this type by value. Supply at most 65,536 UTF-8 bytes per paste or replacement.
+
 ## Inspect a record layout
 
 After importing `sample.h`, run `gut layout Packet`. The first row shows the size of the whole record. On Linux x86-64, `count` takes four bytes at offset 0. The next four bytes are padding, so the pointer `data` begins at offset 8.
@@ -177,6 +199,12 @@ Search the type list to narrow declarations. In the selected type's preview, sea
 Choose **Copy as C** for the selected type. The viewer puts forward declarations first, followed by the required definitions in dependency order. A record and its recursive pointer types appear only once. If clipboard access is unavailable, the viewer selects the text for manual copying. Changing the selection clears this text.
 
 The viewer can still display types when a declaration cannot be expressed as C or the combined source exceeds 2 MiB. In that case the report omits its C source and disables **Copy as C**. Use `gut type-source NAME` in the original project to export a supported subset.
+
+Choose **Edit C** to try a change to the selected declaration. The report keeps a separate draft for each type in this tab until you reload or close it. **Reset** restores just the current declaration. The project and exported type list remain unchanged. Editing requires a unique C definition for the selected type.
+
+Type two characters or press Ctrl+Space for up to eight matching local types. Use the arrow keys to select a suggestion and Tab or Enter to accept it. Escape dismisses the menu. Typing `{` adds the closing brace and an indented blank line. The editor colors type names, keywords, numbers, comments and literals. Drafts longer than 65,536 UTF-16 code units use plain text.
+
+Choose **Copy draft** to take the declaration back to the project. If the browser blocks clipboard access, the editor selects the text for manual copying. Review the new offsets with `gut edit-declaration NAME --text TEXT`, supplying the full stored name and the copied declaration as separate arguments. Add `--save` only when the layout looks right.
 
 Choose **Back** or **Forward** to revisit types, or press Alt+[ or Alt+]. The viewer remembers up to 100 visits, including the member, filters and byte offset. Following a new type after going back starts a new path.
 
