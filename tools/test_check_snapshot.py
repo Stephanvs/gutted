@@ -1,6 +1,7 @@
 """Verify snapshot isolation and command outcomes without Git writes or a Blood install."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import os
 from pathlib import Path
@@ -8,13 +9,14 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event
 import unittest
 from unittest.mock import patch
 
 import check_snapshot
 
 COMMIT = "4bc1405f" * 5
+ACCEPTANCE_RUNNERS = ("tools/check_cli.py", "tools/check_graph_view.py")
 TOOLING_STEPS = [
     ["-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"],
     ["-B", "tools/plan_work.py", "--check"],
@@ -32,11 +34,14 @@ def add(archive, name, data=b"", kind=tarfile.REGTYPE):
 
 
 class SnapshotTests(unittest.TestCase):
-    def invoke(self, *args, fail=None, rewrite=None, overlap=0):
+    def invoke(self, *args, fail=None, rewrite=None, overlap=0, acceptance_overlap=False, graph_first=False):
         self.runs = []
         self.folders = {}
         archives = []
         rendezvous = Barrier(overlap, timeout=5) if overlap else None
+        acceptance = Barrier(2, timeout=5) if acceptance_overlap else None
+        failures = fail if isinstance(fail, dict) else {fail: 17}
+        graph_finished = Event()
         tooling_scripts = {step[1] for step in TOOLING_STEPS if step[1] != "-m"}
         unit_fixture = "tools/test_snapshot_probe.py"
         scripts = {
@@ -52,7 +57,15 @@ class SnapshotTests(unittest.TestCase):
             self.revision = command[-1]
             return COMMIT + "\n"
 
-        def command(argv, cwd, check, stdout=None):
+        # Release the CLI runner once the graph future has completed.
+        class GraphFirstPool(ThreadPoolExecutor):
+            def submit(self, fn, /, *args, **kwargs):
+                future = super().submit(fn, *args, **kwargs)
+                if any(isinstance(arg, list) and arg[1:3] == ["-B", ACCEPTANCE_RUNNERS[1]] for arg in args):
+                    future.add_done_callback(lambda _: graph_finished.set())
+                return future
+
+        def command(argv, cwd, check=False, stdout=None):
             if argv[0] == "git":
                 self.assertEqual(argv[1:], ["archive", "--format=tar", COMMIT])
                 archives.append(argv[-1])
@@ -83,8 +96,13 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual(owner.read_text(encoding="utf-8"), str(cwd))
             if rendezvous and (argv[1] in ("test", "check") or unit_tests):
                 rendezvous.wait()
-            if fail in argv[1:3]:
-                raise subprocess.CalledProcessError(17, argv)
+            if acceptance and argv[1] == "-B" and argv[2] in ACCEPTANCE_RUNNERS:
+                acceptance.wait()
+            if graph_first and argv[1:3] == ["-B", ACCEPTANCE_RUNNERS[0]]:
+                self.assertTrue(graph_finished.wait(timeout=5))
+            status = next((failures[value] for value in argv[1:3] if value in failures), 0)
+            if status and check:
+                raise subprocess.CalledProcessError(status, argv)
             if argv[1] == "build":
                 (cwd / argv[-1]).write_bytes(b"built here")
             if argv[1] == "-B" and not tooling:
@@ -92,12 +110,14 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual((cwd / argv[3]).read_bytes(), b"built here")
             if rewrite in argv[1:3]:
                 (cwd / "package.lock").write_bytes(b"changed")
+            return subprocess.CompletedProcess(argv, status, stdout="")
 
         output = StringIO()
+        pool = patch("check_snapshot.ThreadPoolExecutor", GraphFirstPool) if graph_first else nullcontext()
         with patch("check_snapshot.subprocess.check_output", side_effect=revision) as resolve, \
                 patch("check_snapshot.subprocess.run", side_effect=command), \
                 patch("check_snapshot.shutil.which", return_value=sys.executable), \
-                redirect_stdout(output), redirect_stderr(output):
+                pool, redirect_stdout(output), redirect_stderr(output):
             status = check_snapshot.main(args)
         self.assertEqual(resolve.call_count, 1)
         self.assertEqual(archives, [COMMIT])
@@ -224,7 +244,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_graph_viewer_runs_after_cli_workflows_in_the_same_store(self):
         browser = str(Path(__file__).resolve())
-        for jobs in ([], ["--jobs", "2"]):
+        for jobs in ([], ["--jobs", "1"]):
             with self.subTest(jobs=jobs):
                 status, output = self.invoke("--workflows-only", "--browser", browser, "--graph-viewer", *jobs)
                 self.assertEqual(status, 0, output)
@@ -239,6 +259,58 @@ class SnapshotTests(unittest.TestCase):
                     f"Running blood build gutted.tools.graph.main on {COMMIT}",
                     f"Running graph viewer probes on {COMMIT}",
                 ])
+
+    def test_graph_and_cli_report_probes_overlap_with_a_shared_worker_budget(self):
+        browser = str(Path(__file__).resolve())
+        options = ("--workflows-only", "--browser", browser, "--graph-viewer", "--only", "reading", "dump",
+                   "--report-only", "coverage-view", "coverage-entry-limits")
+        for jobs, cli_jobs, graph_jobs in [("2", "1", "1"), ("5", "3", "2"), ("9", "6", "3")]:
+            with self.subTest(jobs=jobs):
+                status, output = self.invoke(*options, "--jobs", jobs, acceptance_overlap=True)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(len(self.folders), 1)
+                self.assertEqual(self.runs[:-2], [
+                    ["pkg", "fetch"], ["check"], ["lint"], ["build", "gutted.cli.main", "-o", "build/gut.exe"],
+                    ["build", "gutted.tools.graph.main", "-o", "build/graph.exe"],
+                ])
+                self.assertCountEqual(self.runs[-2:], [
+                    ["-B", "tools/check_cli.py", "build/gut.exe", "--browser", browser, "--jobs", cli_jobs,
+                     "--only", "reading", "dump", "--report-only", "coverage-view", "coverage-entry-limits"],
+                    ["-B", "tools/check_graph_view.py", "build/graph.exe", "--browser", browser, "--jobs", graph_jobs],
+                ])
+
+    def test_parallel_acceptance_checks_lock_drift_before_and_after_the_probes(self):
+        options = ("--workflows-only", "--browser", str(Path(__file__).resolve()), "--graph-viewer", "--jobs", "3")
+        status, output = self.invoke(*options, rewrite="gutted.tools.graph.main")
+        self.assertEqual(status, 1, output)
+        self.assertIn("blood build gutted.tools.graph.main changed package.lock", output)
+        self.assertFalse(any(run[0] == "-B" and run[1] in ACCEPTANCE_RUNNERS for run in self.runs))
+
+        for script in ACCEPTANCE_RUNNERS:
+            with self.subTest(script=script):
+                status, output = self.invoke(*options, rewrite=script, acceptance_overlap=True)
+                self.assertEqual(status, 1, output)
+                self.assertIn("Parallel acceptance checks changed package.lock", output)
+                self.assertNotIn("Passed snapshot check", output)
+                self.assertCountEqual([run[1] for run in self.runs[-2:]], ACCEPTANCE_RUNNERS)
+
+    def test_parallel_acceptance_propagates_first_failure_in_command_order(self):
+        options = ("--workflows-only", "--browser", str(Path(__file__).resolve()), "--graph-viewer", "--only", "dump")
+        cli, graph = ACCEPTANCE_RUNNERS
+        for failures, expected, script in [({graph: 9}, 9, graph), ({cli: 7, graph: 9}, 7, cli)]:
+            with self.subTest(failures=failures):
+                status, output = self.invoke(*options, "--jobs", "2", fail=failures,
+                                             acceptance_overlap=True, graph_first=True)
+                self.assertEqual(status, expected, output)
+                self.assertCountEqual([run[1] for run in self.runs[-2:]], ACCEPTANCE_RUNNERS)
+                diagnostic = next(line for line in output.splitlines() if "Snapshot check failed" in line)
+                self.assertIn(script, diagnostic)
+                self.assertNotIn("Passed snapshot check", output)
+
+        status, output = self.invoke(*options, "--jobs", "1", fail=cli)
+        self.assertEqual(status, 17, output)
+        self.assertEqual(self.runs[-1][1], cli)
+        self.assertNotIn("Running graph viewer probes", output)
 
     def test_graph_viewer_propagates_probe_failures_and_checks_the_lock(self):
         options = ("--workflows", "--browser", str(Path(__file__).resolve()), "--graph-viewer")

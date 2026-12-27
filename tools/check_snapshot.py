@@ -49,14 +49,24 @@ def snapshot(root, commit, folder):
             unpack(archive, folder)
 
 
-def run_suite(folder, commit, commands):
+def run_suite(folder, commit, commands, *, parallel_checks=()):
     lock = folder / "package.lock"
     pinned = lock.read_bytes()
-    for stage, command in commands:
+
+    def run(stage, command, lock_stage=None):
         print(f"Running {stage} on {commit}", flush=True)
         subprocess.run(command, cwd=folder, check=True)
         if lock.read_bytes() != pinned:
-            raise ValueError(f"{stage} changed package.lock")
+            raise ValueError(f"{lock_stage or stage} changed package.lock")
+
+    for stage, command in commands:
+        run(stage, command)
+    if parallel_checks:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(run, stage, command, "Parallel acceptance checks")
+                     for stage, command in parallel_checks]
+            for task in tasks:
+                task.result()
 
 
 def check(root, revision, test_args, workflows=None, *, graph_browser=None, graph_jobs=None, tooling=False):
@@ -75,6 +85,8 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
         folder = Path(temp).resolve() / ("workflows" if test_args is None else "native")
         snapshot(root, commit, folder)
         suites = {}
+        cli = None
+        parallel_checks = ()
         if tooling:
             tooling_folder = shutil.copytree(folder, folder.with_name("tooling"))
             python = [sys.executable, "-B"]
@@ -110,20 +122,35 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
                     ("legacy processor references", [sys.executable, "-B", "tools/check_oracle_legacy.py",
                                                      "build/oracle.exe"]),
                 ])
-            steps.append(("CLI workflows", [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows]))
+            cli_options = list(workflows)
+            graph_budget = graph_jobs
+            overlap = graph_browser is not None and graph_jobs is not None and graph_jobs > 1
+            if overlap:
+                graph_budget = min(3, graph_jobs // 2)
+                cli_budget = str(graph_jobs - graph_budget)
+                if "--jobs" in cli_options:
+                    cli_options[cli_options.index("--jobs") + 1] = cli_budget
+                else:
+                    cli_options += ["--jobs", cli_budget]
+            cli_check = ("CLI workflows", [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *cli_options])
+            if not overlap:
+                steps.append(cli_check)
             if graph_browser is not None:
                 graph_options = ["--browser", str(graph_browser)]
-                if graph_jobs is not None:
-                    graph_options += ["--jobs", str(graph_jobs)]
-                steps.extend([
-                    ("blood build gutted.tools.graph.main",
-                     [blood, "build", "gutted.tools.graph.main", "-o", "build/graph.exe"]),
-                    ("graph viewer probes", [sys.executable, "-B", "tools/check_graph_view.py", "build/graph.exe",
-                                             *graph_options]),
-                ])
+                if graph_budget is not None:
+                    graph_options += ["--jobs", str(graph_budget)]
+                steps.append(("blood build gutted.tools.graph.main",
+                              [blood, "build", "gutted.tools.graph.main", "-o", "build/graph.exe"]))
+                graph_check = ("graph viewer probes", [sys.executable, "-B", "tools/check_graph_view.py",
+                                                        "build/graph.exe", *graph_options])
+                if overlap:
+                    parallel_checks = (cli_check, graph_check)
+                else:
+                    steps.append(graph_check)
             suites[cli] = steps
         with ThreadPoolExecutor(max_workers=len(suites)) as pool:
-            tasks = [pool.submit(run_suite, path, commit, steps) for path, steps in suites.items()]
+            tasks = [pool.submit(run_suite, path, commit, steps, parallel_checks=parallel_checks if path == cli else ())
+                     for path, steps in suites.items()]
             for task in as_completed(tasks):
                 task.result()
     print(f"Passed snapshot check for {commit}", flush=True)
@@ -138,7 +165,7 @@ def main(argv=None):
     parser.add_argument("--tooling", action="store_true", help="run Python unit tests and validators in parallel")
     parser.add_argument("--browser", type=Path, help="Chromium executable for offline browser checks")
     parser.add_argument("--graph-viewer", action="store_true",
-                        help="build the graph converter and run its browser probes after CLI workflows")
+                        help="build the graph converter and run its browser probes alongside CLI workflows with --jobs > 1")
     parser.add_argument("--jobs", type=int, help="maximum concurrent CLI workflows and browser probes")
     parser.add_argument("--only", metavar="NAME", nargs="+", action="extend", help="select CLI workflows (repeatable)")
     parser.add_argument("--report-only", metavar="NAME", nargs="+", action="extend", help="select browser probes (repeatable)")
