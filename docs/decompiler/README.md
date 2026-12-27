@@ -30,7 +30,9 @@ An imported compiler helper such as `__udivdi3` can appear as an unsigned divisi
 
 An integer or floating-point load from a complete, read-only scalar in the file can appear as a literal. The original load remains visible in `gut ir NAME`. Mutable regions, volatile declarations, incomplete mappings and relocations keep the memory access visible.
 
-A quoted string requires readable, file-backed, immutable bytes through its terminating zero. Adjacent constant stores at the start of one local buffer can appear as `__builtin_memcpy(local_8, "hello", 6)`. The count includes the terminator. The original stores remain in the IR. Typed boolean constants print as `true` and `false` in the default number style.
+A quoted string requires readable, file-backed, immutable bytes through its terminating zero. Consecutive stores that initialize a local buffer can appear as `__builtin_memcpy(local_8, "hello", 6)`. The count includes the terminator. The compiler can write the tail first, load words from read-only memory or overlap writes that agree on every shared byte. Recovery requires printable ASCII, complete coverage from the start of one buffer and a terminator within 256 bytes. The original loads and stores remain in the IR.
+
+Typed boolean constants print as `true` and `false` in the default number style.
 
 Three or more equality tests on one integer can become a `switch`, even without a jump table. Compare `gut ir NAME --stage narrow` with `gut ir NAME --stage choices` to see the change. A case can fall through to another case. When only one label can reach an arm, Gutted can use that value in the arm's expressions. A shared label or another incoming path prevents that substitution.
 
