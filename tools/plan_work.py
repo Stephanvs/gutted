@@ -215,12 +215,15 @@ def overlapping_edits(claims: list[str], edits: list[str]) -> list[str]:
 
 def plan_work(
     features: dict[str, str], items: dict[str, WorkItem], *, jobs: int = 4, busy: Iterable[str] = (),
-    local_edits: list[str] | None = None,
+    local_edits: list[str] | None = None, order: str = "name",
 ) -> dict:
     if not 1 <= jobs <= 64:
         raise ValueError("--jobs must be between 1 and 64")
+    if order not in ("name", "coverage"):
+        raise ValueError("--order must be name or coverage")
     reserved = reserve_busy(items, busy)
-    done = {name for name, item in items.items() if all(features[key] == "done" for key in item.features)}
+    unfinished = {name: sum(features[key] != "done" for key in item.features) for name, item in items.items()}
+    done = {name for name, count in unfinished.items() if count == 0}
     report = {
         "features": {key: {"status": value, "work": None, "criterion": None} for key, value in sorted(features.items())},
         "work": {},
@@ -229,35 +232,55 @@ def plan_work(
     }
     if local_edits is not None:
         report["skipped"] = {}
+    ready = []
+    unlocks = {name: [] for name in items} if order == "coverage" else {}
     for name, item in sorted(items.items()):
         if name in reserved:
             state = "busy"
         elif name in done:
             state = "done"
-        elif set(item.requires) <= done:
-            state = "ready"
-            if local_edits and (paths := overlapping_edits(item.files, local_edits)):
-                report["skipped"][name] = {"reason": "local-edits", "paths": paths}
-            elif len(reserved) < jobs and not any(first_conflict(item.files, paths) for paths in reserved.values()):
-                report["selected"].append(name)
-                reserved[name] = item.files
-        else:
+        elif missing := set(item.requires) - done:
             state = "blocked"
+            if order == "coverage" and len(missing) == 1:
+                prerequisite, = missing
+                unlocks[prerequisite].append(name)
+        else:
+            state = "ready"
+            ready.append(name)
         report["work"][name] = {**asdict(item), "state": state}
         for key, criterion in item.features.items():
             report["features"][key].update(work=name, criterion=criterion)
+    if order == "coverage":
+        work = report["work"]
+        for name, item in work.items():
+            score = unfinished[name] + sum(unfinished[dependent] for dependent in unlocks[name])
+            item.update(unfinished=unfinished[name], unlocks=unlocks[name], score=score)
+        ready.sort(key=lambda name: (-work[name]["score"], -unfinished[name], name))
+    for name in ready:
+        files = items[name].files
+        if local_edits and (paths := overlapping_edits(files, local_edits)):
+            report["skipped"][name] = {"reason": "local-edits", "paths": paths}
+        elif len(reserved) < jobs and not any(first_conflict(files, paths) for paths in reserved.values()):
+            report["selected"].append(name)
+            reserved[name] = files
     report["untriaged"] = [key for key, feature in report["features"].items()
                            if feature["work"] is None and feature["status"] != "done"]
     return report
 
 
-def print_plan(report: dict) -> None:
-    print("Selected work")
+def print_plan(report: dict, *, order: str = "name") -> None:
+    print("Selected work (coverage order)" if order == "coverage" else "Selected work")
     if not report["selected"]:
         print("  No work selected.")
     for name in report["selected"]:
         item = report["work"][name]
         print(f"  {name}  {item['title']}")
+        if order == "coverage":
+            unlocked_features = item["score"] - item["unfinished"]
+            print(f"    Coverage score {item['score']} ({item['unfinished']} unfinished here, "
+                  f"{unlocked_features} in work it unlocks)")
+            if item["unlocks"]:
+                print(f"    Unlocks {', '.join(item['unlocks'])}")
         print(f"    Files: {', '.join(item['files'])}")
         for feature, criterion in item["features"].items():
             print(f"    {feature}: {criterion}")
@@ -274,14 +297,28 @@ def print_plan(report: dict) -> None:
     print(f"Untriaged unfinished features: {len(report['untriaged'])} (list with --json)")
 
 
+def print_briefs(report: dict) -> None:
+    """One self-contained assignment per line, in the order selected by the planner."""
+    for name in report["selected"]:
+        item = report["work"][name]
+        features = {
+            key: {"status": report["features"][key]["status"], "criterion": criterion}
+            for key, criterion in item["features"].items()
+        }
+        print(json.dumps({"id": name, **item, "features": features}, separators=(",", ":"), sort_keys=True))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root (defaults to this repository)")
     parser.add_argument("--jobs", type=int, default=4, help="maximum busy and selected work items in total (default 4)")
     parser.add_argument("--busy", action="append", default=[], metavar="WORK_ID", help="reserve an active work item (repeatable)")
     parser.add_argument("--avoid-edits", action="store_true", help="skip work that overlaps local Git edits")
+    parser.add_argument("--order", choices=("name", "coverage"), default="name",
+                        help="sort ready work by name or by unfinished features in the item and work it unlocks (default name)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="validate the inputs and exit")
+    mode.add_argument("--briefs", action="store_true", help="emit one JSON line per selected assignment")
     mode.add_argument("--json", action="store_true", help="output the plan as JSON")
     args = parser.parse_args()
     if not 1 <= args.jobs <= 64:
@@ -294,13 +331,15 @@ def main() -> None:
             reserve_busy(items, args.busy)
             print(f"Validated {len(features)} features and {len(items)} work items.")
             return
-        report = plan_work(features, items, jobs=args.jobs, busy=args.busy, local_edits=local_edits)
+        report = plan_work(features, items, jobs=args.jobs, busy=args.busy, local_edits=local_edits, order=args.order)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if args.json:
+    if args.briefs:
+        print_briefs(report)
+    elif args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print_plan(report)
+        print_plan(report, order=args.order)
 
 
 if __name__ == "__main__":

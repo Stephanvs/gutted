@@ -4,6 +4,7 @@ import csv
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import shutil
 import subprocess
 import sys
@@ -98,6 +99,25 @@ class PlanWorkTests(unittest.TestCase):
         self.assertNotIn("Traceback", output)
         self.assertIn(reason.casefold(), output.casefold())
 
+    def test_briefs_emit_only_selected_items_in_priority_order(self):
+        self.write_work("alpha", "analysis.a", workflows=["types"])
+        self.write_work("beta", features={"analysis.b": "Check a live edit.", "analysis.c": "Start from a blank record.",
+                                          "analysis.d": "Keep the existing case."})
+        self.write_work("blocked", "analysis.e", requires=["beta"])
+        self.write_work("busy", "analysis.f")
+        result = self.invoke("--order", "coverage", "--busy", "busy", "--briefs")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        briefs = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([brief["id"] for brief in briefs], ["beta", "alpha"])
+        self.assertEqual(briefs[0]["features"]["analysis.b"], {"status": "partial", "criterion": "Check a live edit."})
+        self.assertEqual(briefs[0]["features"]["analysis.d"]["status"], "done")
+        self.assertEqual(briefs[0]["unlocks"], ["blocked"])
+        self.assertEqual(briefs[0]["files"], ["core/beta.blood"])
+        self.assertEqual(briefs[1]["workflows"], ["types"])
+        empty = self.invoke("--jobs", "1", "--busy", "busy", "--briefs")
+        self.assertEqual((empty.returncode, empty.stdout), (0, ""), empty.stderr)
+        self.assertNotEqual(self.invoke("--json", "--briefs").returncode, 0)
+
     def test_feature_status_controls_completion_and_dependencies(self):
         self.write_work("dependent", "analysis.c", requires=["mixed"])
         self.write_work("complete", "analysis.d")
@@ -161,6 +181,68 @@ class PlanWorkTests(unittest.TestCase):
         self.assertEqual(self.plan()["selected"], ["alpha", "charlie", "delta", "echo"])
         self.assertEqual(self.plan("--jobs", "5")["selected"],
                          ["alpha", "charlie", "delta", "echo", "foxtrot"])
+
+    def test_coverage_order_counts_only_unfinished_features_and_immediate_unlocks(self):
+        extra = {f"analysis.{suffix}": "planned" for suffix in "ijklmnop"}
+        self.write_features("analysis", self.features | extra | {"analysis.l": "partial"})
+        self.write_work("omega", requires=["alpha", "complete"],
+                        features=dict.fromkeys(["analysis.b", "analysis.h"], CRITERION))
+        self.write_work("later", "analysis.e", requires=["alpha"])
+        self.write_work("join", "analysis.i", requires=["alpha", "charlie"])
+        self.write_work("transitive", "analysis.n", requires=["omega"])
+        self.write_work("complete", "analysis.d")
+        self.write_work("zeta", features=dict.fromkeys(["analysis.j", "analysis.k", "analysis.l"], CRITERION))
+        self.write_work("charlie", features=dict.fromkeys(["analysis.c", "analysis.f", "analysis.m"], CRITERION))
+        self.write_work("beta", features=dict.fromkeys(["analysis.o", "analysis.p"], CRITERION))
+        self.write_work("alpha", features=dict.fromkeys(["analysis.a", "analysis.g"], CRITERION))
+
+        default = self.plan()
+        self.assertEqual(default, self.plan("--order", "name"))
+        self.assertEqual(default["selected"], ["alpha", "beta", "charlie", "zeta"])
+        plan = self.plan("--order", "coverage")
+        self.assertEqual(plan["selected"], ["charlie", "zeta", "alpha", "beta"])
+        self.assertEqual(set(plan), set(default))
+        self.assertEqual(self.plan("--order", "coverage", "--jobs", "2")["selected"], ["charlie", "zeta"])
+
+        for name, (unfinished, unlocks, score) in {
+            "alpha": (1, ["later", "omega"], 3),
+            "beta": (2, [], 2),
+            "charlie": (3, [], 3),
+            "zeta": (3, [], 3),
+            "omega": (1, ["transitive"], 2),
+            "complete": (0, [], 0),
+        }.items():
+            with self.subTest(work=name):
+                self.assertEqual(plan["work"][name], default["work"][name] | {
+                    "unfinished": unfinished, "unlocks": unlocks, "score": score,
+                })
+
+        busy = self.plan("--order", "coverage", "--busy", "omega")
+        self.assertEqual(busy["selected"], ["charlie", "zeta", "beta"])
+        self.assertEqual(busy["work"]["alpha"]["unlocks"], ["later"])
+        self.assertEqual(busy["work"]["alpha"]["score"], 2)
+
+    def test_coverage_order_still_respects_edit_and_path_reservations(self):
+        features = self.features | {f"analysis.{suffix}": "planned" for suffix in "ijklm"}
+        self.write_work("alpha", files=["core/shared/"])
+        self.write_work("bravo", files=["CORE/SHARED/child.blood"],
+                        features=dict.fromkeys(["analysis.b", "analysis.c"], CRITERION))
+        self.write_work("charlie", files=["core/edited/"],
+                        features=dict.fromkeys(["analysis.f", "analysis.i", "analysis.j"], CRITERION))
+        self.write_work("delta", files=["host/reserved.blood"],
+                        features=dict.fromkeys(["analysis.e", "analysis.k"], CRITERION))
+        self.write_work("echo", "analysis.l")
+        self.write_work("foxtrot", "analysis.m")
+        self.write_work("reserved", "analysis.d", files=["host/"])
+
+        planner = run_path(str(PLANNER))
+        work_items = planner["read_work_items"](self.root, features)
+        edited = "core/edited/local.blood"
+        plan = planner["plan_work"](features, work_items, order="coverage", jobs=3,
+                                    busy=["reserved"], local_edits=[edited])
+        self.assertEqual(plan["selected"], ["bravo", "echo"])
+        self.assertEqual(plan["skipped"], {"charlie": {"reason": "local-edits", "paths": [edited]}})
+        self.assertEqual(plan["work"]["reserved"]["state"], "busy")
 
     def test_busy_items_reserve_paths_and_cannot_overlap(self):
         self.write_work("alpha", files=["core/units/"])
