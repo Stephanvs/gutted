@@ -127,6 +127,14 @@ struct GeometryRoot { struct ForkA a; struct ForkB b; struct ForkC c; };
     types = ("type-graph", "struct GeometryRoot")
     tree = json.loads(run(*types, "--format", "json"))
     check.assertEqual((len(tree["nodes"]), len(tree["edges"])), (10, 9))
+    layered = layout(types, "layered", tree)
+    condensed = layout(types, "condensed", tree)
+    disjoint_boxes(condensed)
+    for axis, extent in (("x", "width"), ("y", "height")):
+        def span(picture):
+            boxes = picture["nodes"]
+            return max(box[axis] + box[extent] for box in boxes) - min(box[axis] for box in boxes)
+        check.assertLess(span(condensed), span(layered), extent)
     balloon = layout(types, "balloon", tree)
     disjoint_boxes(balloon)
     positions = centers(balloon)
@@ -159,7 +167,7 @@ struct GeometryRoot { struct ForkA a; struct ForkB b; struct ForkC c; };
         check.assertEqual(refusal["reason"], "BadInput")
         check.assertIn("--layout", refusal["message"])
     check.assertEqual(files(), before)
-    print("Verified directional, balanced, balloon and polar geometry, routed SVG, stable JSON and refusals.")
+    print("Verified condensed, directional, balanced, balloon and polar geometry, routed SVG, stable JSON and refusals.")
 
 
 if __name__ == "__main__":
