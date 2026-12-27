@@ -70,10 +70,15 @@ python -B tools/plan_work.py --jobs 4
 python -B tools/plan_work.py --jobs 4 --busy address-selection
 python -B tools/plan_work.py --jobs 24 --avoid-edits
 python -B tools/plan_work.py --jobs 24 --json
+python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs
 python -B tools/related_work.py struct-members --limit 5
 ```
 
-The planner reads every row in the [inventory](README.md) and joins it to the [work items](../tools/work_items). Each item lists the behavior to verify for each feature, required work, file claims and focused checks. An item becomes ready after all features in its prerequisites are done. The planner selects ready items in name order and skips overlapping files and directories. A path ending in `/` claims that directory and its descendants.
+The planner reads every row in the [inventory](README.md) and joins it to the [work items](../tools/work_items). Each item lists the behavior to verify for each feature, required work, file claims and focused checks. An item becomes ready after all features in its prerequisites are done. By default the planner selects ready items in name order and skips overlapping files and directories. A path ending in `/` claims that directory and its descendants.
+
+Use `--order coverage` to prioritize work that covers several unfinished features or removes the last prerequisite for another item. Each unfinished feature in the item and those directly unlocked items contributes one point. Ties favor more unfinished features in the item itself, then its name. The score estimates how much work becomes available. It makes no prediction about how long an item will take.
+
+Use `--briefs` for one JSON line per selected assignment. Each line contains its file claims, prerequisites, feature statuses, acceptance criteria and registered checks. Give a worker only its line and any shared interfaces needed for the batch. Keep the full `--json` report for planning.
 
 One coordinator assigns the results. Pass each current assignment with `--busy` on the next run. Busy items count toward the job limit. Reservations last for one invocation. The planner does not start workers or lock files.
 
@@ -86,6 +91,8 @@ The JSON output includes unfinished features without an assignment under `untria
 Use the [structure byte edits](../tools/work_items/struct-bytes.json) as an example. Check a contributor's paths against the manifest before integrating. In a separate checkout, replace `BASE` with the commit that contributor started from. The audit includes committed, staged, unstaged and untracked files. In a shared checkout, pass the individual contributor's paths to `--files` instead.
 
 ```sh
+python -B tools/check_work.py --affected BASE --list
+python -B tools/check_work.py --affected BASE --gut ./gut --jobs 6
 python -B tools/check_work.py struct-bytes --base BASE
 python -B tools/check_work.py struct-bytes --files core/requests/record_bytes.blood
 python -B tools/check_work.py struct-bytes struct-members --gut ./gut --jobs 3
@@ -95,6 +102,8 @@ python -B tools/check_work.py offline-graph-selection --graph build/graph --brow
 python -B tools/check_work.py offline-graph-viewport graph-ir-data-flow --gut ./gut --graph build/graph --browser /usr/bin/chromium
 python -B tools/check_work.py --validate
 ```
+
+Use `--affected BASE` to find checks for the files changed since a commit, including local edits. Changing a work manifest also selects its checks. Review the warnings for unclaimed paths and items with no registered checks. Shared files such as request registration still need broader tests. Use `--base BASE` with specific work IDs for the separate ownership audit.
 
 The runner combines the declared workflows and runs each once. Give the check author a sample and expected outputs independent of the implementation. For example, the [byte edit workflow](../tools/workflow_struct_bytes.py) compares the original record with a native C layout from Python's `ctypes`. It also checks the bytes of the project files after refused edits. Add a dedicated acceptance check when a work item only lists related regression tests. CI validates workflow names and requires a registered check and finished prerequisites for completed items.
 
