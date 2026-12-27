@@ -11,21 +11,25 @@ gut open samples/bin/linux-x86_64/control_flow-O0
 gut symbols --kind function --sort references --descending --limit 5
 gut symbols --kind function --sort references --descending --limit 5 --after 5
 gut symbols --kind import --name p --match prefix
+gut symbols --kind import --name '^(PUTS|printf)$' --match regex --ignore-case
 gut symbols --name gcd --match exact --origin elf
+gut symbols --property interior --count
 gut symbols --property primary --count
 gut overview
 ```
 
 Each row gives the address, name, kind, origin, scope, number of incoming references, primary or alias status and an `export` mark when present. Scope shows a known import library or the qualifier in a name such as `math::divisor`. It stays blank when neither is available. The reference count follows `gut references`, including uses through a jump stub. Names at the same address share that count. For example, `_start` and `entry` name the same place in this sample.
 
-Use `gut --json symbols` for the table with column names and links to the underlying facts. `gut list names` still gives just the address and primary name. The symbol table includes each visible spelling once per address, including aliases and weaker names still visible after a rename. It omits generated fallback names, parameters and local variables.
+Use `gut --json symbols` for the table with column names and links to the underlying facts. `gut list names` still gives just the address and primary name. The symbol table includes each visible spelling once per address, including aliases and weaker names still visible after a rename. Use the `stack` and `register` properties to include recorded function-local names in those storage spaces.
 
-- `--name TEXT` searches the full stored spelling. `--match` accepts `contains` (the default), `prefix` or `exact`. Add `--ignore-case` for ASCII letters. Regular expressions are not supported.
+- `--name TEXT` searches the full stored spelling. `--match` accepts `contains` (the default), `prefix`, `exact`, or `regex`. Add `--ignore-case` for ASCII letters. The regex example matches `puts` and `printf`. [Supported CLI regular expressions](../search/README.md#regular-expressions-in-cli-searches).
 - `--kind` accepts `function`, `data`, `label`, `import` or `section`. An exported function still matches `--kind function`.
 - `--origin` accepts the author shown in a row, such as `elf`, `pe`, `debug`, `assistant` or `person`. Use `loader` for file loaders or `analysis` for analysis passes.
-- `--property` accepts `primary`, `alias`, `export`, `referenced`, `unreferenced`, `outside` or `entry`. The last two select addresses outside mapped regions and the program entry reported by `gut overview`, respectively.
-- `--sort` accepts `address` (the default), `name`, `kind`, `origin` or `references`. Add `--descending` to reverse the chosen order. Sorts other than address accept up to one million matches.
+- `--property` accepts `primary`, `alias`, `export`, `referenced`, `unreferenced`, `outside`, `entry`, `interior`, `stack`, or `register`. `outside` selects addresses outside mapped regions. `entry` selects the program entry reported by `gut overview`. `interior` selects names on the second or later byte of a visible code or data item.
+- `--sort` accepts `address` (the default), `name`, `kind`, `origin` or `references`. Add `--descending` to reverse the chosen order. The table accepts up to one million matches when you sort by a field other than address or filter by stack or register storage.
 - `--count` counts all matches. For pages, use `--limit` from 1 to 1000 and pass the returned `more` value to `--after` with the same filters and order. The cursor counts matching rows, so a page can end between two names at one address. Start again after changing the project.
+
+In a project with debug information, use `gut symbols --property stack --origin debug` or `gut symbols --property register --origin debug` to inspect names with the respective storage. Local rows show `data` as the kind and the owning function as the scope. The address shows the stack offset or the register name when available. Results depend on the storage information recorded for each local.
 
 ## Follow a rename
 

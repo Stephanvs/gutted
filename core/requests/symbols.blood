@@ -1,13 +1,13 @@
 namespace gutted
 
 @derive(Copy, Eq, cli.Value, std.Json)
-pub enum SymbolMatch { Contains, Prefix, Exact }
+pub enum SymbolMatch { Contains, Prefix, Exact, Regex }
 
 @derive(Copy, Eq, Ord, cli.Value, std.Json)
 pub enum SymbolKind { Data, Function, Import, Label, Section }
 
 @derive(Copy, Eq, cli.Value, std.Json)
-pub enum SymbolProperty { Primary, Alias, Export, Referenced, Unreferenced, Outside, Entry }
+pub enum SymbolProperty { Primary, Alias, Export, Referenced, Unreferenced, Outside, Entry, Interior, Stack, Register }
 
 @derive(Copy, Eq, cli.Value, std.Json)
 pub enum SymbolSort { Address, Name, Kind, Origin, References }
@@ -20,6 +20,15 @@ priv struct SymbolRow {
     references: u64
 }
 
+priv struct SymbolNeedle {
+    query: str
+    mode: SymbolMatch
+    ignore_case: bool
+    regex: Option<SearchRegex>
+    input: u64 = 134_217_728
+    comparisons: u64 = 67_108_864
+}
+
 priv fn symbol_matches(text: str, query: str, mode: SymbolMatch, ignore_case: bool) -> bool {
     if query.is_empty() { return true }
     if ignore_case { return symbol_matches(std.text.ascii_lower_str(text), query, mode, false) }
@@ -27,12 +36,95 @@ priv fn symbol_matches(text: str, query: str, mode: SymbolMatch, ignore_case: bo
         .Contains => text.contains(query),
         .Prefix => text.starts_with(query),
         .Exact => text == query,
+        .Regex => false,
     }
+}
+
+priv fn SymbolNeedle.matches(
+    mut needle: SymbolNeedle, text: str, at: gutted.model.Address,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if text.len() > MAX_STORED_ITEM { fail stored_item_limit(at) }
+    spend_stored_input(mut needle.input, text.len())?
+    if needle.regex is .Some(pattern) { return regex_matches(text, pattern, mut needle.comparisons)? }
+    symbol_matches(text, needle.query, needle.mode, needle.ignore_case)
 }
 
 priv fn symbol_origin(layer: gutted.model.Layer, origin: str) -> bool {
     origin == layer.author || origin == "loader" && layer.strength == .Loaded ||
         origin == "analysis" && (layer.strength is .Guess | .Derived)
+}
+
+priv fn symbol_interior(program: gutted.model.Program, at: gutted.model.Address) -> bool {
+    let found = program.cover_at(at) ?? return false
+    found.begins < at && (found.value is .Code { .. } | .Data { .. })
+}
+
+priv fn symbol_register_spaces(session: Session) -> Set<gutted.model.Space> {
+    let spaces: Set<gutted.model.Space> = Set.new()
+    let _ = spaces.insert(gutted.model.Space.of("register"))
+    if session.knowledge.processor is .Some(processor) {
+        for space in processor.spaces() {
+            if space.kind is .Register { let _ = spaces.insert(gutted.model.Space.of(space.name)) }
+        }
+    }
+    move spaces
+}
+
+priv fn symbol_in_storage(space: gutted.model.Space, property: SymbolProperty, registers: Set<gutted.model.Space>) -> bool {
+    if property == .Stack { return space == gutted.debuginfo.stack_space() }
+    registers.contains(space)
+}
+
+priv fn symbol_add(mut matches: Vec<SymbolRow>, move row: SymbolRow) fails { Refusal } {
+    if matches.len() == 1_000_000 {
+        fail Refusal.bad_input("More than 1,000,000 names match.", "Narrow the filters.")
+    }
+    matches.push(move row)
+}
+
+priv fn add_local_symbol(
+    program: gutted.model.Program, local: gutted.model.Local, origin: Option<str>, count: bool,
+    mut needle: SymbolNeedle, mut matches: Vec<SymbolRow>, mut total: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let known = program.local_name(local) ?? return
+    if origin is .Some(by) && !symbol_origin(program.layer(known.by), by) { return }
+    if !needle.matches(known.value, local.storage.at)? { return }
+    total += 1
+    if count { return }
+    symbol_add(mut matches, .{
+        name: .{ at: local.storage.at, text: known.value.to_owned(), by: known.by, counts: true },
+        slot: .LocalName(local), kind: .Data, exported: false, references: 0,
+    })?
+}
+
+priv fn stored_locals(
+    session: Session, property: SymbolProperty, registers: Set<gutted.model.Space>,
+) -> Vec<gutted.model.Local> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let locals: Vec<gutted.model.Local> = []
+    let left: u64 = 4_000_000
+    for layer in session.layers {
+        check_listing_cancelled()?
+        let names = session.program.layer(layer).facts.local_names
+        if names.len() > left { fail Refusal.bad_input("The local symbol index exceeds 4,000,000 entries.", "") }
+        left -= names.len()
+        names.for_each { local, _, _ =>
+            if symbol_in_storage(local.storage.at.space, property, registers) { locals.push(local) }
+        }
+    }
+    locals.sort()
+    locals.dedup()
+    move locals
+}
+
+priv fn symbol_locals(
+    session: Session, property: SymbolProperty, registers: Set<gutted.model.Space>,
+    origin: Option<str>, count: bool, mut needle: SymbolNeedle, mut matches: Vec<SymbolRow>, mut total: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let locals = stored_locals(session, property, registers)?
+    for i in 0..locals.len() {
+        check_listing_cancelled()?
+        add_local_symbol(session.program, locals[i], origin, count, mut needle, mut matches, mut total)?
+    }
 }
 
 /// A weaker primary is also visible as an alias. Keep its original slot and role.
@@ -62,6 +154,7 @@ priv fn symbol_kind(session: Session, at: gutted.model.Address, role: gutted.mod
 }
 
 priv fn symbol_scope(session: Session, row: SymbolRow) -> str {
+    if row.slot is .LocalName(local) { return session.name_of(local.function) }
     if row.kind == .Import && session.program.import_at(row.name.at) is .Some(known) && !known.value.library.is_empty() {
         return known.value.library.clone()
     }
@@ -75,7 +168,8 @@ priv fn symbol_scope(session: Session, row: SymbolRow) -> str {
 priv fn symbol_cells(session: Session, row: SymbolRow) -> Vec<gutted.model.Text> {
     let at = row.name.at
     let address = gutted.model.Text {}
-    address.write(session.address_text(at), .Address, .Some(at), .Some(row.slot))
+    let place = if row.slot is .LocalName(local) { storage_text(session, local.storage) } else { session.address_text(at) }
+    address.write(place, .Address, .Some(at), .Some(row.slot))
     let label = gutted.model.Text {}
     label.write(row.name.text, .Name, .Some(at), .Some(row.slot))
     let kind = match row.kind {
@@ -98,7 +192,8 @@ priv fn symbol_order(session: Session, a: SymbolRow, b: SymbolRow, sort: SymbolS
     if order != .Equal { return if descending { order.reverse() } else { order } }
     if a.name.at != b.name.at { return a.name.at.cmp(b.name.at) }
     if a.name.counts != b.name.counts { return if a.name.counts { .Less } else { .Greater } }
-    a.name.text.cmp(b.name.text)
+    if a.name.text != b.name.text { return a.name.text.cmp(b.name.text) }
+    a.slot.cmp(b.slot)
 }
 
 priv fn symbol_page(
@@ -126,7 +221,9 @@ priv fn symbols(session: Session, request: Request) -> Answer needs { gutted.ana
     if after is .Some(raw) && (raw.len() > 20 || raw.starts_with("+")) { fail Refusal.bad_input("Expected a decimal row number.", "") }
     let skip = row_after(after)?
     check_listing_cancelled()?
-    let query = if ignore_case { std.text.ascii_lower_str(name ?? "") } else { (name ?? "").clone() }
+    let regex: Option<SearchRegex> = if r#match == .Regex { .Some(search_regex(name ?? "", ignore_case)?) } else { .None }
+    let query = if ignore_case && r#match != .Regex { std.text.ascii_lower_str(name ?? "") } else { (name ?? "").clone() }
+    let needle = SymbolNeedle { query: move query, mode: r#match, ignore_case, regex: move regex }
     let entry: Option<gutted.model.Address> = if property == .Some(.Entry) {
         overview_entry(session, loader_for(session.program.file)?)
     } else { .None }
@@ -134,21 +231,26 @@ priv fn symbols(session: Session, request: Request) -> Answer needs { gutted.ana
     let index = if need_links { reference_index(session, true, .None, MOST_CALL_INDEX_ROWS)? } else { ReferenceIndex {} }
     let lens = gutted.model.Lens.new(session.program, 4_000_000)
     let places = stored_places(session, .Name)?
-    if sort == .Address && descending { places.reverse() }
+    let storage = property is .Some(.Stack | .Register)
+    let registers: Set<gutted.model.Space> = if property == .Some(.Register) { symbol_register_spaces(session) } else { Set.new() }
+    let address_ordered = sort == .Address && !storage
+    if address_ordered && descending { places.reverse() }
     let matches: Vec<SymbolRow> = []
     let total: u64 = 0
-    let left: u64 = 134_217_728
+    if property is .Some(wanted) && storage && (kind.is_none() || kind == .Some(.Data)) {
+        symbol_locals(session, wanted, registers, origin, count, mut needle, mut matches, mut total)?
+    }
     for at in places {
         check_listing_cancelled()?
         if property == .Some(.Entry) && entry != .Some(at) { continue }
         if property == .Some(.Outside) && session.program.region_at(at).is_some() { continue }
+        if property == .Some(.Interior) && !symbol_interior(session.program, at) { continue }
+        if property is .Some(wanted) && storage && !symbol_in_storage(at.space, wanted, registers) { continue }
         let references: Option<u64> = .None
         for naming in move session.program.names_at(at) {
             if property == .Some(.Primary) && !naming.counts || property == .Some(.Alias) && naming.counts { continue }
             if origin is .Some(by) && !symbol_origin(session.program.layer(naming.by), by) { continue }
-            if naming.text.len() > MAX_STORED_ITEM { fail stored_item_limit(at) }
-            spend_stored_input(mut left, naming.text.len())?
-            if !symbol_matches(naming.text, query, r#match, ignore_case) { continue }
+            if !needle.matches(naming.text, at)? { continue }
             let (slot, role) = symbol_fact(session, naming)
             if property == .Some(.Export) && role != .Export { continue }
             let actual = symbol_kind(session, at, role)
@@ -158,19 +260,16 @@ priv fn symbols(session: Session, request: Request) -> Answer needs { gutted.ana
             if property == .Some(.Referenced) && references == .Some(0) { continue }
             if property == .Some(.Unreferenced) && references != .Some(0) { continue }
             total += 1
-            if count || sort == .Address && total <= skip { continue }
-            if matches.len() == 1_000_000 {
-                fail Refusal.bad_input("More than 1,000,000 names match.", "Narrow the filters or sort by address.")
-            }
-            matches.push(.{ name: move naming, slot, kind: actual, exported: role == .Export, references: references ?? 0 })
+            if count || address_ordered && total <= skip { continue }
+            symbol_add(mut matches, .{ name: move naming, slot, kind: actual, exported: role == .Export, references: references ?? 0 })?
             // Address order is already available. Keep just this page and one lookahead row.
-            if sort == .Address && matches.len() > limit { return symbol_page(session, matches, skip, limit)? }
+            if address_ordered && matches.len() > limit { return symbol_page(session, matches, skip, limit)? }
         }
     }
     check_listing_cancelled()?
     if count { return .Table(.{ columns: ["count"], rows: [.{ cells: [cell("$total", .Number, .None)] }] }) }
     if skip > total { fail Refusal.bad_input("There are only $total matching names.", "Leave out --after to start again.") }
-    if sort == .Address { return symbol_page(session, matches, skip, limit)? }
+    if address_ordered { return symbol_page(session, matches, skip, limit)? }
     matches.sort_by { a, b => symbol_order(session, a, b, sort, descending) }
     symbol_page(session, matches[skip..], skip, limit)?
 }
