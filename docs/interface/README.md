@@ -92,6 +92,16 @@ In `gcd`, click the arrow beside the `while` loop on line 2. The next visible li
 
 In `copy_twice`, the arrow on line 2 folds three local declarations together. Open **Commands** and choose **Fold declarations**, **Unfold declarations** or **Unfold all pseudocode**. To start with declarations folded, enable **Fold local declarations by default** in **Settings** and choose **Apply**.
 
+### Keep code in snapshot tabs
+
+Open `gcd`, then choose **New pseudocode view** or **New assembly view** in **Commands**. The report opens a read-only tab with plain text from the export. New tabs start **Pinned** to the function you had open. Choose **Pinned** to switch to **Following**, which shows the current function in the main view. Choose **Following** to pin the function shown in the tab. **Open in main** opens the tab's function and focuses the corresponding main pane.
+
+Each tab keeps its own page and scroll position when you switch tabs. A following tab starts at line 1 when the main function changes. Use **Previous** and **Next** to page through 400 lines at a time. The tab also shows decompiler warnings or a reason pseudocode is unavailable. A shortened assembly listing is marked **Listing truncated**.
+
+Choose **Rename** or press F2 on the tab. Enter a title of up to 64 characters, unique among open tabs regardless of case, then press Enter or choose **Save**. Press Escape or choose **Cancel** to keep the current title. Drag tabs to reorder them or use Alt+← and Alt+→ on a focused tab.
+
+In the tab strip, ← and → switch tabs and wrap at either end. Home and End select the first and last tab. Press Tab to reach the controls and listing, then use the arrow keys or Page Up and Page Down to scroll the listing. Choose **Close tab**, press Delete on the tab or middle-click it. **Close others**, **Close left** and **Close right** act relative to the selected tab. The report holds up to eight snapshot tabs. Reloading clears them.
+
 ### Select lines and count addresses
 
 Drag to select part of a line. Hold Alt and drag in either pane to select whole lines on the current page. For example, select the first two instructions of `gcd`, `PUSH RBP` and `MOV RBP,RSP`. The footer shows **2 addresses**. It counts distinct instruction addresses on every line the selection touches. One pseudocode line can refer to several instructions.

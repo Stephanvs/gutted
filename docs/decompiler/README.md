@@ -317,6 +317,8 @@ Each project page holds at most 1,000 functions, 8 MiB of source and diagnostics
 
 The JSON response has a `Source.functions` array and a `Source.more` cursor. Each function has a start address and a `Recovered` or `Refused` body. A recovered body uses the same text, byte offsets and warnings as `gut --json decompile`. An absent cursor means the export is complete.
 
+Use `gut export html` to browse the listings in a browser. To keep one function's pseudocode or assembly in view while you navigate another, use [snapshot tabs](../interface/README.md#keep-code-in-snapshot-tabs).
+
 ## What it covers
 
 **Representation and lifting.** The engine first rewrites every instruction as a few simple operations that mean the same thing on every processor. All later work happens on those operations.
