@@ -222,6 +222,21 @@ The two functions must decode completely on the same processor variant. The comm
 
 Run `python tools/check_diff.py PATH_TO_GUT` to check the rows against both disassemblies.
 
+## Compare project notepads
+
+Use `diff-notepad` to compare project-wide text saved with `gut notepad`. The positional argument names the source project. `--project` names the destination. The comparison is read-only for both projects. To compare address annotations, use [`diff-notes`](#compare-annotations-by-address).
+
+```sh
+gut --project control_flow-O0 notepad --text "Review gcd callers."
+gut --project control_flow-O2 notepad --text "Reviewed gcd callers."
+gut --project control_flow-O2 diff-notepad control_flow-O0 --limit 1
+gut --project control_flow-O2 diff-notepad control_flow-O0 --limit 1 --after 1
+```
+
+This example removes line 1 from the source and adds line 1 from the destination. Line numbers start at 1 on each side. The terminal prints removed lines with `-` and added lines with `+`, quotes and escapes the text, and marks a final line without a newline. LF and CRLF count as equivalent line endings. In JSON, `DiffNotepad.page.rows` gives each changed line's `source` or `destination` number, `text` and `terminated` flag.
+
+The totals cover the full comparison. `--limit` accepts 1 through 1,000 changed lines and defaults to 1,000. Pass the returned decimal cursor to `--after` with the same project notes. Each notepad may contain up to 65,536 UTF-8 bytes. After matching common lines at the start and end, the product of the remaining line counts must be at most 4,194,304.
+
 ## Compare annotations by address
 
 Use `diff-notes` when two projects use the same addresses. From the repository root, make two copies of the control flow sample and open each as its own project. Choose unused names for the copies.

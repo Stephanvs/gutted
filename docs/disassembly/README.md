@@ -40,6 +40,22 @@ The listing repeats a short version of a function header at its direct callers. 
 
 `gut comment-history PLACE` reports the author, Unix timestamp in seconds, request ID, action and previous and resulting text. Add `--position` for one position. The personal and suggestion journals each have their own history, including undo and redo. Rows preserve the order within each journal and use timestamps to interleave the two. Use `--json` to read multiline values with their original line breaks.
 
+## Keep project notes
+
+Use the notepad for notes about the whole project. Gutted saves the text in the reserved program property `gutted.notepad`.
+
+```sh
+gut notepad --text "Reviewed the division in gcd."
+gut notepad --append " Review its callers next."
+gut notepad
+gut notepad --clear
+gut undo
+```
+
+`--text` replaces the note, `--append` adds exactly the text you supply, and `--clear` removes the note. Include any separating space or newline in the text you append. Use one editing option per command. The new note may contain up to 65,536 UTF-8 bytes. Replacement and append text must be nonempty and cannot contain NUL. Changes support `gut undo` and `gut redo`.
+
+With no options, `gut notepad` reads the note. Terminal output escapes control and invisible characters and adds a trailing newline. For the exact stored text, including whitespace and original line endings, decode `Page.text.text` from `gut --json notepad`. [Compare project notepads](../comparison/README.md#compare-project-notepads).
+
 ## What it covers
 
 The full list is in [features.tsv](features.tsv). The features fall into these groups.
