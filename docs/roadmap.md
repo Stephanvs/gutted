@@ -51,9 +51,9 @@ Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_so
 
 With Clang or GCC installed, the last check compiles six recovered copies of `average_temperature` at two optimization levels. It compares each result bit for bit with the original C for 79 lists, including the empty list. It also checks the types and layout in `push` without executing its absolute-address write.
 
-The corpus check also counts individual operations. A warning appears once per operation name in each function, so repeated uses can share one warning. All 2,788 remaining floating-point placeholders in the optimized graphs involve a ten-byte input or result. Of these, 1,496 have two ten-byte inputs and a ten-byte result.
+Run the `float_recovery` and `extended_float_source` checks to distinguish source recovery from numerical execution. All 858 functions produce C without generic floating-point calls. The optimized graphs retain 2,788 symbolic x87 operations in 32 functions. Of these, 1,496 have two ten-byte inputs and a ten-byte result. Repeated operations can share one warning, so the 296 numerical evaluation notices count fewer entries.
 
-Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Follow each stack register through the surrounding loads, operations and pops. Compare the resulting values with extended-precision arithmetic before replacing a placeholder.
+Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Follow each stack register through the surrounding loads, operations and pops. Compare the resulting values with extended-precision arithmetic before enabling numerical execution.
 
 ## Work in parallel
 

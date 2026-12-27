@@ -71,7 +71,7 @@ int function_1001b30(int *a, int b, int c) {
 | `cases` | Switches choose by index and not by code address | Every case is a small number |
 | `calls` | Arguments and the result get their real number and width | No argument is a leftover register |
 | `narrow` | Values lose bits that nobody sees | A phi is as wide as what is read of it |
-| `choices` | Short branches become choices | Only branches with effects or long calculations are left |
+| `choices` | Recover sparse switches before turning short branches into choices | Cases keep their own edge values, even when they share a destination |
 | `loops` | Rotated loops test first again | A loop whose first test equals its last one has one test, at its start |
 | `counters` | One counter for each loop, from where the code uses it, with 4 bytes if its limit has 4 | A moved pointer is a base plus an index |
 | `signs` | Comparisons with a sign where earlier tests prove that it does not matter | |
@@ -109,6 +109,10 @@ Small letters stand for any value, `p` and `q` for conditions, and capitals for 
 These tests refuted six of my own rows. One of them had passed about 20,000 runs of real functions, because it was wrong only where a constant plus one wraps to 0.
 
 **Rewrites that need more than a pattern** are functions in the builder: widths, sums with common parts, and divisions by constants. They follow the same order by hand, and a depth limit protects against mistakes. The proof of termination does not cover them. A test builds 3,000 random expressions twice, once as they are and once through the builder, and both have to give the same numbers. It finds a wrong rewrite in seconds and names the expression. I wrote it late, and it should have been the first test. `divide.blood` puts a division back only after it has checked that the fraction gives the right quotient for every number of that width.
+
+**Integer comparisons.** The [three-way matcher](../../core/ir/three_way.blood) evaluates the outer comparison on the three possible results at the width of the subtraction. For example, an unsigned comparison treats `-1` as the largest value. The [wide comparison matcher](../../core/ir/wide_order.blood) checks that the two halves cover the same pair of source values. The high half determines the sign and the low half breaks ties as an unsigned value. The [branchless rules](../../core/ir/branchless.blood) keep the difference between a logical shift that yields one and an arithmetic shift that fills the word with ones.
+
+**Sparse switches.** The [comparison pass](../../core/decompile/shape/switches.blood) follows the unmatched edge of each equality or inequality test. It stops at another selector, a repeated label, a second predecessor, a phi, an effect or a division tied to that block. Three distinct tests suffice. Cases sharing a destination can share an edge only when every phi receives the same value. Otherwise an extra block carries the distinct arguments. The [branch facts](../../core/decompile/shape/known.blood) can substitute a case constant only if one label alone reaches the arm and no other edge enters it.
 
 **Rules for the end.** A row with `is_late` hides a shape that other rows need, such as `x < 1` becoming `x == 0`.
 

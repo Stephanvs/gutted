@@ -22,6 +22,10 @@ When a parameter or local points to a known structure, Gutted can print a scalar
 
 The [C writer](../design/decompiler.md) uses compiler builtins for overflow and bit counts. A leading-zero count on a zero input returns the operand's bit width. When the result only feeds a comparison, a simpler test can replace the count. For example, a 32-bit word has 32 leading zeros exactly when it equals zero.
 
+The decompiler can recover `x != 0` from the top bit of `x | -x` and `a < b` from a signed test of `((a > b) - (a < b)) < 0` on integers. A test of the high and low halves can become one comparison when both halves come from the same pair of values. Separate registers without that evidence stay separate.
+
+Three or more equality tests on one integer can become a `switch`, even without a jump table. Compare `gut ir NAME --stage narrow` with `gut ir NAME --stage choices` to see the change. A case can fall through to another case. When only one label can reach an arm, Gutted can use that value in the arm's expressions. A shared label or another incoming path prevents that substitution.
+
 Complementary logical shifts of one value can become a rotation such as `__builtin_rotateleft32(x, 7)`. Gutted also recognizes byte swaps such as `__builtin_bswap64(x)` when the masks and shifts account for each byte exactly once. It leaves the original operations visible when the widths, counts or source values disagree. Use Clang for C containing these builtins.
 
 For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. It counts width and precision arguments such as the two stars in `%*.*s`. It reads the compiler's size of `long` and accounts for the macOS arm64 rule that puts all unnamed arguments on the stack. Positional arguments, floating-point conversions and formats computed at run time can leave a call incomplete.
@@ -42,6 +46,8 @@ gut export ir average_temperature
 In `push`, the conversion to `double` and the addition of `4.5` supply the value at offset 40. The constant comes from a read-only pool. The C text shows the number and the IR retains the load. In `average_temperature`, follow `field_48` to the next node. An empty list returns `0.0`. Otherwise the function divides the sum by the count converted to `double`. The division at `0x1001ec2` appears as `float_div` in the graph.
 
 Gutted keeps single and double precision arithmetic, comparisons and conversions in instruction order. It prints finite constants with enough digits to recover the same bits, including the sign of zero. The `f` suffix marks single precision. A sign-bit flip or clear feeding a floating-point operation can appear as negation or `fabs`. A mask shared with integer code can remain explicit.
+
+When both paths supply a floating-point result, Gutted can keep the type through a conditional expression or a local assigned on each path. It interprets a literal's bits at that use, so the same bits can still appear as an integer elsewhere. If another operation reads the raw bits of the joined value, the conversion stays visible.
 
 The C output can omit an adjacent `float` to `double` to `float` conversion when the intermediate value has just one use. For example, `(float)(double)(float)count` can become `(float)count`. The first rounding step remains. Gutted applies this rule to normal finite single-precision literals, signed zeros and conversions from signed integers up to 64 bits. It keeps both conversions in the IR. The reverse sequence can lose precision, so it remains visible in C.
 
