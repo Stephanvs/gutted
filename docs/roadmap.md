@@ -71,6 +71,7 @@ python -B tools/plan_work.py --jobs 4 --busy address-selection
 python -B tools/plan_work.py --jobs 24 --avoid-edits
 python -B tools/plan_work.py --jobs 24 --json
 python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs
+python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs --split-tests
 python -B tools/related_work.py struct-members --limit 5
 ```
 
@@ -79,6 +80,10 @@ The planner reads every row in the [inventory](README.md) and joins it to the [w
 Use `--order coverage` to prioritize work that covers several unfinished features or removes the last prerequisite for another item. Each unfinished feature in the item and those directly unlocked items contributes one point. Ties favor more unfinished features in the item itself, then its name. The score estimates how much work becomes available. It makes no prediction about how long an item will take.
 
 Use `--briefs` for one JSON line per selected assignment. Each line contains its file claims, prerequisites, feature statuses, acceptance criteria and registered checks. Give a worker only its line and any shared interfaces needed for the batch. Keep the full `--json` report for planning.
+
+Add `--split-tests` to `--briefs` to give the implementation and its acceptance checks to different people. Both lines carry the same work ID, behavior and checks. The `implementation` line owns the product files. The `verification` line owns native `*_tests.blood` files and the Python tests, CLI workflows and browser probes in `tools/`. Agree on the public interface and fixture before starting. Keep the expected results independent of the implementation.
+
+Directory claims, overlapping claims and items with only one kind of file produce a single `combined` line. The job limit counts both roles, including for `--busy` items. Reserve a pair by passing its ID once. If only one slot remains, the planner skips pairs and looks for a single assignment.
 
 One coordinator assigns the results. Pass each current assignment with `--busy` on the next run. Busy items count toward the job limit. Reservations last for one invocation. The planner does not start workers or lock files.
 

@@ -92,6 +92,11 @@ class PlanWorkTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def briefs(self, *args):
+        result = self.invoke("--briefs", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
     def assert_rejected(self, reason, *args):
         result = self.invoke(*args)
         output = result.stdout + result.stderr
@@ -105,9 +110,7 @@ class PlanWorkTests(unittest.TestCase):
                                           "analysis.d": "Keep the existing case."})
         self.write_work("blocked", "analysis.e", requires=["beta"])
         self.write_work("busy", "analysis.f")
-        result = self.invoke("--order", "coverage", "--busy", "busy", "--briefs")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        briefs = [json.loads(line) for line in result.stdout.splitlines()]
+        briefs = self.briefs("--order", "coverage", "--busy", "busy")
         self.assertEqual([brief["id"] for brief in briefs], ["beta", "alpha"])
         self.assertEqual(briefs[0]["features"]["analysis.b"], {"status": "partial", "criterion": "Check a live edit."})
         self.assertEqual(briefs[0]["features"]["analysis.d"]["status"], "done")
@@ -117,6 +120,82 @@ class PlanWorkTests(unittest.TestCase):
         empty = self.invoke("--jobs", "1", "--busy", "busy", "--briefs")
         self.assertEqual((empty.returncode, empty.stdout), (0, ""), empty.stderr)
         self.assertNotEqual(self.invoke("--json", "--briefs").returncode, 0)
+
+    def test_split_tests_partitions_files_and_preserves_legacy_briefs(self):
+        files = [
+            "core/units/main.blood", "tools/test_units.py", "core/units/main_tests.blood",
+            "tools/graph_export.py", "tools/workflow_units.py", "TOOLS/REPORT_UNITS.PY",
+            "tools/graph_units_probe.py", "tools/nested/test_example.py", "samples/workflow_fixture.py",
+        ]
+        self.write_work("done", "analysis.d")
+        self.write_work("mixed", files=files, requires=["done"], workflows=["dump", "report:units", "graph:units"],
+                        features=dict.fromkeys(["analysis.a", "analysis.b"], CRITERION))
+
+        legacy, = self.briefs("--jobs", "1")
+        self.assertEqual(legacy["files"], files)
+        self.assertEqual(legacy["id"], "mixed")
+        self.assertNotIn("role", legacy)
+        self.assertEqual(self.plan("--jobs", "1")["selected"], ["mixed"])
+
+        implementation = [files[index] for index in (0, 3, 7, 8)]
+        verification = [files[index] for index in (1, 2, 4, 5, 6)]
+        self.assertEqual(self.briefs("--split-tests", "--jobs", "2"), [
+            legacy | {"files": implementation, "role": "implementation"},
+            legacy | {"files": verification, "role": "verification"},
+        ])
+        for options in [(), ("--json",), ("--check",)]:
+            with self.subTest(options=options):
+                self.assert_rejected("--briefs", "--split-tests", *options)
+
+    def test_split_tests_keeps_directory_overlap_and_test_only_claims_combined(self):
+        self.write_work("directory", files=["core/feature.blood", "tools/workflow_feature.py", "docs/guide/"])
+        self.write_work("overlap", "analysis.b", files=["core/package", "CORE/PACKAGE/feature_tests.blood"])
+        self.write_work("tests", "analysis.c", files=["tools/test_other.py", "core/other_tests.blood"])
+        self.write_work("plain", "analysis.e")
+
+        self.assertEqual(self.briefs("--split-tests", "--jobs", "4"), [
+            brief | {"role": "combined"} for brief in self.briefs("--jobs", "4")
+        ])
+
+    def test_split_tests_reserves_slots_for_both_roles_and_fills_from_later_work(self):
+        self.write_work("alpha", files=["core/alpha.blood", "core/alpha_tests.blood"])
+        self.write_work("beta", "analysis.b")
+        self.write_work("charlie", "analysis.c", files=["core/charlie.blood", "tools/workflow_charlie.py"])
+        self.write_work("delta", "analysis.e")
+
+        def allocations(jobs, *args):
+            return [(brief["id"], brief["role"]) for brief in self.briefs("--split-tests", "--jobs", jobs, *args)]
+
+        alpha = [("alpha", "implementation"), ("alpha", "verification")]
+        beta = [("beta", "combined")]
+        self.assertEqual(allocations("1"), beta)
+        self.assertEqual(allocations("2"), alpha)
+        self.assertEqual(allocations("3"), alpha + beta)
+        self.assertEqual(allocations("4"), alpha + beta + [("delta", "combined")])
+        self.assertEqual(allocations("2", "--busy", "charlie"), [])
+        self.assertEqual(allocations("3", "--busy", "charlie"), beta)
+        self.assert_rejected("busy", "--briefs", "--split-tests", "--jobs", "1", "--busy", "charlie")
+        self.assertEqual(self.briefs("--jobs", "1", "--busy", "charlie"), [])
+
+    def test_split_tests_applies_coverage_and_conflicts_to_the_whole_item(self):
+        features = self.features | {"analysis.i": "planned", "analysis.j": "planned"}
+        verification = "tools/workflow_beta.py"
+        edited = "core/charlie_tests.blood"
+        self.write_work("alpha", files=[verification.upper()])
+        self.write_work("beta", files=["core/beta.blood", verification],
+                        features=dict.fromkeys(["analysis.b", "analysis.c"], CRITERION))
+        self.write_work("charlie", files=["core/charlie.blood", edited],
+                        features=dict.fromkeys(["analysis.e", "analysis.f", "analysis.i"], CRITERION))
+        self.write_work("delta", "analysis.j")
+
+        planner = run_path(str(PLANNER))
+        items = planner["read_work_items"](self.root, features)
+        options = dict(split_tests=True, order="coverage", jobs=3, local_edits=[edited])
+        plan = planner["plan_work"](features, items, **options)
+        self.assertEqual(plan["selected"], ["beta", "delta"])
+        self.assertEqual(plan["skipped"], {"charlie": {"reason": "local-edits", "paths": [edited]}})
+        busy_plan = planner["plan_work"](features, items, busy=["beta"], **options)
+        self.assertEqual(busy_plan["selected"], ["delta"])
 
     def test_feature_status_controls_completion_and_dependencies(self):
         self.write_work("dependent", "analysis.c", requires=["mixed"])

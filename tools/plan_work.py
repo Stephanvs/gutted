@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
 from graphlib import CycleError, TopologicalSorter
+from itertools import pairwise
 import json
 from os import fsdecode
 from pathlib import Path
@@ -18,6 +19,7 @@ FEATURE_ID = re.compile(rf"{WORD_ID}\.{WORD_ID}")
 FEATURE_STATUSES = {"planned", "partial", "done"}
 INVALID_PATH_CHARS = re.compile(r'[<>:"\\|?*\x00-\x1f]')
 DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", re.IGNORECASE)
+TEST_TOOL = re.compile(r"tools/(?:(?:test|workflow|report)_[^/]*|graph_[^/]*_probe)\.py")
 
 
 @dataclass(frozen=True)
@@ -213,15 +215,34 @@ def overlapping_edits(claims: list[str], edits: list[str]) -> list[str]:
     return matches
 
 
+def brief_file_groups(files: list[str]) -> dict[str, list[str]]:
+    combined = {"combined": files}
+    if any(path.endswith("/") for path in files):
+        return combined
+    scopes = sorted(path.casefold() + "/" for path in files)
+    if any(child.startswith(parent) for parent, child in pairwise(scopes)):
+        return combined
+    groups = {"implementation": [], "verification": []}
+    for path in files:
+        folded = path.casefold()
+        role = "verification" if folded.endswith("_tests.blood") or TEST_TOOL.fullmatch(folded) else "implementation"
+        groups[role].append(path)
+    return groups if all(groups.values()) else combined
+
+
 def plan_work(
     features: dict[str, str], items: dict[str, WorkItem], *, jobs: int = 4, busy: Iterable[str] = (),
-    local_edits: list[str] | None = None, order: str = "name",
+    local_edits: list[str] | None = None, order: str = "name", split_tests: bool = False,
 ) -> dict:
     if not 1 <= jobs <= 64:
         raise ValueError("--jobs must be between 1 and 64")
     if order not in ("name", "coverage"):
         raise ValueError("--order must be name or coverage")
     reserved = reserve_busy(items, busy)
+    busy_slots = sum(len(brief_file_groups(files)) for files in reserved.values()) if split_tests else len(reserved)
+    if split_tests and busy_slots > jobs:
+        raise ValueError(f"--busy work requires {busy_slots} briefs, exceeding --jobs {jobs}")
+    available_slots = jobs - busy_slots
     unfinished = {name: sum(features[key] != "done" for key in item.features) for name, item in items.items()}
     done = {name for name, count in unfinished.items() if count == 0}
     report = {
@@ -258,11 +279,13 @@ def plan_work(
         ready.sort(key=lambda name: (-work[name]["score"], -unfinished[name], name))
     for name in ready:
         files = items[name].files
+        required_slots = len(brief_file_groups(files)) if split_tests else 1
         if local_edits and (paths := overlapping_edits(files, local_edits)):
             report["skipped"][name] = {"reason": "local-edits", "paths": paths}
-        elif len(reserved) < jobs and not any(first_conflict(files, paths) for paths in reserved.values()):
+        elif required_slots <= available_slots and not any(first_conflict(files, paths) for paths in reserved.values()):
             report["selected"].append(name)
             reserved[name] = files
+            available_slots -= required_slots
     report["untriaged"] = [key for key, feature in report["features"].items()
                            if feature["work"] is None and feature["status"] != "done"]
     return report
@@ -297,7 +320,7 @@ def print_plan(report: dict, *, order: str = "name") -> None:
     print(f"Untriaged unfinished features: {len(report['untriaged'])} (list with --json)")
 
 
-def print_briefs(report: dict) -> None:
+def print_briefs(report: dict, *, split_tests: bool = False) -> None:
     """One self-contained assignment per line, in the order selected by the planner."""
     for name in report["selected"]:
         item = report["work"][name]
@@ -305,15 +328,23 @@ def print_briefs(report: dict) -> None:
             key: {"status": report["features"][key]["status"], "criterion": criterion}
             for key, criterion in item["features"].items()
         }
-        print(json.dumps({"id": name, **item, "features": features}, separators=(",", ":"), sort_keys=True))
+        brief = {"id": name, **item, "features": features}
+        assignments = [brief]
+        if split_tests:
+            assignments = [{**brief, "role": role, "files": files}
+                           for role, files in brief_file_groups(item["files"]).items()]
+        for assignment in assignments:
+            print(json.dumps(assignment, separators=(",", ":"), sort_keys=True))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="repository root (defaults to this repository)")
-    parser.add_argument("--jobs", type=int, default=4, help="maximum busy and selected work items in total (default 4)")
+    parser.add_argument("--jobs", type=int, default=4, help="maximum busy and selected work items or split briefs (default 4)")
     parser.add_argument("--busy", action="append", default=[], metavar="WORK_ID", help="reserve an active work item (repeatable)")
     parser.add_argument("--avoid-edits", action="store_true", help="skip work that overlaps local Git edits")
+    parser.add_argument("--split-tests", action="store_true",
+                        help="emit separate implementation and verification briefs when possible (requires --briefs)")
     parser.add_argument("--order", choices=("name", "coverage"), default="name",
                         help="sort ready work by name or by unfinished features in the item and work it unlocks (default name)")
     mode = parser.add_mutually_exclusive_group()
@@ -321,6 +352,8 @@ def main() -> None:
     mode.add_argument("--briefs", action="store_true", help="emit one JSON line per selected assignment")
     mode.add_argument("--json", action="store_true", help="output the plan as JSON")
     args = parser.parse_args()
+    if args.split_tests and not args.briefs:
+        parser.error("--split-tests requires --briefs")
     if not 1 <= args.jobs <= 64:
         parser.error("--jobs must be between 1 and 64")
     try:
@@ -331,11 +364,12 @@ def main() -> None:
             reserve_busy(items, args.busy)
             print(f"Validated {len(features)} features and {len(items)} work items.")
             return
-        report = plan_work(features, items, jobs=args.jobs, busy=args.busy, local_edits=local_edits, order=args.order)
+        report = plan_work(features, items, jobs=args.jobs, busy=args.busy, local_edits=local_edits,
+                           order=args.order, split_tests=args.split_tests)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.briefs:
-        print_briefs(report)
+        print_briefs(report, split_tests=args.split_tests)
     elif args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
