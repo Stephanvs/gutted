@@ -348,6 +348,55 @@ click('#settings-reset-type');
 click('#settings-apply');
 check(size(item()) === defaultResultSize && !root.hasAttribute('data-cursor-unfocused'),
       'group resets remove linked view values and restore the usual cursor');
+
+const tablesFont = el('settings-tables-font');
+const tableFontOptions = Array.from(tablesFont.options, option => option.value);
+check(tablesFont instanceof HTMLSelectElement && tablesFont.getAttribute('aria-label') === 'Report tables font' &&
+      tableFontOptions.includes('') && tableFontOptions.includes('Menlo') &&
+      tableFontOptions.includes('DejaVu Sans Mono') && tableFontOptions.includes('ui-monospace'),
+      'offer the local font manifest for report tables');
+const coverageCell = document.createElement('td'), coverageTable = document.createElement('table');
+const coveragePanel = document.createElement('div');
+coveragePanel.className = 'inspection';
+coverageTable.append(document.createElement('tbody'));
+coverageTable.tBodies[0].append(document.createElement('tr'));
+coverageTable.tBodies[0].rows[0].append(coverageCell);
+coveragePanel.append(coverageTable);
+el('coverage-dialog').append(coveragePanel);
+const previewNumber = all('#assembly .Number').find(node => node.textContent === '-0x4');
+check(previewNumber, 'sample contains a previewable number for table-font coverage');
+click('#settings');
+setting('source-font','JetBrains Mono');
+setting('assembly-font','Liberation Mono');
+setting('tables-font','DejaVu Sans Mono');
+click('#settings-apply');
+previewNumber.focus();
+const numberCell = one('#code-preview .number-widths td');
+const familyStack = node => getComputedStyle(node).fontFamily;
+const hasOfflineFallback = (node,family) => familyStack(node).includes(family) &&
+    familyStack(node).trim().toLowerCase().endsWith('monospace');
+check(hasOfflineFallback(source,'JetBrains Mono') && hasOfflineFallback(asm,'Liberation Mono') &&
+      hasOfflineFallback(coverageCell,'DejaVu Sans Mono') && hasOfflineFallback(numberCell,'DejaVu Sans Mono'),
+      'keep distinct per-view families and an offline monospace fallback on report tables');
+click('#settings');
+setting('tables-font','Courier New');
+click('#settings-cancel');
+check(tablesFont.value === 'DejaVu Sans Mono' && hasOfflineFallback(coverageCell,'DejaVu Sans Mono'),
+      'cancel restores the applied report-table font');
+click('#settings');
+click('#settings-export');
+const tableFontFile = JSON.parse(await blob.text());
+check(tableFontFile.views.tables.font === 'DejaVu Sans Mono', 'persist report-table font in theme JSON');
+click('#settings-reset-type');
+click('#settings-apply');
+click('#settings');
+await importText(JSON.stringify(tableFontFile));
+const restoredNumberCell = one('#code-preview .number-widths td');
+check(tablesFont.value === 'DejaVu Sans Mono' && hasOfflineFallback(coverageCell,'DejaVu Sans Mono') &&
+      hasOfflineFallback(restoredNumberCell,'DejaVu Sans Mono'), 'restore report-table font from theme JSON');
+click('#settings-cancel');
+coveragePanel.remove();
+press('Escape');
 """
 
 TOOLTIPS = r"""

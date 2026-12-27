@@ -350,3 +350,87 @@ panes[1].origins = origins;
 reportHistory.currentAddress = currentAddress;
 report.file_offsets = offsets;
 """
+
+
+CONTEXT_CHECKS = r"""
+const written = [];
+Object.defineProperty(navigator,'clipboard',{value:{writeText:async text => { written.push(text); }}});
+const selection = window.getSelection();
+const key = (name,options={}) => !document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{
+    key:name, bubbles:true, cancelable:true, ...options
+}));
+function rightClick(target) {
+    target.scrollIntoView({block:'nearest',inline:'nearest'});
+    const {left,top} = target.getBoundingClientRect();
+    return !target.dispatchEvent(new MouseEvent('contextmenu',{
+        bubbles:true, cancelable:true, button:2, clientX:left+1, clientY:top+1
+    }));
+}
+const menu = el('listing-context-menu');
+const item = name => Array.from(menu.querySelectorAll('button[role=menuitem]:not([hidden])'))
+    .find(button => button.textContent.trim() === name);
+const openTarget = 'Open target', copySelection = 'Copy selection', copyAddress = 'Copy instruction address';
+
+await navigate(() => { location.hash = '#' + entries.find(e => e.listing.name === 'main').listing.at; });
+const main = location.hash;
+const sourceLink = all('#source a').find(node => node.textContent === 'gcd');
+sourceLink.focus();
+const targetText = sourceLink.firstChild;
+selection.setBaseAndExtent(targetText,2,targetText,0);
+check(key('F10',{shiftKey:true}) && !menu.hidden && menu.getAttribute('role') === 'menu' &&
+    document.activeElement === item(openTarget) && item(copySelection), 'Shift+F10 opens commands for a focused source link');
+check(key('ArrowDown') && document.activeElement === item(copySelection), 'move focus to Copy selection');
+check(key('Escape') && menu.hidden && document.activeElement === sourceLink &&
+    selection.anchorNode === targetText && selection.anchorOffset === 2 &&
+    selection.focusNode === targetText && selection.focusOffset === 0 && location.hash === main && !written.length,
+    'Escape restores the focused link and the exact backward selection');
+check(key('ContextMenu') && key('ArrowDown') && key('Enter'), 'activate the focused copy command with Enter');
+await Promise.resolve();
+check(menu.hidden && written.length === 1 && written[0] === 'gc' && location.hash === main,
+    'copy exactly the selected part of the link without opening its destination');
+
+const assembly = one('#assembly .code');
+const call = all('#assembly a').find(node => node.textContent === 'gcd');
+const opcode = call.closest('.row').querySelector('.Keyword');
+const destination = '#0x1001f40';
+check(call.getAttribute('href') === destination, 'the assembly operand links to the exported gcd entry');
+selection.removeAllRanges();
+one('#assembly [data-at="0x10021a0"]').click();
+check(reportHistory.currentAddress() === '0x10021a0', 'start with a different instruction selected');
+selection.setBaseAndExtent(targetText,2,targetText,0);
+check(rightClick(call) && !menu.hidden && document.activeElement === item(openTarget) && !item(copySelection),
+    'right-click uses the assembly link and leaves text selected in the other pane alone');
+check(key('End') && document.activeElement === item(copyAddress) && key(' '), 'activate the address command with Space');
+await Promise.resolve();
+check(menu.hidden && written.length === 2 && written[1] === '0x1002267' && location.hash === main,
+    'copy the address of the invoked call instruction');
+
+selection.removeAllRanges();
+opcode.click();
+assembly.focus();
+check(key('ContextMenu') && !menu.hidden && item(copyAddress), 'open commands on the active assembly row by keyboard');
+check(key('Escape') && menu.hidden && document.activeElement === assembly, 'restore focus to the assembly pane');
+check(rightClick(call) && item(openTarget), 'offer the exported destination on the assembly operand');
+check(location.hash === main && call.isConnected && !menu.hidden, 'keep the invoked operand mounted in main');
+await navigate(() => {
+    item(openTarget).click();
+    check(menu.hidden && location.hash === destination,
+        'close the menu and set the target fragment, now ' + location.hash + ' (operand connected: ' + call.isConnected + ')');
+});
+check(location.hash === destination && el('name').textContent === 'gcd' && written.length === 2,
+    'open the destination of the invoked operand');
+
+const percent = all('#source .Punctuation').find(node => node.textContent === '%');
+check(rightClick(percent) && item(copyAddress) && !item(openTarget) && !item(copySelection),
+    'offer the instruction address for a source token with an origin');
+item(copyAddress).click();
+await Promise.resolve();
+check(menu.hidden && written.length === 3 && written[2] === '0x1001f55' && location.hash === destination,
+    'copy the specific source token origin');
+"""
+
+
+EXTRA_PROBES = {
+    "copy-context": ("functions", CONTEXT_CHECKS),
+    "copy-context-narrow": ("functions", CONTEXT_CHECKS, "390,844"),
+}

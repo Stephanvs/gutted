@@ -89,6 +89,8 @@ Choose **Update** to change a color. The list below the picker lets you **Remove
 
 ### Copy code
 
+Right-click a pseudocode or assembly line, or press Shift+F10 or the Menu key in the focused pane. The menu offers **Copy selection** for selected text in that pane, **Copy instruction address** for a recorded instruction and **Open target** for a link inside the report. Escape returns focus and restores the text selection.
+
 Select text in one pane and press Alt+C to preview it. To copy a single identifier, click a local variable or use Tab to focus a linked name before pressing Alt+C. Choose **Function pseudocode** to include every page of the current function without line numbers.
 
 To copy the first two instructions of `gcd`, select their assembly lines. Open **Copy** and choose **Bare instructions**. With **Only selected assembly lines** checked, the preview shows two lines.
@@ -208,7 +210,9 @@ Only `version` is required. Omitted values come from the built-in defaults. Sele
 
 Colors can use `#RRGGBB` or refer to another color in the same palette with `$`. Valid names are `Keyword`, `Type`, `Text`, `Number`, `Comment`, `Address`, `Variable`, `Parameter`, `Global`, `CursorFocused` and `CursorUnfocused`. The **Local** color uses the key `Variable`. Cursor colors require browser support for CSS highlights.
 
-Each view accepts a font from the menu, a size from 10 to 28 and spacing of 4, 10 or 16. Use `source` for pseudocode, `assembly` for the listing and `functions` for results. The `strings` and `imports` lists inherit result settings until you override them. To follow the pseudocode font in assembly, set `"assembly": { "font": "$source.font" }` inside `views`. A linked setting follows its target until you edit it directly.
+The code panes and result lists accept a font from the menu, a size from 10 to 28 and spacing of 4, 10 or 16. Use `source` for pseudocode, `assembly` for the listing and `functions` for results. The `strings` and `imports` lists inherit result settings until you override them. To follow the pseudocode font in assembly, set `"assembly": { "font": "$source.font" }` inside `views`. A linked setting follows its target until you edit it directly.
+
+Use **Report tables** to choose a separate font for tables such as the number preview. Its theme key is `views.tables.font`. If a font is unavailable, the browser falls back to a local monospace font.
 
 ### Follow a string to its users
 
