@@ -4,49 +4,53 @@ priv fn produces_float(op: gutted.ir.Op) -> bool {
     op.is_float() && !op.float_predicate() && op != .FloatTruncate
 }
 
-/// A leaf may finish with unrelated scratch values in either return register.
-/// Try the scalar lane only when its width is unambiguous and the ABI leaves the result open.
-priv fn possible_float_width(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> Option<u8> {
-    if !f.calls.is_empty() { return .None }
-    let width: u8 = 0
+/// Precision can change within a leaf. Producers suggest which lanes to
+/// inspect, but only the values reaching the exits can establish the result.
+priv fn possible_float_widths(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> Vec<u8> {
+    if !f.calls.is_empty() { return [] }
+    let widths: Vec<u8> = []
     for v in f.values {
         if !produces_float(v.op) { continue }
-        if width != 0 && width != v.width { return .None }
-        width = v.width
+        if !(v.width is 4 | 8) { return [] }
+        if !widths.contains(v.width) { widths.push(v.width) }
     }
     // A leaf that only returns a literal from a pool has no arithmetic
     // producer. Try the width of its one non-stack read, then verify the
     // exact result lane and address after the ordinary stack passes.
-    if width == 0 {
+    if widths.is_empty() {
         for block in f.blocks {
             for id in block.effects {
-                if f.op(id) != .Load { return .None }
+                if f.op(id) != .Load { return [] }
                 if frame_offset(f, f.arg(id, 0)).is_some() { continue }
-                if width != 0 || !(f.width(id) is 4 | 8) { return .None }
-                width = f.width(id)
+                if !widths.is_empty() || !(f.width(id) is 4 | 8) { return [] }
+                widths.push(f.width(id))
             }
         }
-        if width == 0 { return .None }
+        if widths.is_empty() { return [] }
     }
     let known = prototype_at(mut lens, gutted.model.Address.new(f.address))
-    if declared_result(mut lens, f.address, known).is_some() { return .None }
-    .Some(width)
+    if declared_result(mut lens, f.address, known).is_some() { return [] }
+    move widths
 }
 
 /// The original register state is still available here. Reading the other result
 /// can open more phis, so finish them in the alternative before discarding the places.
-priv fn float_return_candidate(
+priv fn float_return_candidates(
     mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, order: [gutted.ir.BlockId],
-) -> Option<gutted.ir.Function> {
-    if !(l.listing.mode is .Decompile) || !l.listing.troubles.is_empty() { return .None }
-    let width = possible_float_width(mut lens, l.f)?
+) -> Vec<gutted.ir.Function> {
+    if !(l.listing.mode is .Decompile) || !l.listing.troubles.is_empty() { return [] }
+    let widths = possible_float_widths(mut lens, l.f)
+    if widths.is_empty() { return [] }
     let name = if p.id.starts_with("x86:LE:64:") { "XMM0_Qa" }
-        else if p.id.starts_with("AARCH64:LE:64:") { "d0" } else { return .None }
-    let lane = p.register_named(name)?
-    if lane.space != l.convention.registers || lane.size < width.to_u32() { return .None }
+        else if p.id.starts_with("AARCH64:LE:64:") { "d0" } else { return [] }
+    let .Some(lane) = p.register_named(name) else { return [] }
+    if lane.space != l.convention.registers { return [] }
     let offset = lane.offset.to_i64()
     // read_place assumes a covered range. A leaf may only have touched other vector registers.
-    if !l.places.ranges.any({ r => r.space == lane.space.index && r.offset == offset && r.size >= width.to_u32() }) { return .None }
+    let .Some(at) = l.places.ranges.find_index({ r => r.space == lane.space.index && r.offset == offset }) else { return [] }
+    let size = std.num.min(lane.size, l.places.ranges[at].size)
+    let width: u8 = if size >= 8 && widths.contains(8) { 8 }
+        else if size >= 4 && widths.contains(4) { 4 } else { return [] }
     let candidate = l.f.clone()
     candidate.float_result = .Some(width)
     for block in order {
@@ -55,7 +59,37 @@ priv fn float_return_candidate(
         candidate.blocks[block.index].end = .Return { value: .Some(value) }
     }
     close_places(mut l.places, mut candidate)
-    .Some(move candidate)
+    if width == 4 || !widths.contains(4) { return [move candidate] }
+    // Both views must share the same closed phis. Narrow the low bytes of
+    // the completed lane so no value IDs leak between alternative lifts.
+    let single = candidate.clone()
+    single.float_result = .Some(4)
+    for block in order {
+        let .Return { value: .Some(id) } = single.blocks[block.index].end else { continue }
+        let low = resized(mut single, id, 4, gutted.ir.NOWHERE)
+        single.blocks[block.index].end = .Return { value: .Some(low) }
+    }
+    [move candidate, move single]
+}
+
+/// Only publish a result when exactly one interpretation survives stack
+/// promotion and every returning path supplies a value at that precision.
+priv fn choose_float_return(
+    mut lens: gutted.model.Lens, move candidates: Vec<gutted.ir.Function>, abi: Convention,
+    rules: gutted.ir.Rules, stages: Stages, integer: bool,
+) -> Option<(gutted.ir.Function, Vec<i64>, Vec<(str, gutted.ir.Function)>)> {
+    let selected: Option<(gutted.ir.Function, Vec<i64>, Vec<(str, gutted.ir.Function)>)> = .None
+    for candidate in move candidates {
+        let slots: Vec<i64> = []
+        let warnings: Vec<Trouble> = []
+        let snapshots: Vec<(str, gutted.ir.Function)> = []
+        let other = stack_stages(move candidate, abi, rules, mut slots, mut warnings, stages, mut snapshots, true)?
+        if !supported_float_return(other) && !returns_pool_scalar(mut lens, other) { continue }
+        if integer && !scalar_spill_result(other, abi, rules) { continue }
+        if selected.is_some() { return .None }
+        selected = .Some((move other, move slots, move snapshots))
+    }
+    move selected
 }
 
 /// Windows x64 Clang can reserve one slot with push rax, spill scalar
