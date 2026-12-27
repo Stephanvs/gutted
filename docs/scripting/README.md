@@ -82,6 +82,28 @@ The console starts a temporary namespace with `gut` bound to the project and wit
 
 For offline method help without a project, run `python -B -m tools.console --help-method decompile`.
 
+### Read and run the bundled examples
+
+Type `:examples` in the console to list the examples. Filter names and descriptions with `:examples literal`. Use `:source literals` to see the implementation. To find the line that calls the decompiler, type `:search decompile`, then use the location from the result, such as `:source literals:3`.
+
+| Command | Output |
+|---|---|
+| `:example functions` | All function addresses and names, following continuation cursors |
+| `:example calls main` | Direct calls in syntax tree order and the number of arguments at each call |
+| `:example literals main` | Index, instruction address and spelling of each printed number |
+
+In the Linux x86-64 control-flow sample at O0, the literal report puts 84 at index 11. Run `gut.decompile("main", literal="11=complement")` in the console to [change its spelling](../decompiler/README.md#give-a-literal-a-symbolic-meaning).
+
+You can run these examples without entering the console. The last two commands create an editable Python file in the repository root and run it from there. Choose a new filename. If you move the script elsewhere, add the checkout to `PYTHONPATH` so Python can import `tools.gutted`.
+
+```sh
+python -B -m tools.console --examples
+python -B -m tools.console --source calls
+python -B -m tools.console --gut ./gut --project control_flow-O0.gut --example literals main
+python -B -m tools.console --create-script literals my_literals.py
+python -B my_literals.py --gut ./gut --project control_flow-O0.gut main
+```
+
 ## Analyze files in a batch
 
 From the repository root, use the Python batch tool with your built `gut` executable to import and analyze the matching samples. Replace `NEW_DIR` and `NEW_LOG` with paths that do not yet exist.
