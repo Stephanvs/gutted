@@ -1,0 +1,125 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum FloatClass { Nan, Infinite, Finite }
+
+priv struct Classification {
+    input: gutted.ir.ValueId
+    kind: FloatClass
+    parts: Vec<gutted.ir.ValueId>
+}
+
+/// Clang strips the sign either with AND or by doubling the bit pattern
+/// modulo the lane width. The unsigned order of magnitudes then puts
+/// infinity between the largest finite value and the first NaN.
+priv fn magnitude_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, kind: FloatClass) -> Option<Classification> {
+    let width = f.width(bits)
+    if !(width is 4 | 8) || !(f.op(bits) is .And | .Mul) { return .None }
+    let infinity = if width == 4 { 0x7f80_0000u64 } else { 0x7ff0_0000_0000_0000u64 }
+    let factor = f.constant(f.arg(bits, 1))?
+    if f.op(bits) == .And {
+        if factor != gutted.ir.mask_of(width) >> 1 || limit != infinity { return .None }
+    } else if factor != 2 || limit != infinity << 1 { return .None }
+    .Some(Classification { input: f.arg(bits, 0), kind, parts: [bits] })
+}
+
+/// A finite operand has an exponent strictly below the all-ones field.
+/// A rotate can supply the field when the mask also removes the wrapped bits.
+priv fn finite_exponent(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64) -> Option<Classification> {
+    if !(limit is 0xff | 0x7ff) { return .None }
+    let single = limit == 0xff
+    let parts: Vec<gutted.ir.ValueId> = [bits]
+    let shifted = bits
+    if f.op(bits) == .And && f.constant(f.arg(bits, 1)) == .Some(limit) {
+        shifted = f.arg(bits, 0)
+        parts.push(shifted)
+    } else if !single || f.op(bits) != .Truncate || f.width(bits) != 1 { return .None }
+    if f.op(shifted) == .Truncate {
+        shifted = f.arg(shifted, 0)
+        parts.push(shifted)
+    }
+    let wrap: Option<gutted.ir.ValueId> = .None
+    if f.op(shifted) == .Or {
+        let a = f.arg(shifted, 0)
+        let b = f.arg(shifted, 1)
+        let high = if f.op(a) == .Mul { a } else { b }
+        shifted = if high == a { b } else { a }
+        if f.op(high) != .Mul || f.constant(f.arg(high, 1)) != .Some(if single { 512 } else { 4096 }) { return .None }
+        wrap = .Some(f.arg(high, 0))
+        parts.push(high)
+        parts.push(shifted)
+    }
+    if f.op(shifted) != .Shr || f.width(shifted) != (if single { 4 } else { 8 }) ||
+        f.constant(f.arg(shifted, 1)) != .Some(if single { 23 } else { 52 }) { return .None }
+    let input = f.arg(shifted, 0)
+    if wrap is .Some(word) && word != input { return .None }
+    .Some(Classification { input, kind: .Finite, parts: move parts })
+}
+
+priv fn float_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Classification> {
+    if !(f.op(id) is .Eq | .Less) { return .None }
+    let left = f.arg(id, 0)
+    let right = f.arg(id, 1)
+    let reverse = f.constant(left).is_some()
+    let bits = if reverse { right } else { left }
+    let limit = f.constant(if reverse { left } else { right })?
+    let kind = if f.op(id) == .Eq { FloatClass.Infinite } else if reverse { FloatClass.Nan } else { FloatClass.Finite }
+    let found = if kind == .Finite && limit is 0xff | 0x7ff {
+        finite_exponent(f, bits, limit)?
+    } else { magnitude_class(f, bits, limit, kind)? }
+    if f.op(found.input) != .Input { return .None }
+    .Some(move found)
+}
+
+/// Only dedicated uses of an incoming floating-point register are evidence
+/// for an inferred signature. A raw escape of any intermediate cancels it.
+priv fn class_uses(f: gutted.ir.Function, abi: Convention, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], live: [bool]) -> Set<gutted.ir.ValueId> {
+    let found: Vec<Classification> = []
+    for id in values {
+        if float_class(f, id) is .Some(check) && f.inputs[f.values[check.input.index].number] is .Register(offset) &&
+            abi.float_arguments.contains(offset) { found.push(move check) }
+    }
+    let uses: Set<gutted.ir.ValueId> = Set.new()
+    if found.is_empty() { return uses }
+    let reads: Vec<u32> = Vec.filled(f.values.len(), 0)
+    for id in values { for arg in f.args(id) { reads[arg.index] += 1 } }
+    for block in order {
+        let body = f.blocks[block.index]
+        if body.end.reads() is .Some(id) { reads[id.index] += 1 }
+        for phi in body.phis { if live[phi.index] { for arg in f.args(phi) { reads[arg.index] += 1 } } }
+    }
+    for check in found {
+        if check.parts.all({ id => reads[id.index] == 1 }) {
+            for id in check.parts { let _ = uses.insert(id) }
+        }
+    }
+    move uses
+}
+
+/// The IR remains integer arithmetic. Use math.h only for expressions whose
+/// source parameter really has the corresponding floating-point type.
+priv fn collect_classes(mut e: Expresser) {
+    if !e.tree.parameters.any({ p => e.tree.variables[p.index].of.is_float() }) { return }
+    for index in 0..e.plan.f.values.len().to_u32() {
+        let id = gutted.ir.ValueId { index }
+        let .Some(check) = float_class(e.plan.f, id) else { continue }
+        let .Some(variable) = e.variables.of[check.input.index] else { continue }
+        let name = e.names[variable.index]
+        if !e.tree.parameters.contains(name) || e.tree.variables[name.index].of != CType.floating(e.plan.f.width(check.input)) ||
+            check.parts.any({ part => e.plan.is_named[part.index] }) { continue }
+        let origin = e.plan.f.values[index].origin
+        for part in check.parts { origin = e.plan.f.join_origins(origin, e.plan.f.values[part.index].origin) }
+        e.plan.f.values[index].origin = origin
+        e.classes.insert(id, (check.input, check.kind))
+    }
+}
+
+priv fn class_expression(mut e: Expresser, input: gutted.ir.ValueId, kind: FloatClass, origin: gutted.ir.OriginId) -> ExpressionId {
+    let name = match kind { .Nan => "isnan", .Infinite => "isinf", .Finite => "isfinite" }
+    // C promises a nonzero result, while the machine predicate produces exactly one.
+    let integer = CType.integer(4, true)
+    let arg = e.read(input)
+    let result = e.tree.express(.Call { name, at: .None, arguments: [arg] }, integer, origin)
+    let zero = e.number(0, integer)
+    e.tree.express(.Binary { operator: .NotEqual, left: result, right: zero }, BOOL, origin)
+}

@@ -78,6 +78,8 @@ In `push`, the conversion to `double` and the addition of `4.5` supply the value
 
 Gutted keeps single and double precision arithmetic, comparisons and conversions in instruction order. It prints finite constants with enough digits to recover the same bits, including the sign of zero. The `f` suffix marks single precision. A sign-bit flip or clear feeding a floating-point operation can appear as negation or `fabs`. A mask shared with integer code can remain explicit.
 
+Compilers can test a floating-point argument with integer operations alone. For example, `(float_bits(a) & 0x7fffffff) > 0x7f800000` becomes `isnan(a) != 0`. Gutted also recognizes `isinf` and `isfinite` from magnitude or exponent tests. The comparison with zero gives exactly 0 or 1 even when a C library returns another nonzero value. These patterns support parameter inference only for floating-point argument registers with consistent uses. The IR retains the bit operations.
+
 When both paths supply a floating-point result, Gutted can keep the type through a conditional expression or a local assigned on each path. It interprets a literal's bits at that use, so the same bits can still appear as an integer elsewhere. If another operation reads the raw bits of the joined value, the conversion stays visible.
 
 The C output can omit an adjacent `float` to `double` to `float` conversion when the intermediate value has just one use. For example, `(float)(double)(float)count` can become `(float)count`. The first rounding step remains. Gutted applies this rule to normal finite single-precision literals, signed zeros and conversions from signed integers up to 64 bits. It keeps both conversions in the IR. The reverse sequence can lose precision, so it remains visible in C.
