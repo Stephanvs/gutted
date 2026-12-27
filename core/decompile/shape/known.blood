@@ -44,13 +44,53 @@ priv fn only_entry(f: gutted.ir.Function, parents: [u32], block: gutted.ir.Block
     true
 }
 
-/// What holds at one place: conditions with what they are, and counters that never get negative.
-priv struct Known { conditions: Vec<(gutted.ir.ValueId, bool)>, counters: Set<gutted.ir.ValueId> }
+@derive(Copy)
+priv struct ExactValue { id: gutted.ir.ValueId, number: u64, origin: gutted.ir.OriginId }
 
-priv fn Known.and(known: Known, condition: gutted.ir.ValueId, holds: bool) -> Known {
+/// Facts are local to the dominated path or one arm of a conditional expression.
+priv struct Known {
+    conditions: Vec<(gutted.ir.ValueId, bool)>
+    counters: Set<gutted.ir.ValueId>
+    numbers: Vec<ExactValue> = []
+}
+
+priv fn Known.assume(mut known: Known, f: gutted.ir.Function, condition: gutted.ir.ValueId, holds: bool) {
+    known.conditions.push((condition, holds))
+    let parts: Vec<(gutted.ir.ValueId, bool)> = []
+    split_fact(f, (condition, holds), mut parts, 0)
+    for (check, truth) in parts {
+        let op = f.op(check)
+        if !(op is .Eq | .Ne) || (op is .Eq) != truth { continue }
+        let at: u32 = if f.constant(f.arg(check, 1)).is_some() { 1 } else { 0 }
+        let .Some(number) = f.constant(f.arg(check, at)) else { continue }
+        known.numbers.push(ExactValue { id: f.arg(check, 1 - at), number, origin: f.values[check.index].origin })
+    }
+}
+
+priv fn Known.and(known: Known, f: gutted.ir.Function, condition: gutted.ir.ValueId, holds: bool) -> Known {
     let more = known.clone()
-    more.conditions.push((condition, holds))
+    more.assume(f, condition, holds)
     more
+}
+
+/// A switch can have several labels on a single edge, including the default label.
+priv fn single_cases(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> Map<gutted.ir.BlockId, ExactValue> {
+    let cases: Map<gutted.ir.BlockId, ExactValue> = Map.new()
+    let seen: Set<gutted.ir.BlockId> = Set.new()
+    for block in order {
+        let .Switch { index, table, other } = f.blocks[block.index].end else { continue }
+        let choices = f.tables[table]
+        for i in 0..choices.targets.len() {
+            let to = choices.targets[i]
+            if to == other || f.blocks[to.index].before.len() != 1 { continue }
+            if !seen.insert(to) {
+                let _ = cases.remove(to)
+                continue
+            }
+            cases.insert(to, ExactValue { id: index, number: choices.values[i], origin: f.blocks[block.index].end_origin })
+        }
+    }
+    move cases
 }
 
 /// Counters that start at 0 or above and go up by one as long as they are below something.
@@ -92,14 +132,16 @@ priv fn compare_with_sign(mut b: gutted.ir.Builder) {
     let order = b.f.order()
     let parents = b.f.dominators(order)
     let counters = rising_counters(b.f)
+    let cases = single_cases(b.f, order)
     for block in order {
         let facts = Known { conditions: [], counters: counters.clone() }
         let at = block
         for _ in 0u32..64 {
             let above = gutted.ir.BlockId { index: parents[at.index] }
             if above == at { break }
+            if cases.lookup(at) is .Some(exact) { facts.numbers.push(exact) }
             if b.f.blocks[above.index].end is .Branch { condition, yes, no } && yes != no && b.f.blocks[at.index].before.len() == 1 {
-                if yes == at { facts.conditions.push((condition, true)) } else if no == at { facts.conditions.push((condition, false)) }
+                if yes == at || no == at { facts.assume(b.f, condition, yes == at) }
             }
             at = above
         }
@@ -111,27 +153,23 @@ priv fn compare_with_sign(mut b: gutted.ir.Builder) {
         b.f.blocks[block.index].end = match b.f.blocks[block.index].end {
             .Branch { condition, yes, no } => .Branch { condition: refine(mut b, condition, facts, 0), yes, no },
             .Switch { index, table, other } => .Switch { index: refine(mut b, index, facts, 0), table, other },
-            .Return { value: .Some(id) } => .Return { value: .Some(known_number(mut b, id, facts) ?? refine(mut b, id, facts, 0)) },
+            .Return { value: .Some(id) } => .Return { value: .Some(refine(mut b, id, facts, 0)) },
             end => end,
         }
     }
 }
 
-/// The number that a value is where a branch has just asked for it.
-priv fn known_number(mut b: gutted.ir.Builder, id: gutted.ir.ValueId, facts: Known) -> Option<gutted.ir.ValueId> {
-    let whole = if b.f.op(id) is .Truncate { b.f.arg(id, 0) } else { id }
-    for fact in facts.conditions {
-        let op = b.f.op(fact.0)
-        if !(op is .Eq | .Ne) || (op is .Eq) != fact.1 || b.f.arg(fact.0, 0) != whole { continue }
-        if b.f.constant(b.f.arg(fact.0, 1)) is .Some(number) { return .Some(b.constant(b.f.width(id), number, b.f.values[id.index].origin)) }
-    }
-    .None
-}
-
 /// The same value for inputs that make every fact hold.
 priv fn refine(mut b: gutted.ir.Builder, id: gutted.ir.ValueId, facts: Known, depth: u32) -> gutted.ir.ValueId {
     let v = b.f.values[id.index]
-    if depth > 10 || v.op.has_effect() || v.op is .Phi | .Constant | .Input | .Unknown { return id }
+    if depth > 10 || v.op is .Constant | .Unknown { return id }
+    // Replace just this use. The original effect, phi edges and other paths stay intact.
+    for exact in facts.numbers {
+        if exact.id == id || v.op is .Truncate && b.f.arg(id, 0) == exact.id {
+            return b.constant(v.width, exact.number, b.f.join_origins(v.origin, exact.origin))
+        }
+    }
+    if v.op.has_effect() || v.op is .Phi | .Input { return id }
     // A guarded instruction can repeat the very test that led to it, as in a bit scan after a zero check.
     if v.op.compares() {
         for (tested, holds) in facts.conditions {
@@ -144,31 +182,30 @@ priv fn refine(mut b: gutted.ir.Builder, id: gutted.ir.ValueId, facts: Known, de
         // A positive number is not 0.
         .Eq | .Ne if b.f.constant(args[1]) == .Some(0) && is_positive(b.f, args[0], facts) => b.constant(1, if v.op is .Ne { 1 } else { 0 }, v.origin),
         // The number before a positive one can be extended with its sign.
-        .ZeroExtend if b.f.op(args[0]) is .Add && b.f.constant(b.f.arg(args[0], 1)) == .Some(gutted.ir.mask_of(b.f.width(args[0]))) => {
+        .ZeroExtend if b.f.op(args[0]) is .Add && b.f.constant(b.f.arg(args[0], 1)) == .Some(gutted.ir.mask_of(b.f.width(args[0]))) &&
+            is_positive(b.f, b.f.arg(args[0], 0), facts) => {
             let next = b.f.arg(args[0], 0)
-            if !is_positive(b.f, next, facts) { return id }
-            let whole = b.make(.SignExtend, v.width, [next], 0, v.origin)
+            let whole = b.make(.SignExtend, v.width, [refine(mut b, next, facts, depth + 1)], 0, v.origin)
             b.make(.Add, v.width, [whole, b.constant(v.width, std.u64.MAX, v.origin)], 0, v.origin)
         },
         .ZeroExtend if b.f.width(args[0]) == 4 && v.width == 8 && has_sign(b.f, args[0], facts) && is_not_negative(b.f, args[0], facts, 0) => {
-            b.make(.SignExtend, 8, args, 0, v.origin)
+            b.make(.SignExtend, 8, [refine(mut b, args[0], facts, depth + 1)], 0, v.origin)
         },
-        .Less | .LessEqual if b.f.width(args[0]) >= 4 => {
-            if !is_not_negative(b.f, args[0], facts, 0) || !is_not_negative(b.f, args[1], facts, 0) { return id }
-            // Two numbers that only occur without a sign stay as they are.
-            if !has_sign(b.f, args[0], facts) && !has_sign(b.f, args[1], facts) { return id }
+        .Less | .LessEqual if b.f.width(args[0]) >= 4 && is_not_negative(b.f, args[0], facts, 0) && is_not_negative(b.f, args[1], facts, 0) &&
+            (has_sign(b.f, args[0], facts) || has_sign(b.f, args[1], facts)) => {
+            for arg in mut args { arg = refine(mut b, arg, facts, depth + 1) }
             b.make(if v.op is .Less { .SignedLess } else { .SignedLessEqual }, 1, args, 0, v.origin)
         },
         .Select => {
-            let yes = refine(mut b, args[1], facts.and(args[0], true), depth + 1)
-            let no = refine(mut b, args[2], facts.and(args[0], false), depth + 1)
+            let yes = refine(mut b, args[1], facts.and(b.f, args[0], true), depth + 1)
+            let no = refine(mut b, args[2], facts.and(b.f, args[0], false), depth + 1)
             let condition = refine(mut b, args[0], facts, depth + 1)
             b.make(.Select, v.width, [condition, yes, no], 0, v.origin)
         },
         .And | .Or if v.width == 1 && b.f.is_bool(id) => {
             let holds = v.op is .And
             let first = refine(mut b, args[0], facts, depth + 1)
-            let second = refine(mut b, args[1], facts.and(args[0], holds), depth + 1)
+            let second = refine(mut b, args[1], facts.and(b.f, args[0], holds), depth + 1)
             b.make(v.op, 1, [first, second], 0, v.origin)
         },
         _ => {
