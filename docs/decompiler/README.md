@@ -136,7 +136,13 @@ Check each function's `warnings` and `refusal` before using its graph. A functio
 
 On the Windows x86-64 `data_types-O0.exe` sample, run `gut ir 0x140006900 --stage optimized`. Find `FLOAT_ABS` at `0x140006936`. Its result uses a 16-byte IR slot, but the suffix `[p-code bytes 10 -> 10]` shows the original input and result sizes. The nearby comparison `FLOAT_LESS` has two ten-byte inputs and a one-byte result.
 
-`gut export ir 0x140006900` preserves those operations by name and reports warnings. For `FLOAT_LESS`, the entry's `value.float_widths` is `{"inputs":[10,10],"output":1}`. The same field appears in the JSON from `ir-block` and `ir-uses` at every stage. It is `null` for operations outside this floating-point fallback. The field describes the precision of the original operation. Gutted still needs to recover the x87 stack and arithmetic to produce equivalent C.
+`gut export ir 0x140006900` preserves those operations by name and reports warnings. For `FLOAT_LESS`, the entry's `value.float_widths` is `{"inputs":[10,10],"output":1}`. The same field appears in the JSON from `ir-block` and `ir-uses` at every stage. It is `null` for operations outside this floating-point fallback.
+
+Run `gut decompile 0x140006900` to see the same instructions as typed expressions. At `0x140006936`, `fabsf80` takes the absolute value of a `float80`. At `0x14000693e`, two `isnan` checks accompany the comparisons. The addition at `0x14000695d` widens a single-precision input before adding it. Use `gut tree 0x140006900` to inspect the operand types and instruction addresses.
+
+The pseudocode types `float80` and `float128` represent ten and sixteen bytes respectively. A temporary keeps its floating type when every definition and use agrees on the precision. At a raw storage boundary, `float80_from_bits` and `float80_bits` convert between the expression and its 16-byte slot. The corresponding `float128` helpers work the same way. These helpers describe a bit representation. A cast such as `(float80)` converts a number.
+
+Extended operations remain symbolic. The interpreter cannot evaluate them, and recovery of the x87 stack and calling conventions is incomplete. Run `python -B tools/workflow_float_recovery.py build/gut.exe` to count tagged IR operations, generic calls in the output and export refusals separately. The sample programs exercise x87 precision. Synthetic tests also cover 16-byte floating-point arithmetic.
 
 ## Inspect a syntax tree
 

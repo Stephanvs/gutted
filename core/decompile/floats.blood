@@ -61,7 +61,57 @@ priv fn read_float_constants(mut lens: gutted.model.Lens, plan: Plan, t: Typing,
     }
 }
 
-priv fn float_name(width: u8) -> str { if width == 4 { "float" } else { "double" } }
+priv fn float_name(width: u8) -> str {
+    match width {
+        4 => "float",
+        8 => "double",
+        _ => "float${width.to_u32() * 8}",
+    }
+}
+
+/// A ten-byte p-code value occupies a sixteen-byte SSA slot. Only the arithmetic
+/// expression has the logical precision. Keep the whole slot at raw boundaries.
+priv fn float_storage(width: u8) -> u8 { if width == 10 { 16 } else { width } }
+
+/// A named value can stay in its original format only if each consumer agrees.
+/// A store, a phi or a use at a control-flow boundary needs the raw slot instead.
+priv fn extended_uses(plan: Plan) -> Map<gutted.ir.ValueId, u8> {
+    let f = plan.f
+    let uses: Map<gutted.ir.ValueId, u8> = Map.new()
+    if f.float_widths.is_empty() { return uses }
+    let (values, _) = f.live_values(plan.order)
+    for block in plan.order {
+        let b = f.blocks[block.index]
+        if b.end.reads() is .Some(id) { uses.insert(id, 0) }
+        for phi in b.phis { for arg in f.args(phi) { uses.insert(arg, 0) } }
+    }
+    for id in values {
+        let width: u8 = 0
+        if f.extended_float(id) is .Some(op) && op != .FloatFromInt &&
+            f.float_widths.get_view(f.values[id.index].number) is .Some(widths) {
+            width = widths.inputs[0].to_u8()
+        }
+        for arg in f.args(id) {
+            if f.op(arg) != .Named { continue }
+            let previous = uses.lookup(arg) ?? width
+            uses.insert(arg, if previous == width { width } else { 0 })
+        }
+    }
+    move uses
+}
+
+pub fn Expresser.extended_local(e: Expresser, values: [gutted.ir.ValueId], uses: Map<gutted.ir.ValueId, u8>) -> Option<CType> {
+    let width = uses.lookup(values[0])?
+    if !(width is 10 | 16) { return .None }
+    let f = e.plan.f
+    for id in values {
+        if uses.lookup(id) != .Some(width) || e.typing.facts[e.typing.find(id)].declared.is_some() { return .None }
+        if !produces_float(f.extended_float(id)?) { return .None }
+        let widths = f.float_widths.get_view(f.values[id.index].number)?
+        if widths.output != width.to_u32() { return .None }
+    }
+    .Some(CType.floating(width))
+}
 
 /// Reinterpret storage at a type boundary. Arithmetic conversions use a real C cast instead.
 pub fn Expresser.reinterpret(mut e: Expresser, id: ExpressionId, to: CType) -> ExpressionId {
@@ -69,32 +119,31 @@ pub fn Expresser.reinterpret(mut e: Expresser, id: ExpressionId, to: CType) -> E
     let origin = e.tree.expressions[id.index].origin
     if from.is_float() {
         let name = "${float_name(from.size())}_bits"
-        let bits = e.tree.express(.Call { name, at: .None, arguments: [id] }, CType.integer(from.size(), false), origin)
+        let bits = e.tree.express(.Call { name, at: .None, arguments: [id] }, CType.integer(float_storage(from.size()), false), origin)
         return e.convert(bits, to)
     }
-    let bits = e.convert(id, CType.integer(to.size(), false))
-    if e.tree.expressions[bits.index].form is .Number(value) { return e.tree.express(.Number(value), to, origin) }
+    let bits = e.convert(id, CType.integer(float_storage(to.size()), false))
+    if to.size() <= 8 && e.tree.expressions[bits.index].form is .Number(value) { return e.tree.express(.Number(value), to, origin) }
     e.tree.express(.Call { name: "${float_name(to.size())}_from_bits", at: .None, arguments: [bits] }, to, origin)
 }
 
-priv fn Expresser.float_operand(mut e: Expresser, arg: gutted.ir.ValueId) -> ExpressionId {
-    let of = CType.floating(e.plan.f.width(arg))
-    if e.plan.f.constant(arg) is .Some(bits) { return e.tree.express(.Number(bits), of, e.plan.f.values[arg.index].origin) }
+priv fn Expresser.float_operand(mut e: Expresser, arg: gutted.ir.ValueId, width: u8) -> ExpressionId {
+    let of = CType.floating(width)
+    if width <= 8 && e.plan.f.constant(arg) is .Some(bits) { return e.tree.express(.Number(bits), of, e.plan.f.values[arg.index].origin) }
     if e.float_sign(arg) is .Some(value) { return value }
     e.convert(e.read(arg), of)
 }
 
-pub fn Expresser.float_expression(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId {
+pub fn Expresser.float_expression(mut e: Expresser, id: gutted.ir.ValueId, op: gutted.ir.Op, width: u8, output: u8) -> ExpressionId {
     let v = e.plan.f.values[id.index]
     let arg = e.plan.f.arg(id, 0)
-    let width = e.plan.f.width(arg)
-    let of = if v.op.float_predicate() { BOOL } else if v.op is .FloatTruncate { CType.integer(v.width, true) } else { CType.floating(v.width) }
-    if v.op is .FloatFromInt {
+    let of = if op.float_predicate() { BOOL } else if op is .FloatTruncate { CType.integer(output, true) } else { CType.floating(output) }
+    if op is .FloatFromInt {
         let source = e.convert(e.read(arg), CType.integer(width, true))
         return e.tree.express(.Cast(source), of, v.origin)
     }
-    let left = e.float_operand(arg)
-    let operator: Operator = match v.op {
+    let left = e.float_operand(arg, width)
+    let operator: Operator = match op {
         .FloatAdd => .Add,
         .FloatSub => .Subtract,
         .FloatMult => .Multiply,
@@ -106,8 +155,8 @@ pub fn Expresser.float_expression(mut e: Expresser, id: gutted.ir.ValueId) -> Ex
         .FloatNegate => return e.tree.express(.Negate(left), of, v.origin),
         .FloatFromFloat => return e.tree.express(.Cast(left), of, v.origin),
         _ => {
-            let suffix = if width == 4 { "f" } else { "" }
-            let name = match v.op {
+            let suffix = match width { 4 => "f", 10 => "f80", 16 => "f128", _ => "" }
+            let name = match op {
                 .FloatIsNan => "isnan",
                 .FloatAbs => "fabs$suffix",
                 .FloatSqrt => "sqrt$suffix",
@@ -115,11 +164,11 @@ pub fn Expresser.float_expression(mut e: Expresser, id: gutted.ir.ValueId) -> Ex
                 .FloatFloor => "floor$suffix",
                 // P-code breaks ties towards positive infinity. C round breaks them away from zero.
                 .FloatRound => "pcode_round$suffix",
-                _ => "pcode_trunc_i${v.width.to_u32() * 8}",
+                _ => "pcode_trunc_i${output.to_u32() * 8}",
             }
             return e.tree.express(.Call { name, at: .None, arguments: [left] }, of, v.origin)
         },
     }
-    let right = e.float_operand(e.plan.f.arg(id, 1))
+    let right = e.float_operand(e.plan.f.arg(id, 1), width)
     e.tree.express(.Binary { operator, left, right }, of, v.origin)
 }

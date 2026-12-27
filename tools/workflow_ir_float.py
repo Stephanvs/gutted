@@ -115,7 +115,10 @@ def windows(gut):
         ("FLOAT_EQUAL", "named", 1, [16, 16], {"inputs": [10, 10], "output": 1}),
         ("FLOAT_LESS", "named", 1, [16, 16], {"inputs": [10, 10], "output": 1}),
     ])
-    check.assertIn(0x14000693E, [w["at"] for w in wide["warnings"] if "FLOAT_LESS" in w["what"]])
+    warnings = [(w["at"], w["what"]) for w in wide["warnings"]]
+    for site, opcode in [(0x140006936, "FLOAT_ABS"), (0x14000693E, "FLOAT_LESS")]:
+        check.assertEqual(warnings.count((site, f"Extended {opcode} is symbolic. Numeric evaluation is unavailable.")), 1)
+        check.assertFalse(any(f"C has nothing for {opcode}" in text for _, text in warnings))
     # The source widths of widening conversions must survive independently of the x87 result.
     sources = set()
     for value, args in effects(wide):

@@ -37,6 +37,17 @@ def slot_width(size):
     return 1 << (min(size, 16) - 1).bit_length()
 
 
+def warning_reason(text):
+    """Keep the opcode as the measurement key for both named-operation diagnostics."""
+    for prefix, suffix in [
+        ("Extended ", " is symbolic. Numeric evaluation is unavailable."),
+        ("C has nothing for ", ", so it is a call here"),
+    ]:
+        if text.startswith(prefix) and text.endswith(suffix):
+            return text.removeprefix(prefix).removesuffix(suffix)
+    return text
+
+
 def verify_graph(function):
     graph(function)
     # Check the reverse direction too. Every value naming a block must occur there.
@@ -96,7 +107,7 @@ def verify(executable, sample):
                 counts["operations"] += len(function["operations"])
                 counts["warned"] += bool(function["warnings"])
                 for warning in function["warnings"]:
-                    reason = warning["what"].removeprefix("C has nothing for ").removesuffix(", so it is a call here")
+                    reason = warning_reason(warning["what"])
                     warnings.append((reason, f"{sample} {function['name']} at {warning['at']:#x}"))
             if page["more"] is None:
                 break
