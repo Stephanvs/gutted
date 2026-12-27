@@ -1,0 +1,237 @@
+namespace gutted.load.plist
+
+priv const HEADER: u64 = 8
+priv const TRAILER: u64 = 32
+priv const MOST_OBJECTS: u64 = 65_536
+priv const MOST_REFERENCES: u64 = 262_144
+priv const SHOWN_REFERENCES: u64 = 8
+priv const SHOWN_TEXT: u64 = 128
+priv const SHOWN_DATA: u64 = 24
+
+@derive(Copy)
+priv struct Table { count: u64, reference_width: u64 }
+
+@derive(Copy)
+priv struct ObjectPlace { id: u64, at: u64 }
+
+priv struct ObjectView { end: u64, text: str }
+
+priv struct ObjectProblem { cause: gutted.model.Cause, subject: str, at: u64 }
+
+@derive(Copy)
+priv struct ReferenceBudget { left: u64 = MOST_REFERENCES, reported: bool = false }
+
+priv fn map_part(mut loaded: gutted.load.Loaded, name: str, start: u64, end: u64) {
+    if end <= start { return }
+    loaded.map(gutted.model.Space.file().at(start), .{
+        name: name.clone(), size: end - start, access: .{ read: true }, file_offset: start, file_size: end - start
+    })
+}
+
+priv fn annotate(mut loaded: gutted.load.Loaded, start: u64, end: u64, text: str) {
+    let at = gutted.model.Space.file().at(start)
+    if end > start && end - start <= std.u32.MAX.to_u64() {
+        loaded.draft.say(.Cover { at, cover: .Data { size: end - start, of: .Unknown((end - start).to_u32()) } })
+    }
+    loaded.draft.say(.Comment { remark: .{ at, place: .Before }, text: text.clone() })
+}
+
+pub fn load(file: [u8], mut loaded: gutted.load.Loaded) {
+    let fields = gutted.load.Fields.new(file, true)
+    let size = fields.len()
+    let header_end = std.num.min(HEADER, size)
+    loaded.property("kind", "binary property list")
+    map_part(mut loaded, "binary plist header", 0, header_end)
+    if header_end > 0 { annotate(mut loaded, 0, header_end, "binary plist header") }
+    if size < HEADER + TRAILER {
+        map_part(mut loaded, "binary plist objects", header_end, size)
+        loaded.problem(.Truncated, "binary plist trailer", size)
+        return
+    }
+    let trailer = size - TRAILER
+    let offset_width = fields.number(trailer + 6, 1) ?? 0
+    let reference_width = fields.number(trailer + 7, 1) ?? 0
+    let count = fields.number(trailer + 8, 8) ?? 0
+    let root = fields.number(trailer + 16, 8) ?? 0
+    let offset_table = fields.number(trailer + 24, 8) ?? 0
+    loaded.property("object count", "$count")
+    loaded.property("root object", "$root")
+    if root >= count { loaded.problem(.OutOfRange, "binary plist root object #$root", trailer + 16) }
+    if !valid_width(reference_width) { loaded.problem(.OutOfRange, "binary plist reference width $reference_width", trailer + 7) }
+    map_part(mut loaded, "binary plist trailer", trailer, size)
+    annotate(mut loaded, trailer, size, "binary plist trailer: $count objects, root #$root, offset width $offset_width, reference width $reference_width")
+    if offset_table < HEADER || offset_table > trailer {
+        map_part(mut loaded, "binary plist objects", HEADER, trailer)
+        loaded.problem(.OutOfRange, "binary plist offset table", trailer + 24)
+        return
+    }
+    map_part(mut loaded, "binary plist objects", HEADER, offset_table)
+    map_part(mut loaded, "binary plist offset table", offset_table, trailer)
+    if offset_table < trailer { annotate(mut loaded, offset_table, trailer, "binary plist offset table") }
+    if !valid_width(offset_width) {
+        loaded.problem(.OutOfRange, "binary plist offset width $offset_width", trailer + 6)
+        return
+    }
+    let available = (trailer - offset_table) / offset_width
+    if count > available { loaded.problem(.Truncated, "binary plist offset table, $available of $count entries are there", offset_table) }
+    if count > MOST_OBJECTS { loaded.problem(.TooMany, "binary plist objects, limiting inspection to $MOST_OBJECTS entries", trailer + 8) }
+    let places: Vec<ObjectPlace> = []
+    for id in 0..std.num.min(std.num.min(count, available), MOST_OBJECTS) {
+        let entry = offset_table + id * offset_width
+        let at = fields.number(entry, offset_width) ?? 0
+        if at < HEADER || at >= offset_table {
+            loaded.problem(.OutOfRange, "binary plist offset for object #$id", entry)
+        } else { places.push(ObjectPlace { id, at }) }
+    }
+    places.sort_by { a, b => a.at.cmp(b.at).then(a.id.cmp(b.id)) }
+    let budget = ReferenceBudget {}
+    let table = Table { count, reference_width }
+    for i in 0..places.len() {
+        let place = places[i]
+        let limit = if i + 1 == places.len() { offset_table } else { places[i + 1].at }
+        if limit == place.at {
+            loaded.problem(.Contradiction, "binary plist repeated offset for object #${place.id}", offset_table + place.id * offset_width)
+            continue
+        }
+        match try inspect(fields, table, place, limit, mut budget, mut loaded) {
+            .Ok(viewed) => annotate(mut loaded, place.at, viewed.end, "object #${place.id}: ${viewed.text}"),
+            .Err(problem) => loaded.problem(problem.cause, "object #${place.id} ${problem.subject}", problem.at),
+        }
+    }
+}
+
+priv fn valid_width(width: u64) -> bool { width >= 1 && width <= 8 }
+
+priv fn payload_end(start: u64, count: u64, width: u64, limit: u64) -> u64 fails { ObjectProblem } {
+    if start > limit || count > (limit - start) / width { fail ObjectProblem { cause: .Truncated, subject: "payload", at: start } }
+    start + count * width
+}
+
+priv fn length_field(fields: gutted.load.Fields, at: u64, short: u64, limit: u64) -> (u64, u64) fails { ObjectProblem } {
+    if short != 15 { return (short, at) }
+    let begin = payload_end(at, 1, 1, limit)?
+    let marker = fields.number(at, 1) ?? 0
+    if marker < 0x10 || marker > 0x13 { fail ObjectProblem { cause: .Unreadable, subject: "extended length", at } }
+    let width: u64 = 1 << (marker & 15)
+    let end = payload_end(begin, 1, width, limit)?
+    (fields.number(begin, width) ?? 0, end)
+}
+
+priv fn inspect(
+    fields: gutted.load.Fields, table: Table, place: ObjectPlace, limit: u64,
+    mut budget: ReferenceBudget, mut loaded: gutted.load.Loaded,
+) -> ObjectView fails { ObjectProblem } {
+    let marker = fields.number(place.at, 1) ?? 0
+    let start = place.at + 1
+    let tag = marker >> 4
+    let info = marker & 15
+    if tag == 0 {
+        let text = match marker {
+            0x00 => "null", 0x08 => "boolean false", 0x09 => "boolean true", 0x0F => "fill",
+            _ => fail ObjectProblem { cause: .Unsupported, subject: "simple value marker $marker", at: place.at },
+        }
+        return ObjectView { end: start, text }
+    }
+    if tag is 1 | 2 | 3 | 8 { return scalar(fields, tag, info, start, limit)? }
+    if !(tag is 4 | 5 | 6 | 7 | 10 | 11 | 12 | 13) {
+        fail ObjectProblem { cause: .Unsupported, subject: "marker $marker", at: place.at }
+    }
+    let (count, data) = length_field(fields, start, info, limit)?
+    match tag {
+        4 => {
+            let end = payload_end(data, count, 1, limit)?
+            let head = "data ($count bytes)"
+            let preview = std.enc.hex_str(fields.bytes(data, std.num.min(count, SHOWN_DATA)))
+            let text = if count == 0 { head.clone() } else { "$head $preview${if count > SHOWN_DATA { "..." } else { "" }}" }
+            ObjectView { end, text }
+        },
+        5 | 6 | 7 => string_view(fields, tag, data, count, limit)?,
+        _ => collection_view(fields, table, place.id, tag, data, count, limit, mut budget, mut loaded)?,
+    }
+}
+
+priv fn scalar(fields: gutted.load.Fields, tag: u64, info: u64, start: u64, limit: u64) -> ObjectView fails { ObjectProblem } {
+    let width: u64 = match tag {
+        1 if info <= 4 => 1 << info,
+        2 if info is 2 | 3 => 1 << info,
+        3 if info == 3 => 8,
+        8 if info < 8 => info + 1,
+        _ => fail ObjectProblem { cause: .Unsupported, subject: "scalar width", at: start - 1 },
+    }
+    let end = payload_end(start, 1, width, limit)?
+    let bits = fields.number(start, std.num.min(width, 8)) ?? 0
+    let text = match tag {
+        1 => "integer ${integer_value(fields, start, width, bits)}",
+        2 if width == 4 => "real ${std.f32.from_bits(bits.to_u32())}",
+        2 => "real ${std.f64.from_bits(bits)}",
+        3 => "date ${std.f64.from_bits(bits)} seconds since 2001-01-01 UTC",
+        _ => "UID $bits",
+    }
+    ObjectView { end, text }
+}
+
+priv fn integer_value(fields: gutted.load.Fields, start: u64, width: u64, bits: u64) -> str {
+    if width < 8 { return "$bits" }
+    if width == 8 { return "${bits.to_i64()}" }
+    let low = fields.number(start + 8, 8) ?? 0
+    if bits == 0 { return "$low" }
+    if bits == std.u64.MAX && low >> 63 == 1 { return "${low.to_i64()}" }
+    "0x${std.enc.hex_str(fields.bytes(start, width))} (128-bit)"
+}
+
+priv fn string_view(fields: gutted.load.Fields, tag: u64, start: u64, count: u64, limit: u64) -> ObjectView fails { ObjectProblem } {
+    let width: u64 = if tag == 6 { 2 } else { 1 }
+    let end = payload_end(start, count, width, limit)?
+    let shown = std.num.min(count, SHOWN_TEXT)
+    let text = ""
+    if width == 2 {
+        if shown < count {
+            let last = fields.number(start + (shown - 1) * 2, 2) ?? 0
+            if last >= 0xD800 && last <= 0xDBFF { shown -= 1 }
+        }
+        let units: Vec<u16> = [(fields.number(start + i * 2, 2) ?? 0).to_u16() for i in 0..shown]
+        text = std.utf16.utf16_to_utf8_strict(units.view_of()) catch {
+            std.Malformed { at } => fail ObjectProblem { cause: .Unreadable, subject: "UTF-16 string", at: start + at * 2 },
+        }
+    } else {
+        if tag == 7 && shown < count {
+            while shown > 0 && ((fields.number(start + shown, 1) ?? 0) & 0xC0) == 0x80 { shown -= 1 }
+        }
+        let bytes = fields.bytes(start, shown)
+        if tag == 5 && bytes.any({ byte => byte >= 0x80 }) { fail ObjectProblem { cause: .Unreadable, subject: "ASCII string", at: start } }
+        text = std.text.from_utf8(bytes.to_vec()) ?? fail ObjectProblem { cause: .Unreadable, subject: "UTF-8 string", at: start }
+    }
+    ObjectView { end, text: "string ${std.json.encode(text)}${if shown < count { "..." } else { "" }}" }
+}
+
+priv fn collection_view(
+    fields: gutted.load.Fields, table: Table, id: u64, tag: u64, start: u64, count: u64, limit: u64,
+    mut budget: ReferenceBudget, mut loaded: gutted.load.Loaded,
+) -> ObjectView fails { ObjectProblem } {
+    let kind = match tag { 10 => "array", 11 => "ordered set", 12 => "set", _ => "dictionary" }
+    let heading = "$kind ($count ${if count == 1 { "entry" } else { "entries" }})"
+    let width = table.reference_width
+    if !valid_width(width) { return ObjectView { end: start, text: "$heading, invalid reference width" } }
+    let pair = tag == 13
+    let end = payload_end(start, count, if pair { width * 2 } else { width }, limit)?
+    let references = (end - start) / width
+    let checked = std.num.min(budget.left, references)
+    for i in 0..checked {
+        let at = start + i * width
+        let reference = fields.number(at, width) ?? 0
+        if reference >= table.count { loaded.problem(.OutOfRange, "object #$id reference #$reference", at) }
+    }
+    budget.left -= checked
+    if checked < references && !budget.reported {
+        budget.reported = true
+        loaded.problem(.TooMany, "binary plist object references", start + checked * width)
+    }
+    let parts: Vec<str> = []
+    for i in 0..std.num.min(count, SHOWN_REFERENCES) {
+        let child = fields.number(start + i * width, width) ?? 0
+        parts.push(if pair { "#$child => #${fields.number(start + (count + i) * width, width) ?? 0}" } else { "#$child" })
+    }
+    if count > SHOWN_REFERENCES { parts.push("...") }
+    let children = std.text.join(parts, ", ")
+    ObjectView { end, text: if pair { "$heading {$children}" } else { "$heading [$children]" } }
+}
