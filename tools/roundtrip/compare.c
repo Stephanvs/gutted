@@ -54,6 +54,8 @@ static void check(const char *name, int sample, int64_t expected, int64_t actual
 }
 
 #define SCALAR(name, ...) check(#name, i, name(__VA_ARGS__), recovered_##name(__VA_ARGS__))
+#define FLOATING(bits, name, ...) check(#name, i, __builtin_bit_cast(bits, name(__VA_ARGS__)), \
+                                        __builtin_bit_cast(bits, recovered_##name(__VA_ARGS__)))
 #define ARRAY(name, field, ...) check(#name, i, name(original.field, __VA_ARGS__), recovered_##name(copy.field, __VA_ARGS__))
 
 static void numeric_text(char *s)
@@ -192,6 +194,18 @@ int main(void)
         SCALAR(product_overflow32, (uint32_t)left, (uint32_t)right);
         SCALAR(product_overflow64, left, right);
         SCALAR(signed_product_overflow64, (int64_t)left, (int64_t)right);
+
+        /* Compare representations, including signed zeros and subnormal values. */
+        static const float singles[] = {0.0f, -0.0f, 0x1p-149f, -0x1p-126f, 0x1.fffffep+127f};
+        static const double doubles[] = {-0.0, 0.0, 0x1p-1074, -0x1p-1022, -0x1.fffffep+127};
+        float single = i < 5 ? singles[i] : (int32_t)left / 37.0f;
+        double wide = i < 5 ? doubles[i] : (int64_t)right / 135.0;
+        FLOATING(int32_t, scalar_difference, single, (float)wide);
+        FLOATING(int64_t, mixed_sum, arg, single, wide);
+        FLOATING(int32_t, converted_sum, wide, arg, single);
+        FLOATING(int64_t, forwarded_sum, arg, single, wide);
+        FLOATING(int64_t, stack_difference, single, 2., 3., 4., 5., 6., 7., 8., wide, arg);
+        FLOATING(int64_t, forward_difference, single, 2., 3., 4., 5., 6., 7., 8., wide, arg);
 
         ARRAY(mix_store, values, i % 65, digits);
 

@@ -416,3 +416,33 @@ EXAMPLE int signed_product_overflow64(int64_t x, int64_t y)
     int64_t result;
     return __builtin_mul_overflow(x, y, &result);
 }
+
+EXAMPLE float scalar_difference(float x, float y)
+{
+    return x - y;
+}
+
+EXAMPLE double mixed_sum(int bias, float x, double y)
+{
+    return (double)x + y + bias;
+}
+
+EXAMPLE float converted_sum(double x, int bias, float y)
+{
+    return (float)mixed_sum(bias, y, x);
+}
+
+EXAMPLE double forwarded_sum(int bias, float x, double y)
+{
+    return mixed_sum(bias, x, y);
+}
+
+EXAMPLE double stack_difference(double a, double b, double c, double d, double e, double f, double g, double h, double i, int bias)
+{
+    return (a - i) + bias;
+}
+
+EXAMPLE double forward_difference(double a, double b, double c, double d, double e, double f, double g, double h, double i, int bias)
+{
+    return stack_difference(a, b, c, d, e, f, g, h, i, bias);
+}
