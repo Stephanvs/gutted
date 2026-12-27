@@ -199,9 +199,15 @@ Use **Full node** with a single selected block to read its entire label, includi
 
 ### Group nodes
 
-Select one or more ungrouped nodes and choose **Group selected** under **Groups**. One node represents the group and keeps its connections to the rest of the graph. Select the group and choose **Expand group** to see its members. Select a member and choose **Collapse group** to fold it again.
+Select one or more ungrouped nodes and choose **Group selected** under **Groups**. One node represents the collapsed group and keeps its connections to the rest of the graph. With the group or one of its members selected, enter a **Group description** and choose **Set label**. Apply an empty description to restore the member count, which includes nodes in nested groups.
 
-With a group or one of its members selected, enter a **Group description** and choose **Set label**. Apply an empty description to restore the member count. Use **Expand all** or **Collapse all** to change every group. Choose **Dissolve** to remove the selected group and restore its members to the graph.
+Open **Edit membership** and choose a **Target group**. Select ungrouped nodes or collapsed groups without a parent, then choose **Add selected**. To nest a group, choose a target outside that group and its subgroups.
+
+Expand the target and any enclosing groups to select members for removal. Use **Remove selected** for direct members. To remove an entire subgroup, select its collapsed node. Groups that become empty dissolve automatically.
+
+Use **Expand group** or **Collapse group** for the selected group. Use **Expand target** or **Collapse target** to change the group chosen in **Target group**. Expanding a parent preserves each nested group's open or closed state. **Expand all** and **Collapse all** apply to every group. **Dissolve** removes the selected group and moves its members and subgroups into its parent. If the group has no parent, they return to the main graph.
+
+A collapsed group uses its members' shared fill by default. Groups with mixed member colors use the default group fill. To paint the entire group, select its collapsed node, choose a **Node color** under **Colors**, and choose **Set node color**. The color applies to all member nodes, including those in nested groups.
 
 ### Trace the flow through a graph
 

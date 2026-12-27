@@ -23,6 +23,7 @@ from graph_move_probe import PROBE as MOVE
 from graph_bends_probe import PROBE as BENDS
 from graph_relayout_probe import PROBE as RELAYOUT
 from graph_groups_probe import PROBE as GROUPS
+from graph_group_membership_probe import PROBE as GROUP_MEMBERSHIP
 from graph_type_styles_probe import FIXTURE as STYLE_FIXTURE, LABELS, PROBE as TYPE_STYLES
 from graph_traces_probe import LOOP_FIXTURE, LOOP_PROBE, PROBE as TRACES
 
@@ -269,7 +270,7 @@ for _name, _checks in {
     "colors": COLORS, "display": DISPLAY, "history": HISTORY, "lasso": LASSO,
     "overview": OVERVIEW, "traces": TRACES,
     "move": MOVE, "bends": BENDS, "relayout": RELAYOUT,
-    "groups": GROUPS, "type-styles": TYPE_STYLES,
+    "groups": GROUPS, "group-membership": GROUP_MEMBERSHIP, "type-styles": TYPE_STYLES,
 }.items():
     PROBES["explorer-" + _name] = ("explorer", EXPLORER_CHECKS.replace("/* explorer checks */", _checks), False)
 
