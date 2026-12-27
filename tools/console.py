@@ -7,6 +7,7 @@ from collections import deque
 from pathlib import Path
 import sys
 
+from . import _console_examples as examples
 from ._console_api import completions, help_text
 from .gutted import Gutted, GuttedError
 
@@ -14,6 +15,10 @@ from .gutted import Gutted, GuttedError
 COMMANDS = """\
 :help [METHOD]   Show the Python API or a method signature and description
 :complete PREFIX List matching local names and public methods
+:examples [TEXT] List the bundled examples or filter by name or description
+:source NAME[:N] Print an example and optionally mark line N
+:search TEXT     Show matching source lines in the examples
+:example NAME    Run a bundled example with its optional function name
 :history         Show the last 100 Python statements
 :recall N        Execute statement N again, including any project edits
 :reset           Clear local names and history, keeping saved project edits
@@ -97,6 +102,23 @@ def interact(executable: str, project: str | None) -> None:
                 if command == ":complete":
                     print("\n".join(suggestions(argument, console.locals)) or "No matching methods.")
                     continue
+                if command in (":examples", ":example", ":source", ":search"):
+                    try:
+                        if command == ":example":
+                            name, _, function = argument.partition(" ")
+                            client = console.locals.get("gut")
+                            if not isinstance(client, Gutted):
+                                raise ValueError("Restore the gut client with :reset before running examples.")
+                            examples.run(client, name, *([function.strip()] if function else []))
+                        elif command == ":source":
+                            print(examples.show_source(argument))
+                        elif command == ":search":
+                            print(examples.search(argument))
+                        else:
+                            print(examples.catalog(argument))
+                    except (ValueError, RuntimeError, OSError) as error:
+                        print(error, file=sys.stderr)
+                    continue
                 if command != ":recall":
                     print("Unknown console command. Type :help for usage.", file=sys.stderr)
                     continue
@@ -123,15 +145,30 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, prog="python -m tools.console")
     parser.add_argument("--gut", default="gut", help="Gutted executable (default: gut)")
     parser.add_argument("--project", help="saved .gut project for the initial client")
-    parser.add_argument("--help-method", metavar="NAME", help="show a client method's help and exit")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--help-method", metavar="NAME", help="show a client method's help and exit")
+    actions.add_argument("--examples", metavar="TEXT", nargs="?", const="", help="list or filter the bundled examples")
+    actions.add_argument("--source", metavar="NAME[:LINE]", help="show an example and optionally mark a matching line")
+    actions.add_argument("--example", metavar="ARG", nargs="+", help="run a bundled example by name with optional function")
+    actions.add_argument("--create-script", nargs=2, metavar=("NAME", "FILE"), help="copy an example into a new .py script")
     args = parser.parse_args()
-    if args.help_method is not None:
-        try:
+    try:
+        if args.help_method is not None:
             print(help_text(args.help_method))
-        except ValueError as error:
-            parser.error(str(error))
-        return 0
-    interact(args.gut, args.project)
+        elif args.examples is not None:
+            print(examples.catalog(args.examples))
+        elif args.source is not None:
+            print(examples.show_source(args.source))
+        elif args.example is not None:
+            examples.run(Gutted(args.gut, args.project), *args.example)
+        elif args.create_script is not None:
+            name, path = args.create_script
+            examples.create(name, Path(path))
+        else:
+            interact(args.gut, args.project)
+    except (ValueError, RuntimeError, OSError) as error:
+        print(f"console: {error}", file=sys.stderr)
+        return 1
     return 0
 
 
