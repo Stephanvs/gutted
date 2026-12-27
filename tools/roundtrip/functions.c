@@ -17,6 +17,7 @@ void *memset(void *to, int value, size_t count)
 #endif
 
 #define EXAMPLE __attribute__((noinline))
+#define INFER EXAMPLE
 
 EXAMPLE int clamp_sum(const int *a, int n, int lo, int hi)
 {
@@ -531,4 +532,19 @@ EXAMPLE int is_positive_zero(const float *p)
 EXAMPLE uint64_t double_exponent(const double *p)
 {
     return (__builtin_bit_cast(uint64_t, *p) >> 52) & 2047;
+}
+
+INFER float scalar_product(float a, float b, float c)
+{
+    return (a + b) * c;
+}
+
+INFER double scalar_sum(double a, double b, double c)
+{
+    return a + b + c;
+}
+
+INFER double widen_scalar(float a)
+{
+    return a;
 }

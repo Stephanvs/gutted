@@ -227,6 +227,9 @@ int main(void)
         float single = i < 5 ? singles[i] : (int32_t)left / 37.0f;
         double wide = i < 5 ? doubles[i] : (int64_t)right / 135.0;
         FLOATING(int32_t, scalar_difference, single, (float)wide);
+        FLOATING(int32_t, scalar_product, single, (float)wide, 0.25f);
+        FLOATING(int64_t, scalar_sum, wide, 0.5, (double)single);
+        FLOATING(int64_t, widen_scalar, single);
         FLOATING(int64_t, mixed_sum, arg, single, wide);
         FLOATING(int32_t, converted_sum, wide, arg, single);
         FLOATING(int64_t, forwarded_sum, arg, single, wide);
