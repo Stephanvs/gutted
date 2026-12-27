@@ -53,9 +53,13 @@ gut decompile 0x1001a60
 
 The compiler first tests whether the status is below 404. The recovered switch groups 200, 301, 404, 418 and 500 under one selector. The default returns `"Unknown"`. The same example is at `0x10109ec` in the Linux AArch64 `control_flow-O2` sample. Gutted leaves a split in place if a label would move across a range boundary or the two sides disagree about the default.
 
+When a child table uses a biased selector, Gutted can recover the original labels across sign or zero extension. For example, a sign-extended byte index of `x - 1` maps the table key `-1` back to `case 0`. A key of `255` cannot come from that sign extension, so the table stays separate.
+
 Complementary logical shifts of one value can become a rotation such as `__builtin_rotateleft32(x, 7)`. Gutted also recognizes byte swaps such as `__builtin_bswap64(x)` when the masks and shifts account for each byte exactly once. It leaves the original operations visible when the widths, counts or source values disagree. Use Clang for C containing these builtins.
 
 For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. For example, `"%*.*f:%d"` takes two integers for width and precision, a `double` and another integer. C promotes a `float` to `double` here. Gutted reads the compiler's size of `long` and follows the platform's rules for unnamed arguments, including the integer register copies on Windows x64 and the stack slots on macOS arm64.
+
+The fortified variants add parameters before the format string. Gutted reads argument 2 for `__printf_chk`, 3 for `__fprintf_chk` and `__dprintf_chk`, 4 for `__sprintf_chk` and 5 for `__snprintf_chk`. It checks the fixed argument count and leaves `va_list` variants alone.
 
 With a numbered format such as `%3$*1$s %2$d`, the first argument supplies the width, the second the number and the third the string. Repeated positions refer to the same argument. Mixed numbering, gaps, conflicting types, `long double` conversions such as `%Lf`, missing register values and runtime formats can leave the call incomplete.
 
