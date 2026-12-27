@@ -108,13 +108,15 @@ priv struct Lifter {
     tails: Map<u32, Point> = Map.new()
     points: Vec<Point>
     convention: Convention
+    /// Validated register assignments for direct calls, keyed by target.
+    callees: Map<u64, BoundSignature> = Map.new()
     spaces: Vec<gutted.pcode.Space>
 }
 
 /// The function with memory still as loads and stores, and an optional alternative return register.
 priv fn lift(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
-    jumps: Map<u64, Vec<u64>>, extra: Map<u64, Vec<u8>>, mode: LiftMode, mut troubles: Vec<Trouble>,
+    jumps: Map<u64, Vec<u64>>, extra: Map<u64, Vec<u8>>, mode: LiftMode, float_result: Option<u8>, mut troubles: Vec<Trouble>,
 ) -> Option<(gutted.ir.Function, Option<gutted.ir.Function>)> {
     let listing = list_code(mut lens, p, address, jumps, mode)
     let l = Lifter {
@@ -135,16 +137,18 @@ priv fn lift(
     let origin = l.f.one_origin(address)
     l.find_ends(mut lens)
     let order = l.f.order()
-    let (passed, result) = l.call_sizes(order, mut lens, mut troubles)?
     let accesses: Vec<(u32, i64, u32)> = []
+    l.call_sizes(order, mut lens, mut accesses, mut troubles)?
+    l.f.float_result = float_result
     for op in l.listing.code.ops {
         if op.output is .Some(output) && l.is_value(output) { accesses.push((output.space.index, output.offset.to_i64(), output.size)) }
         for input in l.listing.code.inputs(op) { if l.is_value(input) && input.size > 0 { accesses.push((input.space.index, input.offset.to_i64(), input.size)) } }
     }
     let registers = l.convention.registers.index
     // A function can pass an argument on without looking at it.
-    for at in 0..l.convention.arguments.len() { accesses.push((registers, l.convention.arguments[at].to_i64(), passed[at])) }
-    accesses.push((registers, l.convention.result.to_i64(), result))
+    for offset in l.convention.arguments { accesses.push((registers, offset.to_i64(), 1)) }
+    accesses.push((registers, l.convention.result.to_i64(), 1))
+    if float_result is .Some(size) { accesses.push((registers, l.convention.float_arguments[0].to_i64(), size.to_u32())) }
     accesses.push((registers, l.convention.stack_pointer.to_i64(), 8))
     l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
     for place in mut l.places.ranges { place.lost = place.space == registers && !l.convention.kept.contains((place.offset - place.offset % 8).to_u64()) }
@@ -327,7 +331,7 @@ priv fn Lifter.fill(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.proces
             if l.f.blocks[block.index].end is .Branch { yes, no, .. } { l.f.blocks[block.index].end = .Branch { condition, yes, no } }
             l.f.blocks[block.index].end_origin = origin
         } else {
-            l.lift_op(mut lens, p, block, op, origin)
+            l.lift_op(p, block, op, origin)
         }
     }
     if way is .Switches { op: index, .. } {
@@ -343,15 +347,21 @@ priv fn Lifter.fill(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.proces
         let op = l.listing.code.ops[index]
         let origin = l.f.one_origin(op.address.offset)
         let to = l.listing.code.inputs(op)[0]
-        if op.opcode is .Branch | .BranchIf { l.call(mut lens, block, .Some(to.offset), .None, op.address.offset, true, origin) } else {
+        if op.opcode is .Branch | .BranchIf { l.call(block, .Some(to.offset), .None, op.address.offset, true, origin) } else {
             let pointer = l.read(block, to, origin)
-            l.call(mut lens, block, .None, .Some(pointer), op.address.offset, true, origin)
+            l.call(block, .None, .Some(pointer), op.address.offset, true, origin)
         }
     }
     if way is .Returns | .Leaves { returns: true, .. } {
         let origin = gutted.ir.NOWHERE
-        let place = l.places.ranges[find_place(l.places, l.convention.registers.index, l.convention.result.to_i64())]
-        let value = read_place(mut l.places, mut l.f, block, place.space, l.convention.result.to_i64(), place.size, origin)
+        let registers = l.convention.registers.index
+        let (offset, width) = if l.f.float_result is .Some(size) {
+            (l.convention.float_arguments[0].to_i64(), size.to_u32())
+        } else {
+            let at = l.convention.result.to_i64()
+            (at, l.places.ranges[find_place(l.places, registers, at)].size)
+        }
+        let value = read_place(mut l.places, mut l.f, block, registers, offset, width, origin)
         l.f.blocks[block.index].end = .Return { value: .Some(value) }
     }
 }
@@ -388,10 +398,10 @@ priv const SAME: [(gutted.pcode.Opcode, gutted.ir.Op); 26] = [
     (.IntSignExtend, .SignExtend), (.PopCount, .PopCount), (.LeadingZeroCount, .LeadingZeros)
 ]
 
-priv fn Lifter.lift_op(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, block: gutted.ir.BlockId, op: gutted.pcode.Op, origin: gutted.ir.OriginId) {
+priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, op: gutted.pcode.Op, origin: gutted.ir.OriginId) {
     let inputs = l.listing.code.inputs(op).to_vec()
     if op.opcode is .Call {
-        l.call(mut lens, block, .Some(inputs[0].offset), .None, op.address.offset, false, origin)
+        l.call(block, .Some(inputs[0].offset), .None, op.address.offset, false, origin)
         return
     }
     let widest: u32 = if op.output is .Some(output) { output.size } else { 0 }
@@ -402,7 +412,7 @@ priv fn Lifter.lift_op(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.pro
     let from = if op.opcode is .Load | .Store | .CallOther { 1u64 } else { 0 }
     for input in inputs[from..] { args.push(l.read(block, input, origin)) }
     if op.opcode is .CallIndirect {
-        l.call(mut lens, block, .None, .Some(args[0]), op.address.offset, false, origin)
+        l.call(block, .None, .Some(args[0]), op.address.offset, false, origin)
         return
     }
     if op.opcode is .Store {
@@ -485,9 +495,11 @@ priv fn Lifter.lift_op(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.pro
 }
 
 /// Validate only reachable calls, before any prototype can size a register or a stack load.
-priv fn Lifter.call_sizes(l: Lifter, order: [gutted.ir.BlockId], mut lens: gutted.model.Lens, mut troubles: Vec<Trouble>) -> Option<(Vec<u32>, u32)> {
-    let widths: Vec<u32> = Vec.filled(l.convention.arguments.len(), 1)
-    let most: u32 = 1
+priv fn Lifter.call_sizes(
+    mut l: Lifter, order: [gutted.ir.BlockId], mut lens: gutted.model.Lens, mut accesses: Vec<(u32, i64, u32)>, mut troubles: Vec<Trouble>,
+) -> Option<()> {
+    let registers = l.convention.registers.index
+    let untyped = false
     let ops: Vec<(u32, u32)> = []
     for block in order {
         if block == gutted.ir.ENTRY || block.index >= l.points.len() { continue }
@@ -495,56 +507,61 @@ priv fn Lifter.call_sizes(l: Lifter, order: [gutted.ir.BlockId], mut lens: gutte
         if way is .Leaves { op, .. } { ops.push((0, op)) }
         for (_, index) in ops {
             let op = l.listing.code.ops[index]
-            if op.opcode is .CallIndirect | .BranchIndirect { most = 8 }
+            if op.opcode is .CallIndirect | .BranchIndirect { untyped = true }
             if !(op.opcode is .Call | .Branch) && !(op.opcode is .BranchIf && way is .Leaves { op: tail, .. } && tail == index) { continue }
             let target = gutted.model.Address.new(l.listing.code.inputs(op)[0].offset)
+            if l.callees.get_view(target.offset()).is_some() { continue }
             let .Some(known) = prototype_at(mut lens, target) else {
-                most = 8
+                untyped = true
                 continue
             }
-            if prototype_problem(known) is .Some(reason) {
-                troubles.push(Trouble { at: op.address.offset, what: "in the call to ${target.offset_text()}, $reason" })
-                return .None
+            let bound = match move bind_signature(l.convention, known) {
+                .Ok(abi) => move abi,
+                .Err(reason) => {
+                    troubles.push(Trouble { at: op.address.offset, what: "in the call to ${target.offset_text()}, $reason" })
+                    return .None
+                },
             }
-            for at in 0..std.num.min(widths.len(), known.parameters.len()) { widths[at] = std.num.max(widths[at], size_of(known.parameters[at].of).to_u32()) }
-            if known.variadic {
-                for at in known.parameters.len()..widths.len() { widths[at] = 8 }
+            for (input, width) in bound.arguments {
+                if input is .Register(offset) { accesses.push((registers, offset.to_i64(), width.to_u32())) }
             }
-            most = std.num.max(most, size_of(known.result).to_u32())
+            if bound.variadic {
+                for at in bound.arguments.len()..l.convention.arguments.len() { accesses.push((registers, l.convention.arguments[at].to_i64(), 8)) }
+            }
+            accesses.push((registers, bound.result.to_i64(), bound.width.to_u32()))
+            l.callees.insert(target.offset(), move bound)
         }
     }
-    .Some((move widths, most))
+    if untyped { accesses.push((registers, l.convention.result.to_i64(), 8)) }
+    .Some(())
 }
 
 /// Adds a call. Without a prototype it gets every argument that the convention has room for, and
 /// `settle_calls` finds out later which ones are real.
 priv fn Lifter.call(
-    mut l: Lifter, mut lens: gutted.model.Lens, block: gutted.ir.BlockId, target: Option<u64>, pointer: Option<gutted.ir.ValueId>, instruction: u64, is_last: bool, origin: gutted.ir.OriginId,
+    mut l: Lifter, block: gutted.ir.BlockId, target: Option<u64>, pointer: Option<gutted.ir.ValueId>, instruction: u64, is_last: bool, origin: gutted.ir.OriginId,
 ) {
     let registers = l.convention.registers.index
-    let prototype: Option<gutted.model.Prototype> = if target is .Some(to) { prototype_at(mut lens, gutted.model.Address.new(to)) } else { .None }
     let args: Vec<gutted.ir.ValueId> = []
     if pointer is .Some(value) { args.push(value) }
     let stack = read_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), 8, origin)
     let result: u8 = 8
-    if prototype is .Some(known) {
-        result = size_of(known.result)
-        for at in 0..known.parameters.len() {
-            let size = size_of(known.parameters[at].of)
-            if at < l.convention.arguments.len() {
-                let register = l.convention.arguments[at].to_i64()
-                let place = l.places.ranges[find_place(l.places, registers, register)]
-                let value = read_place(mut l.places, mut l.f, block, registers, register, std.num.min(size.to_u32(), place.size), origin)
-                args.push(resized(mut l.f, value, size, origin))
-            } else {
-                // A jump finds the arguments behind the return address, and a call has just pushed one.
-                let offset = l.convention.stack_arguments + (at - l.convention.arguments.len()) * 8
-                let address = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], offset, origin)], 0, origin)
+    let result_register = l.convention.result
+    let is_open = true
+    if target is .Some(to) && l.callees.lookup(to) is .Some(bound) {
+        result = bound.width
+        result_register = bound.result
+        is_open = bound.variadic && !l.convention.variadic_on_stack
+        for (input, size) in bound.arguments {
+            if input is .Register(offset) {
+                args.push(read_place(mut l.places, mut l.f, block, registers, offset.to_i64(), size.to_u32(), origin))
+            } else if input is .Stack(offset) {
+                // Both jumps and calls see the callee's entry stack pointer here.
+                let address = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], offset.to_u64(), origin)], 0, origin)
                 args.push(l.effect(block, .Load, size, [address], 0, origin))
             }
         }
     }
-    let is_open = if prototype is .Some(known) { known.variadic && !l.convention.variadic_on_stack } else { true }
     if is_open {
         let rest = args.len() - if pointer.is_some() { 1 } else { 0 }
         for at in rest..l.convention.arguments.len() {
@@ -565,7 +582,7 @@ priv fn Lifter.call(
     l.places.called[block.index] = true
     for index in 0..l.places.ranges.len().to_u32() { if l.places.ranges[index].lost { let _ = l.places.ends.remove((block.index, index)) } }
     if result > 0 {
-        let register = l.convention.result.to_i64()
+        let register = result_register.to_i64()
         let place = l.places.ranges[find_place(l.places, registers, register)]
         let size = std.num.min(result.to_u32(), place.size)
         let value = resized(mut l.f, call, size.to_u8(), origin)
