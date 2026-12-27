@@ -22,7 +22,7 @@ Each area links to an explanation. Each total links to the table of features.
 | [Graphs](graphs/README.md) | [202](graphs/features.tsv) | 99 | 64 | 39 | 114 | 25 |
 | [Interface](interface/README.md) | [162](interface/features.tsv) | 98 | 43 | 21 | 75 | 11 |
 | [Languages and runtimes](languages/README.md) | [175](languages/features.tsv) | 94 | 23 | 58 | 0 | 0 |
-| [Loading](loading/README.md) | [376](loading/features.tsv) | 167 | 102 | 107 | 34 | 21 |
+| [Loading](loading/README.md) | [376](loading/features.tsv) | 167 | 102 | 107 | 44 | 21 |
 | [Malware](malware/README.md) | [90](malware/features.tsv) | 6 | 2 | 82 | 0 | 0 |
 | [Processors](processors/README.md) | [314](processors/features.tsv) | 142 | 74 | 98 | 23 | 134 |
 | [Scripting and extensions](scripting/README.md) | [256](scripting/features.tsv) | 169 | 47 | 40 | 0 | 0 |
@@ -30,7 +30,7 @@ Each area links to an explanation. Each total links to the table of features.
 | [Signatures](signatures/README.md) | [184](signatures/features.tsv) | 77 | 52 | 55 | 0 | 0 |
 | [Symbols](symbols/README.md) | [193](symbols/features.tsv) | 96 | 64 | 33 | 25 | 25 |
 | [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 55 | 38 |
-| **Total** | 3950 | 1967 | 931 | 1052 | 527 | 406 |
+| **Total** | 3950 | 1967 | 931 | 1052 | 537 | 406 |
 
 ## By layer
 
@@ -38,7 +38,7 @@ The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| Core library | 3262 | 1679 | 779 | 804 | 405 | 379 |
+| Core library | 3262 | 1679 | 779 | 804 | 415 | 379 |
 | Command line | 78 | 34 | 17 | 27 | 3 | 3 |
 | Graphical interface | 414 | 219 | 113 | 82 | 119 | 24 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 0 |

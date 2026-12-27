@@ -58,6 +58,51 @@ Run `gut identify FILE` to see the architectures in a universal Mach-O file or t
 
 These are example file names. If several choices are possible, `open` asks you to choose one. The project keeps a copy of the selected bytes. Thin archives contain paths, so you need to open the object file itself. Reading a Mach-O signature shows metadata and does not verify its authenticity.
 
+## Open property lists and hex images
+
+Binary property lists, Intel HEX, MOS Technology HEX and Motorola S-record files can be identified and opened directly. Run `gut list comments` to see each plist object and its original file offset. Inspect its raw bytes in file space. For hex images, use an address from the loaded memory.
+
+```sh
+gut identify settings.plist
+gut open settings.plist
+gut list problems
+gut dump file:0x0 --count 32
+gut identify firmware.hex
+gut open firmware.hex
+gut overview
+gut dump 0x1234 --count 16
+```
+
+The dump includes an ASCII text column. `file:0x0` refers to bytes in the original file, while `0x1234` refers to loaded memory. `overview` shows an entry address when the format provides one. Use `gut list problems` to inspect invalid or incomplete plist objects and hex records.
+
+Universal Mach-O files can be split into raw architecture files. Get the exact selector spellings from `identify`. The destination folder must already exist.
+
+```sh
+gut identify universal.bin
+gut open universal.bin:x86_64
+mkdir slices
+gut split-universal universal.bin slices
+```
+
+The split files use those selector names, with `#2`, `#3` and so on for repeated processors. The command refuses to overwrite an existing file.
+
+## Export selected memory
+
+Use `export-memory` to write the current initialized bytes from the default `memory` space or another named memory space. Bounds are inclusive and accept numeric addresses or names.
+
+```sh
+gut --output selected.bin export-memory raw --from start --through end
+gut --output selected.hex export-memory hex --from start --through end --space memory
+gut --output selected.c export-memory array --from start --through end
+gut --output ranges.c export-memory struct --from start --through end
+gut --output image.hex export-memory intel-hex --record-size 32
+gut --output image.mos export-memory mos-hex --space memory --record-size 32
+```
+
+All formats omit gaps and uninitialized tails. They include current patches to initialized bytes. The C array is named `selected_bytes`. The C struct has one field for each contiguous initialized run. `--record-size` applies only to Intel HEX and MOS Technology HEX. It accepts 1 through 255 bytes and defaults to 16. Intel HEX addresses must fit in 32 bits. MOS Technology HEX addresses must fit in 16 bits. Choose a new output path.
+
+An export can include up to 16 MiB of initialized data in 131,072 runs. C output allows up to 1 MiB and a structure can have up to 4,096 fields. Intel HEX allows 131,072 records including the address and end records. MOS Technology HEX allows 65,535 data records. If a record limit is reached, increase the record size or narrow the range. With `--json`, the file still contains the requested bytes and the terminal gets a summary.
+
 ## What it covers
 
 The full list is in [features.tsv](features.tsv), and [sources.tsv](sources.tsv) shows the evidence for each row. The main groups are these.

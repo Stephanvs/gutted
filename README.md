@@ -57,6 +57,8 @@ Open `values.html` in a browser to follow the optimized values through the loop.
 
 To see block transfers alongside the values, run `./gut --output combined.html graph ir-combined gcd --format html --layout condensed`. Under **Explore → Layout**, enable **Move nodes** to rearrange the drawing. **Pin selected** keeps important nodes in place when you run a force layout. These edits last until you reset or close the page.
 
+To save the first 16 bytes of the sample function, run `./gut --output gcd.bin export-memory raw --from gcd --through gcd+15`. [Memory exports](docs/loading/README.md#export-selected-memory) also support hex text, C arrays and structures, Intel HEX and MOS Technology HEX.
+
 Run `./gut tree gcd` to inspect the [syntax tree](docs/decompiler/README.md#inspect-a-syntax-tree). The `Binary %` row links the remainder calculation to `0x1001f55`. Use `./gut comment gcd+0x15 "Compute the remainder" --position before` to leave a note above that calculation. You can [list the notes and review their history](docs/disassembly/README.md#annotate-a-program).
 
 Run `./gut prototype gcd` to [review the inferred return type and parameters](docs/decompiler/README.md#review-a-recovered-prototype). You can save the declaration as one undoable edit after checking it against the callers.

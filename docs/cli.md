@@ -17,6 +17,7 @@ gut find immediate 30..84 --function main
 gut strings-report --count
 gut show "next-function(gcd)"
 gut dump gcd --count 16 --marks
+gut --output gcd.bin export-memory raw --from gcd --through gcd+15
 gut disassemble gcd
 gut disassemble gcd+0x15 --count 2 --address function --byte-group 2
 gut call-tree puts --callers --depth 2
