@@ -10,7 +10,7 @@ from unittest import TestCase
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "samples/bin/linux-x86_64/control_flow-O0"
-FORMATS = ("dot", "svg", "json", "graphml", "gml", "gdl", "csv", "adjacency", "text", "matrix", "dimacs")
+FORMATS = ("dot", "svg", "html", "json", "graphml", "gml", "gdl", "csv", "adjacency", "text", "matrix", "dimacs")
 check = TestCase()
 
 
@@ -51,6 +51,7 @@ def verify(folder, executable):
         compare(exports / f"control flow.{fmt}", *flow, "--format", fmt)
         compare(folder / exports / f"all calls.{fmt}", *program, "--format", fmt)
 
+    compare(exports / "types.html", "type-graph", "Elf64_Ehdr", "--format", "html", "--layout", "circle")
     compare(exports / "default format.out", *flow)
     compare(exports / "arranged graph.json", *program, "--format", "json", "--layout", "circle")
     compare(exports / "response.json", *flow, "--format", "json", options=("--json",))

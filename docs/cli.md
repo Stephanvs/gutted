@@ -21,6 +21,7 @@ gut disassemble gcd
 gut disassemble gcd+0x15 --count 2 --address function --byte-group 2
 gut call-tree puts --callers --depth 2
 gut --output gcd.svg graph flow gcd --format svg
+gut --output gcd.html graph ir-flow gcd --format html
 gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
@@ -117,7 +118,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `transfer SOURCE KIND PLACE` | Review a name, comment or bookmark before copying it to a unique byte match | [comparison](comparison/README.md#review-and-copy-an-annotation) |
 | `merge OTHER` | Join the work of two people on one file | [collaboration](collaboration/README.md) |
 | **Take it further** | | |
-| `graph KIND PLACE` | Export a call, flow or reference graph in eleven formats | [graphs](graphs/README.md) |
+| `graph KIND PLACE` | Export call, control flow, IR or reference graphs in twelve formats, including interactive HTML | [graphs](graphs/README.md) |
 | `export KIND` | Write a listing, C code, a header, the patched program or the whole project | [loading](loading/README.md) |
 | `emulate FUNCTION [ARGUMENTS...] [--steps N]` | Evaluate an integer function in isolated memory | [emulation](emulation/README.md) |
 | `debug PROGRAM` | Run a program, or attach to one, with the same names and types | [debugging](debugging/README.md) |
@@ -266,6 +267,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `program-graph` | [Draw every known call or only calls between selected functions](graphs/README.md#draw-a-program-call-graph) |
 | `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Bound a neighborhood with `--incoming-depth`, `--outgoing-depth` and `--max-nodes`. |
 | `--output PATH` before `graph`, `program-graph`, `type-graph`, `type-source` or `preprocess-header` | Save the result to a new file in any supported format. Existing files are preserved. |
+| `graph ir-flow`, `graph ir-data`, `graph ir-uses` | Inspect optimized control flow, follow definitions and uses, or focus on a single instruction. Use `--format html` to navigate the graph offline. |
 | `graph refs-from`, `graph refs-to` | Trace references from or to an exact address. Use `--depth` to follow more than one link. |
 | `rename`, `rename-local`, `comment`, `remove`, `accept`, `undo`, `redo` | Edit the project and review suggestions |
 | Other commands above | Planned |

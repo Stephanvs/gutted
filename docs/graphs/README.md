@@ -115,6 +115,11 @@ gut --output program.dot program-graph
 gut graph flow gcd --format matrix > gcd.matrix
 gut graph flow gcd --format dimacs > gcd.gr
 gut graph flow countdown --format json --layout layered
+gut --output gcd.html graph flow gcd --format html --layout layered
+gut --output calls.html program-graph main gcd --format html
+gut --output link.html type-graph "struct Link" --format html
+gut --output gcd.graph graph flow gcd --format text
+blood run gutted.tools.graph.main -- gcd.graph converted.html --layout layered
 gut graph calls countdown
 gut graph callers puts --format csv
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
@@ -141,11 +146,39 @@ Call and reference graphs allow up to 10,000 edges and 65,536 lookup steps. Call
 
 The command writes DOT by default. Choose `--format svg` for an image, `json` for nodes and edges, `csv` for an edge list, or `adjacency` for one CSV row per node. The other formats are `graphml`, `gml`, `gdl` and Gutted's own `text` format.
 
+Choose `--format html` on `graph`, `program-graph` or `type-graph` to save a self-contained offline viewer. Pass `--layout` to choose `layered`, `tree`, `radial`, `circle` or `force`. Put the global `--output PATH` before the command to save the HTML file. The standalone converter also writes HTML when its output path ends in `.html`.
+
 Use `matrix` for a square matrix of directed edge counts. Each row represents a source node, each column a destination, in the same order as the JSON nodes. `dimacs` writes a DIMACS shortest-path file with a `p sp` header and one unit-cost arc per edge. Node numbers start at 1. Both formats preserve self-loops and parallel edges and omit names. The matrix allows up to 2,000 nodes, and both formats allow up to 400,000 edges within the graph construction limits above.
 
 `--layout` accepts `layered`, `tree`, `radial`, `circle` or `force`. SVG uses the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
 
 Open the SVG in a browser and hover over a node to see its number, kind, key when present, and up to eight lines of its label. Each line shows up to 120 characters, even when the box clips it. Hover over an arrow to see the reference kind, the numbered endpoints and the edge label. Edge numbers distinguish parallel arrows, including arrows whose labels match.
+
+### Follow optimized intermediate code
+
+Use the Linux x86-64 `control_flow-O0` sample to compare the optimized representation of `gcd` with its instructions.
+
+```sh
+gut --output blocks.html graph ir-flow gcd --format html
+gut --output values.html graph ir-data gcd --format html
+gut graph ir-uses 0x1001f55 --format json
+```
+
+`ir-flow` shows reachable blocks, their phi functions, effects and terminating transfers. Each switch case keeps its own edge even when several cases reach the same block. `ir-data` connects operations to the values they define and labels each use by operand slot. A phi operand also identifies its predecessor block.
+
+`ir-uses` takes an exact instruction address. The example shows the operations associated with the division in `gcd` and their direct inputs and outputs. A single instruction can contribute to several optimized operations. If no operations survive at that address, the command reports that result. Incomplete recovery produces a diagnostic.
+
+### Explore a graph in the offline viewer
+
+Open the generated HTML file in a browser. The graph initially fits the viewport and stays fitted as the window changes size. Use **Fit**, **+**, **−** and **1:1**, or press **F** to fit, **0** for actual size and arrow keys to pan. Drag the background to pan. Ctrl or Command plus the mouse wheel zooms around the pointer.
+
+Choose **Explore** to open the navigation panel. Type part of a name in **Find a node** to count visible matches. Press **Enter** or choose the down arrow to center and select a match. **Shift+Enter** or the up arrow goes backward. **Entry** centers the first visible entry node, or the first node if no entry is marked.
+
+Click a node or edge to select it. Ctrl, Command or Shift click toggles an item while keeping the other selections. Shift-drag on the background to add nodes inside a rectangle. The selection tools can clear or invert the selection, add the direct sources or targets of selected nodes, expand through connected visible edges, or select the ends of selected edges. Hovering highlights a node's incident edges or an edge's endpoints. Double-click a node to zoom to it. **Zoom to selection** fits selected nodes. Alt-drag on the background to zoom to a rectangle.
+
+Filter nodes by a case-insensitive substring of their full text and enable or disable each available node and edge kind. Edges with hidden endpoints disappear. **Hide isolated nodes** removes nodes with no visible incident edge. **Hide selected** and **Hide others** act on selected nodes. **Reset filters** clears filters and manual hides while retaining selected items that remain visible.
+
+With a node selected, choose **Incoming** or **Outgoing** and **Go** to center a neighbor. With an edge selected, use **Source** or **Target** to center its endpoint.
 
 ## What it covers
 
