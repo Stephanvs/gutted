@@ -100,7 +100,19 @@ Each tab keeps its own page and scroll position when you switch tabs. A followin
 
 Choose **Rename** or press F2 on the tab. Enter a title of up to 64 characters, unique among open tabs regardless of case, then press Enter or choose **Save**. Press Escape or choose **Cancel** to keep the current title. Drag tabs to reorder them or use Alt+← and Alt+→ on a focused tab.
 
-In the tab strip, ← and → switch tabs and wrap at either end. Home and End select the first and last tab. Press Tab to reach the controls and listing, then use the arrow keys or Page Up and Page Down to scroll the listing. Choose **Close tab**, press Delete on the tab or middle-click it. **Close others**, **Close left** and **Close right** act relative to the selected tab. The report holds up to eight snapshot tabs. Reloading clears them.
+In the tab strip, ← and → switch tabs and wrap at either end. Home and End select the first and last tab. Press Tab to reach the controls and listing, then use the arrow keys or Page Up and Page Down to scroll the listing. Choose **Close tab**, press Delete on the tab or middle-click it. **Close others**, **Close left** and **Close right** act relative to the selected tab. The report holds up to eight snapshot tabs. Use [Window layouts](#save-a-window-layout) to restore tabs after a reload.
+
+### Switch between open windows
+
+Choose **Open windows** in **Commands** to focus the results list, a visible main code pane or a snapshot listing. The list identifies each snapshot by name, code type, address and pin status. Use ↑ and ↓ to move through the list, Home and End to reach either end, and Enter or Space to focus the chosen view at its current position. Escape returns focus to the control you came from.
+
+### Save a window layout
+
+Choose **Window layouts** in **Commands**. Enter a name and choose **Save new**. Use **Load selected** to apply a saved arrangement, **Update selected** to replace it or **Delete selected** to remove it. **Reset layout** closes snapshot tabs and restores **Split** with **Sync lines** on and **Bytes** off. You can save up to eight named layouts with names up to 64 characters, within a 64 KiB storage limit.
+
+Layouts record the main pane mode, **Bytes** and **Sync lines**, and each snapshot's title, code type, function address and pin status. They also store tab order and which tab is selected. On load, pinned tabs return to their saved functions and following tabs bind to the function open in the main view. Each restored tab starts at line 1.
+
+**Save layout on exit** is off by default. Check it to restore the most recent arrangement when you reload or reopen the report. Clear it to discard that automatic save. Named and automatic layouts stay in browser storage for the report's file or URL path and contain only layout settings, names and function addresses. If storage is blocked, a save fails, or a saved layout refers to a function outside the report, **Window layouts** reports the problem and you can keep arranging tabs for the current session.
 
 ### Select lines and count addresses
 
@@ -255,6 +267,18 @@ To open the editor for a single command, focus or point at its report control an
 Under **Shortcut sets**, choose **Defaults** for J and K or **Navigation** for N and P to move between results. Choosing a set replaces your current custom bindings.
 
 Choose **Export shortcuts** to download `gutted-shortcuts.json`. In another report, use **Import shortcuts** to load the file. A valid import replaces your current bindings. Commands omitted from the file use their defaults. The importer accepts local UTF-8 JSON files up to 16 KiB. If browser storage is unavailable, shortcut changes last only in the open tab.
+
+### Assign mouse shortcuts
+
+Choose **Mouse shortcuts** in **Commands**. Pick a command and a mouse button, select any modifiers, then choose **Assign** and **Apply**. Primary and middle clicks require at least one of Ctrl, Alt, Shift or Meta. **Button 4 (Back)** and **Button 5 (Forward)** can also be used on their own. The gestures run available commands over the main code listings. Links, controls, text selections and drags keep their usual behavior.
+
+To reassign a gesture, **Clear** its existing assignment, assign the new command and choose **Apply**. **Reset** clears all assignments when you apply. **Cancel** discards your edits. The report stores mouse shortcuts locally for this report, independently of keyboard shortcuts. If a browser storage write fails, applied shortcuts last only in the current tab.
+
+### Create a command toolbar
+
+Choose **Toolbars** in **Commands**. Enter a name and choose **Add toolbar**, then choose a command and **Add button**. Use **Move up**, **Move down** or **Remove** to edit the buttons. The buttons appear above the code panes and are enabled when their commands are available.
+
+Use the **Show** checkbox beside each toolbar or choose **Show all** or **Hide all**. **Restore defaults** removes all custom toolbars. You can create up to eight toolbars with 12 buttons each and names up to 48 characters. Changes apply immediately and the browser saves them locally for this report. If storage is unavailable, changes last only in the current tab.
 
 ### Customize the report
 
