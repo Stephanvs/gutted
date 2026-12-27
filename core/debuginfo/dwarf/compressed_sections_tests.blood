@@ -1,0 +1,206 @@
+namespace gutted.debuginfo
+
+priv fn compressed_dwarf_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let shapes = Writer {}
+    put_shape(mut shapes, 1, TAG_COMPILE_UNIT, true, [(AT_NAME, 0x08), (AT_COMPILATION_FOLDER, 0x08), (AT_STATEMENTS, 0x17)])
+    put_shape(mut shapes, 2, TAG_SUBPROGRAM, false, [(AT_NAME, 0x08), (AT_LOW_PC, 0x01), (AT_HIGH_PC, 0x06)])
+    put(mut shapes, 1, 0)
+
+    let entries = Writer {}
+    put_all(mut entries, b"\x01a.c\0/src\0\0\0\0\0\x02count_items\0")
+    put(mut entries, 8, 0x1000)
+    put(mut entries, 4, 8)
+    put(mut entries, 1, 0)
+    let unit = Writer {}
+    put_unit(mut unit, 0, entries.out)
+
+    // At 0x1000 emit the first row. Four bytes later switch to file 2, line 7.
+    let program = b"\0\x09\x02\0\x10\0\0\0\0\0\0\x01\x02\x04\x04\x02\x03\x06\x01\x02\x04\0\x01\x01"
+    (move shapes.out, move unit.out, old_table(4, 1, 1, 0xFB, 14, program))
+}
+
+@derive(Copy, Eq)
+priv enum DwarfFixtureEncoding { LegacyZlib, ElfZlib, ElfZstd }
+
+priv fn zstd_fixture_frame(data: [u8]) -> Vec<u8> {
+    assert data.len() < 256
+    let frame = Writer {}
+    // A single-segment Zstandard frame with a one-byte content size and a final raw block.
+    put_all(mut frame, b"\x28\xb5\x2f\xfd\x20")
+    put(mut frame, 1, data.len())
+    put(mut frame, 3, (data.len() << 3) | 1)
+    put_all(mut frame, data)
+    frame.out
+}
+
+priv fn pack_dwarf_fixture(data: [u8], encoding: DwarfFixtureEncoding, size: u64) -> Vec<u8> {
+    let legacy = encoding == .LegacyZlib
+    let zstd = encoding == .ElfZstd
+    let section = Writer { big: legacy }
+    if legacy {
+        put_all(mut section, b"ZLIB")
+        put(mut section, 8, size)
+    } else {
+        put(mut section, 4, if zstd { 2 } else { 1 })
+        put(mut section, 4, 0)
+        put(mut section, 8, size)
+        put(mut section, 8, 1)
+    }
+    let packed = if zstd { zstd_fixture_frame(data) } else { std.compress.deflate.deflate_zlib(data) }
+    put_all(mut section, packed)
+    section.out
+}
+
+priv fn compressed_dwarf_answers(info: Info) -> (Vec<str>, Vec<(u64, u64, str, u32)>, Vec<(u64, str)>) {
+    assert info.problems().is_empty() && info.unit_count() == 1
+    let session = info.new_session()
+    let unit = UnitId { index: 0 }
+    let files = info.files(mut session, unit)
+    let lines = info.lines(mut session, unit)
+    let contents = info.contents(mut session, unit)
+    assert lines.problems.is_empty() && contents.problems.is_empty()
+    let ranges: Vec<(u64, u64, str, u32)> = []
+    lines.each { row => ranges.push((row.start, row.end, lines.files[row.position.file.index].path.clone(), row.position.line)) }
+    ([file.path.clone() for file in files], move ranges, [(f.entry.offset(), f.name.clone()) for f in contents.functions])
+}
+
+test "legacy zlib, ELF zlib and ELF zstd preserve DWARF files, lines and symbols" {
+    let (abbreviations, entries, table) = compressed_dwarf_fixture()
+    let plain = open_dwarf([Image { machine: .X86_64, sections: [
+        Section { name: b".debug_abbrev", data: abbreviations }, Section { name: b".debug_info", data: entries },
+        Section { name: b".debug_line", data: table },
+    ] }])
+    let expected = compressed_dwarf_answers(plain)
+    assert expected.0 == ["/src/a.c", "/src/a.c", "/src/include/b.h", "/abs/c.h"]
+    assert expected.1 == [(0x1000, 0x1004, "/src/a.c", 1), (0x1004, 0x1008, "/src/include/b.h", 7)]
+    assert expected.2 == [(0x1000, "count_items")]
+
+    for encoding in [DwarfFixtureEncoding.LegacyZlib, .ElfZlib, .ElfZstd] {
+        let legacy = encoding == .LegacyZlib
+        let packed_shapes = pack_dwarf_fixture(abbreviations, encoding, abbreviations.len())
+        let packed_entries = pack_dwarf_fixture(entries, encoding, entries.len())
+        let packed_lines = pack_dwarf_fixture(table, encoding, table.len())
+        let opened = open_dwarf([Image { machine: .X86_64, sections: [
+            Section { name: if legacy { b".zdebug_abbrev" } else { b".debug_abbrev" }, data: packed_shapes, is_compressed: !legacy },
+            Section { name: if legacy { b".zdebug_info" } else { b".debug_info" }, data: packed_entries, is_compressed: !legacy },
+            Section { name: if legacy { b".zdebug_line" } else { b".debug_line" }, data: packed_lines, is_compressed: !legacy },
+        ] }])
+        assert compressed_dwarf_answers(opened) == expected
+    }
+}
+
+test "a truncated compressed DWARF line section or a size mismatch leaves symbols readable" {
+    let (abbreviations, entries, table) = compressed_dwarf_fixture()
+    let legacy = pack_dwarf_fixture(table, .LegacyZlib, table.len())
+    let packed = pack_dwarf_fixture(table, .ElfZlib, table.len())
+    let wrong_size = pack_dwarf_fixture(table, .ElfZlib, table.len() + 1)
+    let failures: Vec<([u8], [u8], bool, gutted.model.Cause)> = [
+        (b".zdebug_line", legacy.view_of()[..9], false, .Truncated),
+        (b".debug_line", packed.view_of()[..25], true, .Unreadable),
+        (b".debug_line", wrong_size.view_of(), true, .Contradiction),
+    ]
+    for (name, data, flag, cause) in failures {
+        let info = open_dwarf([Image { machine: .X86_64, sections: [
+            Section { name: b".debug_abbrev", data: abbreviations }, Section { name: b".debug_info", data: entries },
+            Section { name, data, is_compressed: flag },
+        ] }])
+        let problems = info.problems()
+        // The unit also points at line table zero, now unavailable.
+        assert problems.len() == 2
+        assert problems[1].cause == .Unreadable && problems[1].subject == "line table at 0"
+        assert problems[0].cause == cause
+        assert problems[0].subject == "compressed section ${std.text.from_utf8_lossy(name)}"
+        assert info.unit_count() == 1
+        let session = info.new_session()
+        let unit = UnitId { index: 0 }
+        let contents = info.contents(mut session, unit)
+        assert contents.problems.is_empty()
+        assert [(f.entry.offset(), f.name.clone()) for f in contents.functions] == [(0x1000, "count_items")]
+        assert info.lines(mut session, unit).at(gutted.model.Address.new(0x1000)).is_none()
+    }
+}
+
+test "successfully decoded empty DWARF sections have no unit bytes" {
+    let legacy = pack_dwarf_fixture(b"", .LegacyZlib, 0)
+    let elf = pack_dwarf_fixture(b"", .ElfZlib, 0)
+    let info = open_dwarf([Image { machine: .X86_64, sections: [
+        Section { name: b".zdebug_info", data: legacy },
+        Section { name: b".debug_types", data: elf, is_compressed: true },
+    ] }])
+    assert info.unit_count() == 0 && info.problems().is_empty()
+}
+
+test "each malformed duplicate DWARF info or types section is reported once" {
+    let (abbreviations, entries, table) = compressed_dwarf_fixture()
+    let empty_types = pack_dwarf_fixture(b"", .ElfZlib, 0)
+    let info = open_dwarf([Image { machine: .X86_64, sections: [
+        Section { name: b".debug_abbrev", data: abbreviations }, Section { name: b".debug_line", data: table },
+        Section { name: b".zdebug_info", data: b"ZLIB" },
+        Section { name: b".debug_info", data: entries },
+        Section { name: b".debug_info", data: b"\x01", is_compressed: true },
+        Section { name: b".zdebug_types", data: b"ZLIB" },
+        Section { name: b".debug_types", data: empty_types, is_compressed: true },
+        Section { name: b".debug_types", data: b"\x01", is_compressed: true },
+    ] }])
+    let problems = info.problems()
+    assert problems.len() == 4
+    for name in [".zdebug_info", ".debug_info", ".zdebug_types", ".debug_types"] {
+        assert [p.cause for p in problems if p.subject == "compressed section $name"] == [.Truncated]
+    }
+    assert info.unit_count() == 1 && find_function(info, "count_items")?.entry.offset() == 0x1000
+}
+
+priv fn elf_dwarf_fixture_section(mut file: Writer, name: u64, kind: u64, flags: u64, at: u64, size: u64) {
+    put(mut file, 4, name)
+    put(mut file, 4, kind)
+    put(mut file, 8, flags)
+    put(mut file, 8, 0)  // sh_addr
+    put(mut file, 8, at)
+    put(mut file, 8, size)
+    put(mut file, 8, 0)  // sh_link and sh_info
+    put(mut file, 8, 1)  // sh_addralign
+    put(mut file, 8, 0)  // sh_entsize
+}
+
+priv fn elf_with_bad_compressed_info(name: [u8], flags: u64, past_end: u64, size: u64) -> Vec<u8> {
+    let names = Writer {}
+    put_all(mut names, b"\0.shstrtab\0")
+    let name_at = names.out.len()
+    put_all(mut names, name)
+    put(mut names, 1, 0)
+
+    let file = Writer {}
+    put_all(mut file, b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0")
+    put(mut file, 2, 2)   // ET_EXEC
+    put(mut file, 2, 62)  // EM_X86_64
+    put(mut file, 4, 1)
+    put(mut file, 8, 0)   // e_entry
+    put(mut file, 8, 0)   // e_phoff
+    put(mut file, 8, 64)  // e_shoff
+    put(mut file, 4, 0)   // e_flags
+    put(mut file, 2, 64)  // e_ehsize
+    put(mut file, 4, 0)   // e_phentsize and e_phnum
+    put(mut file, 2, 64)  // e_shentsize
+    put(mut file, 2, 3)   // e_shnum
+    put(mut file, 2, 1)   // e_shstrndx
+
+    let names_at: u64 = 64 * 4
+    for _ in 0..64 { put(mut file, 1, 0) }
+    elf_dwarf_fixture_section(mut file, 1, 3, 0, names_at, names.out.len())
+    elf_dwarf_fixture_section(mut file, name_at, 1, flags, names_at + names.out.len() + past_end, size)
+    put_all(mut file, names.out)
+    file.out
+}
+
+test "ELF symbol reading reports empty and out-of-file compressed section ranges" {
+    let wrappers: [([u8], u64); 2] = [(b".zdebug_info", 0), (b".debug_info", 0x800)]
+    for (name, flags) in wrappers {
+        for (past_end, size) in [(0u64, 0u64), (0, 1), (1, 1)] {
+            let file = elf_with_bad_compressed_info(name, flags, past_end, size)
+            let imported = read_symbols(file, [], { _name => .None }) ?? fail NotFound {}
+            let facts = imported.draft.facts()
+            assert facts.len() == 1 && facts[0] is .Problem { problem, .. }
+                && problem.cause == .Truncated && problem.subject == "compressed section ${std.text.from_utf8_lossy(name)}"
+        }
+    }
+}
