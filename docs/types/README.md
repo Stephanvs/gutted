@@ -158,6 +158,8 @@ Open a second project with the same target ABI and run `gut import types project
 
 The C writer orders dependencies and emits forward declarations for recursive pointers. Whole-project export includes loader definitions. When a loader and an imported header supply the same tag with identical fields, it appears once. Conflicting definitions stop the export. For a smaller header, give exact names instead of `--all`.
 
+For records with edited offsets, the writer adds padding arrays or unnamed bit fields where needed. It checks each original member's byte and bit position and the final record size against the target ABI. A padding array can appear as an extra member after import. Overlapping structure members and layouts that would require another member after a flexible array are refused.
+
 Fixed enum bases use C23 syntax. Match the target's integer and pointer widths when compiling. Nonstandard integer widths can require definitions such as `uint24_t`. The output limit is 2 MiB. A name that cannot be represented in C, such as a generated constants group containing spaces, can also prevent whole-project export.
 
 ## Browse types in an offline report
