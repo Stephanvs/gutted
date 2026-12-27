@@ -1,0 +1,147 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct NotepadLine {
+    pub source: Option<u64> = .None
+    pub destination: Option<u64> = .None
+    pub text: str
+    pub terminated: bool
+}
+
+@derive(Eq, std.Json)
+pub struct NotepadDiff {
+    pub same: u64 = 0
+    pub removed: u64 = 0
+    pub added: u64 = 0
+    pub rows: Vec<NotepadLine> = []
+    pub more: Option<str> = .None
+}
+
+priv const NOTEPAD_DIFF_MAX_CELLS: u64 = 4_194_304
+
+@derive(Copy)
+priv struct NotepadInputLine { id: u64, from: u64, to: u64, terminated: bool }
+
+priv fn notepad_lines(text: str, mut ids: Map<str, u64>) -> Vec<NotepadInputLine> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let rows: Vec<NotepadInputLine> = []
+    let from: u64 = 0
+    while from < text.len() {
+        if (rows.len() & 255) == 0 { check_comparison()? }
+        let newline = (try text.find_from("\n", from)).ok()
+        let end = newline ?? text.len()
+        let terminated = newline.is_some()
+        let to = if terminated && end > from && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        let line = text[from..to]
+        let id = ids.lookup(line) ?? {
+            let next = ids.len()
+            ids.insert(line.clone(), next)
+            next
+        }
+        rows.push(.{ id, from, to, terminated })
+        from = if terminated { end + 1 } else { end }
+    }
+    move rows
+}
+
+priv fn same_notepad_line(a: NotepadInputLine, b: NotepadInputLine) -> bool {
+    a.id == b.id && a.terminated == b.terminated
+}
+
+/// Each cell counts the longest common subsequence of the two remaining line
+/// ranges. Interning the text keeps each comparison constant in line length.
+priv fn notepad_scores(left: [NotepadInputLine], right: [NotepadInputLine]) -> Vec<u16> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_comparison()?
+    let (m, n) = (left.len(), right.len())
+    if m * n > NOTEPAD_DIFF_MAX_CELLS {
+        fail Refusal.bad_input("The changed notepad lines exceed the comparison work limit.", "Compare smaller notes.")
+    }
+    // The product limit bounds any common subsequence to at most 2048 lines.
+    let stride = n + 1
+    let scores = Vec.filled((m + 1) * stride, 0u16)
+    for row in 0..m {
+        let i = m - row - 1
+        for column in 0..n {
+            let j = n - column - 1
+            let k = i * stride + j
+            if (k & 4095) == 0 { check_comparison()? }
+            scores[k] = if same_notepad_line(left[i], right[j]) { scores[k + stride + 1] + 1 } else {
+                std.num.max(scores[k + stride], scores[k + 1])
+            }
+        }
+    }
+    move scores
+}
+
+priv fn diff_notepad(
+    source: Session, destination: Session, limit: u64, after: Option<str>,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let skip = comparison_cursor(limit, after)?
+    check_comparison()?
+    let old = notepad_text(source)
+    let new = notepad_text(destination)
+    if old.len() > NOTEPAD_BYTES || new.len() > NOTEPAD_BYTES {
+        fail Refusal.bad_input("Each notepad must be at most $NOTEPAD_BYTES bytes to compare.", "")
+    }
+    let ids: Map<str, u64> = Map.new()
+    let left = notepad_lines(old, mut ids)?
+    let right = notepad_lines(new, mut ids)?
+    let prefix: u64 = 0
+    let (m, n) = (left.len(), right.len())
+    while prefix < m && prefix < n && same_notepad_line(left[prefix], right[prefix]) {
+        if (prefix & 255) == 0 { check_comparison()? }
+        prefix += 1
+    }
+    while m > prefix && n > prefix && same_notepad_line(left[m - 1], right[n - 1]) {
+        if (m & 255) == 0 { check_comparison()? }
+        m -= 1
+        n -= 1
+    }
+    let scores = notepad_scores(left[prefix..m], right[prefix..n])?
+    let same = prefix + (left.len() - m) + scores[0].to_u64()
+    let page = NotepadDiff { same, removed: left.len() - same, added: right.len() - same }
+    let differences = page.removed + page.added
+    if skip >= differences { return .DiffNotepad(move page) }
+
+    let stride = n - prefix + 1
+    let (i, j, seen) = (prefix, prefix, 0u64)
+    while (i < m || j < n) && page.rows.len() < limit {
+        check_comparison()?
+        let k = (i - prefix) * stride + (j - prefix)
+        if i < m && j < n && same_notepad_line(left[i], right[j]) {
+            i += 1
+            j += 1
+            continue
+        }
+        // On equal scores, remove before adding. This also fixes the order of
+        // changes at the same location across separate requests for each page.
+        if i < m && (j == n || scores[k + stride] >= scores[k + 1]) {
+            if seen >= skip {
+                let line = left[i]
+                page.rows.push(.{ source: .Some(i + 1), text: old[line.from..line.to].clone(), terminated: line.terminated })
+            }
+            i += 1
+        } else {
+            if seen >= skip {
+                let line = right[j]
+                page.rows.push(.{ destination: .Some(j + 1), text: new[line.from..line.to].clone(), terminated: line.terminated })
+            }
+            j += 1
+        }
+        seen += 1
+    }
+    if seen < differences { page.more = .Some("$seen") }
+    .DiffNotepad(move page)
+}
+
+priv fn notepad_diff_text(page: NotepadDiff) -> str {
+    let out = "${page.same} unchanged, ${page.removed} removed, ${page.added} added\n"
+    if !page.rows.is_empty() { out.push("\nSource (-) and destination (+) lines\n") }
+    for row in page.rows {
+        let text = escape_control_characters(std.json.encode(row.text))
+        if row.source is .Some(line) { out.push("- $line  $text\n") }
+        else if row.destination is .Some(line) { out.push("+ $line  $text\n") }
+        if !row.terminated { out.push("\\ No newline at end of notepad\n") }
+    }
+    if page.more is .Some(last) { out.push("Continue with --after ${escape_control_characters(last)}\n") }
+    out
+}
