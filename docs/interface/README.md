@@ -186,6 +186,8 @@ Type `gc` to see matching names. Choose a suggestion with the arrow keys and pre
 
 The calculator accepts decimal, hexadecimal, octal and binary integers. Arithmetic must stay between −2⁶³ and 2⁶⁴−1. Division rounds toward zero. Bitwise operations use unsigned 64-bit words. Shift counts run from 0 to 63. Expressions allow 256 characters and 32 levels of nesting.
 
+The table lists the default shortcuts.
+
 | Task | Keys |
 |---|---|
 | Open Commands | Alt+P or `?` |
@@ -204,6 +206,18 @@ The calculator accepts decimal, hexadecimal, octal and binary integers. Arithmet
 | Toggle full screen | Alt+G or the **Full screen** button in the header, when supported by the browser |
 | Change the focused view's text size | Alt+= increases, Alt+− decreases and Alt+0 resets |
 | Dismiss a preview, dialog or Find | Escape. Outside those controls it clears the quick search and selection. Column rules stay in effect. |
+
+### Change keyboard shortcuts
+
+Open **Commands** and choose **Keyboard shortcuts**. Search by command name or assigned key. Choose **Record**, press the new keys, and choose **Assign**. If the editor names another command that uses those keys, choose **Replace** to transfer the shortcut or **Cancel** to keep the current binding.
+
+Choose **Clear** to remove a command's shortcut, **Reset** to restore its default, or **Reset all** to restore every default. The editor labels reserved shortcuts **Fixed**.
+
+To open the editor for a single command, focus or point at its report control and press F4. You can also highlight an available command in **Commands** and press F4.
+
+Under **Shortcut sets**, choose **Defaults** for J and K or **Navigation** for N and P to move between results. Choosing a set replaces your current custom bindings.
+
+Choose **Export shortcuts** to download `gutted-shortcuts.json`. In another report, use **Import shortcuts** to load the file. A valid import replaces your current bindings. Commands omitted from the file use their defaults. The importer accepts local UTF-8 JSON files up to 16 KiB. If browser storage is unavailable, shortcut changes last only in the open tab.
 
 ### Customize the report
 
