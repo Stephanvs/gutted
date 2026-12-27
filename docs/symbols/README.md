@@ -49,6 +49,10 @@ gut name-history gcd
 
 When opening a program, Gutted reads embedded DWARF and looks for matching debug files beside the program. You can supply a local file with `gut import symbols FILE`. Supported companions include PDB, separate ELF debug files and split DWARF in `.dwo` or `.dwp` files. The project saves a copy of each accepted file. Symbol lookup works offline.
 
+Gutted reads legacy `.zdebug_*` sections compressed with zlib and ELF `SHF_COMPRESSED` sections that use zlib or Zstandard. When a compressed section is truncated or its decoded length disagrees with the header, Gutted reports the affected section. Independent sections remain available. For example, a damaged line table can leave the function names intact.
+
+In [offline HTML reports](../interface/README.md#browse-an-offline-report), the assembly pane shows a source file name and line at the first instruction for each location. Hover over the annotation or focus it with Tab to see the full recorded path.
+
 For PDB files, Gutted shows the text of Microsoft `Debug` / `AssertFail` annotations as comments beside the corresponding instructions. A constructor whose debug record specifies a void result and an object pointer uses the pointer as its return type. Other recorded return types stay intact.
 
 Try the [debug fixture](../../core/debuginfo/testdata/README.md) built from `data_types.c`. It contains the debug sections only. From the repository root, with `gut` on your path, inspect the compiler's type and line records.

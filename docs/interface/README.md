@@ -19,8 +19,10 @@ Open the file in a browser with JavaScript enabled. The report contains the sele
 - Click a line or an operator such as `%` in `gcd` to highlight the corresponding instructions. Click an instruction to follow the link back. Some expressions have only one recorded origin, and some instructions have no matching statement.
 - Click a brace, bracket or parenthesis in the pseudocode. **Match** (Alt+M) goes to its partner. **Outer** (Alt+U) goes to the opening symbol of the enclosing pair. Symbols in comments and quoted text are ignored. Matching stops with a warning above 8,192 delimiters on one page or 131,072 in one function.
 - Use **Code**, **Split** or **Assembly** to choose the layout. Clear **Sync lines** to read the panes independently. Turn on **Bytes** to see instruction encodings.
+- When debug information maps an instruction to source, the assembly shows the file name and line, plus the column when available. Hover over the annotation or press Tab until it has focus to see the full path and location. Press Escape to close the tooltip.
 - Follow underlined names, branch targets and caller addresses inside the export. Press G to [jump to code](../search/README.md#jump-to-code) or Alt+V to revisit earlier jumps and selections. Browser Back and Forward still work for links.
 - Choose **Calls** or press Alt+L to [explore callers and callees](../graphs/README.md#explore-calls-in-an-offline-report). Select a row and press Shift+Enter to jump to the instruction that made the call.
+- Add `--types` to `gut export html` to include type information. Choose **Types** in **Commands** to browse the exported types. [Browse types in an offline report](../types/README.md#browse-types-in-an-offline-report).
 - Check **Mark as read** to tint the function in the list and both code panes. Uncheck it to clear the mark. The marks follow function addresses through searches, sorting and navigation. Reloading the report clears them.
 - An amber dot marks a function with a warning, a missing decompilation or a truncated listing. Read the message in the affected pane.
 - Add `--bookmarks` to include [bookmarks](../search/README.md#bookmark-a-place) at displayed addresses. Use the bookmark menu to jump to a marked line. Project comments, source locations and names can appear even when bookmarks are omitted. Review the file before sharing it.
@@ -163,6 +165,12 @@ Choose **Remove**, select the rows you want to set aside, then choose **Done**. 
 **Copy / CSV** previews the current row, selected row numbers or all results, including later pages. Count from 1 in the filtered and sorted list. For example, `2, 4-6, 9` selects five rows. Overlapping ranges include each row once in display order. When highlighting in place, all results include the surrounding rows. Leave one column checked on the current row to copy a single cell.
 
 Clipboard text uses tabs and optional headings. If the browser denies clipboard access, the viewer selects the text for manual copying. CSV always includes headings. Formula-like values start with an apostrophe to keep spreadsheets from evaluating them. Both formats stop at 8 MiB and ask you to narrow the selection.
+
+### Customize result columns
+
+In **Functions**, **Strings** or **Imports**, choose **Columns** and check **Table view**. Check the columns you want to show and use ↑ or ↓ to reorder them. Set **Width** from 4 to 96 characters and choose **Start**, **Center** or **End** under **Align**. For addresses and import ordinals, **Format** offers **Original**, **Hexadecimal** and **Decimal**.
+
+Leave at least one column visible and choose **Apply**. Filters, sorting and **Copy / CSV** use the original values. Each list keeps its own layout until you reload the report. Clear **Table view** and choose **Apply** to return to the list. Choose **Reset** and then **Apply** to restore the default layout and column settings.
 
 ### Find text and run commands
 

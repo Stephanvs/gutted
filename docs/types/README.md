@@ -146,6 +146,20 @@ The bit layout shows one byte per row, with columns for bits 7 through 0. Each b
 
 `type-source` writes C declarations by default. Give one or more exact stored type names. `--format asm` writes assembler `.equ` definitions for sizes, member offsets and enum values. `--output` writes to a new file and preserves an existing file. If a selected type cannot be rendered, the command writes nothing.
 
+## Browse types in an offline report
+
+Add `--types` to an HTML export to include the project's visible type declarations. This example includes the catalog alongside the listing for `gcd`.
+
+```sh
+gut export html gcd --types > types.html
+```
+
+Open the file and choose **Commands** → **Types**. The report shows a filterable type list and a complete declaration preview. It includes structures, unions, enums, aliases and prototype aliases, with field byte offsets and sizes and comments on enum members. Links on named types in members and prototypes open the referenced definition, including through aliases. Types are included independently of which functions you select for export.
+
+Search the type list to narrow declarations. In the selected type's preview, search members by name, type or comment. Enter a decimal or `0x` byte offset and press Enter or **Go to** to select the member covering that offset. In a gap, selection moves to the next defined member. **Decimal** and **Hexadecimal** change displayed offsets and byte counts while keeping the current type and member selected.
+
+The type catalog is an opt-in part of the read-only HTML snapshot and works offline without network access. The export is refused if the catalog exceeds 8 MiB or a declaration has more than 32 nested declarator levels. In either case, omit `--types` to export without the catalog.
+
 ## Place a bitfield at exact bits
 
 After importing a structure with integer members, use `place-bitfield` to set one member's byte offset and bit range. For example, with this declaration in `bits.h`:
