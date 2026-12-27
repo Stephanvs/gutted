@@ -34,6 +34,8 @@ A string read from the program requires readable, file-backed, immutable bytes t
 
 The compiler can write the tail first, copy 16 bytes at once from read-only data or overlap writes that agree on every shared byte. A single four- or eight-byte integer store to the stack needs another clue. The next call must take that buffer as a character pointer. Recovery accepts printable ASCII and ordinary ASCII whitespace, with no gaps from the buffer's start through a terminator within 256 bytes. An intervening call, an indexed destination or an unknown pointer type keeps the individual writes visible.
 
+Repeated bytes can appear as a single fill. For example, four 16-byte stores of zero can become `__builtin_memset(buf, 0, 64)`. The stores must cover a continuous range starting at the buffer's first byte. A shared vector stays visible if any other statement uses it. When a repeated prefix belongs to a complete string such as `"AAAA"`, Gutted prints the string copy.
+
 Typed boolean constants print as `true` and `false` in the default number style.
 
 Three or more equality tests on one integer can become a `switch`, even without a jump table. Compare `gut ir NAME --stage narrow` with `gut ir NAME --stage choices` to see the change. A case can fall through to another case. When only one label can reach an arm, Gutted can use that value in the arm's expressions. A shared label or another incoming path prevents that substitution.

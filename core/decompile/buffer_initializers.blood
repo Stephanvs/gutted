@@ -1,0 +1,280 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum BufferDestination {
+    Frame(i64)
+    Parameter(gutted.ir.ValueId)
+}
+
+priv enum BufferContent {
+    Text(str)
+    Fill { byte: u8, count: u64 }
+}
+
+priv struct BufferInitializer {
+    destination: BufferDestination
+    last: gutted.ir.OriginId
+    content: BufferContent
+}
+
+priv struct BufferWrite {
+    destination: BufferDestination
+    offset: u64
+    width: u64
+    bytes: [u8; 16]
+}
+
+/// Keep frame objects and individual input values distinct. A pointer
+/// displacement is relative to the argument itself, never a guessed base.
+priv fn buffer_destination(e: Expresser, inputs: Set<gutted.ir.ValueId>, address: gutted.ir.ValueId, width: u64) -> Option<(BufferDestination, u64)> {
+    let f = e.plan.f
+    if frame_offset(f, address) is .Some(offset) {
+        let (start, end, _) = e.object_at(offset)?
+        if end.wrapping_sub(offset).to_u64() < width { return .None }
+        return .Some((.Frame(start), offset.wrapping_sub(start).to_u64()))
+    }
+    if inputs.contains(address) { return .Some((.Parameter(address), 0)) }
+    if !(f.op(address) is .Add) || e.plan.is_named[address.index] { return .None }
+    let base = f.arg(address, 0)
+    if !inputs.contains(base) { return .None }
+    .Some((.Parameter(base), f.constant(f.arg(address, 1))?))
+}
+
+/// A wide IR constant holds only the low half. A full nonzero vector
+/// constant is built by shifting the high half into place and joining it.
+priv fn vector_halves(e: Expresser, value: gutted.ir.ValueId) -> Option<(u64, u64)> {
+    let f = e.plan.f
+    if f.constant(value) is .Some(low) { return .Some((0, low)) }
+    if !(f.op(value) is .Or) { return .None }
+    for i in 0u32..2 {
+        let shifted = f.arg(value, i)
+        if !(f.op(shifted) is .Shl) || e.plan.is_named[shifted.index] || f.width(shifted) != 16 { continue }
+        if f.constant(f.arg(shifted, 1)) != .Some(64) { continue }
+        let high = f.constant(f.arg(shifted, 0))?
+        let low = f.constant(f.arg(value, 1 - i))?
+        return .Some((high, low))
+    }
+    .None
+}
+
+/// Gather memory bytes in address order. A whole vector copy never interprets
+/// the individual lanes, even when the target is big endian.
+priv fn buffer_write(mut lens: gutted.model.Lens, e: Expresser, slots: [LocalSlots], inputs: Set<gutted.ir.ValueId>, id: gutted.ir.ValueId) -> Option<BufferWrite> {
+    let f = e.plan.f
+    let address = f.arg(id, 0)
+    if f.width(address) != 8 || f.width(id) != 0 || e.plan.is_named[id.index] { return .None }
+    let value = f.arg(id, 1)
+    let width = f.width(value).to_u64()
+    if !(width is 1 | 2 | 4 | 8 | 16) { return .None }
+    let (destination, offset) = buffer_destination(e, inputs, address, width)?
+    if offset > 256 - width { return .None }
+    let bytes: [u8; 16] = [0; 16]
+    if e.plan.is_named[value.index] {
+        let local = e.variables.of[value.index]?
+        if e.variables.values[local.index].len() != 1 || chosen_name(mut lens, slots[local.index]).is_some() ||
+            chosen_type(mut lens, slots[local.index]).is_some() { return .None }
+    }
+    if f.op(value) is .Load {
+        if width == 16 || !e.readable.scalar_loads.contains(value) {
+            let at = gutted.model.Address.new(f.constant(f.arg(value, 0))?)
+            let mapping = text_mapping(mut lens, at)?
+            if !immutable_text_range(mut lens, at, mapping, width) || lens.read(at, mut bytes[..width]) != width || lens.was_limited() { return .None }
+            return .Some(BufferWrite { destination, offset, width, bytes })
+        }
+    }
+    if width == 16 {
+        let (high, low) = vector_halves(e, value)?
+        for i in 0..16 {
+            let at = if e.big_endian { 15 - i } else { i }
+            let half = if at < 8 { low } else { high }
+            bytes[i] = ((half >> (8 * (at % 8))) & 0xFF).to_u8()
+        }
+        return .Some(BufferWrite { destination, offset, width, bytes })
+    }
+    let bits = f.constant(value) ?? e.readable.scalar_loads.lookup(value)?
+    if bits > gutted.ir.mask_of(f.width(value)) { return .None }
+    for i in 0..width {
+        let shift = if e.big_endian { width - 1 - i } else { i }
+        bytes[i] = ((bits >> (8 * shift)) & 0xFF).to_u8()
+    }
+    .Some(BufferWrite { destination, offset, width, bytes })
+}
+
+/// A short integer may happen to spell a word. Require the next effect to
+/// pass this very buffer to a declared narrow character pointer parameter.
+priv fn passes_text(e: Expresser, offset: i64, effects: [gutted.ir.ValueId]) -> bool {
+    let f = e.plan.f
+    if effects.len < 2 || !(f.op(effects[1]) is .Call) { return false }
+    let call = effects[1]
+    let .Some(target) = f.calls[f.values[call.index].number].target else { return false }
+    let .Some(types) = e.readable.parameters.lookup(target) else { return false }
+    let args = f.args(call)
+    for i in 0..std.num.min(args.len(), types.len()) {
+        if types[i].stars == 1 && types[i].base is .Character && frame_offset(f, args[i]) == .Some(offset) { return true }
+    }
+    false
+}
+
+/// Stores may arrive out of order or overlap. Every byte must be present
+/// and all of its writers must agree. Prefer a complete string to a shorter
+/// run of repeated bytes, such as the leading letters of "aaaaaaa".
+priv fn buffer_initializer(e: Expresser, writes: Map<gutted.ir.ValueId, BufferWrite>, effects: [gutted.ir.ValueId]) -> Option<(BufferInitializer, u64)> {
+    let initial = writes.lookup(effects[0])?
+    let destination = initial.destination
+    let repeated = initial.bytes[0]
+    let bytes: [u8; 256] = [0; 256]
+    let present: [bool; 256] = [false; 256]
+    let (covered, highest, length) = (0u64, 0u64, 0u64)
+    let (text, fill) = (e.shows_texts, true)
+    let consumed = 0u64
+    for at in 0..effects.len {
+        let id = effects[at]
+        // A load between stores must supply the very next verified write.
+        if e.plan.f.op(id) is .Load && at + 1 < effects.len && writes.contains(effects[at + 1]) &&
+            e.plan.f.arg(effects[at + 1], 1) == id { continue }
+        let .Some(write) = writes.lookup(id) else { break }
+        if write.destination != destination { break }
+        highest = std.num.max(highest, write.offset + write.width)
+        let before = covered
+        for i in 0..write.width {
+            let byte = write.bytes[i]
+            let index = write.offset + i
+            if present[index] {
+                if bytes[index] != byte { return .None }
+                continue
+            }
+            if byte != repeated { fill = false }
+            if byte == 0 {
+                if length != 0 { text = false }
+                length = index + 1
+            } else if !text_byte(byte) { text = false }
+            present[index] = true
+            bytes[index] = byte
+            covered += 1
+        }
+        if before == covered { return .None }
+        if length != 0 && highest > length { text = false }
+        if !text && !fill { return .None }
+        consumed = at + 1
+        if text && length != 0 && covered == length && !fill {
+            if at == 0 && initial.width != 16 {
+                if length < 4 { return .None }
+                if destination is .Frame(start) && !passes_text(e, start, effects) { return .None }
+            }
+            let literal = std.text.from_utf8_lossy(bytes[..length - 1])
+            let last = e.plan.f.values[id.index].origin
+            return .Some((BufferInitializer { destination, last, content: .Text(move literal) }, consumed))
+        }
+    }
+    if !fill || covered != highest || covered < 4 || (consumed == 1 && initial.width != 16) { return .None }
+    let last = e.plan.f.values[effects[consumed - 1].index].origin
+    .Some((BufferInitializer { destination, last, content: .Fill { byte: repeated, count: covered } }, consumed))
+}
+
+/// A shared vector can disappear only when this initializer consumes all
+/// its uses. An extra use in another statement or block keeps the original.
+priv fn consumes_temporaries(e: Expresser, uses: [u32], effects: [gutted.ir.ValueId]) -> bool {
+    let seen: Map<gutted.ir.ValueId, u32> = Map.new()
+    let open = 0u64
+    for id in effects {
+        if !(e.plan.f.op(id) is .Store) { continue }
+        let source = e.plan.f.arg(id, 1)
+        if uses[source.index] <= 1 || (!e.plan.is_named[source.index] && !(e.plan.f.op(source) is .Load)) { continue }
+        let count = seen.lookup(source) ?? 0
+        if count == 0 { open += 1 }
+        seen.insert(source, count + 1)
+        if count + 1 == uses[source.index] { open -= 1 }
+    }
+    open == 0
+}
+
+/// Match against the original effects, including loads read inline. Only hide
+/// a temporary from the C plan once a complete initializer consumes it.
+priv fn recover_buffer_initializers(
+    mut lens: gutted.model.Lens, mut e: Expresser, slots: [LocalSlots],
+    parameters: [(gutted.ir.ValueId, CType)], known: Option<gutted.model.Prototype>,
+) {
+    let inputs: Set<gutted.ir.ValueId> = Set.new()
+    if known is .Some(prototype) {
+        for i in 0..prototype.parameters.len() {
+            let id = parameters[i].0
+            // CType discards volatile. Check the original pointee before combining any writes.
+            if id.index != gutted.ir.NOT_THERE && prototype.parameters[i].of == .Pointer(.Character(1)) {
+                let _ = inputs.insert(id)
+            }
+        }
+    }
+    if e.objects.is_empty() && inputs.is_empty() { return }
+    let uses = count_uses(e.plan.f)
+    let hidden: Set<gutted.ir.ValueId> = Set.new()
+    let buffers: Set<i64> = Set.new()
+    for block in e.plan.order {
+        let effects = e.plan.f.blocks[block.index].effects.view_of()
+        let writes: Map<gutted.ir.ValueId, BufferWrite> = Map.new()
+        for id in effects {
+            if e.plan.f.op(id) is .Store && buffer_write(mut lens, e, slots, inputs, id) is .Some(write) {
+                writes.insert(id, move write)
+            }
+        }
+        if writes.is_empty() { continue }
+        let at: u64 = 0
+        while at < effects.len() {
+            let first = effects[at]
+            let .Some((init, count)) = buffer_initializer(e, writes, effects[at..]) else { at += 1; continue }
+            if !consumes_temporaries(e, uses, effects[at..at + count]) { at += 1; continue }
+            if init.destination is .Frame(start) && passes_text(e, start, effects[at + count - 1..]) {
+                let _ = buffers.insert(start)
+            }
+            e.readable.buffer_initializers.insert(first, move init)
+            for id in effects[at..at + count] {
+                if id != first { let _ = hidden.insert(id) }
+                if e.plan.f.op(id) is .Store {
+                    let source = e.plan.f.arg(id, 1)
+                    if e.plan.is_named[source.index] || e.plan.f.op(source) is .Load { let _ = hidden.insert(source) }
+                }
+            }
+            at += count
+        }
+    }
+    // Keep typed storage when any ordinary load or store still uses it.
+    if !buffers.is_empty() {
+        for block in e.plan.order {
+            for id in e.plan.f.blocks[block.index].effects {
+                if !(e.plan.f.op(id) is .Load | .Store) || hidden.contains(id) || e.readable.buffer_initializers.contains(id) { continue }
+                let reach = reach_of(e.plan, e.typing, e.plan.f.arg(id, 0), .None)
+                let .Some(base) = reach.base else { continue }
+                let .Some(frame) = frame_offset(e.plan.f, base) else { continue }
+                let offset = frame.wrapping_add(reach.offset)
+                if e.object_at(offset) is .Some((start, _, _)) { let _ = buffers.remove(start) }
+            }
+        }
+        for (start, end, name) in e.objects {
+            if !buffers.contains(start) { continue }
+            e.tree.variables[name.index].of = CType { base: .Character }
+            e.tree.variables[name.index].count = .Some(end.wrapping_sub(start).to_u64())
+        }
+    }
+    if hidden.is_empty() { return }
+    for block in e.plan.order { e.plan.blocks[block.index].retain { step => !hidden.contains(step.value) } }
+}
+
+pub fn Expresser.initialize_buffer(mut e: Expresser, move init: BufferInitializer, first: gutted.ir.OriginId) -> StatementId {
+    let destination = match init.destination {
+        .Frame(start) => e.frame_address(start, first),
+        .Parameter(id) => e.read(id),
+    }
+    let (name, source, size) = match move init.content {
+        .Text(text) => {
+            let size = text.len() + 1
+            let literal = e.tree.express(.Text { text: move text, address: .None }, CType { base: .Character, stars: 1 }, init.last)
+            ("__builtin_memcpy", literal, size)
+        },
+        .Fill { byte, count } => {
+            let value = e.tree.express(.Number(byte.to_u64()), CType.integer(4, true), init.last)
+            ("__builtin_memset", value, count)
+        },
+    }
+    let count = e.number(size, CType.integer(8, false))
+    let call = e.tree.express(.Call { name, at: .None, arguments: [destination, source, count] }, ANY_POINTER, first)
+    e.tree.state(.Do(call))
+}
