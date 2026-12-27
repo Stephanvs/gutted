@@ -12,7 +12,7 @@ After you [open a project](../cli.md#projects), run `gut decompile NAME`. You ca
 
 In the control flow sample, run `gut rename-local gcd b divisor` and decompile `gcd` again. The parameter and each use of it now read `divisor`. Select a variable by its current spelling in the output. Names that would break C syntax get a valid spelling in the output. The original names stay in the project. A rename applies only to that function and supports `undo`, `redo` and `--suggest`.
 
-Use `gut comment gcd "Greatest common divisor" --position header` to annotate the function. [Positioned comments](../disassembly/README.md#annotate-a-program) follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
+Use `gut comment gcd "Greatest common divisor" --position header` to annotate the function. [Positioned comments](../disassembly/README.md#annotate-a-program) follow the function entry and the instructions behind expressions and branches. When simplification removes an instruction's last statement, the comment appears once before the function's closing brace. It keeps its original address and position. Use `gut remove comment ADDRESS --position before` to remove a `before` note there. Only decoded instruction starts in this function qualify for this fallback.
 
 The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
@@ -26,9 +26,9 @@ The [C writer](../design/decompiler.md) uses compiler builtins for overflow and 
 
 The decompiler can recover `x != 0` from the top bit of `x | -x` and `a < b` from a signed test of `((a > b) - (a < b)) < 0` on integers. A test of the high and low halves can become one comparison when both halves come from the same pair of values. Separate registers without that evidence stay separate. Inside a branch where `x < 6` holds, Gutted can also prove `x <= 8`. It tracks signed and unsigned comparisons separately and uses facts only on paths where they hold.
 
-In the [compiled examples](../../tools/roundtrip/functions.c), the optimized x86-64 and AArch64 versions of `remainder_256` both produce `return a % 256;`. The signed and unsigned product checks use `__builtin_mul_overflow` with the original result type. A choice between two integers can become `__builtin_elementwise_min` or `__builtin_elementwise_max` when the test compares exactly those operands. The writer leaves floating-point choices explicit because NaNs and signed zeros can change the result.
+In the [compiled examples](../../tools/roundtrip/functions.c), the optimized x86-64 and AArch64 versions of `remainder_256` both produce `return a % 256;`. The signed and unsigned product checks use `__builtin_mul_overflow` with the original result type. An integer choice can become `__builtin_elementwise_min` or `__builtin_elementwise_max`. For example, `x < 11 ? x : 10` is the minimum of `x` and 10. Either arm gives 10 at the tie. The writer leaves floating-point choices explicit because NaNs and signed zeros can change the result.
 
-An imported compiler helper such as `__udivdi3` can appear as an unsigned division. Gutted also recognizes scalar arithmetic helpers such as `__addsf3` and `__muldf3`. A conflicting declaration keeps the original call. A direct ordering call used as a condition can read `strcmp(a, b) != 0`, while a caller that needs the full result still gets it.
+An imported compiler helper such as `__udivdi3` can appear as an unsigned division. Gutted uses unsigned arithmetic for the low product of `__mulsi3`, `__muldi3` and `__multi3` so overflow wraps at the original width. It also recognizes scalar arithmetic helpers such as `__addsf3` and `__muldf3`, and conversions from signed or unsigned 32-bit and 64-bit integers to `float` or `double`. For example, `__floatundidf` converts an unsigned 64-bit value to `double`. A conflicting declaration keeps the original call. A direct ordering call used as a condition can read `strcmp(a, b) != 0`, while a caller that needs the full result still gets it.
 
 An integer or floating-point load from a complete, read-only scalar in the file can appear as a literal. The original load remains visible in `gut ir NAME`. Mutable regions, volatile declarations, incomplete mappings and relocations keep the memory access visible.
 
@@ -84,7 +84,7 @@ When both paths supply a floating-point result, Gutted can keep the type through
 
 The C output can omit an adjacent `float` to `double` to `float` conversion when the intermediate value has just one use. For example, `(float)(double)(float)count` can become `(float)count`. The first rounding step remains. Gutted applies this rule to normal finite single-precision literals, signed zeros and conversions from signed integers up to 64 bits. It keeps both conversions in the IR. The reverse sequence can lose precision, so it remains visible in C.
 
-Some names in the output describe operations in pseudocode. `float_from_bits` and `double_from_bits` read a bit pattern without changing its representation. `float_bits` and `double_bits` give the integer bits back. These helpers preserve nonfinite constants and make mixed uses visible. `pcode_round` and `pcode_roundf` break ties toward positive infinity. `pcode_trunc_iN` truncates toward zero, clamps to signed 64-bit range, treats NaN as zero and keeps the low N bits. Provide definitions for any such helpers before compiling the output.
+The [C helper header](../../include/gutted.h) supplies the scalar operations used in the output. `float_from_bits` and `double_from_bits` read a bit pattern without changing its representation. `float_bits` and `double_bits` give the integer bits back. These helpers preserve nonfinite constants and make mixed uses visible. `pcode_round` and `pcode_roundf` break ties toward positive infinity. `pcode_trunc_iN` truncates toward zero, clamps to signed 64-bit range, treats NaN as zero and keeps the low N bits.
 
 Without a prototype, Gutted can infer `float` and `double` parameters of a leaf function from consecutive scalar registers starting at the first one. It follows arguments spilled to the stack and reloaded before arithmetic. Each use of a floating-point register must consume a floating-point value.
 
@@ -381,6 +381,15 @@ gut --json export c --limit 50 > page.json
 Add `--callees` to follow known calls from one or more selected functions. Gutted visits call sites in order and writes each local function once, before the caller that first reached it. Recursive calls can refer to a function later in the listing. Imported functions and their stubs stay as calls. Unresolved indirect calls can leave functions out. The control flow sample exports eleven functions from `main`, including just one copy of `fibonacci`.
 
 This is a listing for review. Functions can have missing declarations or duplicate structure definitions. Check each `// Incomplete` or `// Skipped` comment before reusing the text. An unknown name in an explicit selection stops the request. A function that the decompiler cannot recover gets a reason of its own, so the rest of the selection remains available.
+
+To check a self-contained export from the repository root, include [gutted.h](../../include/gutted.h) before the recovered functions.
+
+```sh
+gut export c gcd > gcd.c
+clang -std=c17 -fwrapv -fno-strict-aliasing -Iinclude -include gutted.h -fsyntax-only gcd.c
+```
+
+The header assumes IEEE binary32 and binary64 with the host's integer byte order. Link with `-lm` on systems that require it for math functions. Extended `float80` and `float128` operations, unresolved names and program-specific declarations still need definitions. Some expressions require Clang builtins.
 
 Each project page holds at most 1,000 functions, 8 MiB of source and diagnostics, and 500,000 linked spans. Use `--limit N` to request a smaller page. When more functions remain, the last comment gives the `--after ADDRESS` argument for the next page. Paging options apply only to the whole project. An explicit selection must fit in one page, including any callees. Following calls also uses the [call graph lookup limits](../graphs/README.md#draw-a-graph).
 
