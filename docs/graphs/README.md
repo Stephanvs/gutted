@@ -221,7 +221,14 @@ Under **Layout**, enable **Move nodes** to drag a node. Dragging a selected node
 
 Choose **Run force layout** for one pass. Tune **Attraction**, **Repulsion**, **Gap** and **Edge length** to adjust how linked nodes pull together and how much space they leave. **Damping** and **Stop speed** affect settling. **Rounds** caps the work. The viewer limits this layout to 320 visible nodes, 2,000 visible edges and 2,000,000 work units.
 
-Enable **Live** to run a force pass when the visible graph changes. It stops after the pass settles unless **Keep live layout running** is checked. **Relayout after filtering** runs a pass only when filtering changes which nodes or edges are visible. **Animate** shows motion during a pass. **Lock layout** stops force motion and disables dragging and bend edits.
+Enable **Live** to run a force pass when the visible graph changes. It stops after the pass settles unless **Keep live layout running** is checked. **Animate** shows motion during a pass. **Lock layout** stops force motion and disables dragging and bend edits.
+
+Choose when the viewer runs a layout pass automatically. You can combine these options.
+
+- **Relayout after filtering** runs when the visible nodes or edges change.
+- **Relayout after group changes** runs after a group edit, including folding or expanding a group.
+- **Relayout after redraw** runs when you choose **Fit** or press F. Panning and zooming keep the layout.
+- **Relayout when moved nodes overlap** checks for overlapping visible nodes when you finish dragging. Canceling a drag leaves the layout alone. A pass can leave some overlaps when pins or the work limit constrain the layout.
 
 Use **Reset graph** to restore the initial colors, positions, pins, filters and edge bends. Reset also clears groups you created.
 
