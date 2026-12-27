@@ -20,7 +20,7 @@ Declared `float *` and `double *` types survive calls and returns, even if the b
 
 An explicit `void *` parameter keeps its declaration. When the body reads integers through `const void *values`, the output can show `((const int *)values)[i]`. A store through a pointer to a read-only object gets an explicit cast. The writer preserves `const` on the target of a single pointer. It still omits `volatile`, qualifiers on the pointer itself and qualifiers inside multiple levels of indirection.
 
-When a parameter or local points to a known structure, Gutted can print a scalar access as `group->bonus`. It checks the offsets, alignment, widths and signedness against the program's declarations. Conflicting layouts, bit fields, indexed accesses and partial reads can leave the generic pointer expression in place.
+When a parameter or local points to a known structure, Gutted can print scalar accesses such as `group->bonus` or `(double)stats->sample`. It recognizes integer, character, `float` and `double` fields, including typedefs. It checks the offsets, alignment, widths and signedness against the program's declarations. Conflicting layouts, bit fields, indexed accesses and partial reads can leave the generic pointer expression in place.
 
 The [C writer](../design/decompiler.md) uses compiler builtins for overflow and bit counts. A leading-zero count on a zero input returns the operand's bit width. When the result only feeds a comparison, a simpler test can replace the count. For example, a 32-bit word has 32 leading zeros exactly when it equals zero.
 
