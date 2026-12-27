@@ -228,6 +228,11 @@ int main(void)
         FLOATING(int64_t, stack_difference, single, 2., 3., 4., 5., 6., 7., 8., wide, arg);
         FLOATING(int64_t, forward_difference, single, 2., 3., 4., 5., 6., 7., 8., wide, arg);
 
+        size_t text_size = i % (sizeof original.text / 2 + 1);
+        ARRAY(format_double, text, text_size, i % 21 - 10, i % 7, wide, arg);
+        ARRAY(format_float, text, text_size, single, arg);
+        ARRAY(format_spills, text, sizeof original.text, arg, wide);
+
         ARRAY(mix_store, values, i % 65, digits);
 
         int offset = i % 2;

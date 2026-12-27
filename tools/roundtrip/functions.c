@@ -2,6 +2,8 @@
 #include <stdint.h>
 
 #if !__STDC_HOSTED__
+int snprintf(char *out, size_t count, const char *format, ...);
+
 /* Clang may use memset to initialize the histogram in a freestanding build. */
 void *memset(void *to, int value, size_t count)
 {
@@ -10,6 +12,8 @@ void *memset(void *to, int value, size_t count)
         p[i] = (unsigned char)value;
     return to;
 }
+#else
+#include <stdio.h>
 #endif
 
 #define EXAMPLE __attribute__((noinline))
@@ -481,4 +485,22 @@ EXAMPLE double stack_difference(double a, double b, double c, double d, double e
 EXAMPLE double forward_difference(double a, double b, double c, double d, double e, double f, double g, double h, double i, int bias)
 {
     return stack_difference(a, b, c, d, e, f, g, h, i, bias);
+}
+
+EXAMPLE int format_double(char *out, size_t count, int width, int precision, double value, int tag)
+{
+    return snprintf(out, count, "%*.*f:%d", width, precision, value, tag);
+}
+
+EXAMPLE int format_float(char *out, size_t count, float value, int tag)
+{
+    int first = snprintf(out, count, "%.7g", value);
+    return first + snprintf(out + count, count, "%d", tag);
+}
+
+/* Exhaust both register banks. The last double spills between two integers. */
+EXAMPLE int format_spills(char *out, size_t count, int tag, double value)
+{
+    return snprintf(out, count, "%d%d%d%d%d%d%g%g%g%g%g%g%g%g%g%d",
+                    1, 2, 3, 4, 5, 6, value, value, value, value, value, value, value, value, value, tag);
 }
