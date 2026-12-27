@@ -57,11 +57,13 @@ click('#sort-add');
 check(one('#sort-rules > div:last-child option[value="text"]').disabled, 'no duplicate columns');
 change(1,0,'site');
 change(1,1,'desc');
-click('#sort-add');
-click('#sort-add');
-check(el('sort-add').disabled, 'limit sort rules to the available columns');
-click('#sort-rules > div:last-child button');
-click('#sort-rules > div:last-child button');
+const columns = [...one('#sort-rules select').options].map(option => option.value);
+check(columns.join() === 'text,storage,name,site,file,bytes,entry', 'all string fields and computed columns are available');
+for (let i=2; i<columns.length; i++) click('#sort-add');
+const used = all('#sort-rules > div > select:first-child').map(select => select.value);
+check(el('sort-add').disabled && used.length === columns.length && new Set(used).size === columns.length,
+      'limit sort rules to one per available column');
+for (let i=2; i<columns.length; i++) click('#sort-rules > div:last-child button');
 click('#sort-apply');
 search('item');
 check(names()[0] === '"item 2"' && names()[8] === '"item 10"' && names().at(-1) === '"item 100"',
