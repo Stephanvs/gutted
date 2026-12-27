@@ -1,5 +1,7 @@
 namespace gutted
 
+priv const MOST_TYPE_SOURCE_STEPS: u64 = 65_536
+
 priv fn check_type_source_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
     if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Type source cancelled." } }
 }
@@ -61,7 +63,21 @@ priv fn type_source_asm(
     move out.text
 }
 
+/// Loader records can use a bare tag while re-importing the same header adds
+/// the C spelling. Keep both identities for layout and emit one definition.
+priv fn matching_bare_tag(program: gutted.model.Program, declaration: gutted.model.Declaration) -> Option<gutted.model.TypeId> {
+    let kind = match declaration.shape {
+        .Struct { .. } => "struct", .Union { .. } => "union", .Enum { .. } => "enum", .Alias(_) => return .None,
+    }
+    if !declaration.name.starts_with("$kind ") { return .None }
+    let name = gutted.types.source_tag(declaration.name, kind)
+    let id = gutted.model.TypeId.of(name)
+    let other = program.declaration(id)?
+    if other.value.name == name && other.value.shape == declaration.shape { .Some(id) } else { .None }
+}
+
 priv struct CSourcePlan {
+    all: bool = false
     pending: Vec<gutted.model.TypeId> = []
     discovered: Set<gutted.model.TypeId> = Set.new()
     complete: Set<gutted.model.TypeId> = Set.new()
@@ -77,7 +93,7 @@ priv struct CSourcePlan {
 
 priv fn CSourcePlan.step(mut plan: CSourcePlan, bytes: u64 = 0) needs { gutted.analysis.Monitor } fails { Refusal } {
     if plan.steps % 256 == 0 { check_type_source_cancelled()? }
-    if plan.steps >= 65_536 || bytes > gutted.types.MAX_TYPE_SOURCE_BYTES - plan.bytes { fail type_source_limit() }
+    if plan.steps >= MOST_TYPE_SOURCE_STEPS || bytes > gutted.types.MAX_TYPE_SOURCE_BYTES - plan.bytes { fail type_source_limit() }
     plan.steps += 1
     plan.bytes += bytes
 }
@@ -145,6 +161,14 @@ priv fn CSourcePlan.define(
     let .Some(known) = program.declaration(id) else { fail type_source_incomplete() }
     let declaration = known.value
     plan.step(declaration.name.len())?
+    if plan.all && matching_bare_tag(program, declaration) is .Some(bare) {
+        plan.define(program, bare, depth)?
+        // Keep the tagged id in the layout input. Only the bare id has an output spelling.
+        plan.declarations.push(declaration.to_owned())
+        let _ = plan.active.remove(id)
+        let _ = plan.complete.insert(id)
+        return
+    }
     let kind = match declaration.shape { .Struct { .. } => "struct", .Union { .. } => "union", .Enum { .. } => "enum", .Alias(_) => "" }
     let name = if kind.is_empty() { declaration.name.clone() } else { gutted.types.source_tag(declaration.name, kind) }
     if !gutted.types.source_identifier(name) { fail type_source_bad_name(declaration.name) }
@@ -183,9 +207,9 @@ priv fn CSourcePlan.define(
 }
 
 priv fn type_source_c(
-    program: gutted.model.Program, target: gutted.types.Target, ids: [gutted.model.TypeId],
+    program: gutted.model.Program, target: gutted.types.Target, ids: [gutted.model.TypeId], all: bool,
 ) -> str needs { gutted.analysis.Monitor } fails { Refusal } {
-    let plan = CSourcePlan {}
+    let plan = CSourcePlan { all }
     for id in ids { plan.discover(id) }
     let cursor: u64 = 0
     while cursor < plan.pending.len() {
@@ -195,14 +219,14 @@ priv fn type_source_c(
     check_type_source_cancelled()?
     let header = gutted.types.read(target, [], plan.declarations)
     let CSourcePlan { declarations, names, forwards, .. } = move plan
-    for declaration in mut declarations {
+    for declaration in move declarations {
         let id = gutted.model.TypeId.of(declaration.name)
         let name = names.lookup(id) ?? continue
         header.names.insert(id, name.clone())
         declaration.name = move name
         if declaration.shape is .Enum { .. } { let _ = header.enum_bases.insert(gutted.model.TypeId.of(declaration.name)) }
+        header.declarations.push(move declaration)
     }
-    header.declarations = move declarations
     let printed = match try header.to_c() {
         .Ok(text) => text,
         .Err(reason) => fail Refusal.bad_input(reason.message, "Use assembler format to inspect the stored layout."),
@@ -214,11 +238,11 @@ priv fn type_source_c(
     "$prefix$printed"
 }
 
-priv fn type_source(session: Session, names: [str], format: TypeSourceFormat) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
-    check_type_source_cancelled()?
+priv fn type_source_named(
+    program: gutted.model.Program, names: [str],
+) -> Vec<gutted.model.TypeId> needs { gutted.analysis.Monitor } fails { Refusal } {
     if names.is_empty() { fail Refusal.bad_input("Select at least one type.", "Use 'gut find-types' for the full type names.") }
     if names.len() > 1024 { fail type_source_limit() }
-    let program = session.program
     let ids: Vec<gutted.model.TypeId> = []
     let seen: Set<gutted.model.TypeId> = Set.new()
     for name in names {
@@ -233,9 +257,43 @@ priv fn type_source(session: Session, names: [str], format: TypeSourceFormat) ->
         }
         if seen.insert(id) { ids.push(id) }
     }
+    move ids
+}
+
+priv fn type_source_all(program: gutted.model.Program, format: TypeSourceFormat) -> Vec<gutted.model.TypeId> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let selected: Vec<(str, gutted.model.TypeId)> = []
+    let cursor: Option<gutted.model.TypeId> = .None
+    let claims: u64 = 0
+    let remaining = gutted.types.MAX_TYPE_SOURCE_BYTES
+    while program.declaration_claim_after(cursor) is .Some(id) {
+        if claims % 256 == 0 { check_type_source_cancelled()? }
+        if claims == MOST_TYPE_SOURCE_STEPS { fail type_source_limit() }
+        claims += 1
+        cursor = .Some(id)
+        let visible = program.declaration(id) ?? continue
+        let name = visible.value.name
+        if name.len() > LONGEST_NAME || name.len() > remaining { fail type_source_limit() }
+        if gutted.model.TypeId.of(name) != id {
+            fail Refusal { reason: .Ambiguous, message: "The type ID for '${escape_control_characters(name)}' disagrees with its stored name." }
+        }
+        remaining -= name.len()
+        if format == .Asm && matching_bare_tag(program, visible.value).is_some() { continue }
+        selected.push((name.clone(), id))
+    }
+    selected.sort_by { a, b => a.0.cmp(b.0) }
+    check_type_source_cancelled()?
+    [entry.1 for entry in selected]
+}
+
+priv fn type_source(session: Session, names: [str], format: TypeSourceFormat, all: bool = false) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_type_source_cancelled()?
+    if all && !names.is_empty() { fail Refusal.bad_input("--all cannot be used with explicit type names.", "Use --all or select specific types.") }
+    let program = session.program
+    let ids = if all { type_source_all(program, format)? } else { type_source_named(program, names)? }
+    if ids.is_empty() { return .Page(.{}) }
     let text = match format {
         .Asm => type_source_asm(program, session.target, ids)?,
-        .C => type_source_c(program, session.target, ids)?,
+        .C => type_source_c(program, session.target, ids, all)?,
     }
     check_type_source_cancelled()?
     .Page(.{ text: text.trim_end().clone() })
