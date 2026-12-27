@@ -165,6 +165,30 @@ These six searches match a substring by default. `--wildcard` gives `?` the mean
 
 Use `gut find pseudocode snprintf` to search recovered C across the project. To see the lines that mention an exact local variable, use `gut find local b --function gcd`. The [pseudocode search guide](../decompiler/README.md#search-pseudocode) explains the result columns, diagnostics and cursors.
 
+### Search the formatted listing
+
+In the unoptimized control flow sample, find the division in `gcd` by its printed mnemonic or operand.
+
+```sh
+gut find-listing '^div$' --regex --ignore-case --field mnemonic --function gcd
+gut find-listing 'dword ptr [RBP + -0x8]' --field operand --function gcd
+gut find-listing gcd --field label --field operand --function gcd
+```
+
+The first two commands return the line at `0x1001f55`. Each row shows the address, the matching field, and the full rendered line. A line can appear once for each field that matches.
+
+Search a case-sensitive substring of 1 to 4,096 bytes by default. Choose `address`, `bytes`, `label`, `mnemonic`, `operand`, `data`, or `comment` with `--field`. Repeat the flag to search several fields, or omit it to search all fields. Gutted matches within one field at a time and shows the full line as rendered with `disassemble --bytes`. It trims the field and drops the leading semicolon of a comment before matching. `--ignore-case` folds ASCII letters.
+
+Use `--function` with a name or address to restrict the search to one function's listing. Omit it to search the mapped listing. Choose 1 to 1,000 matches per page with `--limit`. Pass the returned `more` value to `--after` with the same query and filters.
+
+### Regular expressions in CLI searches
+
+`gut find-listing --regex` and `gut symbols --match regex` use the same matcher. Use `^` and `$` to anchor the start and end of one field or stored name. Patterns support groups such as `(a|b)` and `(?:a|b)`, character classes such as `[a-z]` and `[^0-9]`, and the repeats `*`, `+`, and `?`. Literals and ranges use Unicode characters. A dot matches one character except CR, LF, U+2028, or U+2029.
+
+`\d`, `\w`, and `\s` match ASCII digits, word characters, and whitespace. `\D`, `\W`, and `\S` match their complements. Escapes include `\n`, `\r`, `\t`, `\f`, `\v`, and character codes such as `\x41`, `\u00E9`, and `\u{1F30D}`.
+
+Patterns allow up to 4,096 UTF-8 bytes, 32 levels of group nesting, and 2,048 compiled states. Gutted rejects lookaround, backreferences, inline flags, word-boundary assertions, and counted or lazy repeats. If the search reaches its work limit, narrow the scope or simplify the pattern.
+
 ### Find numeric operands and integer data
 
 ```sh

@@ -424,6 +424,34 @@ To build a signature table, put one complete declaration per line in `api.h`. Ru
 
 The reader accepts a subset of C23 and compiler extensions. It skips function bodies and does not parse C++ headers. Complex macros and compiler builtins may need preprocessing with the target compiler. Packed bitfields that cross a storage unit on a big-endian target are unsupported. The project keeps field offsets and record sizes, but later imports infer alignment because the journal omits explicit packing and alignment settings.
 
+### Browse and compare local type libraries
+
+`type-library` lists declarations from a local catalog using the open project's C target. A catalog is UTF-8 TSV with the header `library`, `name`, `declaration`. The `type` library holds named declarations; other library values identify prototypes by module.
+
+```tsv
+library	name	declaration
+type	struct Node	struct Node { int value; };
+Kernel32.dll	lookup	int lookup(int key);
+```
+
+```sh
+gut type-library example.tsv
+gut type-library example.tsv --module kernel32 --name lookup
+```
+
+The table columns are `module`, `name`, `kind`, and `declaration`. Named types use module `type`; prototypes use a normalized module name, so `Kernel32.dll` appears as `kernel32`. `--module` and `--name` match the displayed values exactly. Results sort by module, name, then kind. The command validates declarations against the project's target and does not change the project. Existing catalogs are in [`library/types`](../../library/types/).
+
+`compare-libraries` compares two local catalogs for the same target without importing either one.
+
+```sh
+gut compare-libraries old.tsv new.tsv
+gut compare-libraries old.tsv new.tsv --limit 100 --after 100
+```
+
+The table columns are `change`, `module`, `name`, `path`, `left`, and `right`. It reports `added`, `removed`, and `changed` declarations. Added and removed rows show the original declaration. Comparison parses C declarations, so whitespace, the order of independent declarations, and prototype parameter names do not count as changes. Each changed row gives the first differing part, such as `fields[node].type.fields[payload].type`, with canonical C values in `left` and `right`. Types and prototypes are kept separate by module, and modules use the same normalization as `type-library`.
+
+Both commands accept `--limit` from 1 to 1000 (default 1000) and `--after` with the decimal row count from the previous page. The cursor applies after filtering for `type-library` and after comparison ordering for `compare-libraries`.
+
 ## What the feature index covers
 
 - **Basic types.** Integers, floating-point values, characters, strings, and values of which only the size is known.

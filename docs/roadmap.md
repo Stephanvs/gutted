@@ -116,9 +116,9 @@ Keep the final checks on a single commit. Use [the snapshot runner](../README.md
 
 The [native layout check](../tools/workflow_struct_reference.py) compiles a small C fixture and checks member offsets, widths and total sizes after grouping, moving, nesting and unpacking fields. It reports a skip on hosts without a matching sample or a C compiler (`clang` or `cc`).
 
-### Keep request JSON in sync
+### Keep CLI and JSON bindings in sync
 
-After integrating changes to the cases of [Request](../core/request.blood), run `python -B tools/request_json.py --write` once. Keep each variant and each named field on its own line. The [generator](../tools/request_json.py) preserves defaults and JSON field annotations and lets Blood derive small groups of requests within the compiler's expansion limit. A reader looks at the command name and hands the original input to the matching group. The public JSON tags and fields stay the same. CI checks the generated file with `--check`.
+After integrating changes to the cases of [Request](../core/request.blood), run `python -B tools/request_json.py --write` once. Keep each variant and each named field on its own line. The [generator](../tools/request_json.py) copies the command and field documentation, defaults and annotations into groups of up to 24 cases. Each group fits within the compiler’s expansion limit for both CLI and JSON derives. The CLI assembles the groups into one command list in declaration order. The subcommand name or JSON tag selects the group that reads the arguments. Both readers use the same conversion back to `Request`. The public JSON tags and fields stay the same. CI checks the generated file with `--check`.
 
 ### Generate structure commands
 

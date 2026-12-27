@@ -78,10 +78,13 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `identify FILE...` | Say which format each file has | [loading](loading/README.md) |
 | `open FILE` | Make a project, load the file and analyze it | [loading](loading/README.md) |
 | `overview` | Summarize the file, address range, processor and analysis results | [loading](loading/README.md#inspect-a-project) |
+| `memory-map` | Read each range's permissions, file offset and byte counts | [memory map](loading/README.md#read-the-memory-map) |
 | `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
 | `strings-report` | Write complete quoted string definitions and their total to standard output | [string report](search/README.md#save-a-string-report) |
 | `symbols` | Filter and sort primary names and aliases by origin, kind and reference count | [symbol table](symbols/README.md#browse-the-symbol-table) |
 | `source-files`, `source-lines PATH FIRST [--through LAST]` | List recorded source paths and find the code ranges for one or more lines | [debug information](symbols/README.md#use-debug-information) |
+| `type-library FILE` | Browse a local type catalog using the program's layout rules | [type libraries](types/README.md#browse-and-compare-local-type-libraries) |
+| `compare-libraries LEFT RIGHT` | Compare two catalogs and locate the first difference in each changed definition | [type libraries](types/README.md#browse-and-compare-local-type-libraries) |
 | `find-types` | Search stored declarations by name, kind, member, size, offset or enum value | [type search](types/README.md#find-a-type) |
 | `diff-notes SOURCE` | Compare comments, bookmarks and personal labels at the same addresses | [annotation differences](comparison/README.md#compare-annotations-by-address) |
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
@@ -97,6 +100,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `name-history PLACE`, `search-old-names NAME` | Read visible renames or look up a former spelling | [symbol history](symbols/README.md#follow-a-rename) |
 | `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
+| `find-listing QUERY` | Search individual fields of rendered listings by text or regular expression | [listing search](search/README.md#search-the-formatted-listing) |
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |
 | **Change what is known** | | |
 | `bookmark PLACE TEXT [ALSO...] [--group NAME]` | Mark one or more places with a description | [search](search/README.md#bookmark-a-place) |
@@ -201,7 +205,7 @@ A damaged file is not a failure. The command answers with what it could read, an
 
 ## How it stays small
 
-The library has one type for everything that a front end can ask, `Request`, and one for what comes back, `Answer`. Blood derives the command line parser from `Request`. The [JSON generator](../tools/request_json.py) splits the same declarations into small groups for Blood’s JSON derive. Each message still uses the original command name and fields. The command does four things.
+The library has one type for everything that a front end can ask, `Request`, and one for what comes back, `Answer`. The [generator](../tools/request_json.py) splits the declarations into small groups. Blood derives both the command line parser and the JSON reader and writer for each group. Each message still uses the original command name and fields. The command does four things.
 
 1. It turns the words into a `Request`.
 2. It hands the library the bytes of the project.

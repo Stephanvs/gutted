@@ -8,6 +8,14 @@ Run `gut overview` after `gut open FILE`. It lists the format, processor, pointe
 
 The counts describe the current project, including edits. Instructions count only complete instructions in recognized code. Symbols count primary names. The summary marks lower bounds and unknown values when it reaches a work limit, lacks a processor or cannot decode a run. Use `gut list problems` for the diagnostics and `gut list coverage` to see how much executable memory belongs to functions.
 
+## Read the memory map
+
+Run `gut memory-map --limit 10` to see the first ten visible ranges in address order. Use the printed `--after` value for the next page. Each row gives the address space, inclusive endpoints, size in bytes, read/write/execute permissions and the name recorded by the loader.
+
+In a mixed range, the file-backed bytes come first. The remaining bytes have no stored data in the input. The source refers to the first backed byte in the loaded file. For a text image marked `(hex pairs)`, each byte takes two hexadecimal digits. A wholly uninitialized range has an empty source.
+
+The segment column shows the parent segment when a Mach-O section records it. ELF mappings keep their section names or the load segment names for a sectionless image. Gutted does not yet retain the parent segment of each named ELF section.
+
 ## Inspect Microsoft link-time code generation objects
 
 Open an object built with MSVC `/GL` and run `gut list properties` to see the machine, time stamp, header version and declared payload size. Gutted recognizes the full Microsoft class identifier. It maps the header and compiler payload as read-only file regions. Extended headers can also identify an embedded metadata region.
