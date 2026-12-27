@@ -156,8 +156,13 @@ priv fn lift(
     l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
     for place in mut l.places.ranges { place.lost = place.space == registers && !l.convention.kept.contains((place.offset - place.offset % 8).to_u64()) }
     write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), 8, stack_pointer, origin)
-    for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block) } }
+    let link: Option<u64> = if p.id.starts_with("AARCH64:LE:64:") && p.register_named("x30") is .Some(reg) && reg.space == l.convention.registers {
+        .Some(reg.offset)
+    } else { .None }
+    let exits: Vec<IndirectExit> = []
+    for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) } }
     close_places(mut l.places, mut l.f)
+    if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(register, exits) }
     if mode is .Decompile {
         for item in l.listing.instructions { if item.decoded { l.f.instructions.push(item.address) } }
         l.f.instructions.sort()
@@ -326,27 +331,71 @@ priv fn Lifter.find_ends(mut l: Lifter, mut lens: gutted.model.Lens) {
     }
 }
 
-/// AArch64 BR can use the caller's link directly or a register copy of it.
-/// MOV may still be an OR with the zero register and an unshifted source.
-/// Check the incoming value, since a write to x30 can repurpose it.
-priv fn incoming_link(f: gutted.ir.Function, p: gutted.processors.Processor, target: gutted.ir.ValueId) -> bool {
-    if !p.id.starts_with("AARCH64:LE:64:") { return false }
-    let .Some(link) = p.register_named("x30") else { return false }
-    let id = target
-    for _ in 0u32..8 {
-        if f.width(id) != 8 { return false }
-        let v = f.values[id.index]
-        match v.op {
-            .Input => return f.inputs[v.number] == .Register(link.offset),
-            .Or if f.constant(f.arg(id, 0)) == .Some(0) => id = f.arg(id, 1),
-            .Or | .Shl | .Shr if f.constant(f.arg(id, 1)) == .Some(0) => id = f.arg(id, 0),
-            _ => return false,
-        }
-    }
-    false
+@derive(Copy)
+priv struct IndirectExit {
+    block: gutted.ir.BlockId
+    target: gutted.ir.ValueId
+    instruction: u64
+    origin: gutted.ir.OriginId
 }
 
-priv fn Lifter.fill(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, block: gutted.ir.BlockId) {
+/// AArch64 MOV can reach the lifter as OR with zero and an unshifted source.
+/// Find the copies and phis reachable from each branch target before checking their sources.
+priv fn incoming_links(f: gutted.ir.Function, register: u64, exits: [IndirectExit]) -> Set<gutted.ir.ValueId> {
+    let open: Vec<gutted.ir.ValueId> = [exit.target for exit in exits]
+    let seen: Set<gutted.ir.ValueId> = Set.new()
+    let users: Map<gutted.ir.ValueId, Vec<gutted.ir.ValueId>> = Map.new()
+    let links: Vec<gutted.ir.ValueId> = []
+    while open.try_pop() is .Some(id) {
+        if !seen.insert(id) || f.width(id) != 8 { continue }
+        let value = f.values[id.index]
+        let args = f.args(id)
+        let sources = match value.op {
+            .Input if f.inputs[value.number] == .Register(register) => { links.push(id); continue },
+            .Phi => args,
+            .Or if f.constant(args[0]) == .Some(0) => args[1..],
+            .Or | .Shl | .Shr if f.constant(args[1]) == .Some(0) => args[..1],
+            _ => continue,
+        }
+        for source in sources {
+            users.push_entry(source, id)
+            open.push(source)
+        }
+    }
+
+    // A loop may keep the link through a cycle of copies. Every node in that cycle
+    // must reach the incoming link, and every arm that feeds it must do so as well.
+    let proven: Set<gutted.ir.ValueId> = Set.new()
+    while links.try_pop() is .Some(id) {
+        if !proven.insert(id) { continue }
+        if users.get_view(id) is .Some(readers) { links.append_copy(readers) }
+    }
+    for id in users.keys_view() {
+        if !proven.contains(id) && users.get_view(id) is .Some(readers) { open.append_copy(readers) }
+    }
+    while open.try_pop() is .Some(id) {
+        if !proven.contains(id) { continue }
+        let _ = proven.remove(id)
+        if users.get_view(id) is .Some(readers) { open.append_copy(readers) }
+    }
+    move proven
+}
+
+/// Leaving blocks have no successors, so a deferred tail call cannot clobber any other block's registers.
+priv fn Lifter.finish_indirect_exits(mut l: Lifter, register: u64, exits: [IndirectExit]) {
+    let proven = incoming_links(l.f, register, exits)
+    for exit in exits {
+        if proven.contains(exit.target) { l.f.blocks[exit.block.index].end_origin = exit.origin }
+        else { l.call(exit.block, .None, .Some(exit.target), exit.instruction, true, exit.origin) }
+        l.read_return(exit.block)
+    }
+    close_places(mut l.places, mut l.f)
+}
+
+priv fn Lifter.fill(
+    mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, block: gutted.ir.BlockId,
+    check_link: bool, mut exits: Vec<IndirectExit>,
+) {
     if block.index >= l.points.len() { return }
     let ops: Vec<(u32, u32)> = []
     let way = l.walk(block, mut ops, mut lens)
@@ -368,33 +417,34 @@ priv fn Lifter.fill(mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.proces
         if l.f.blocks[block.index].end is .Switch { table, other, .. } { l.f.blocks[block.index].end = .Switch { index: pointer, table, other } }
         l.f.blocks[block.index].end_origin = origin
     }
-    let last = if way is .Leaves { op, .. } { Option.Some(op) } else { Option<u32>.None }
-    if last is .Some(index) {
+    if way is .Leaves { op: index, returns } {
         // A jump out of the function is a call whose result this function returns.
         let op = l.listing.code.ops[index]
         let origin = l.f.one_origin(op.address.offset)
         let to = l.listing.code.inputs(op)[0]
         if op.opcode is .Branch | .BranchIf { l.call(block, .Some(to.offset), .None, op.address.offset, true, origin) } else {
             let pointer = l.read(block, to, origin)
-            if op.opcode is .BranchIndirect && incoming_link(l.f, p, pointer) {
-                l.f.blocks[block.index].end_origin = origin
-            } else {
-                l.call(block, .None, .Some(pointer), op.address.offset, true, origin)
+            let has_targets = l.listing.jumps.get_view(op.address.offset) is .Some(targets) && !targets.is_empty()
+            if returns && check_link && op.opcode is .BranchIndirect && !has_targets {
+                exits.push(IndirectExit { block, target: pointer, instruction: op.address.offset, origin })
+                return
             }
+            l.call(block, .None, .Some(pointer), op.address.offset, true, origin)
         }
     }
-    if way is .Returns | .Leaves { returns: true, .. } {
-        let origin = gutted.ir.NOWHERE
-        let registers = l.convention.registers.index
-        let (offset, width) = if l.f.float_result is .Some(size) {
-            (l.convention.float_arguments[0].to_i64(), size.to_u32())
-        } else {
-            let at = l.convention.result.to_i64()
-            (at, l.places.ranges[find_place(l.places, registers, at)].size)
-        }
-        let value = read_place(mut l.places, mut l.f, block, registers, offset, width, origin)
-        l.f.blocks[block.index].end = .Return { value: .Some(value) }
+    if way is .Returns | .Leaves { returns: true, .. } { l.read_return(block) }
+}
+
+priv fn Lifter.read_return(mut l: Lifter, block: gutted.ir.BlockId) {
+    let registers = l.convention.registers.index
+    let (offset, width) = if l.f.float_result is .Some(size) {
+        (l.convention.float_arguments[0].to_i64(), size.to_u32())
+    } else {
+        let at = l.convention.result.to_i64()
+        (at, l.places.ranges[find_place(l.places, registers, at)].size)
     }
+    let value = read_place(mut l.places, mut l.f, block, registers, offset, width, gutted.ir.NOWHERE)
+    l.f.blocks[block.index].end = .Return { value: .Some(value) }
 }
 
 priv fn Lifter.read(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Varnode, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
