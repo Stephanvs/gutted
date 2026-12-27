@@ -31,6 +31,14 @@ For a whole project use `gut export html --limit 25`. The page shows the command
 
 To inspect the memory behind a line, run [`gut dump gcd --count 16 --marks`](../cli.md#inspect-program-and-file-bytes) in the original project. Use `gut dump "file-offset(gcd)" --count 16` to compare it with the original file.
 
+### Read startup tips and release notes
+
+When browser storage is available, a **Release notes** notice appears above the results once per bundled version. Choose **Read release notes** to open the full notes. To reopen them, choose **Release notes** in **Commands**.
+
+By default, the **Tip of the day** advances when you open the report. Choose **Next tip** to advance again or **Dismiss** to hide the current tip. To turn tips off, open **Settings** → **Startup guidance**, clear **Show startup tips**, and choose **Apply**.
+
+The report includes the notes and tips. The browser stores your tip preference, the next tip, and the versions you have seen. If browser storage is unavailable, those choices apply only in the open tab.
+
 ### Preview a call or a number
 
 In `main`, hover over the call to `gcd` or press Tab until the link has focus. The preview shows the destination, the recovered signature and the first lines of the function. In the assembly for `gcd`, preview the **used by** address `0x1002267` to see the `CALL gcd` instruction in `main`. Branch previews start at the target instruction. If pseudocode is unavailable, the viewer uses assembly from the export.
@@ -138,11 +146,13 @@ To find uses of `snprintf` in just one function, open **Imports**. Add a column 
 
 In **Functions**, clear the search box, add an **Address** rule and choose **Between**. Enter `0x1001f40..0x10021a0` and choose **Apply**. The range includes both endpoints, `gcd` and `main`. Address and import ordinal columns also offer **Number equals**, **At least** and **At most**. Use unsigned 64-bit decimal or `0x` hexadecimal values. A qualified address such as `external:0x42` compares by its offset, 66. A missing ordinal never matches zero.
 
+In **Strings**, open **Filter options** and choose **+ Add column rule**. Select **Date (YYYY-MM-DD)**, then choose **Date equals**, **On or after**, **On or before**, or **Between**. Enter one date, or use `2024-02-01..2024-02-29` with **Between**. Choose **Apply**. Bounds are inclusive. Matches require a whole calendar date from year `0001` through `9999`. Invalid dates and reversed ranges leave the applied filter in place.
+
 Each list keeps its own options while the page is open. Combine up to eight column rules and up to 16 search terms. Each group can require all or any. Choose a delimiter for the terms. A wildcard pattern accepts up to 128 characters. Underlines show the first match per term in each displayed field, up to 64 matching characters for fuzzy searches. A match in a hidden field such as the import version can also bring a row into the list.
 
 To reuse the query and its rules, open **Saved filters**, enter a name, choose **Save**, then **Apply**. To recall it, choose **Load** and **Apply**. Cancel discards changes, including deletions. Reusing an existing name requires **Replace**. Each list holds up to 16 filters in the open tab. Closing or reloading the report clears them.
 
-**Remember this filter** is off by default. Check it and choose **Apply** to keep this list's active search and rules in browser storage for this report path. Later search edits also persist. Anyone using the same browser profile could see those terms when reopening the file. The HTML file stays unchanged. Uncheck the option and choose **Apply** to forget this list's filter. **Functions**, **Strings** and **Imports** each have their own setting.
+**Remember this filter** is off by default. Check it and choose **Apply** to save this list's active search and filter options in browser storage. **Functions**, **Strings**, and **Imports** each have their own setting. The browser restores the filter for the same report data at the same path. A replacement export with different data starts with fresh filters. Later valid search edits also persist. Anyone using the same browser profile could see those terms when reopening the file. Uncheck **Remember this filter** and choose **Apply** to forget the current list's filter.
 
 If a remembered filter hides the open function, **Show all** temporarily reveals it. **Resume filter** restores the list. When browser storage is unavailable, edits last only in this tab. An invalid search or one longer than 4,096 characters leaves the last valid browser copy intact.
 
