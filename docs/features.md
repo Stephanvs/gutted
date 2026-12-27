@@ -14,7 +14,7 @@ Each area links to an explanation. Each total links to the table of features.
 | [Analysis](analysis/README.md) | [116](analysis/features.tsv) | 99 | 10 | 7 | 8 | 41 |
 | [Assistants](assistants/README.md) | [144](assistants/features.tsv) | 0 | 9 | 135 | 0 | 0 |
 | [Collaboration](collaboration/README.md) | [239](collaboration/features.tsv) | 121 | 44 | 74 | 1 | 0 |
-| [Comparison](comparison/README.md) | [127](comparison/features.tsv) | 25 | 80 | 22 | 25 | 24 |
+| [Comparison](comparison/README.md) | [127](comparison/features.tsv) | 25 | 80 | 22 | 26 | 23 |
 | [Debugging](debugging/README.md) | [293](debugging/features.tsv) | 148 | 70 | 75 | 0 | 0 |
 | [Decompiler](decompiler/README.md) | [317](decompiler/features.tsv) | 207 | 31 | 79 | 83 | 60 |
 | [Disassembly](disassembly/README.md) | [202](disassembly/features.tsv) | 132 | 45 | 25 | 19 | 13 |
@@ -25,12 +25,12 @@ Each area links to an explanation. Each total links to the table of features.
 | [Loading](loading/README.md) | [376](loading/features.tsv) | 167 | 102 | 107 | 55 | 25 |
 | [Malware](malware/README.md) | [90](malware/features.tsv) | 6 | 2 | 82 | 0 | 0 |
 | [Processors](processors/README.md) | [314](processors/features.tsv) | 142 | 74 | 98 | 23 | 134 |
-| [Scripting and extensions](scripting/README.md) | [256](scripting/features.tsv) | 169 | 47 | 40 | 0 | 0 |
+| [Scripting and extensions](scripting/README.md) | [256](scripting/features.tsv) | 169 | 47 | 40 | 12 | 8 |
 | [Search and navigation](search/README.md) | [159](search/features.tsv) | 83 | 67 | 9 | 90 | 11 |
 | [Signatures](signatures/README.md) | [184](signatures/features.tsv) | 77 | 52 | 55 | 0 | 0 |
 | [Symbols](symbols/README.md) | [193](symbols/features.tsv) | 96 | 64 | 33 | 31 | 21 |
 | [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 83 | 34 |
-| **Total** | 3950 | 1967 | 931 | 1052 | 651 | 395 |
+| **Total** | 3950 | 1967 | 931 | 1052 | 664 | 402 |
 
 ## By layer
 
@@ -38,7 +38,7 @@ The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| Core library | 3262 | 1679 | 779 | 804 | 486 | 370 |
+| Core library | 3262 | 1679 | 779 | 804 | 499 | 377 |
 | Command line | 78 | 34 | 17 | 27 | 3 | 3 |
 | Graphical interface | 414 | 219 | 113 | 82 | 162 | 22 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 0 |

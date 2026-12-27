@@ -4,6 +4,61 @@ A reverse engineering tool never does everything a particular binary needs. The 
 
 The full list is in [features.tsv](features.tsv).
 
+## Use the Python client
+
+The checkout includes an optional Python 3.11 client built on the standard library. Run Python from the repository root to import it. No package install is needed. The default executable name is `gut`. Pass a path to your built CLI if it is not on `PATH`.
+
+`Gutted(executable="gut", project=None, *, cwd=None, suggest=False, timeout=None)` creates a client. `project`, request file paths and output paths are relative to `cwd`, which defaults to the current directory. An explicit executable path is resolved from the Python process directory. `suggest=True` forwards the CLI's `--suggest` option. `timeout` is a per-request timeout in seconds.
+
+This example opens the Linux x86-64 control-flow sample in a temporary workspace, then reads the project with a client bound to that project.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from tools.gutted import Gutted, GuttedError
+
+root = Path.cwd()
+sample = root / "samples/bin/linux-x86_64/control_flow-O0"
+
+with TemporaryDirectory(prefix="gutted-python-") as workspace:
+    runner = Gutted(cwd=workspace, timeout=60)
+    runner.open(str(sample))
+
+    project_file, = Path(workspace).glob("*.gut/file")
+    gut = Gutted(project=project_file.parent, cwd=workspace, timeout=60)
+
+    page = gut.list("functions", limit=20)["Table"]["table"]
+    pseudocode = gut.decompile("gcd")["Pseudocode"]["text"]["text"]
+    listing = gut.export("listing", ["gcd"])["Listing"]["functions"][0]["text"]["text"]
+    ir = gut.ir("gcd", stage="optimized")["Ir"]["text"]
+    gut.export_memory("raw", from_="gcd+1", through="gcd+6", output="gcd.bin")
+
+    if page["more"] is not None:
+        next_page = gut.list("functions", limit=20, after=page["more"])["Table"]["table"]
+
+    print(pseudocode)
+    print(listing)
+    print(ir)
+
+    try:
+        gut.decompile("missing_function")
+    except GuttedError as error:
+        print(error.reason, error.message, error.hint)
+```
+
+The generated client has one snake_case method for every current `Request`. Each method runs that CLI request with `--json` and returns the decoded answer as Python dictionaries and lists. Most answers have one tag, such as `Pseudocode`, `Listing`, `Ir` or `Table`. Styled text values contain `text` and token `spans`. `identify()` accepts a sequence of files and returns one tagged answer per file. If identification fails partway through, `GuttedError.partial_results` contains completed answers.
+
+CLI positionals are regular arguments, and CLI options are keyword-only. Python keywords get a trailing underscore, so use `import_()` and `from_=`. Pass repeatable CLI fields as a sequence, such as `kind=("struct", "alias")`. Use `None` to omit an optional value and let the CLI apply its default.
+
+`GuttedError` exposes `reason`, `message`, `hint` and `returncode` for CLI refusals or errors. Invalid Python argument types raise `TypeError` or `ValueError` before the CLI starts. A configured `timeout` is passed to `subprocess.run`. An expired timeout raises `subprocess.TimeoutExpired`.
+
+`extract()` and `export_memory()` require a keyword-only `output` path. The CLI writes the extracted member or memory representation to that file and returns a `Done` summary instead of file bytes.
+
+Use the `limit` and `after` options when a request returns pages. Follow that method's docstring for its row and output limits. The Python client does not raise them. `extract()` takes a container selector such as `archive.zip:docs/readme.txt`. Paths for `output` are relative to `cwd`.
+
+The client starts the configured executable locally without a shell, inherits the current environment, and makes no network requests. The executable has the current account's file access. Project names, comments, strings and pseudocode in results may be sensitive.
+
 ## What it covers
 
 - **Languages and runtimes.** Which languages a script can use, how the tool finds the interpreter, and how scripts import other code.
