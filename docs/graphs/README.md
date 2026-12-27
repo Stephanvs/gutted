@@ -180,6 +180,22 @@ Filter nodes by a case-insensitive substring of their full text and enable or di
 
 With a node selected, choose **Incoming** or **Outgoing** and **Go** to center a neighbor. With an edge selected, use **Source** or **Target** to center its endpoint.
 
+**Back** and **Forward** restore the center, zoom and visible selection from a previous visit. Navigation and explicit fits create history entries. Panning and scrolling update the current view. The viewer keeps up to 64 visits in memory. Filters stay in effect when you return to an earlier view.
+
+Use **Full node** with a single selected block to read its entire label, including lines that the drawing clips. Press **Escape** to return. For an irregular selection, enable **Lasso selection** and drag on the background. The lasso adds visible nodes whose centers lie inside the outline. Press **Escape** to cancel a drag.
+
+### Trace the flow through a graph
+
+Select one or more nodes and choose **Into selection**, **From selection** or **Both directions** under **Trace paths**. These modes follow visible edges as far as they go. To see the routes between two nodes, select the first and choose **Selection to hover**. Point to the second node. The viewer highlights the connecting routes, including cycles along the way. **Select trace** keeps the last highlighted route when the pointer leaves the graph for the controls.
+
+**All cycles** highlights every visible edge with a return path. **Loops at selection** limits the result to simple directed cycles through one selected node. The search stops after one million steps and reports the limit without displaying an incomplete trace.
+
+### Adjust the drawing
+
+Use the **Overview map** to find your position in a large graph. Drag its frame to pan or click another part of the map to center it. **Magnifier** doubles the scale under the pointer while the rest of the graph stays in place. Below 40% zoom the viewer can replace detailed nodes with colored boxes. Disable **Simplify when zoomed out** to keep their labels visible.
+
+Open **Colors** to paint selected nodes, reuse a recent color or select other visible nodes with the same fill. Edge, highlight, selection and background colors are independent. These settings last until the page closes. **Print graph** fits the drawing on the printed page and restores the current view when the print dialog closes.
+
 ## What it covers
 
 - **Blocks and control flow.** Splitting code into basic blocks, joining them into a control flow graph, and labeling each edge with the kind of flow that it stands for.

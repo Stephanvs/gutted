@@ -11,6 +11,12 @@ from tempfile import TemporaryDirectory
 from graph_filters_probe import PROBE as FILTERS
 from graph_navigation_probe import PROBE as NAVIGATION
 from graph_selection_probe import PROBE as SELECTION
+from graph_colors_probe import PROBE as COLORS
+from graph_display_probe import PROBE as DISPLAY
+from graph_history_probe import PROBE as HISTORY
+from graph_lasso_probe import PROBE as LASSO
+from graph_overview_probe import PROBE as OVERVIEW
+from graph_traces_probe import LOOP_FIXTURE, LOOP_PROBE, PROBE as TRACES
 
 
 DRAWING = """\
@@ -79,7 +85,7 @@ PROBE = r"""
     const tick = () => new Promise(resolve => setTimeout(resolve,50));
     function visibleDrawing(description) {
         const view = rect(viewport);
-        const shapes = Array.from(svg.querySelectorAll('rect,ellipse,path,polygon,text'));
+    const shapes = Array.from(svg.querySelectorAll('rect,ellipse,path,polygon,text')).filter(node => node.getClientRects().length);
         check(shapes.length > 0 && shapes.every(node => {
             const box = rect(node);
             return box.left >= view.left-1 && box.top >= view.top-1 &&
@@ -122,7 +128,7 @@ check(svg.querySelectorAll('path').length >= 5, 'fixture draws its five edge rou
 check(el('cap').checked && matrix().a < 1, 'initial fitting scales the large drawing down');
 visibleDrawing('initial fitting shows the full drawing, including back edges');
 
-const anchorNode = Array.from(svg.querySelectorAll('text')).find(node => node.textContent === 'Anchor');
+const anchorNode = Array.from(svg.querySelectorAll('text')).find(node => node.textContent === 'Anchor').closest('[data-node]');
 const anchor = center(rect(anchorNode)), initial = matrix();
 wheel({ctrlKey:true,deltaY:-120,clientX:anchor.x,clientY:anchor.y});
 check(near(matrix().a,initial.a*1.25,0.001), 'modified wheel zooms one step');
@@ -240,16 +246,20 @@ EXPLORER_CHECKS = r"""
 }
 """
 
-FIXTURES = {"drawing": DRAWING, "small": SMALL, "empty": EMPTY, "explorer": EXPLORER}
+FIXTURES = {"drawing": DRAWING, "small": SMALL, "empty": EMPTY, "explorer": EXPLORER, "loops": LOOP_FIXTURE}
 PROBES = {
     "desktop": ("drawing", INTERACTIVE, False),
     "narrow": ("drawing", 'check(innerWidth === 390, "use a 390px viewport");\n' + INTERACTIVE + RESIZE, True),
     "small": ("small", SMALL_CHECKS, False),
     "empty": ("empty", EMPTY_CHECKS, False),
-    "explorer-selection": ("explorer", EXPLORER_CHECKS.replace("/* explorer checks */", SELECTION), False),
-    "explorer-filters": ("explorer", EXPLORER_CHECKS.replace("/* explorer checks */", FILTERS), False),
-    "explorer-navigation": ("explorer", EXPLORER_CHECKS.replace("/* explorer checks */", NAVIGATION), False),
+    "overlapping-loops": ("loops", LOOP_PROBE, False),
 }
+for _name, _checks in {
+    "selection": SELECTION, "filters": FILTERS, "navigation": NAVIGATION,
+    "colors": COLORS, "display": DISPLAY, "history": HISTORY, "lasso": LASSO,
+    "overview": OVERVIEW, "traces": TRACES,
+}.items():
+    PROBES["explorer-" + _name] = ("explorer", EXPLORER_CHECKS.replace("/* explorer checks */", _checks), False)
 
 
 def run(folder, command):

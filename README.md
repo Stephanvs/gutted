@@ -36,6 +36,7 @@ Open the control flow sample from the repository root and compare a function wit
 ./gut dump gcd --count 16 --marks
 ./gut disassemble gcd
 ./gut graph flow gcd --format svg > gcd.svg
+./gut --output values.html graph ir-data gcd --format html
 ./gut decompile gcd
 ```
 
@@ -51,6 +52,8 @@ unsigned gcd(unsigned a, unsigned b) {
 ```
 
 The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.svg` to see the four blocks of the loop. Run `./gut --json decompile gcd` to get the text, the addresses behind it and any warnings separately.
+
+Open `values.html` in a browser to follow the optimized values through the loop. Choose **Explore**, search for `rem` and press **Enter** to center the remainder operation. Select **From selection** under **Trace paths** to see where its result goes. The [graph viewer](docs/graphs/README.md#explore-a-graph-in-the-offline-viewer) works offline.
 
 Run `./gut tree gcd` to inspect the [syntax tree](docs/decompiler/README.md#inspect-a-syntax-tree). The `Binary %` row links the remainder calculation to `0x1001f55`. Use `./gut comment gcd+0x15 "Compute the remainder" --position before` to leave a note above that calculation. You can [list the notes and review their history](docs/disassembly/README.md#annotate-a-program).
 
