@@ -70,7 +70,7 @@ The C output can omit an adjacent `float` to `double` to `float` conversion when
 
 Some names in the output describe operations in pseudocode. `float_from_bits` and `double_from_bits` read a bit pattern without changing its representation. `float_bits` and `double_bits` give the integer bits back. These helpers preserve nonfinite constants and make mixed uses visible. `pcode_round` and `pcode_roundf` break ties toward positive infinity. `pcode_trunc_iN` truncates toward zero, clamps to signed 64-bit range, treats NaN as zero and keeps the low N bits. Provide definitions for any such helpers before compiling the output.
 
-For a function with no calls or declared result, Gutted checks the scalar return register on every returning path. Conflicting widths, stores or a plausible integer result can prevent recovery. Floating-point parameters, mixed calling conventions, fused arithmetic and extended precision still need work.
+For a function with no calls or declared result, Gutted checks the scalar return register on every returning path. On x86-64 and AArch64 it can also recognize a function that returns a single read-only `float` or `double` directly from memory. This uses the width of the load and the return register when the file only supplies the size of the object. Conflicting widths, stores or a plausible integer result can prevent recovery. Floating-point parameters, mixed calling conventions, fused arithmetic and extended precision still need work.
 
 ## Trace a constant to an instruction
 
