@@ -1,5 +1,8 @@
 namespace gutted.decompile
 
+// Promotion already rejects accesses whose aligned word approaches the exclusive address limit.
+priv const ALL_STACK_SLOTS: (i64, i64) = (std.i64.MIN, std.i64.MAX - 1)
+
 /// Turns the slots of the stack that only this function can reach into values.
 ///
 /// An address in the frame that goes anywhere but into a load or a store belongs to an object that something
@@ -79,25 +82,38 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
             let arg = f.args(id)[at]
             let .Some(offset) = frame_offset(f, arg) else { continue }
             if op is .Load || (op is .Store && at == 0) { continue }
-            starts.push(offset.wrapping_add(distance_in(f, id, at)))
+            let distance = distance_in(f, id, at)
+            let start = offset.wrapping_add(distance)
+            if (distance > 0 && start < offset) || (distance < 0 && start > offset) { return [ALL_STACK_SLOTS] }
+            starts.push(start)
         }
     }
     for block in order {
         for phi in f.blocks[block.index].phis { for arg in f.args(phi) { if frame_offset(f, arg) is .Some(offset) { starts.push(offset) } } }
-        if f.blocks[block.index].end is .Return { value: .Some(id) } && frame_offset(f, id) is .Some(offset) { starts.push(offset) }
+        if f.blocks[block.index].end.reads() is .Some(id) && frame_offset(f, id) is .Some(offset) { starts.push(offset) }
     }
     starts.sort()
     starts.dedup()
-    let is_open: Vec<bool> = Vec.filled(starts.len(), false)
-    let extents = index_extents(f, order, values, starts, mut is_open)
+    let extents = index_extents(f, order, values, starts)
+    // An escaping or unbounded pointer leaves the gaps between objects uncertain.
+    let all_bounded = extents.all({ extent => extent.bounded })
     // An index without a limit can reach the objects behind its own. Compilers fold a number in the index into the
     // address, so that one array has several starts, and nothing tells them from arrays next to each other.
-    let first_open = is_open.find_index({ o => o })
+    let first_open = extents.find_index({ extent => extent.open || (!all_bounded && extent.displaced) })
     let last_open: u64 = 0
-    for at in 0..starts.len() { if is_open[at] { last_open = at } }
+    for at in 0..starts.len() {
+        if extents[at].open || (!all_bounded && extents[at].displaced) { last_open = at }
+    }
     let slot: u64 = 0
     let objects: Vec<(i64, i64)> = []
+    let bounds: Vec<(i64, i64)> = []
+    let has_displaced = extents.any({ extent => extent.displaced && extent.size > 0 })
     for at in 0..starts.len() {
+        let extent = extents[at]
+        if has_displaced && extent.size > 0 {
+            if starts[at] >= std.i64.MAX - extent.size { return [ALL_STACK_SLOTS] }
+            bounds.push((starts[at], starts[at] + extent.size))
+        }
         let end = if at + 1 < starts.len() { starts[at + 1] } else { std.i64.MAX }
         while slot < saved.len() && saved[slot] <= starts[at] { slot += 1 }
         if slot < saved.len() { end = std.num.min(end, saved[slot]) }
@@ -105,15 +121,17 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
             if at == first { objects.push((starts[at], end)) } else { objects[objects.len() - 1].1 = end }
             continue
         }
-        if extents[at] is .Some(size) { end = std.num.min(end, starts[at].saturating_add(size)) }
+        if extent.bounded { end = std.num.min(end, starts[at].saturating_add(extent.size)) }
         objects.push((starts[at], end))
     }
-    join_pieces(f, order, move objects)
+    let bounded_starts = [bound.0 for bound in bounds]
+    let objects = join_pieces(f, order, move objects, bounded_starts)
+    cover_displaced_accesses(f, order, move objects, move bounds)
 }
 
 /// Joins neighbors that are parts of one object: a load or a store touches both, or the code only writes to the second,
 /// so that whoever gets the address of the first has to be the one that reads it.
-priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move objects: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move objects: Vec<(i64, i64)>, bounded_starts: [i64] = []) -> Vec<(i64, i64)> {
     if objects.len() < 2 { return move objects }
     let is_read: Vec<bool> = Vec.filled(objects.len(), false)
     let is_written: Vec<bool> = Vec.filled(objects.len(), false)
@@ -155,7 +173,9 @@ priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move obje
     }
     let joined: Vec<(i64, i64)> = []
     for at in 0..objects.len() {
-        if at > 0 && (goes_on[at] || (objects[at - 1].1 == objects[at].0 && is_written[at] && !is_read[at])) {
+        let adjacent_writes = at > 0 && objects[at - 1].1 == objects[at].0 && is_written[at] && !is_read[at] &&
+            !has_bound(bounded_starts, objects[at - 1].0) && !has_bound(bounded_starts, objects[at].0)
+        if at > 0 && (goes_on[at] || adjacent_writes) {
             joined[joined.len() - 1].1 = objects[at].1
         } else {
             joined.push(objects[at])
@@ -164,12 +184,63 @@ priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move obje
     joined
 }
 
+priv fn has_bound(starts: [i64], offset: i64) -> bool {
+    let at = starts.partition_point { x => x < offset }
+    at < starts.len() && starts[at] == offset
+}
+
+/// A direct access that touches a displaced array must stay in memory along with every access that aliases it.
+priv fn cover_displaced_accesses(f: gutted.ir.Function, order: [gutted.ir.BlockId], move objects: Vec<(i64, i64)>, move bounds: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    if bounds.is_empty() { return move objects }
+    let parts: Vec<(i64, i64, bool)> = [(bound.0, bound.1, true) for bound in bounds]
+    for block in order {
+        for effect in f.blocks[block.index].effects {
+            let width = match f.op(effect) {
+                .Load => f.width(effect),
+                .Store => f.width(f.arg(effect, 1)),
+                _ => continue,
+            }
+            let .Some(offset) = frame_offset(f, f.arg(effect, 0)) else { continue }
+            if offset >= std.i64.MAX - width.to_i64() { return [ALL_STACK_SLOTS] }
+            parts.push((offset, offset + width.to_i64(), false))
+        }
+    }
+    parts.sort_by { a, b => a.0.cmp(b.0) }
+    let (start, end, contains_array) = parts[0]
+    for (lo, hi, array) in parts.view_of()[1..] {
+        if lo < end {
+            end = std.num.max(end, hi)
+            contains_array = contains_array || array
+        } else {
+            if contains_array { objects.push((start, end)) }
+            start = lo
+            end = hi
+            contains_array = array
+        }
+    }
+    if contains_array { objects.push((start, end)) }
+    objects.sort_by { a, b => a.0.cmp(b.0) }
+    let covered: Vec<(i64, i64)> = []
+    for object in objects {
+        let next = covered.len()
+        if next > 0 && object.0 < covered[next - 1].1 {
+            covered[next - 1].1 = std.num.max(covered[next - 1].1, object.1)
+        } else {
+            covered.push(object)
+        }
+    }
+    covered
+}
+
 /// The number in the index of `address + (index + number)`, where the operand `at` of `id` is the address.
 priv fn distance_in(f: gutted.ir.Function, id: gutted.ir.ValueId, at: u64) -> i64 {
     if !(f.op(id) is .Add) { return 0 }
-    let index = f.args(id)[1 - at]
-    if !(f.op(index) is .Add) { return 0 }
-    (f.constant(f.arg(index, 1)) ?? 0).to_i64()
+    index_and_distance(f, f.args(id)[1 - at]).1
+}
+
+priv fn index_and_distance(f: gutted.ir.Function, index: gutted.ir.ValueId) -> (gutted.ir.ValueId, i64) {
+    if f.op(index) is .Add && f.constant(f.arg(index, 1)) is .Some(distance) { return (f.arg(index, 0), distance.to_i64()) }
+    (index, 0)
 }
 
 /// Saved registers can lie on either side of a local object. Keep their boundaries after promotion.
@@ -185,10 +256,12 @@ priv fn record_saves(f: gutted.ir.Function, convention: Convention, mut saved: V
     saved.dedup()
 }
 
-/// The size of each object that code only reaches with an index that has a known limit. For an object whose
-/// address goes to a call, or whose index can be anything, the answer is `None`.
-priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], starts: [i64], mut is_open: Vec<bool>) -> Vec<Option<i64>> {
-    let extents: Vec<Option<i64>> = [.Some(0) for _ in starts]
+@derive(Copy)
+priv struct FrameExtent { size: i64 = 0, bounded: bool = true, open: bool = false, displaced: bool = false }
+
+/// Record the proven reach even when another access prevents shrinking the object.
+priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], starts: [i64]) -> Vec<FrameExtent> {
+    let extents: Vec<FrameExtent> = Vec.filled(starts.len(), FrameExtent {})
     let counters = rising_counters(f)
     let parents = f.dominators(order)
     // The blocks that read or write through each address.
@@ -201,25 +274,41 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
     }
     let others: Map<gutted.ir.ValueId, u64> = Map.new()
     for id in values { for at in 0..f.args(id).len() { if !(f.op(id) is .Load | .Store && at == 0) { others.insert(f.args(id)[at], 1) } } }
-    for block in order { for phi in f.blocks[block.index].phis { for arg in f.args(phi) { others.insert(arg, 1) } } }
+    for block in order {
+        for phi in f.blocks[block.index].phis { for arg in f.args(phi) { others.insert(arg, 1) } }
+        if f.blocks[block.index].end.reads() is .Some(id) { others.insert(id, 1) }
+    }
     for id in values {
         for at in 0..f.args(id).len() {
             let .Some(offset) = frame_offset(f, f.args(id)[at]) else { continue }
             if frame_offset(f, id).is_some() || (f.op(id) is .Load | .Store && at == 0) { continue }
-            let start = offset.wrapping_add(distance_in(f, id, at))
+            let distance = distance_in(f, id, at)
+            let start = offset.wrapping_add(distance)
             let object = starts.partition_point { s => s < start }
             if object == starts.len() || starts[object] != start { continue }
-            let size: Option<i64> = if f.op(id) is .Add && !others.contains(id) { reach_with_index(f, parents, counters, f.arg(id, 1 - at.to_u32()), users.lookup(id) ?? []) } else { .None }
-            if f.op(id) is .Add && size.is_none() { is_open[object] = true }
-            extents[object] = if extents[object] is .Some(old) && size is .Some(new) { .Some(std.num.max(old, new)) } else { .None }
+            let size: Option<i64> = if f.op(id) is .Add && !others.contains(id) && users.lookup(id) is .Some(uses) {
+                let (index, _) = index_and_distance(f, f.arg(id, 1 - at.to_u32()))
+                reach_with_index(f, parents, counters, index, uses)
+            } else { .None }
+            if distance != 0 { extents[object].displaced = true }
+            if size is .Some(size) {
+                extents[object].size = std.num.max(extents[object].size, size)
+            } else {
+                extents[object].bounded = false
+                if f.op(id) is .Add { extents[object].open = true }
+            }
         }
     }
     for block in order {
+        if f.blocks[block.index].end.reads() is .Some(id) && frame_offset(f, id) is .Some(offset) {
+            let at = starts.partition_point { s => s < offset }
+            if at < starts.len() && starts[at] == offset { extents[at].bounded = false }
+        }
         for phi in f.blocks[block.index].phis {
             for arg in f.args(phi) {
                 let .Some(offset) = frame_offset(f, arg) else { continue }
                 let at = starts.partition_point { s => s < offset }
-                if at < starts.len() && starts[at] == offset { extents[at] = .None }
+                if at < starts.len() && starts[at] == offset { extents[at].bounded = false }
             }
         }
     }
@@ -229,16 +318,26 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
 /// The bytes from the start of an object that accesses with this index can touch, if the index has a limit in all
 /// blocks that use it.
 priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gutted.ir.ValueId>, index: gutted.ir.ValueId, users: [(u32, u8)]) -> Option<i64> {
-    let scale: u64 = 1
-    let number = index
-    if f.op(number) is .Mul { scale = f.constant(f.arg(number, 1))? }
-    if f.op(number) is .Mul { number = f.arg(number, 0) }
+    let (number, scale) = match f.op(index) {
+        .Mul => (f.arg(index, 0), f.constant(f.arg(index, 1))?),
+        .Shl => {
+            let shift = f.constant(f.arg(index, 1))?
+            if shift > 15 { return .None }
+            (f.arg(index, 0), 1u64 << shift)
+        },
+        _ => (index, 1u64),
+    }
+    let signed = f.op(number) is .SignExtend
     if f.op(number) is .SignExtend | .ZeroExtend { number = f.arg(number, 0) }
+    let bits = f.bits(number)
+    let bit_limit = bits <= 16 && (!signed || bits < 8 * f.width(number).to_u32())
     let most: i64 = 0
     for user in users {
-        let highest = if f.bits(number) <= 16 { (1u64 << f.bits(number)) - 1 } else if counters.contains(number) { limit_of(f, parents, user.0, number)? } else { return .None }
+        let highest = if bit_limit { (1u64 << bits) - 1 } else if counters.contains(number) { limit_of(f, parents, user.0, number)? } else { return .None }
         if highest > 0xFFFF || scale > 0xFFFF { return .None }
-        most = std.num.max(most, (highest * scale).to_i64() + user.1.to_i64())
+        let limit = highest * scale
+        if limit > (gutted.ir.mask_of(f.width(index)) >> 1) { return .None }
+        most = std.num.max(most, limit.to_i64() + user.1.to_i64())
     }
     .Some(most)
 }
