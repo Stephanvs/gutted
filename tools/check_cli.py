@@ -1,7 +1,7 @@
 """Run independent sample workflows against one build, with separate projects and caches."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +11,7 @@ from time import perf_counter
 from check_compare import ARCHES
 
 TOOLS = Path(__file__).resolve().parent
+REPORT_JOB_LIMIT = 3
 CHECKS = {name: TOOLS / f"check_{name}.py" for name in
           ("compare", "transfer", "prototype", "dump", "argument_names", "diff", "reading", "navigation")}
 for path in sorted(TOOLS.glob("workflow_*.py")):
@@ -28,6 +29,31 @@ def run(script, executable, options):
         env={**os.environ, "PYTHONIOENCODING": "utf-8"},
     )
     return result.returncode, result.stdout, perf_counter() - start
+
+
+def run_checks(checks, executable, jobs, report_workers):
+    """Reserve one slot per browser while the report runs, then reuse them for CLI checks."""
+    remaining = iter(checks.items())
+    pending = {}
+    with ThreadPoolExecutor(max_workers=min(jobs, len(checks))) as pool:
+        available = jobs
+        while True:
+            while available:
+                item = next(remaining, None)
+                if item is None:
+                    break
+                name, (script, options) = item
+                # The report is always submitted first, so its entire reservation fits.
+                slots = report_workers if name == "report" else 1
+                available -= slots
+                pending[pool.submit(run, script, executable, options)] = (name, slots)
+            if not pending:
+                return
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for task in done:
+                name, slots = pending.pop(task)
+                available += slots
+                yield name, task.result()
 
 
 def main():
@@ -58,16 +84,19 @@ def main():
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     checks = {}
+    report_workers = min(REPORT_JOB_LIMIT, max(1, args.jobs - 1))
     # Give the longest suite a head start so it can overlap the shorter CLI checks.
     if args.browser:
-        options = (args.browser.resolve(), "--jobs", str(min(3, args.jobs)))
+        selection = ()
         if args.report_only:
             from check_report import PROBES
             names = dict.fromkeys(args.report_only)
             for name in names:
                 if name not in PROBES:
                     parser.error(f"unknown --report-only probe {name!r}, see check_report.py --list")
-            options += ("--only", *names)
+            report_workers = min(report_workers, len(names))
+            selection = ("--only", *names)
+        options = (args.browser.resolve(), "--jobs", str(report_workers), *selection)
         checks["report"] = (TOOLS / "check_report.py", options)
     for name in dict.fromkeys(args.only or CHECKS):
         if name == "compare":
@@ -77,16 +106,11 @@ def main():
             checks[name] = (CHECKS[name], ())
     start = perf_counter()
     failures = []
-    with ThreadPoolExecutor(max_workers=min(args.jobs, len(checks))) as pool:
-        pending = {pool.submit(run, script, args.gut.resolve(), options): key
-                   for key, (script, options) in checks.items()}
-        for task in as_completed(pending):
-            name = pending[task]
-            status, log, elapsed = task.result()
-            print(f"[{name}] {'FAILED' if status else 'passed'} in {elapsed:.1f}s", flush=True)
-            print(log, end="", flush=True)
-            if status:
-                failures.append(name)
+    for name, (status, log, elapsed) in run_checks(checks, args.gut.resolve(), args.jobs, report_workers):
+        print(f"[{name}] {'FAILED' if status else 'passed'} in {elapsed:.1f}s", flush=True)
+        print(log, end="", flush=True)
+        if status:
+            failures.append(name)
     print(f"{len(checks) - len(failures)}/{len(checks)} checks passed in {perf_counter() - start:.1f}s")
     if failures:
         sys.exit("Failed checks: " + ", ".join(sorted(failures)))

@@ -2,6 +2,7 @@
 
 import argparse
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from graphlib import TopologicalSorter
 from importlib import import_module
 import os
@@ -9,7 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from check_cli import CHECKS
+from check_cli import ARCHES, CHECKS, REPORT_JOB_LIMIT
 from plan_work import overlapping_edits, plan_work, read_features, read_work_items, valid_path
 
 
@@ -48,6 +49,39 @@ def require_file(path: Path | None, flag: str, checks: str) -> Path:
     return path.resolve()
 
 
+def split_jobs(cli_count: int, graph_count: int, jobs: int, *, cli_limit: int) -> tuple[int, int]:
+    total = cli_count + graph_count
+    budget = min(jobs, cli_limit + graph_count)
+    graph_share = (budget * graph_count + total // 2) // total
+    graph_jobs = min(graph_count, budget - 1, max(1, budget - cli_limit, graph_share))
+    return budget - graph_jobs, graph_jobs
+
+
+def run_parallel(commands: list[list[str | Path]]) -> int:
+    failure: int | OSError = 0
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tasks = [pool.submit(
+            subprocess.run, command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            encoding="utf-8", errors="replace", env=env,
+        ) for command in commands]
+        for command, task in zip(commands, tasks):
+            script = Path(command[2]).name
+            try:
+                result = task.result()
+            except OSError as error:
+                print(f"[{script}] {error}", file=sys.stderr, flush=True)
+                failure = failure or error
+            else:
+                print(f"[{script}] Exit {result.returncode}", flush=True)
+                if result.stdout:
+                    print(result.stdout, end="" if result.stdout.endswith("\n") else "\n", flush=True)
+                failure = failure or result.returncode
+    if isinstance(failure, OSError):
+        raise failure
+    return failure
+
+
 def run_workflows(
     workflows: list[str], *, gut: Path | None, graph: Path | None, browser: Path | None, jobs: int | None,
 ) -> int:
@@ -62,18 +96,31 @@ def run_workflows(
         browser = require_file(browser, "--browser", "report probes" if reports else "graph probes")
 
     commands = []
-    options = ["--jobs", str(jobs)] if jobs is not None else []
+    cli_options = graph_options = ["--jobs", str(jobs)] if jobs is not None else []
+    parallel = jobs is not None and jobs > 1 and bool(graphs) and bool(cli or reports)
+    if parallel:
+        cli_count = len(cli)
+        if "compare" in cli:
+            cli_count += len(ARCHES) - 1
+        report_limit = min(REPORT_JOB_LIMIT, len(reports)) if cli else len(reports)
+        cli_jobs, graph_jobs = split_jobs(cli_count + len(reports), len(graphs), jobs,
+                                         cli_limit=cli_count + report_limit)
+        cli_options = ["--jobs", str(cli_jobs)]
+        graph_options = ["--jobs", str(graph_jobs)]
     if cli:
         report_options = ["--browser", str(browser), "--report-only", *reports] if reports else []
-        commands.append(["check_cli.py", gut, *options, *report_options, "--only", *cli])
+        commands.append(["check_cli.py", gut, *cli_options, *report_options, "--only", *cli])
     elif reports:
-        commands.append(["check_report.py", gut, browser, *options, "--only", *reports])
+        commands.append(["check_report.py", gut, browser, *cli_options, "--only", *reports])
     if graphs:
-        commands.append(["check_graph_view.py", graph, "--browser", browser, *options, "--only", *graphs])
-
+        commands.append(["check_graph_view.py", graph, "--browser", browser, *graph_options, "--only", *graphs])
+    invocations = [[sys.executable, "-B", TOOLS / script, *args] for script, *args in commands]
+    if parallel:
+        print(f"Running checks in parallel (CLI/report workers: {cli_jobs}, graph workers: {graph_jobs})", flush=True)
+        return run_parallel(invocations)
     status = 0
-    for script, *args in commands:
-        result = subprocess.run([sys.executable, "-B", TOOLS / script, *args], cwd=ROOT)
+    for command in invocations:
+        result = subprocess.run(command, cwd=ROOT)
         status = status or result.returncode
     return status
 

@@ -1,12 +1,18 @@
 """Exercise focused workflow selection and ownership checks in temporary repositories."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
+from runpy import run_path
 from shutil import copyfile
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier, Event
 import unittest
+from unittest.mock import patch
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -15,7 +21,9 @@ import json
 from pathlib import Path
 import sys
 
-CHECKS = {"reading": None, "navigation": None, "prototype": None}
+ARCHES = ("test-a", "test-b", "test-c")
+REPORT_JOB_LIMIT = 3
+CHECKS = {"reading": None, "navigation": None, "prototype": None, "compare": None}
 
 if __name__ == "__main__":
     Path("invoked.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
@@ -147,12 +155,12 @@ class CheckWorkTests(unittest.TestCase):
         self.write_work("b", ["core/b/"], ["report:copy-context", "report:commands-narrow"])
         self.write("gut.exe")
         self.write("chrome.exe")
-        result = self.invoke("a", "b", "--gut", "gut.exe", "--browser", "chrome.exe", "--jobs", "1")
+        result = self.invoke("a", "b", "--gut", "gut.exe", "--browser", "chrome.exe", "--jobs", "5")
         self.assertEqual(result.returncode, 8, result.stderr)
         invocation = json.loads((self.root / "invoked-report.json").read_text(encoding="utf-8"))
         self.assertEqual(invocation, [
             str((self.root / "gut.exe").resolve()), str((self.root / "chrome.exe").resolve()),
-            "--jobs", "1", "--only", "commands-narrow", "copy-context",
+            "--jobs", "5", "--only", "commands-narrow", "copy-context",
         ])
         self.assertFalse((self.root / "invoked.json").exists())
 
@@ -183,35 +191,100 @@ class CheckWorkTests(unittest.TestCase):
         self.write_work("b", ["core/b/"], ["graph:viewport", "graph:selection"])
         self.write("graph folder/graph.exe")
         self.write("chrome.exe")
-        result = self.invoke("a", "b", "--graph", "graph folder/graph.exe", "--browser", "chrome.exe", "--jobs", "2")
+        result = self.invoke("a", "b", "--graph", "graph folder/graph.exe", "--browser", "chrome.exe", "--jobs", "5")
         self.assertEqual(result.returncode, 9, result.stderr)
         invocation = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))
         self.assertEqual(invocation["args"], [
             str((self.root / "graph folder/graph.exe").resolve()),
-            "--browser", str((self.root / "chrome.exe").resolve()), "--jobs", "2", "--only", "selection", "viewport",
+            "--browser", str((self.root / "chrome.exe").resolve()), "--jobs", "5", "--only", "selection", "viewport",
         ])
         self.assertFalse(invocation["after_cli"])
         self.assertFalse((self.root / "invoked.json").exists())
         self.assertFalse((self.root / "invoked-report.json").exists())
 
-    def test_graph_probes_run_after_cli_and_reports_with_all_required_files(self):
+    def test_graph_probes_run_after_cli_without_explicit_parallel_jobs(self):
         self.write_work("a", ["core/a/"], ["reading", "report:copy-context", "graph:viewport"])
         for path in ("gut.exe", "graph.exe", "chrome.exe"):
             self.write(path)
-        result = self.invoke("a", "--gut", "gut.exe", "--graph", "graph.exe", "--browser", "chrome.exe", "--jobs", "3")
-        self.assertEqual(result.returncode, 7, result.stderr)
-        invocation = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
-        self.assertEqual(invocation, [
-            str((self.root / "gut.exe").resolve()), "--jobs", "3", "--browser", str((self.root / "chrome.exe").resolve()),
-            "--report-only", "copy-context", "--only", "reading",
+        executables = ("--gut", "gut.exe", "--graph", "graph.exe", "--browser", "chrome.exe")
+        browser = str((self.root / "chrome.exe").resolve())
+        for options in ((), ("--jobs", "1")):
+            with self.subTest(options=options):
+                result = self.invoke("a", *executables, *options)
+                self.assertEqual(result.returncode, 7, result.stderr)
+                self.assertNotIn("Running checks in parallel", result.stdout)
+                cli = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
+                self.assertEqual(cli, [
+                    str((self.root / "gut.exe").resolve()), *options, "--browser", browser,
+                    "--report-only", "copy-context", "--only", "reading",
+                ])
+                graph = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))
+                self.assertEqual(graph["args"], [
+                    str((self.root / "graph.exe").resolve()), "--browser", browser, *options, "--only", "viewport",
+                ])
+                self.assertTrue(graph["after_cli"])
+                self.assertFalse((self.root / "invoked-report.json").exists())
+                (self.root / "invoked.json").unlink()
+
+    def test_mixed_runners_allocate_an_explicit_worker_budget(self):
+        for path in ("gut.exe", "graph.exe", "chrome.exe"):
+            self.write(path)
+        executables = ("--gut", "gut.exe", "--graph", "graph.exe", "--browser", "chrome.exe")
+        for workflows, jobs, first_runner, expected in [
+            (["reading", "navigation", "prototype", "graph:viewport", "graph:selection"], 4, "cli", (2, 2)),
+            (["reading", "report:copy-context", "graph:viewport", "graph:selection"], 3, "cli", (1, 2)),
+            (["reading", "graph:viewport", "graph:selection"], 2, "cli", (1, 1)),
+            (["compare", "graph:viewport"], 4, "cli", (3, 1)),
+            (["report:copy-context", "graph:viewport", "graph:selection"], 9, "report", (1, 2)),
+        ]:
+            with self.subTest(workflows=workflows, jobs=jobs):
+                self.write_work("a", ["core/a/"], workflows)
+                result = self.invoke("a", *executables, "--jobs", str(jobs))
+                self.assertEqual(result.returncode, 7 if first_runner == "cli" else 8, result.stderr)
+                filename = "invoked.json" if first_runner == "cli" else "invoked-report.json"
+                first = json.loads((self.root / filename).read_text(encoding="utf-8"))
+                graph = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))["args"]
+                self.assertEqual(tuple(int(args[args.index("--jobs") + 1]) for args in (first, graph)), expected)
+                (self.root / filename).unlink()
+                (self.root / "invoked-graph.json").unlink()
+
+    def test_mixed_runners_overlap_and_keep_the_first_failure_in_command_order(self):
+        for path in ("gut.exe", "graph.exe", "chrome.exe"):
+            self.write(path)
+        with patch.dict(sys.modules), patch.object(sys, "path", [str(self.tools), *sys.path]):
+            run = run_path(str(self.tools / "check_work.py"))["run_workflows"]
+
+        both_started = Barrier(2, timeout=5)
+        graph_finished = Event()
+        futures = []
+
+        # Let the second command's future complete before the first runner returns.
+        class RendezvousPool(ThreadPoolExecutor):
+            def submit(self, fn, /, *args, **kwargs):
+                future = super().submit(fn, *args, **kwargs)
+                futures.append(future)
+                if len(futures) == 2:
+                    future.add_done_callback(lambda _: graph_finished.set())
+                return future
+
+        def finish(command, **options):
+            script = Path(command[2]).name
+            both_started.wait()
+            if script == "check_graph_view.py":
+                return subprocess.CompletedProcess(command, 9, stdout="graph probe failure\n")
+            self.assertEqual(script, "check_cli.py")
+            self.assertTrue(graph_finished.wait(timeout=5))
+            return subprocess.CompletedProcess(command, 7, stdout="CLI workflow failure\n")
+
+        with patch.dict(run.__globals__, ThreadPoolExecutor=RendezvousPool), \
+                patch.object(subprocess, "run", side_effect=finish), redirect_stdout(StringIO()) as output:
+            status = run(["reading", "report:copy-context", "graph:viewport"],
+                         gut=self.root / "gut.exe", graph=self.root / "graph.exe", browser=self.root / "chrome.exe",
+                         jobs=2)
+        self.assertEqual(status, 7)
+        self.assertEqual(output.getvalue().splitlines()[-4:], [
+            "[check_cli.py] Exit 7", "CLI workflow failure", "[check_graph_view.py] Exit 9", "graph probe failure",
         ])
-        invocation = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))
-        self.assertEqual(invocation["args"], [
-            str((self.root / "graph.exe").resolve()),
-            "--browser", str((self.root / "chrome.exe").resolve()), "--jobs", "3", "--only", "viewport",
-        ])
-        self.assertTrue(invocation["after_cli"])
-        self.assertFalse((self.root / "invoked-report.json").exists())
 
     def test_graph_probes_validate_all_required_paths_before_launch(self):
         self.write_work("a", ["core/a/"], ["graph:viewport"])
@@ -221,7 +294,9 @@ class CheckWorkTests(unittest.TestCase):
         self.assert_rejected("--gut is required", "a", "b", "--graph", "graph.exe", "--browser", "chrome.exe")
         self.assert_rejected("--graph is required", "a", "b", "--gut", "gut.exe", "--browser", "chrome.exe")
         self.assert_rejected("Cannot find missing.exe", "a", "b", "--gut", "gut.exe", "--graph", "missing.exe",
-                             "--browser", "chrome.exe")
+                             "--browser", "chrome.exe", "--jobs", "3")
+        self.assert_rejected("Cannot find missing.exe", "a", "b", "--gut", "gut.exe", "--graph", "graph.exe",
+                             "--browser", "missing.exe", "--jobs", "3")
         self.assert_rejected("--jobs must be positive", "a", "--graph", "graph.exe", "--browser", "chrome.exe",
                              "--jobs", "0")
 
