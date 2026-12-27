@@ -45,6 +45,8 @@ gut name-history gcd
 
 When opening a program, Gutted reads embedded DWARF and looks for matching debug files beside the program. You can supply a local file with `gut import symbols FILE`. Supported companions include PDB, separate ELF debug files and split DWARF in `.dwo` or `.dwp` files. The project saves a copy of each accepted file. Symbol lookup works offline.
 
+For PDB files, Gutted shows the text of Microsoft `Debug` / `AssertFail` annotations as comments beside the corresponding instructions. A constructor whose debug record specifies a void result and an object pointer uses the pointer as its return type. Other recorded return types stay intact.
+
 Try the [debug fixture](../../core/debuginfo/testdata/README.md) built from `data_types.c`. It contains the debug sections only. From the repository root, with `gut` on your path, inspect the compiler's type and line records.
 
 ```sh
