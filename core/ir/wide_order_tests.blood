@@ -1,0 +1,130 @@
+namespace gutted.ir
+
+priv fn order_slices(mut f: Function, x: ValueId, shift: Op, narrow: bool, at: u64) -> (ValueId, ValueId) {
+    let width = f.width(x)
+    let count = f.push(.Constant, width, [], 4 * width.to_u64(), NOWHERE)
+    let shifted = f.push(shift, width, [x, count], 0, f.one_origin(at))
+    let high = if narrow { f.push(.Truncate, width / 2, [shifted], 0, f.one_origin(at + 1)) } else { shifted }
+    let low = f.push(.Truncate, width / 2, [x], 0, f.one_origin(at + 2))
+    (high, low)
+}
+
+test "wide ordering uses the sign of the high half and the tie rule of the low half" {
+    let rules = Rules.new(true)?
+    for width in [2u8, 4, 8] {
+        let half = mask_of(width / 2)
+        let sign = sign_of(width)
+        let edges = [0u64, 1, half >> 1, half, half + 1, sign - 1, sign, sign + half, mask_of(width)]
+        for (outer, upper, tie, lower, shift, narrow, expected) in [
+            (Op.Or, Op.SignedLess, Op.Eq, Op.Less, Op.Shr, true, Op.SignedLess),
+            (.Or, .Less, .Eq, .LessEqual, .Sar, true, .LessEqual),
+            (.And, .SignedLessEqual, .Ne, .LessEqual, .Shr, true, .SignedLessEqual),
+            (.And, .LessEqual, .Ne, .Less, .Shr, true, .Less),
+            (.Select, .SignedLess, .Eq, .LessEqual, .Sar, false, .SignedLessEqual),
+            (.Select, .SignedLessEqual, .Ne, .Less, .Shr, false, .Less),
+        ] {
+            let f = Function.new(0)
+            let x = f.input(.Parameter(0), width)
+            let y = f.input(.Parameter(1), width)
+            let (h, l) = order_slices(mut f, x, shift, narrow, 10)
+            let (k, r) = order_slices(mut f, y, shift, narrow, 20)
+            let high = f.push(upper, 1, [h, k], 0, f.one_origin(30))
+            let guard = f.push(tie, 1, [k, h], 0, f.one_origin(31))
+            let low = f.push(lower, 1, [l, r], 0, f.one_origin(32))
+            let test_value = if outer is .Select {
+                f.push(.Select, 1, if tie is .Eq { [guard, low, high] } else { [guard, high, low] }, 0, f.one_origin(34))
+            } else {
+                let part = f.push(if outer is .Or { .And } else { .Or }, 1, [low, guard], 0, f.one_origin(33))
+                f.push(outer, 1, [part, high], 0, f.one_origin(34))
+            }
+            f.blocks.push(.{ end: .Return { value: .Some(test_value) } })
+            for optimized in [false, true] {
+                if optimized {
+                    f = f.simplify(rules)
+                    let id = result_of(f)?
+                    assert f.op(id) == expected
+                    assert f.width(f.arg(id, 0)) == width && f.values.len() == 3
+                    if outer is .Or {
+                        assert f.addresses(f.values[id.index].origin) == [10, 11, 12, 20, 21, 22, 30, 31, 32, 33, 34]
+                    }
+                }
+                assert f.faults() == []
+                let world = World.new()
+                for a in edges {
+                    for c in edges {
+                        let answer = fold(expected, 1, width, a, c, 0) ?? fail NotFound {}
+                        assert f.run([a, c], mut world, 1) == .Returned(.Some(answer))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "wide equality and inequality keep both 128 bit loads and compare every bit" {
+    let rules = Rules.new(true)?
+    for op in [Op.Eq, .Ne] {
+        let f = Function.new(0)
+        let p = f.input(.Parameter(0), 8)
+        let q = f.input(.Parameter(1), 8)
+        let x = f.push(.Load, 16, [p], 0, NOWHERE)
+        let y = f.push(.Load, 16, [q], 0, NOWHERE)
+        let (h, l) = order_slices(mut f, x, .Sar, true, 10)
+        let (k, r) = order_slices(mut f, y, .Shr, true, 20)
+        let high = f.push(op, 1, [h, k], 0, NOWHERE)
+        let low = f.push(op, 1, [r, l], 0, NOWHERE)
+        let both = f.push(if op is .Eq { .And } else { .Or }, 1, [low, high], 0, NOWHERE)
+        f.blocks.push(.{ effects: [x, y], end: .Return { value: .Some(both) } })
+        for optimized in [false, true] {
+            if optimized {
+                f = f.simplify(rules)
+                let id = result_of(f)?
+                assert f.op(id) == op && f.width(f.arg(id, 0)) == 16
+                assert f.blocks[0].effects.len() == 2
+            }
+            assert f.faults() == []
+            let world = World.new()
+            world.store(8, 8, std.u64.MAX)
+            world.store(24, 8, std.u64.MAX)
+            assert f.run([0, 16], mut world, 1) == .Returned(.Some(if op is .Eq { 1 } else { 0 }))
+            for i in 0u64..16 {
+                let byte = world.read(16 + i)
+                world.write(16 + i, byte ^ 0x80)
+                assert f.run([0, 16], mut world, 1) == .Returned(.Some(if op is .Eq { 0 } else { 1 }))
+                world.write(16 + i, byte)
+            }
+        }
+    }
+}
+
+test "wide comparisons reject mismatched slices, guards and signed low words" {
+    let rules = Rules.new(true)?
+    let b = Builder.new(Function.new(0), rules)
+    let x = b.f.input(.Parameter(0), 8)
+    let y = b.f.input(.Parameter(1), 8)
+    let z = b.f.input(.Parameter(2), 8)
+    let (h, l) = order_slices(mut b.f, x, .Shr, true, 10)
+    let (k, r) = order_slices(mut b.f, y, .Shr, true, 20)
+    let (m, s) = order_slices(mut b.f, z, .Shr, true, 30)
+    let off = b.make(.Shr, 8, [x, b.constant(8, 31, NOWHERE)], 0, NOWHERE)
+    let overlap = b.make(.Truncate, 4, [off], 0, NOWHERE)
+    let high = b.make(.Less, 1, [h, k], 0, NOWHERE)
+    let tie = b.make(.Eq, 1, [h, k], 0, NOWHERE)
+    let low = b.make(.Less, 1, [l, r], 0, NOWHERE)
+    for (upper, guard, lower) in [
+        (high, tie, b.make(.Less, 1, [r, l], 0, NOWHERE)),
+        (high, tie, b.make(.Less, 1, [l, s], 0, NOWHERE)),
+        (high, tie, b.make(.SignedLess, 1, [l, r], 0, NOWHERE)),
+        (high, b.make(.Eq, 1, [h, m], 0, NOWHERE), low),
+        (high, b.make(.Ne, 1, [h, k], 0, NOWHERE), low),
+        (b.make(.LessEqual, 1, [h, k], 0, NOWHERE), tie, low),
+        (b.make(.Less, 1, [overlap, k], 0, NOWHERE), b.make(.Eq, 1, [overlap, k], 0, NOWHERE), low),
+    ] {
+        let part = b.make(.And, 1, [guard, lower], 0, NOWHERE)
+        let result = b.make(.Or, 1, [upper, part], 0, NOWHERE)
+        assert b.f.op(result) == .Or
+    }
+    let different = b.make(.Eq, 1, [l, s], 0, NOWHERE)
+    let both = b.make(.And, 1, [tie, different], 0, NOWHERE)
+    assert b.f.op(both) == .And
+}
