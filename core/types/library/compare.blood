@@ -1,0 +1,267 @@
+namespace gutted.types
+
+@derive(Copy, Eq, std.Name)
+pub enum CatalogChange { Added, Removed, Changed }
+
+@derive(Eq)
+pub struct CatalogDifference {
+    pub change: CatalogChange
+    pub module: str
+    pub name: str
+    pub path: str
+    pub left: str
+    pub right: str
+}
+
+priv struct CatalogCause { path: str, left: str, right: str }
+
+priv struct CatalogSide {
+    contents: CatalogContents
+    declarations: Map<gutted.model.TypeId, u64>
+    c: Header
+}
+
+priv struct CatalogWalk {
+    left: u64 = 1_000_000
+    active: Set<gutted.model.TypeId> = Set.new()
+}
+
+pub struct CatalogComparison {
+    priv left: CatalogSide
+    priv right: CatalogSide
+    priv next_left: u64 = 0
+    priv next_right: u64 = 0
+    priv walk: CatalogWalk = .{}
+}
+
+priv fn comparison_side(target: Target, move contents: CatalogContents) -> CatalogSide {
+    let c = Header { sizes: Sizes { target } }
+    let declarations: Map<gutted.model.TypeId, u64> = Map.new()
+    for i in 0..contents.declarations.len() {
+        let name = contents.declarations[i].name
+        let id = gutted.model.TypeId.of(name)
+        c.names.insert(id, name.clone())
+        declarations.insert(id, i)
+    }
+    .{ contents: move contents, declarations: move declarations, c: move c }
+}
+
+pub fn CatalogComparison.new(target: Target, move left: CatalogContents, move right: CatalogContents) -> CatalogComparison {
+    .{ left: comparison_side(target, move left), right: comparison_side(target, move right) }
+}
+
+priv fn CatalogWalk.step(mut walk: CatalogWalk, path: str, depth: u64) fails { Invalid } {
+    if depth > 64 { fail Invalid { message: "Type library comparison reached its nesting limit of 64." } }
+    if walk.left == 0 || path.len() > 16_384 {
+        fail Invalid { message: "Type library comparison reached its traversal work limit." }
+    }
+    walk.left -= 1
+}
+
+priv fn catalog_child(path: str, part: str) -> str { if path.is_empty() { part.clone() } else { "$path.$part" } }
+
+priv fn catalog_cause(path: str, left: str, right: str) -> Option<CatalogCause> {
+    .Some(.{ path: if path.is_empty() { "definition" } else { path.clone() }, left: left.clone(), right: right.clone() })
+}
+
+priv fn catalog_c_type(side: CatalogSide, of: gutted.model.Type, name: str = "") -> str {
+    if (try side.c.declarator(of, name)).ok() is .Some(text) { return text }
+    match of {
+        .Named(id) => side.c.names.lookup(id) ?? "named type ${std.json.encode(id)}",
+        .Pointer(_) => "pointer", .Array { .. } => "array", .Function(_) => "function",
+        .Const(_) => "const-qualified type", .Volatile(_) => "volatile-qualified type",
+        _ => std.json.encode(of),
+    }
+}
+
+priv fn catalog_shape_label(side: CatalogSide, shape: gutted.model.Shape) -> str {
+    match shape {
+        .Struct { size, .. } => "struct ($size bytes)",
+        .Union { size, .. } => "union ($size bytes)",
+        .Enum { size, signed, .. } => "${if signed { "signed" } else { "unsigned" }} enum ($size bytes)",
+        .Alias(of) => "typedef ${catalog_c_type(side, of)}",
+    }
+}
+
+priv fn compare_catalog_named(
+    left: CatalogSide, right: CatalogSide, mut walk: CatalogWalk, id: gutted.model.TypeId, path: str, depth: u64,
+) -> Option<CatalogCause> fails { Invalid } {
+    let a = left.declarations.lookup(id)
+    let b = right.declarations.lookup(id)
+    if a.is_none() && b.is_none() { return .None }
+    if a is .Some(old) && b is .Some(new) {
+        // A recursive back edge ends this branch. Other fields still need comparison.
+        if !walk.active.insert(id) { return .None }
+        let result = try compare_catalog_shape(left, right, mut walk,
+            left.contents.declarations[old].shape, right.contents.declarations[new].shape, path, depth)
+        let _ = walk.active.remove(id)
+        return result?
+    }
+    let old = if a is .Some(i) { catalog_shape_label(left, left.contents.declarations[i].shape) } else { "" }
+    let new = if b is .Some(i) { catalog_shape_label(right, right.contents.declarations[i].shape) } else { "" }
+    catalog_cause(path, old, new)
+}
+
+priv fn compare_catalog_type(
+    left: CatalogSide, right: CatalogSide, mut walk: CatalogWalk,
+    a: gutted.model.Type, b: gutted.model.Type, path: str, depth: u64,
+) -> Option<CatalogCause> fails { Invalid } {
+    walk.step(path, depth)?
+    match (a, b) {
+        (.Named(x), .Named(y)) if x == y => compare_catalog_named(left, right, mut walk, x, path, depth + 1)?,
+        (.Pointer(x), .Pointer(y)) => compare_catalog_type(left, right, mut walk, x, y, catalog_child(path, "pointee"), depth + 1)?,
+        (.Const(x), .Const(y)) | (.Volatile(x), .Volatile(y)) =>
+            compare_catalog_type(left, right, mut walk, x, y, catalog_child(path, "qualified"), depth + 1)?,
+        (.Array { of: x, count: nx }, .Array { of: y, count: ny }) => {
+            if nx != ny { return catalog_cause(catalog_child(path, "count"), "$nx", "$ny") }
+            compare_catalog_type(left, right, mut walk, x, y, catalog_child(path, "element"), depth + 1)?
+        },
+        (.Function(x), .Function(y)) => compare_catalog_prototype(left, right, mut walk, x, y, path, depth + 1)?,
+        _ => if a == b { .None } else { catalog_cause(path, catalog_c_type(left, a), catalog_c_type(right, b)) },
+    }
+}
+
+priv fn compare_catalog_prototype(
+    left: CatalogSide, right: CatalogSide, mut walk: CatalogWalk,
+    a: gutted.model.Prototype, b: gutted.model.Prototype, path: str, depth: u64,
+) -> Option<CatalogCause> fails { Invalid } {
+    walk.step(path, depth)?
+    let result = compare_catalog_type(left, right, mut walk, a.result, b.result, catalog_child(path, "result"), depth + 1)?
+    if result.is_some() { return result }
+    let (na, nb) = (a.parameters.len(), b.parameters.len())
+    for i in 0..std.num.min(na, nb) {
+        let arg = compare_catalog_type(left, right, mut walk, a.parameters[i].of, b.parameters[i].of,
+            catalog_child(path, "parameters[$i].type"), depth + 1)?
+        if arg.is_some() { return arg }
+    }
+    if na != nb { return catalog_cause(catalog_child(path, "parameter-count"), "$na", "$nb") }
+    if a.variadic != b.variadic { return catalog_cause(catalog_child(path, "variadic"), "${a.variadic}", "${b.variadic}") }
+    if a.convention != b.convention { return catalog_cause(catalog_child(path, "convention"), a.convention, b.convention) }
+    .None
+}
+
+priv fn catalog_bits(bits: Option<gutted.model.Bits>) -> str {
+    if bits is .Some(b) { "${b.first}:${b.count}" } else { "" }
+}
+
+priv fn compare_catalog_fields(
+    left: CatalogSide, right: CatalogSide, mut walk: CatalogWalk,
+    a: [gutted.model.Field], b: [gutted.model.Field], path: str, depth: u64,
+) -> Option<CatalogCause> fails { Invalid } {
+    for i in 0..std.num.min(a.len, b.len) {
+        walk.step(path, depth)?
+        let x = a[i]
+        let y = b[i]
+        if x.name != y.name { return catalog_cause(catalog_child(path, "fields[$i].name"), x.name, y.name) }
+        let member = if x.name.is_empty() { "$i" } else { x.name.clone() }
+        let field = catalog_child(path, "fields[$member]")
+        let of = compare_catalog_type(left, right, mut walk, x.of, y.of, catalog_child(field, "type"), depth + 1)?
+        if of.is_some() { return of }
+        if x.offset != y.offset { return catalog_cause(catalog_child(field, "offset"), "${x.offset}", "${y.offset}") }
+        if x.bits != y.bits { return catalog_cause(catalog_child(field, "bits"), catalog_bits(x.bits), catalog_bits(y.bits)) }
+    }
+    if a.len != b.len { return catalog_cause(catalog_child(path, "field-count"), "${a.len}", "${b.len}") }
+    .None
+}
+
+priv fn compare_catalog_shape(
+    left: CatalogSide, right: CatalogSide, mut walk: CatalogWalk,
+    a: gutted.model.Shape, b: gutted.model.Shape, path: str, depth: u64,
+) -> Option<CatalogCause> fails { Invalid } {
+    walk.step(path, depth)?
+    match (a, b) {
+        (.Struct { size: sa, fields: x }, .Struct { size: sb, fields: y }) |
+        (.Union { size: sa, fields: x }, .Union { size: sb, fields: y }) => {
+            let fields = compare_catalog_fields(left, right, mut walk, x, y, path, depth)?
+            if fields.is_some() { return fields }
+            if sa != sb { return catalog_cause(catalog_child(path, "size"), "$sa", "$sb") }
+            .None
+        },
+        (.Enum { size: sa, signed: xa, members: x }, .Enum { size: sb, signed: xb, members: y }) => {
+            if sa != sb { return catalog_cause(catalog_child(path, "size"), "$sa", "$sb") }
+            if xa != xb { return catalog_cause(catalog_child(path, "signed"), "$xa", "$xb") }
+            for i in 0..std.num.min(x.len(), y.len()) {
+                walk.step(path, depth)?
+                if x[i].name != y[i].name { return catalog_cause(catalog_child(path, "members[$i].name"), x[i].name, y[i].name) }
+                if x[i].value != y[i].value {
+                    return catalog_cause(catalog_child(path, "members[${x[i].name}].value"),
+                        enum_number(x[i].value, sa, xa), enum_number(y[i].value, sb, xb))
+                }
+            }
+            if x.len() != y.len() { return catalog_cause(catalog_child(path, "member-count"), "${x.len()}", "${y.len()}") }
+            .None
+        },
+        (.Alias(x), .Alias(y)) => compare_catalog_type(left, right, mut walk, x, y, catalog_child(path, "target"), depth + 1)?,
+        _ => catalog_cause(catalog_child(path, "kind"), catalog_shape_label(left, a), catalog_shape_label(right, b)),
+    }
+}
+
+@derive(Copy)
+priv enum CatalogItem { Declaration(u64), Prototype(u64) }
+
+priv fn CatalogSide.item(side: CatalogSide, index: u64) -> Option<CatalogItem> {
+    let types = side.contents.declarations.len()
+    if index < types { return .Some(.Declaration(index)) }
+    let i = index - types
+    if i < side.contents.prototypes.len() { .Some(.Prototype(i)) } else { .None }
+}
+
+priv fn CatalogSide.key(side: CatalogSide, item: CatalogItem) -> (u8, str, str) {
+    match item {
+        .Declaration(i) => (0, "type", side.contents.declarations[i].name.clone()),
+        .Prototype(i) => (1, side.contents.prototypes[i].library.clone(), side.contents.prototypes[i].name.clone()),
+    }
+}
+
+priv fn CatalogSide.label(side: CatalogSide, item: CatalogItem) -> str {
+    match item {
+        .Declaration(i) => side.contents.source("", side.contents.declarations[i].name) ?? "",
+        .Prototype(i) => side.contents.source(side.contents.prototypes[i].library, side.contents.prototypes[i].name) ?? "",
+    }
+}
+
+priv fn compare_catalog_item(
+    left: CatalogSide, right: CatalogSide, mut walk: CatalogWalk, a: CatalogItem, b: CatalogItem, name: str,
+) -> Option<CatalogCause> fails { Invalid } {
+    if a is .Declaration(_) { return compare_catalog_named(left, right, mut walk, gutted.model.TypeId.of(name), "", 0)? }
+    let .Prototype(i) = a else { return .None }
+    let .Prototype(j) = b else { return .None }
+    let old = left.contents.prototypes[i]
+    let new = right.contents.prototypes[j]
+    let signature = compare_catalog_prototype(left, right, mut walk, old.prototype, new.prototype, "", 0)?
+    if signature.is_some() { return signature }
+    if old.never_returns != new.never_returns { return catalog_cause("never-returns", "${old.never_returns}", "${new.never_returns}") }
+    .None
+}
+
+/// Emit one first cause per changed item. Parsed catalogs are sorted by declaration name and then by module and prototype name.
+pub fn CatalogComparison.next(mut compare: CatalogComparison) -> Option<CatalogDifference> fails { Invalid } {
+    loop {
+        let a = compare.left.item(compare.next_left)
+        let b = compare.right.item(compare.next_right)
+        if a.is_none() && b.is_none() { return .None }
+        compare.walk.step("", 0)?
+        if a is .Some(old) && b is .Some(new) {
+            let key = compare.left.key(old)
+            let other = compare.right.key(new)
+            if key == other {
+                compare.next_left += 1
+                compare.next_right += 1
+                if compare_catalog_item(compare.left, compare.right, mut compare.walk, old, new, key.2)? is .Some(cause) {
+                    return .Some(.{ change: .Changed, module: key.1, name: key.2, path: cause.path, left: cause.left, right: cause.right })
+                }
+                continue
+            }
+        }
+        if a is .Some(old) && (b.is_none() || compare.left.key(old) < compare.right.key(b ?? old)) {
+            compare.next_left += 1
+            let (_, module, name) = compare.left.key(old)
+            return .Some(.{ change: .Removed, module, name, path: "definition", left: compare.left.label(old), right: "" })
+        }
+        if b is .Some(new) {
+            compare.next_right += 1
+            let (_, module, name) = compare.right.key(new)
+            return .Some(.{ change: .Added, module, name, path: "definition", left: "", right: compare.right.label(new) })
+        }
+    }
+}
