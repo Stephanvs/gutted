@@ -259,6 +259,7 @@ int main(void)
 
         size_t text_size = i % (sizeof original.text / 2 + 1);
         ARRAY(format_double, text, text_size, i % 21 - 10, i % 7, wide, arg);
+        ARRAY(format_utf8, text, text_size, arg);
         ARRAY(format_float, text, text_size, single, arg);
         ARRAY(format_spills, text, sizeof original.text, arg, wide);
 

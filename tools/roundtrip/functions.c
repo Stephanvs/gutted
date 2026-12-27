@@ -493,6 +493,12 @@ EXAMPLE int format_double(char *out, size_t count, int width, int precision, dou
     return snprintf(out, count, "%*.*f:%d", width, precision, value, tag);
 }
 
+/* UTF-8 bytes followed by digits that could extend a C escape. */
+EXAMPLE int format_utf8(char *out, size_t count, int tag)
+{
+    return snprintf(out, count, "\303\251A\342\202\254f\360\237\231\2027:%d", tag);
+}
+
 EXAMPLE int format_float(char *out, size_t count, float value, int tag)
 {
     int first = snprintf(out, count, "%.7g", value);
