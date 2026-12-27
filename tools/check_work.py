@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from check_cli import CHECKS
-from plan_work import plan_work, read_features, read_work_items, valid_path
+from plan_work import overlapping_edits, plan_work, read_features, read_work_items, valid_path
 
 
 TOOLS = Path(__file__).resolve().parent
@@ -97,6 +97,23 @@ def changed_files(base: str) -> set[str]:
     }
 
 
+def affected_work(work: dict, changed: set[str]) -> list[str]:
+    paths = sorted(changed)
+    names = []
+    matched = set()
+    for name, item in work.items():
+        claims = [*item["files"], f"tools/work_items/{name}.json"]
+        if matches := overlapping_edits(claims, paths):
+            names.append(name)
+            matched.update(matches)
+    unclaimed = ", ".join(repr(path) for path in paths if path not in matched)
+    missing = ", ".join(name for name in names if not work[name]["workflows"])
+    print("Affected mode selects a subset of checks based on changed paths.", file=sys.stderr)
+    print(f"Unclaimed paths: {unclaimed or 'none'}", file=sys.stderr)
+    print(f"Affected work items with no registered checks: {missing or 'none'}", file=sys.stderr)
+    return names
+
+
 def audit_files(paths: Iterable[str], claims: Iterable[str]) -> None:
     exact = {claim for claim in claims if not claim.endswith("/")}
     directories = tuple(claim for claim in claims if claim.endswith("/"))
@@ -122,20 +139,27 @@ def main() -> int:
     audit.add_argument("--files", nargs="+", action="extend", metavar="PATH", help="audit these repository-relative files")
     audit.add_argument("--base", metavar="REV",
                        help="audit changes from this revision plus staged, unstaged, and untracked files")
-    parser.add_argument("--dry-run", action="store_true", help="list workflows without running them")
+    audit.add_argument("--affected", metavar="BASE",
+                       help="select work items affected by changes since BASE, including local edits")
+    parser.add_argument("--dry-run", "--list", action="store_true", help="list workflows without running them")
     parser.add_argument("--validate", action="store_true", help="validate all declared workflow names and exit")
     args = parser.parse_args()
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.affected is not None and (args.work_ids or args.validate):
+        parser.error("--affected cannot be combined with WORK_ID or --validate")
     if args.validate:
         if (args.work_ids or args.gut or args.graph or args.browser or args.jobs
                 or args.files or args.base is not None or args.dry_run):
             parser.error("--validate must be used on its own")
-    elif not args.work_ids:
-        parser.error("at least one WORK_ID is required unless you use --validate")
+    elif not args.work_ids and args.affected is None:
+        parser.error("at least one WORK_ID is required unless you use --affected or --validate")
     try:
         work = read_work()
-        names = dict.fromkeys(args.work_ids)
+        if args.affected is not None:
+            names = affected_work(work, changed_files(args.affected))
+        else:
+            names = list(dict.fromkeys(args.work_ids))
         workflows = workflows_for(work, work if args.validate else names)
         if args.validate:
             for name, item in work.items():
@@ -152,7 +176,7 @@ def main() -> int:
                 registry += f" and registered {' and '.join(kinds)} probes"
             print(f"Validated {len(work)} work items against {registry}.")
             return 0
-        missing = [name for name in names if not work[name]["workflows"]]
+        missing = [name for name in names if not work[name]["workflows"]] if args.affected is None else []
         requested_run = args.gut or args.graph
         if missing and requested_run:
             raise ValueError(f"these work items declare no acceptance workflows: {', '.join(missing)}")
@@ -164,6 +188,10 @@ def main() -> int:
         if missing:
             print(f"No acceptance workflows registered for: {', '.join(missing)}")
         print(f"Workflows: {' '.join(workflows)}", flush=True)
+        if args.affected is not None and not workflows:
+            if requested_run and not args.dry_run:
+                raise ValueError("no affected workflows to run")
+            print("No affected checks selected.", file=sys.stderr)
         if not requested_run or args.dry_run:
             return 0
         return run_workflows(workflows, gut=args.gut, graph=args.graph, browser=args.browser, jobs=args.jobs)

@@ -91,6 +91,12 @@ class CheckWorkTests(unittest.TestCase):
             cwd=self.root, text=True, timeout=15,
         ).strip()
 
+    def commit_base(self):
+        self.git("init", "--quiet")
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", "chore: create fixture")
+        return self.git("rev-parse", "HEAD")
+
     def assert_rejected(self, reason, *args):
         result = self.invoke(*args)
         self.assertNotEqual(result.returncode, 0)
@@ -296,6 +302,94 @@ class CheckWorkTests(unittest.TestCase):
             self.assertIn(f"shared/{path}", error)
         self.assertNotIn("core/a.blood", error)
         self.assertNotIn("output.ignored", error)
+
+    def test_affected_lists_workflows_for_changes_in_git_and_work_item_metadata(self):
+        self.write("docs/analysis/features.tsv", "id\tstatus\n" + "".join(
+            f"analysis.{name}\tplanned\n" for name in "abcdef"
+        ))
+        self.write_work("c", ["core/c.blood"], ["report:copy-context"])
+        self.write_work("d", ["core/d"], ["graph:viewport"])
+        self.write_work("e", ["core/e.blood"], ["report:commands-narrow"])
+        self.write_work("f", ["core/output.ignored"], ["graph:selection"])
+        self.write("core/c.blood")
+        self.write(".gitignore", "*.ignored\n")
+        base = self.commit_base()
+
+        self.write("core/a.blood")
+        self.git("add", "core/a.blood")
+        self.git("commit", "--quiet", "-m", "feat: change claimed file")
+        self.write("core/b/nested/staged.blood")
+        self.git("add", "core/b/nested/staged.blood")
+        self.write("core/c.blood", "changed\n")
+        self.write("core/d/untracked file.blood")
+        self.write("core/output.ignored")
+        manifest_path = self.manifests / "e.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_path.write_text(json.dumps({**manifest, "title": "Changed acceptance item"}), encoding="utf-8")
+
+        result = self.invoke("--affected", base, "--list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line = next(line for line in result.stdout.splitlines() if line.startswith("Workflows:"))
+        self.assertCountEqual(line.removeprefix("Workflows:").split(), [
+            "reading", "navigation", "prototype", "report:copy-context", "graph:viewport", "report:commands-narrow",
+        ])
+        self.assertNotIn("tools/work_items/e.json", result.stderr)
+        self.assertNotIn("core/output.ignored", result.stderr)
+        for marker in ("invoked.json", "invoked-report.json", "invoked-graph.json"):
+            self.assertFalse((self.root / marker).exists())
+
+    def test_affected_runs_deduplicated_workflows_and_reports_coverage_gaps(self):
+        self.write("docs/analysis/features.tsv", "id\tstatus\nanalysis.a\tplanned\n"
+                   "analysis.b\tplanned\nanalysis.unregistered\tplanned\n")
+        self.write_work("b", ["core/a.blood", "core/b/"], ["navigation", "prototype"])
+        self.write_work("unregistered", ["core/c/"], [])
+        self.write("gut.exe")
+        base = self.commit_base()
+        for path in ("core/a.blood", "core/c/child.blood", "core/a.blood.bak", "core/b-adjacent/child.blood"):
+            self.write(path)
+
+        for options, status in ((("--list", "--gut", "gut.exe"), 0), (("--gut", "gut.exe", "--jobs", "2"), 7)):
+            with self.subTest(options=options):
+                result = self.invoke("--affected", base, *options)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn("Unclaimed paths:", result.stderr)
+                self.assertIn("core/a.blood.bak", result.stderr)
+                self.assertIn("core/b-adjacent/child.blood", result.stderr)
+                self.assertNotIn("core/c/child.blood", result.stderr)
+                self.assertIn("Affected work items with no registered checks: unregistered", result.stderr)
+                self.assertEqual((self.root / "invoked.json").is_file(), status == 7)
+
+        invocation = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
+        self.assertEqual(invocation[:4], [str((self.root / "gut.exe").resolve()), "--jobs", "2", "--only"])
+        self.assertCountEqual(invocation[4:], ["reading", "navigation", "prototype"])
+
+    def test_affected_requires_checks_in_execution_mode(self):
+        self.write_work("b", ["core/b/"], [])
+        self.write("gut.exe")
+        base = self.commit_base()
+        self.write("core/b/unregistered.blood")
+        self.write("shared/unclaimed.blood")
+
+        for options in (("--list",), ()):
+            with self.subTest(options=options):
+                listing = self.invoke("--affected", base, *options)
+                self.assertEqual(listing.returncode, 0, listing.stderr)
+                self.assertIn("Workflows:", listing.stdout)
+                self.assertIn("No affected checks selected.", listing.stderr)
+        running = self.invoke("--affected", base, "--gut", "gut.exe")
+        self.assertNotEqual(running.returncode, 0)
+        self.assertIn("no affected workflows to run", running.stderr)
+        self.assertIn("shared/unclaimed.blood", running.stderr)
+        self.assertIn("Affected work items with no registered checks: b", running.stderr)
+        self.assertFalse((self.root / "invoked.json").exists())
+
+    def test_affected_rejects_manual_work_selection_and_audit_options(self):
+        base = self.commit_base()
+        for options in (("a",), ("--base", base), ("--files", "core/a.blood"), ("--validate",)):
+            with self.subTest(options=options):
+                error = self.assert_rejected("--affected", "--affected", base, *options)
+                self.assertIn("--affected", error.splitlines()[-1])
+                self.assertNotIn("unrecognized arguments", error)
 
 
 if __name__ == "__main__":
