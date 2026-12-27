@@ -129,6 +129,10 @@ The [native layout check](../tools/workflow_struct_reference.py) compiles a smal
 
 After integrating changes to the cases of [Request](../core/request.blood), run `python -B tools/request_json.py --write` once. Keep each variant and each named field on its own line. The [generator](../tools/request_json.py) copies the command and field documentation, defaults and annotations into groups of up to 24 cases. Each group fits within the compiler’s expansion limit for both CLI and JSON derives. The CLI assembles the groups into one command list in declaration order. The subcommand name or JSON tag selects the group that reads the arguments. Both readers use the same conversion back to `Request`. The public JSON tags and fields stay the same. CI checks the generated file with `--check`.
 
+### Update the Python client
+
+Run `python -B tools/python_client.py --write` after updating the request declarations. This generates the [Python methods](../tools/gutted.py) from the same cases as the CLI. Keep argument conversion and error handling in the [shared client](../tools/_gut_cli.py). Add a workflow against a real sample when a command introduces a new calling convention. The snapshot runner and CI use `python -B tools/python_client.py --check` to detect stale bindings.
+
 ### Generate structure commands
 
 The [command descriptors](../tools/struct_commands.py) generate the structure cases and dispatch in the Blood request type, the [CLI reference](cli.md#edit-a-structure) and the [Python client](../tools/struct_client.py). The edit rules live in the core library. After changing a descriptor, run `python -B tools/struct_commands.py --write` before updating request JSON. CI checks both generated outputs.

@@ -111,6 +111,7 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
                 ("work planner validation", [*python, "tools/plan_work.py", "--check"]),
                 ("acceptance workflow validation", [*python, "tools/check_work.py", "--validate"]),
                 ("request generator check", [*python, "tools/request_json.py", "--check"]),
+                ("Python client generator check", [*python, "tools/python_client.py", "--check"]),
                 ("structure command generator check", [*python, "tools/struct_commands.py", "--check"]),
             ]
         if test_args is not None:

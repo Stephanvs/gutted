@@ -22,6 +22,7 @@ TOOLING_STEPS = [
     ["-B", "tools/plan_work.py", "--check"],
     ["-B", "tools/check_work.py", "--validate"],
     ["-B", "tools/request_json.py", "--check"],
+    ["-B", "tools/python_client.py", "--check"],
     ["-B", "tools/struct_commands.py", "--check"],
 ]
 
