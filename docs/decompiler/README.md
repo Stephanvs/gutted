@@ -92,6 +92,8 @@ Once all four Windows x64 positions or all eight floating-point registers on Sys
 
 For a function with no calls or declared result, Gutted checks the scalar return register on every returning path. If arithmetic changes precision, it checks both widths and requires a single consistent result. For example, a single-precision sum widened to `double` keeps the rounding step before the cast. On x86-64 and AArch64 it can also recognize a function that returns a single read-only `float` or `double` directly from memory. This uses the width of the load and the return register when the file only supplies the size of the object. Conflicting exits, stores or a plausible integer result can prevent recovery. Nondefault calling conventions, fused arithmetic and extended precision still need work.
 
+An unoptimized Windows x64 leaf can leave a pointer in `RAX` after reading through it to compute a value in `XMM0`. When a straight-line function leaves an argument and a floating-point result derived from it in the two return registers, Gutted warns about the conflict and keeps the integer or pointer interpretation. Supply a prototype to select the intended result.
+
 ## Trace a constant to an instruction
 
 Open the Linux x86-64 `control_flow-O0` sample. The call to `gcd` in `main` uses the number 84. To check where that value came from, inspect the intermediate representation (IR) produced by translating the instructions.
