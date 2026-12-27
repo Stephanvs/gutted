@@ -1,0 +1,108 @@
+namespace gutted
+
+@derive(Eq)
+priv struct MemoryRun { start: u64, bytes: Vec<u8> }
+
+priv const MEMORY_EXPORT_BYTES: u64 = 16 << 20
+priv const MEMORY_EXPORT_RUNS: u64 = 131_072
+priv const MEMORY_EXPORT_CHUNK: u64 = 65_536
+
+priv fn memory_export_bound(
+    session: Session, text: Option<str>, requested: Option<gutted.model.Space>,
+) -> Option<gutted.model.Address> fails { Refusal } {
+    let .Some(bound) = text else { return .None }
+    if requested is .Some(space) && place_distance(bound) is .Some(offset) { return .Some(space.at(offset)) }
+    .Some(session.place(bound)?)
+}
+
+priv fn memory_export_range(
+    session: Session, name: Option<str>, from: Option<str>, through: Option<str>,
+) -> (gutted.model.Address, gutted.model.Address) fails { Refusal } {
+    let hint = "Choose memory or a named memory space in the program."
+    let requested: Option<gutted.model.Space> = if name is .Some(text) {
+        .Some(find_space(session, text) ?? fail Refusal.bad_input("Unknown memory space '$text'.", hint))
+    } else { .None }
+    let first = memory_export_bound(session, from, requested)?
+    let last = memory_export_bound(session, through, requested)?
+    let space = match (requested, first, last) {
+        (.Some(selected), _, _) => selected,
+        (_, .Some(at), _) | (_, _, .Some(at)) => at.space,
+        _ => gutted.model.Space.main(),
+    }
+    if space == gutted.model.Space.file() || space == gutted.model.Space.external() ||
+        (space != gutted.model.Space.main() && session.program.memory(space).is_none()) {
+        fail Refusal.bad_input("The requested address space is not a program memory space.", hint)
+    }
+    let start = first ?? space.at(0)
+    let end = last ?? space.at(std.u64.MAX)
+    if start.space != space || end.space != space { fail Refusal.bad_input("Use one memory space for the whole export.", "") }
+    if start > end { fail Refusal.bad_input("--through precedes --from.", "") }
+    (start, end)
+}
+
+/// Jump over a gap in the selected space, including gaps with denied claims.
+/// The caller checks cancellation and resolves visibility at each candidate.
+priv fn memory_region_after(session: Session, at: gutted.model.Address) -> Option<gutted.model.Address> {
+    let next: Option<gutted.model.Address> = .None
+    for id in session.layers {
+        let start = session.program.layer(id).facts.regions.above(at) ?? continue
+        if start.space != at.space || (next is .Some(before) && before <= start) { continue }
+        next = .Some(start)
+    }
+    next
+}
+
+priv fn check_memory_export_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Memory export cancelled." } }
+}
+
+priv fn initialized_runs(
+    session: Session, first: gutted.model.Address, through: gutted.model.Address,
+) -> Vec<MemoryRun> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_memory_export_cancelled()?
+    let at = first
+    let program = session.program
+    let file_size = program.file.len()
+    let runs: Vec<MemoryRun> = []
+    let buffer: Vec<u8> = Vec.filled(MEMORY_EXPORT_CHUNK, 0)
+    let remaining = MEMORY_EXPORT_BYTES
+    while at <= through {
+        check_memory_export_cancelled()?
+        let .Some(mapped) = program.region_at(at) else {
+            at = memory_region_after(session, at) ?? break
+            continue
+        }
+        let end = std.num.min(through.offset(), mapped.extent.last().offset())
+        let skipped = at.offset() - mapped.begins.offset()
+        let backed = mapped.value.backed_size(file_size).saturating_sub(skipped)
+        if backed > 0 {
+            let count = std.num.min(backed - 1, end - at.offset()) + 1
+            if count > remaining { fail Refusal.bad_input("Memory export exceeds 16 MiB of initialized data.", "Select a smaller address range.") }
+            remaining -= count
+            if runs.is_empty() || at.offset() - runs[runs.len() - 1].start != runs[runs.len() - 1].bytes.len() {
+                if runs.len() == MEMORY_EXPORT_RUNS {
+                    fail Refusal.bad_input("Memory export exceeds $MEMORY_EXPORT_RUNS runs.", "Select a smaller address range.")
+                }
+                runs.push(MemoryRun { start: at.offset(), bytes: [] })
+            }
+            let run = runs.len() - 1
+            let done = 0u64
+            while done < count {
+                check_memory_export_cancelled()?
+                let here = at.space.at(at.offset() + done)
+                let size = std.num.min(count - done, buffer.len())
+                if program.read(here, mut buffer[..size]) != size {
+                    fail Refusal { reason: .NotFound, message: "Could not read initialized memory at ${session.address_text(here)}." }
+                }
+                runs[run].bytes.push_bytes(buffer[..size])
+                done += size
+            }
+        }
+        at = at.space.at(end).plus(1) ?? break
+    }
+    if runs.is_empty() {
+        fail Refusal { reason: .NotFound, message: "There are no initialized bytes in the requested memory range.",
+            hint: "Use 'gut list regions' to see the mapped ranges." }
+    }
+    move runs
+}
