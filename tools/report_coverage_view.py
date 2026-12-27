@@ -208,10 +208,159 @@ check(all('#overview-legend input[type=color][data-kind]').map(input => input.va
       overviewSegments().map(fill).join() === original.join(), 'reset restores the legend controls and strip colors together');
 """
 
+OVERVIEW_ZOOM = r"""
+const base = 0x20000000000001n, firstLast = base + 0x7fffn;
+const far = base + 0x9000n, end = far + 6n;
+const hex = value => '0x' + value.toString(16);
+const region = (name,start,last) => ({
+    name, space:'memory', start:hex(start), last:hex(last), segments:[{start:hex(start), last:hex(last), kind:'Data'}],
+});
+report.coverage.overview = {regions:[region('Large region',base,firstLast), region('Distant region',far,end)], truncated:false};
+click('#coverage');
+const envelope = end - base + 1n;
+function viewport() {
+    const view = el('overview-view');
+    const first = BigInt(view.dataset.start), last = BigInt(view.dataset.last);
+    return {view, first, last, size:last-first+1n};
+}
+function fixedScale(value,numerator,denominator,apply) {
+    el('overview-scale').value = value;
+    apply();
+    const state = viewport();
+    const pixels = BigInt(Math.floor(state.view.getBoundingClientRect().width * 1024));
+    const unit = 1024n * denominator;
+    const bytes = (pixels * numerator + unit - 1n) / unit;
+    const shown = el('overview-viewport').textContent;
+    check(state.view.dataset.scale === value && state.size === bytes && shown.includes(hex(state.first)) &&
+          shown.includes(hex(state.last)) && state.first >= base && state.last <= end,
+          'use the exact requested bytes per pixel and display the inclusive viewport');
+    return state;
+}
+
+check(all('#address-overview .overview-region').length === 2, 'fit starts with both sparse regions');
+click('#overview-zoom-in');
+const zoomed = viewport();
+check(zoomed.size < envelope && zoomed.first >= base && zoomed.last <= end, 'zoom in narrows the space above 2^53');
+click('#overview-zoom-out');
+const afterOut = el('overview-view')?.dataset.start ? viewport().size : envelope;
+check(afterOut > zoomed.size && afterOut <= envelope, 'zoom out shows a wider window within the mapped envelope');
+
+const fixed = fixedScale('1.5',3n,2n,() => el('overview-scale').form.requestSubmit());
+const bounds = fixed.view.getBoundingClientRect();
+const visibleData = fixed.view.querySelector('.overview-segment[data-kind=Data]');
+function clickPixel(x) {
+    visibleData.dispatchEvent(new MouseEvent('click',{bubbles:true,detail:1,
+        clientX:bounds.left + x, clientY:bounds.top + bounds.height / 2}));
+    return BigInt(el('overview-location').textContent.match(/0x[0-9a-f]+/i)[0]);
+}
+const nearByte = clickPixel(12), farByte = clickPixel(20);
+check(nearByte >= fixed.first && farByte <= fixed.last && farByte - nearByte === 12n,
+      'eight CSS pixels step by exactly twelve bytes at the fixed 1.5 scale');
+const half = (fixed.size + 1n) / 2n;
+const limit = end - fixed.size + 1n;
+const right = fixed.first + half < limit ? fixed.first + half : limit;
+click('#overview-pan-right');
+const panned = viewport();
+check(panned.first === right && panned.first > fixed.first && panned.size === fixed.size &&
+      panned.view.dataset.scale === '1.5', 'pan right by half a viewport at the same scale');
+click('#overview-pan-left');
+const left = right - half > base ? right - half : base;
+const back = viewport();
+check(back.first === left && back.first < panned.first && back.size === fixed.size, 'pan left by half a viewport');
+
+const expanded = fixedScale('3.25',13n,4n,() => click('#overview-apply-scale'));
+check(expanded.size > fixed.size, 'the Apply control uses the new decimal scale');
+el('overview-scale').value = '0';
+click('#overview-apply-scale');
+const retained = viewport();
+check(el('overview-scale').getAttribute('aria-invalid') === 'true' &&
+      retained.first === expanded.first && retained.last === expanded.last && retained.view.dataset.scale === '3.25',
+      'a zero scale leaves the previous viewport and valid scale in place');
+click('#overview-fit');
+check(!one('#overview-view[data-start],#overview-view[data-last],#overview-view[data-scale]') &&
+      all('#address-overview .overview-region').length === 2 &&
+      one(`#address-overview [data-start="${hex(base)}"]`)?.dataset.last === hex(firstLast) &&
+      one(`#address-overview [data-start="${hex(far)}"]`)?.dataset.last === hex(end),
+      'fit clears the viewport and restores both mapped ranges at exact addresses');
+"""
+
+OVERVIEW_SELECT = r"""
+const lo = '0x1001f42', hi = '0x1001f49';
+const before = '0x1001f40', lowerSegment = '0x1001f41', after = '0x1001f4a', lowEnd = '0x1001f6d';
+const highStart = '0x20000000000001', highEnd = '0x20000000000007', highStop = '0x20000000000005';
+const qualified = '#2a:0x20000000000005';
+const segment = (kind,start,last=start) => ({kind,start,last});
+report.coverage.overview = {
+    regions: [
+        {name:'Exported function', space:'memory', start:before, last:lowEnd, segments:[
+            segment('Function',before), segment('Function',lowerSegment,hi), segment('Function',after,lowEnd),
+        ]},
+        {name:'Distant main memory', space:'memory', start:highStart, last:highEnd,
+            segments:[segment('Data',highStart,highEnd)]},
+        {name:'Qualified data', space:'bank', start:qualified, last:qualified,
+            segments:[segment('Data',qualified)]},
+    ],
+    truncated:false,
+};
+click('#coverage');
+const selection = el('overview-selection');
+const at = value => one(`#address-overview button.overview-segment[data-start="${value}"]`);
+const listingRow = value => one(`#assembly .Address[data-at="${value}"]`).closest('.row');
+const ranges = () => addressSelection.snapshot().map(([first,last]) =>
+    '0x' + first.toString(16) + '–0x' + last.toString(16)).join();
+function shiftClick(item,value) {
+    const offset = text => BigInt(text.split(':').at(-1));
+    const first = offset(item.dataset.start), last = offset(item.dataset.last);
+    const fraction = (Number(offset(value) - first) + 0.5) / Number(last - first + 1n);
+    const box = item.getBoundingClientRect();
+    item.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,detail:1,shiftKey:true,
+        clientX:box.left + box.width * fraction, clientY:box.top + box.height / 2}));
+}
+
+const hash = location.hash;
+shiftClick(at(lowerSegment),hi);
+check(!ranges() && selection.textContent.includes(hi) && at(lowerSegment).dataset.anchor === 'true',
+      'the first Shift-click marks the segment containing its exact anchor byte');
+shiftClick(at(lowerSegment),lo);
+const lowRange = lo + '–' + hi;
+check(ranges() === lowRange && selection.textContent.includes(lo) && selection.textContent.includes(hi) &&
+      at(lowerSegment).dataset.selected === 'true' && at(lowerSegment).dataset.anchor !== 'true' &&
+      at(before).dataset.selected !== 'true' &&
+      listingRow(lowerSegment).classList.contains('address-selected') && !listingRow(before).classList.contains('address-selected') &&
+      !listingRow(after).classList.contains('address-selected') && location.hash === hash && el('coverage-dialog').open,
+      'reversed endpoints select exact inclusive bytes and paint their assembly rows without navigating');
+
+addressSelection.replace([[BigInt(lowerSegment),BigInt(lo)],[BigInt(hi),BigInt(hi)]]);
+const pieces = at(lowerSegment).querySelectorAll('.overview-selected-bytes');
+check(pieces.length === 2 && pieces[0].getBoundingClientRect().right < pieces[1].getBoundingClientRect().left,
+      'non-touching byte selections keep a visible gap within the same overview segment');
+addressSelection.replace([[BigInt(lo),BigInt(hi)]]);
+shiftClick(at(highStart),highStop);
+check(ranges() === lowRange && selection.textContent.includes(highStop), 'an odd high address starts a new anchor');
+shiftClick(at(qualified),qualified);
+check(ranges() === lowRange && at(highStart).dataset.anchor === 'true' &&
+      selection.textContent.includes('Address selection uses main memory.'),
+      'a qualified endpoint leaves the applied range intact and explains the restriction');
+shiftClick(at(highStart),highStart);
+const highRange = highStart + '–' + highStop;
+check(ranges() === highRange && selection.textContent.includes(highStart) && selection.textContent.includes(highStop) &&
+      at(highStart).dataset.selected === 'true' && at(lowerSegment).dataset.selected !== 'true' &&
+      !listingRow(lowerSegment).classList.contains('address-selected'),
+      'the pending high anchor survives the qualified click and commits an exact main-memory range');
+
+click('#close-coverage');
+click('#address-selection-open');
+check(el('address-selection').open && one('#address-selection-ranges li')?.textContent === highRange &&
+      /1 range.*5 bytes/.test(el('address-selection-status').textContent),
+      'the report selection dialog shows the identical range and inclusive byte count');
+"""
+
 EXTRA_PROBES = {
     "coverage-entry-selection": ("coverage-selected", SELECTION, "390,844"),
     "coverage-entry-limits": (FIXTURE, LIMITS, "390,844"),
     "coverage-overview-navigation": ("coverage-selected", OVERVIEW_NAVIGATION),
     "coverage-overview-sparse": ("coverage-selected", OVERVIEW_SPARSE, "390,844"),
     "coverage-overview-legend": ("coverage-selected", OVERVIEW_LEGEND, "390,844"),
+    "coverage-overview-zoom": ("coverage-selected", OVERVIEW_ZOOM, "390,844"),
+    "coverage-overview-select": ("coverage-selected", OVERVIEW_SELECT, "390,844"),
 }

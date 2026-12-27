@@ -69,7 +69,7 @@ In `copy_twice`, the arrow on line 2 folds three local declarations together. Op
 
 Drag to select part of a line. Hold Alt and drag in either pane to select whole lines on the current page. For example, select the first two instructions of `gcd`, `PUSH RBP` and `MOV RBP,RSP`. The footer shows **2 addresses**. It counts distinct instruction addresses on every line the selection touches. One pseudocode line can refer to several instructions.
 
-To select exact byte ranges for Find, use the [address selection controls](../search/README.md#select-address-ranges).
+Choose **Select** or press Alt+S to set exact byte ranges for Find, keep addresses marked, or step through range boundaries. [Select address ranges](../search/README.md#select-address-ranges).
 
 Ctrl+A or ⌘A selects the displayed code on the focused pane's current page, including lines outside the screen. Folded lines and hidden instruction bytes stay out of the selection. To copy across pages, use [Copy code](#copy-code).
 
@@ -183,6 +183,7 @@ The calculator accepts decimal, hexadecimal, octal and binary integers. Arithmet
 | Move outside the filter | J advances and K goes back |
 | [Jump to code or revisit a selection](../search/README.md#jump-to-code) | G opens **Go to**. Alt+V opens **Visit history**. |
 | Find in code | Alt+F, then Enter or Shift+Enter to cycle through matches |
+| Select, mark, or browse address ranges | Alt+S opens **Select addresses** |
 | Switch panels | F6 and Shift+F6 cycle through visible panels. Alt+1, Alt+2 and Alt+3 focus results, pseudocode and assembly. Alt+4 returns to the previous panel. |
 | Follow a bracket | Alt+M goes to the matching bracket and Alt+U to the enclosing pair |
 | Follow or pin highlights | Alt+N advances and Alt+B goes back. Alt+H opens the picker for the selected name or focused link. |
@@ -239,6 +240,10 @@ The filter accepts a name, library, ordinal, version, address or calling functio
 On the unoptimized control flow sample, run `gut export html gcd --coverage > coverage-gcd.html` and open the file. Choose **Coverage** to see **Address overview**. Each mapped region has a strip colored by function, data, import, padding, or undefined bytes. The overview includes mapped regions beyond the exported function.
 
 Hover over a segment or focus it to read its exact addresses and classification. In a strip, ← and → move between segments, and Home and End go to its edges. Click a position on the strip to open the instruction at that address. Press Enter to open the first exported instruction in the focused segment. In this example, the function segment starting at `0x1001f40` leads to `PUSH RBP` in `gcd`. For a target outside the listing, the dialog reports the address and stays open.
+
+Choose a **Zoom space** and use **Zoom in** or **Zoom out**. To set the scale directly, enter a positive number with up to nine decimal places in **Bytes per pixel**, then choose **Apply scale**. Use **Pan left** or **Pan right** to move at the current scale. Page Up and Page Down also pan when the zoomed strip has focus. Choose **Fit whole program** to return to the regional strips.
+
+To select a range in main memory, Shift-click two positions on the overview. With a segment focused, Shift+Enter or Shift+Space uses its starting address. The second endpoint replaces the selection with the inclusive range. Open **Select** to work with those bytes. [Select address ranges](../search/README.md#select-address-ranges).
 
 Change a color using its swatch in the legend. The strip updates in the open report. Choose **Reset colors** to restore the defaults. The overview reports when it reaches the export limits.
 
