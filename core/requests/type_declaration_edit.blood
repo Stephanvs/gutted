@@ -1,0 +1,233 @@
+namespace gutted
+
+priv const DECLARATION_SOURCE: str = "declaration.h"
+
+priv fn declaration_source_error(line: u64, message: str) -> Refusal {
+    Refusal.bad_input("$DECLARATION_SOURCE:$line: $message", "Use 'gut paste-types' for macros or additional declarations.")
+}
+
+priv fn declaration_pack(rest: str) -> bool {
+    let directive = rest.trim()
+    if !(directive.starts_with("pragma ") || directive.starts_with("pragma\t")) { return false }
+    let pragma = directive[6..].trim()
+    pragma.starts_with("pack") && pragma[4..].trim().starts_with("(")
+}
+
+priv fn declaration_word(byte: u8) -> bool {
+    byte >= 128 || byte is '_' | '$' || byte >= 'a' && byte <= 'z' || byte >= 'A' && byte <= 'Z' || byte >= '0' && byte <= '9'
+}
+
+/// A forward declaration adds no definition to the reader's result. Check the
+/// top-level source boundary as well, leaving syntax and layout to the reader.
+priv fn check_declaration_source(text: str, alias: bool) fails { Refusal } {
+    let comment = false
+    let braces: u64 = 0
+    let complete = false
+    let line: u64 = 0
+    let first: u64 = 1
+    let source = ""
+    for physical in text.lines() {
+        line += 1
+        if source.is_empty() { first = line }
+        if physical.ends_with("\\") {
+            source.push(physical[..physical.len() - 1])
+            continue
+        }
+        source.push(physical)
+        let at: u64 = 0
+        let started = false
+        let packing = false
+        while at < source.len() {
+            let byte = source.byte(at)
+            at += 1
+            let next = if at < source.len() { source.byte(at) } else { 0u8 }
+            if comment {
+                if byte == '*' && next == '/' { comment = false; at += 1 }
+                continue
+            }
+            if byte == '/' && next == '*' { comment = true; at += 1; continue }
+            if byte == '/' && next == '/' { break }
+            if byte <= ' ' { continue }
+            // The preprocessor checks pack arguments. Keep scanning for a
+            // block comment that may extend into the next physical line.
+            if packing { continue }
+            if byte == '#' {
+                if !started && braces == 0 && declaration_pack(source[at..]) { packing = true; continue }
+                fail declaration_source_error(first, "Only #pragma pack directives are supported in a declaration edit.")
+            }
+            if complete { fail declaration_source_error(first, "Expected a single complete declaration.") }
+            started = true
+            if declaration_word(byte) {
+                let number = byte >= '0' && byte <= '9'
+                while at < source.len() && (declaration_word(source.byte(at)) || number && source.byte(at) == '\'') { at += 1 }
+                continue
+            }
+            if byte is '"' | '\'' {
+                while at < source.len() {
+                    let quoted = source.byte(at)
+                    at += 1
+                    if quoted == byte { break }
+                    if quoted == '\\' && at < source.len() { at += 1 }
+                }
+                continue
+            }
+            if byte == '{' {
+                if alias && braces == 0 { fail declaration_source_error(first, "Expected a typedef without a separate definition or body.") }
+                braces += 1
+            }
+            if byte == '}' && braces != 0 { braces -= 1 }
+            if byte == '=' && braces == 0 { fail declaration_source_error(first, "A type declaration cannot have an initializer.") }
+            if byte == ';' && braces == 0 { complete = true }
+        }
+        source = ""
+    }
+    if !complete || !source.is_empty() { fail declaration_source_error(first, "Expected a complete declaration ending with a semicolon.") }
+}
+
+priv fn preserve_declaration_comments(
+    old: gutted.model.Shape, mut proposed: gutted.model.Shape,
+) fails { Refusal } {
+    let .Enum { members: before, .. } = old else { return }
+    let .Enum { size, signed, members } = proposed else { return }
+    let after = members.clone()
+    let names: Map<str, u64> = Map.new()
+    for i in 0..after.len() {
+        let name = after[i].name
+        if names.contains(name) { fail Refusal.bad_input("The enumerator '$name' is defined more than once.", "") }
+        names.insert(name.clone(), i)
+    }
+    for member in before {
+        if member.comment.is_empty() { continue }
+        let i = names.lookup(member.name) ?? fail Refusal.bad_input(
+            "Removing '${member.name}' would discard its enum comment.", "Use 'gut edit-enum' to rename or remove that member."
+        )
+        after[i].comment = member.comment.clone()
+    }
+    proposed = .Enum { size, signed, members: move after }
+}
+
+/// A typedef cannot expand to itself through declarators. A record also
+/// cannot contain itself by value through stored aliases or records.
+priv fn declaration_reaches(
+    program: gutted.model.Program, of: gutted.model.Type, root: gutted.model.TypeId, only_aliases: bool,
+    mut seen: Set<gutted.model.TypeId>, mut scan: RecordDependencyScan, depth: u64 = 0,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if scan.items % 256 == 0 { check_stored_cancelled()? }
+    scan.items += 1
+    if depth > 64 || scan.items > MOST_TYPE_GRAPH_STEPS {
+        fail Refusal.bad_input("The declaration exceeds the type dependency scan limit.", "")
+    }
+    let next = depth + 1
+    match of {
+        .Named(id) => {
+            if id == root { return true }
+            if !seen.insert(id) { return false }
+            let known = program.declaration(id) ?? return false
+            match known.value.shape {
+                .Alias(inner) => declaration_reaches(program, inner, root, only_aliases, mut seen, mut scan, next)?,
+                .Struct { fields, .. } | .Union { fields, .. } if !only_aliases => {
+                    for field in fields {
+                        if declaration_reaches(program, field.of, root, false, mut seen, mut scan, next)? { return true }
+                    }
+                    false
+                },
+                _ => false,
+            }
+        },
+        .Const(inner) | .Volatile(inner) | .Array { of: inner, .. } =>
+            declaration_reaches(program, inner, root, only_aliases, mut seen, mut scan, next)?,
+        .Pointer(inner) if only_aliases => declaration_reaches(program, inner, root, true, mut seen, mut scan, next)?,
+        .Function(prototype) if only_aliases => {
+            if declaration_reaches(program, prototype.result, root, true, mut seen, mut scan, next)? { return true }
+            for parameter in prototype.parameters {
+                if declaration_reaches(program, parameter.of, root, true, mut seen, mut scan, next)? { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn check_declaration_cycle(
+    program: gutted.model.Program, proposed: gutted.model.Declaration, id: gutted.model.TypeId,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let scan = RecordDependencyScan {}
+    let seen: Set<gutted.model.TypeId> = Set.new()
+    let cycle = Refusal.bad_input("The definition of '${proposed.name}' would introduce a type cycle.", "")
+    match proposed.shape {
+        .Alias(of) => {
+            if declaration_reaches(program, of, id, true, mut seen, mut scan)? { fail cycle }
+            seen = Set.new()
+            if declaration_reaches(program, of, id, false, mut seen, mut scan)? { fail cycle }
+        },
+        .Struct { fields, .. } | .Union { fields, .. } => for field in fields {
+            if declaration_reaches(program, field.of, id, false, mut seen, mut scan)? { fail cycle }
+        },
+        .Enum { .. } => (),
+    }
+}
+
+priv fn edit_declaration(
+    mut session: Session, author: Asker, name: str, text: Option<str>, save: bool,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_stored_cancelled()?
+    let program = session.program
+    let id = gutted.model.TypeId.of(name)
+    let missing = Refusal { reason: .NotFound, message: "There is no type '$name' in this program.", hint: "Use 'gut find-types' for the full type name." }
+    let original = program.declaration(id) ?? fail missing
+    if original.value.name != name { fail missing }
+    let .Some(source) = text else {
+        if save { fail Refusal.bad_input("--save requires --text.", "Give the replacement C declaration.") }
+        return Reply { answer: declaration_preview(session, original.value)? }
+    }
+    if source.len() > 65_536 || source.trim().is_empty() {
+        fail Refusal.bad_input("Give 1 to 65536 bytes of C type declaration text.", "")
+    }
+    if source.contains("\0") { fail Refusal.bad_input("A type declaration cannot contain NUL bytes.", "") }
+
+    let known = known_types(program)
+    known.retain { declaration => declaration.name != name }
+    check_stored_cancelled()?
+    let header = gutted.types.read(session.target, [gutted.types.Source { name: DECLARATION_SOURCE, text: source.clone() }], known)
+    check_stored_cancelled()?
+    if !header.problems.is_empty() {
+        fail Refusal.bad_input("Could not parse the replacement declaration.${diagnostics(header)}", "")
+    }
+    check_declaration_source(source, original.value.shape is .Alias(_))?
+    if header.declarations.len() != 1 || !header.symbols.is_empty() {
+        fail Refusal.bad_input("Expected one complete type definition or typedef.", "")
+    }
+    let proposed = header.declarations[0].clone()
+    let spelling = declaration_preview_name(original.value) ?? fail type_source_bad_name(name)
+    if proposed.name != spelling || type_kind(proposed.shape) != type_kind(original.value.shape) {
+        fail Refusal.bad_input("The replacement must keep the declaration name '$name' and its kind.", "")
+    }
+    let parsed_id = gutted.model.TypeId.of(proposed.name)
+    // A loader can store Node where C requires struct Node. Keep the loader's
+    // key and remap recursive pointers, including those inside prototypes.
+    if proposed.name != name {
+        if program.declaration(parsed_id).is_some() {
+            fail Refusal.bad_input("The C name '$spelling' belongs to another stored type.", "")
+        }
+        proposed.shape = remap_type_shape(proposed.shape, parsed_id, id)?
+        proposed.name = name.clone()
+    }
+    preserve_declaration_comments(original.value.shape, mut proposed.shape)?
+    check_declaration_cycle(program, proposed, id)?
+
+    let before: Option<u64> = match original.value.shape {
+        .Struct { size, .. } | .Union { size, .. } => .Some(size),
+        .Enum { size, .. } => .Some(size.to_u64()),
+        .Alias(_) => type_bytes(program, header.sizes, original.value),
+    }
+    let layout = (try header.sizes.measure(.Named(parsed_id))).ok()
+    let after: Option<u64> = if layout is .Some(found) { .Some(found.size) } else { .None }
+    if before != after { check_record_dependents(program, id)? }
+
+    if !save { return Reply { answer: declaration_preview(session, proposed)? } }
+    let label = "Edited the declaration of '$name'."
+    let edits: Vec<gutted.model.Edit> = [.Say(.Type(move proposed))]
+    check_type_edit_entry(author, label, edits)?
+    check_stored_cancelled()?
+    change(mut session, author, label, move edits)
+}

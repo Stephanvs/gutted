@@ -1,0 +1,138 @@
+namespace gutted
+
+priv fn editable_packet(session: Session) -> gutted.model.Declaration fails { NotFound } {
+    let known = session.program.declaration(gutted.model.TypeId.of("struct Packet")) ?? fail NotFound {}
+    known.value.to_owned()
+}
+
+test "edit-declaration keeps a loader tag and nested recursive references under the original key" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let id = gutted.model.TypeId.of("Node")
+        let saved = Saved { journal: journal_with([.Say(.Type(.{ name: "Node", shape: .Struct { size: 8, fields: [
+            .{ name: "next", offset: 0, of: .Pointer(.Named(id)) },
+        ] } }))]) }
+        let session = Session.open(tiny(), saved)?
+        let read = session.ask(.EditDeclaration { name: "Node" }, asker("show node"))?
+        let .Declaration(current) = read.answer else { fail NotFound {} }
+        assert current.text.contains("struct Node") && current.name == "Node"
+        let text = "#pragma pack(push, 1) /* packed\n   layout */\nstruct Node { char flag; struct Node *next; };\n#pragma pack(pop)"
+        let _ = session.ask(.EditDeclaration { name: "Node", text: .Some(text), save: true }, asker("save node"))?
+        let node = session.program.declaration(id) ?? fail NotFound {}
+        let .Struct { size, fields } = node.value.shape else { fail NotFound {} }
+        assert size == 9 && fields.len() == 2 && fields[1].offset == 1 && fields[1].of == .Pointer(.Named(id))
+        assert session.program.declaration(gutted.model.TypeId.of("struct Node")).is_none()
+        let _ = session.ask(.Undo, asker("undo node"))?
+        assert session.saved.journal.starts_with(saved.journal)
+        assert session.ask(.EditDeclaration { name: "Node" }, asker("restored"))?.answer == read.answer
+    }
+}
+
+test "edit-declaration renders current C, previews ABI layout and saves one replayable edit" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let payload = b"A\x01\x02\x03\x78\x56\x34\x12\xcd\xab\x04\x05"
+        let file = tiny()
+        file.push_bytes(payload)
+        let saved = Saved { journal: journal_with([.Say(.Region { at: at(0x3000), mapped: .{
+            name: "data", size: payload.len(), access: .{}, file_offset: 64, file_size: payload.len(),
+        } })]) }
+        let session = Session.open(file.clone(), saved)?
+        let _ = session.ask(.PasteTypes { text: "struct Packet { unsigned short count; char tag; };" }, asker("paste"))?
+        let original = editable_packet(session)?
+        let before = session.saved.clone()
+        let revision = session.program.revision()
+        let read = cli.parse<Request>(["edit-declaration", "struct Packet"])?
+        let shown = session.ask(read, asker("show"))?
+        let .Declaration(current) = shown.answer else { fail NotFound {} }
+        assert shown.additions == Saved {} && current.name == "struct Packet" && current.size == .Some(4)
+        assert [(field.name.clone(), field.offset) for field in current.fields] == [("count", 0u64), ("tag", 2u64)]
+        let reread = gutted.types.parse(session.target, current.text)
+        assert reread.problems.is_empty() && reread.declarations.any({ declaration => declaration == original })
+
+        let text = "struct Packet { char tag; unsigned count; unsigned short flags; };"
+        let cmd = cli.parse<Request>(["edit-declaration", "struct Packet", "--text", text.clone()])?
+        let reviewed = session.ask(std.json.decode<Request>(std.json.encode(cmd))?, asker("preview"))?
+        assert std.json.decode<Answer>(std.json.encode(reviewed.answer))? == reviewed.answer
+        let .Declaration(preview) = reviewed.answer else { fail NotFound {} }
+        assert preview.name == "struct Packet" && preview.size == .Some(12)
+        assert preview.fields == [
+            gutted.model.Field { name: "tag", offset: 0, of: .Character(1) },
+            .{ name: "count", offset: 4, of: .Integer { size: 4, signed: false } },
+            .{ name: "flags", offset: 8, of: .Integer { size: 2, signed: false } },
+        ]
+        assert reviewed.additions == Saved {} && session.saved == before && session.program.revision() == revision
+        assert editable_packet(session)? == original
+
+        let save = cli.parse<Request>(["edit-declaration", "struct Packet", "--text", text.clone(), "--save"])?
+        let written = session.ask(save, asker("save"))?
+        assert written.additions.journal.lines().len() == 1 && written.additions.suggestions.is_empty()
+        let entry = std.json.decode<gutted.model.Entry>(written.additions.journal.trim())?
+        let .Did(edits) = entry.act else { fail NotFound {} }
+        assert edits.len() == 1 && edits[0].slot() == .Type(gutted.model.TypeId.of("struct Packet"))
+        let expected = gutted.model.Declaration { name: "struct Packet", shape: .Struct { size: 12, fields: preview.fields.clone() } }
+        let reopened = Session.open(move file, session.saved)?
+        assert editable_packet(reopened)? == expected
+        let layout = hits(mut reopened, .Layout { name: "struct Packet" })?
+        assert [(row.cells[0].text.clone(), row.cells[1].text.clone(), row.cells[4].text.clone()) for row in layout.rows if row.cells[3].text != "padding"] == [
+            ("0", "12", ""), ("0", "1", "tag"), ("4", "4", "count"), ("8", "2", "flags"),
+        ]
+        let bytes: Vec<u8> = Vec.filled(payload.len(), 0)
+        assert reopened.program.read(at(0x3000), mut bytes) == payload.len() && bytes.view_of().eq(payload)
+        let _ = reopened.ask(.Undo, asker("undo"))?
+        assert editable_packet(reopened)? == original
+        let _ = reopened.ask(.Redo, asker("redo"))?
+        assert editable_packet(reopened)? == expected
+    }
+}
+
+test "edit-declaration rejects renamed, reclassified, multiple and malformed declarations without saving" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let session = saved_types("struct Packet { unsigned count; };")?
+        let saved = session.saved.clone()
+        let original = editable_packet(session)?
+        let rejected = asker("refused edit")
+        for text in [
+            Option.Some("struct Different { unsigned count; };"),
+            .Some("union Packet { unsigned count; };"),
+            .Some("struct Packet { unsigned count; }; typedef unsigned Extra;"),
+            .Some("struct Packet { unsigned count"),
+            .None,
+        ] {
+            let cmd = Request.EditDeclaration { name: "struct Packet", text: text.clone(), save: true }
+            assert (try session.ask(cmd, rejected)).err() is .Some(why) && why.reason == .BadInput
+            assert session.saved == saved && editable_packet(session)? == original && !session.has_request(rejected)
+        }
+        assert (try session.ask(.EditDeclaration { name: "Packet" }, rejected)).err() is .Some(why) && why.reason == .NotFound
+        let valid = Request.EditDeclaration { name: "struct Packet", text: .Some("struct Packet { char value; };"), save: true }
+        provide { Monitor.Stopping } {
+            assert (try session.ask(valid, rejected)).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert session.saved == saved && editable_packet(session)? == original && !session.has_request(rejected)
+    }
+}
+
+test "edit-declaration refuses resizing a record used by typed data or an enclosing layout" {
+    provide { gutted.model.Library.Empty, Desk } {
+        let source = saved_types("typedef struct Packet { unsigned count; } Packet;")?
+        let saved = source.saved.clone()
+        let id = gutted.model.TypeId.of("Packet")
+        let location = at(0x3000)
+        saved.journal.push(journal_with([
+            .Say(.Region { at: location, mapped: .{ name: "packet", size: 4, access: .{}, file_offset: 16, file_size: 4 } }),
+            .Say(.Cover { at: location, cover: .Data { size: 4, of: .Named(id) } }),
+        ]))
+        let typed = Session.open(tiny(), saved)?
+        let enclosing = saved_types("typedef struct Packet { unsigned count; } Packet; struct Outer { Packet items[2]; };")?
+        let before_typed = typed.saved.clone()
+        let before_enclosing = enclosing.saved.clone()
+        let original = editable_packet(typed)?
+        let cmd = Request.EditDeclaration { name: "struct Packet", text: .Some("struct Packet { unsigned count; unsigned flags; };"), save: true }
+        assert (try typed.ask(cmd, asker("typed data"))).err() is .Some(why) && why.reason == .BadInput && why.message.contains("typed data at 0x3000")
+        assert (try enclosing.ask(cmd, asker("enclosing layout"))).err() is .Some(why) && why.reason == .BadInput && why.message.contains("struct Outer")
+        assert typed.saved == before_typed && enclosing.saved == before_enclosing
+        assert editable_packet(typed)? == original && editable_packet(enclosing)? == original
+        let same_size = Request.EditDeclaration { name: "struct Packet", text: .Some("struct Packet { unsigned total; };"), save: true }
+        assert typed.ask(same_size, asker("same-size typed edit"))?.additions.journal.lines().len() == 1
+        assert enclosing.ask(same_size, asker("same-size enclosed edit"))?.additions.journal.lines().len() == 1
+        assert typed.program.cover_at(location) is .Some(known) && known.value == .Data { size: 4, of: .Named(id) }
+    }
+}

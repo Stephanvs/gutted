@@ -1,0 +1,168 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct DeclarationPreview {
+    pub name: str
+    pub text: str
+    pub size: Option<u64>
+    pub fields: Vec<gutted.model.Field>
+}
+
+priv const MOST_PREVIEW_TYPE_STEPS: u64 = 65_536
+
+priv struct DeclarationPreviewWork {
+    pending: Vec<gutted.model.TypeId> = []
+    seen: Set<gutted.model.TypeId> = Set.new()
+    steps: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn declaration_preview_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Declaration preview cancelled." } }
+}
+
+priv fn declaration_preview_limit() -> Refusal {
+    Refusal.bad_input("The declaration exceeds the C preview size or work limit.", "Inspect the stored layout with 'gut layout'.")
+}
+
+priv fn DeclarationPreviewWork.step(mut work: DeclarationPreviewWork, bytes: u64 = 0) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if work.steps % 256 == 0 { declaration_preview_cancelled()? }
+    if work.steps == MOST_PREVIEW_TYPE_STEPS || bytes > gutted.types.MAX_TYPE_SOURCE_BYTES - work.bytes {
+        fail declaration_preview_limit()
+    }
+    work.steps += 1
+    work.bytes += bytes
+}
+
+priv fn declaration_preview_name(declaration: gutted.model.Declaration) -> Option<str> {
+    let kind = match declaration.shape {
+        .Struct { .. } => "struct",
+        .Union { .. } => "union",
+        .Enum { .. } => "enum",
+        .Alias(_) => "",
+    }
+    if kind.is_empty() {
+        return if gutted.types.source_identifier(declaration.name) { .Some(declaration.name.clone()) } else { .None }
+    }
+    let tag = gutted.types.source_tag(declaration.name, kind)
+    if gutted.types.source_identifier(tag) { .Some("$kind $tag") } else { .None }
+}
+
+priv fn check_preview_identifier(name: str, printed: bool, may_be_empty: bool) fails { Refusal } {
+    if !printed || (may_be_empty && name.is_empty()) { return }
+    if name.len() > LONGEST_NAME { fail declaration_preview_limit() }
+    if !gutted.types.source_identifier(name) { fail type_source_bad_name(name) }
+}
+
+priv fn DeclarationPreviewWork.references(
+    mut work: DeclarationPreviewWork, of: gutted.model.Type, printed: bool, depth: u64 = 0,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    work.step()?
+    type_source_depth(depth)?
+    match of {
+        .Named(id) => if work.seen.insert(id) { work.pending.push(id) },
+        .Pointer(inner) | .Const(inner) | .Volatile(inner) | .Array { of: inner, .. } =>
+            work.references(inner, printed, depth + 1)?,
+        .Function(prototype) => {
+            work.step(prototype.convention.len())?
+            check_preview_identifier(prototype.convention, printed, true)?
+            work.references(prototype.result, printed, depth + 1)?
+            for parameter in prototype.parameters {
+                work.step(parameter.name.len())?
+                check_preview_identifier(parameter.name, printed, true)?
+                work.references(parameter.of, printed, depth + 1)?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn DeclarationPreviewWork.collect(
+    mut work: DeclarationPreviewWork, declaration: gutted.model.Declaration, printed: bool,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    work.step(declaration.name.len())?
+    match declaration.shape {
+        .Struct { fields, .. } | .Union { fields, .. } => {
+            if fields.len() > MAX_RECORD_FIELDS { fail declaration_preview_limit() }
+            for field in fields {
+                work.step(field.name.len())?
+                check_preview_identifier(field.name, printed, true)?
+                work.references(field.of, printed)?
+            }
+        },
+        .Enum { members, .. } => {
+            if members.len() > MAX_RECORD_FIELDS { fail declaration_preview_limit() }
+            for member in members {
+                work.step(member.name.len())?
+                work.step(member.comment.len())?
+                check_preview_identifier(member.name, printed, false)?
+            }
+        },
+        .Alias(of) => work.references(of, printed)?,
+    }
+}
+
+priv fn declaration_preview(session: Session, declaration: gutted.model.Declaration) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    declaration_preview_cancelled()?
+    if declaration.name.len() > LONGEST_NAME { fail declaration_preview_limit() }
+    let spelling = declaration_preview_name(declaration) ?? fail type_source_bad_name(declaration.name)
+    let id = gutted.model.TypeId.of(declaration.name)
+    let work = DeclarationPreviewWork {}
+    let _ = work.seen.insert(id)
+    work.collect(declaration, true)?
+    let known: Vec<gutted.model.Declaration> = [declaration.clone()]
+    let cursor: u64 = 0
+    // The candidate is already present, so a self-reference cannot fetch its old definition.
+    while cursor < work.pending.len() {
+        work.step()?
+        let next = work.pending[cursor]
+        cursor += 1
+        let found = session.program.declaration(next) ?? continue
+        work.collect(found.value, false)?
+        known.push(found.value.to_owned())
+    }
+    declaration_preview_cancelled()?
+    let header = gutted.types.read(session.target, [], known)
+    for other in known {
+        let key = gutted.model.TypeId.of(other.name)
+        if declaration_preview_name(other) is .Some(name) { header.names.insert(key, move name) }
+        else { let _ = header.names.remove(key) }
+    }
+    let rendered = declaration.clone()
+    rendered.name = move spelling
+    if rendered.shape is .Enum { .. } { let _ = header.enum_bases.insert(gutted.model.TypeId.of(rendered.name)) }
+    header.declarations.push(move rendered)
+    declaration_preview_cancelled()?
+    let text = match try header.c_definitions() {
+        .Ok(definitions) => definitions[0].clone(),
+        .Err(reason) => fail Refusal.bad_input(reason.message, "Inspect the stored type with 'gut layout'."),
+    }
+    if text.is_empty() { fail Refusal.bad_input("This type has no standalone C declaration.", "") }
+    if text.len() > gutted.types.MAX_TYPE_SOURCE_BYTES { fail declaration_preview_limit() }
+    let size: Option<u64> = match declaration.shape {
+        .Struct { size, .. } | .Union { size, .. } => .Some(size),
+        .Enum { size, .. } => .Some(size.to_u64()),
+        .Alias(of) => if (try header.sizes.measure(of)).ok() is .Some(layout) { .Some(layout.size) } else { .None },
+    }
+    let fields: Vec<gutted.model.Field> = match declaration.shape {
+        .Struct { fields, .. } | .Union { fields, .. } => fields.clone(),
+        _ => [],
+    }
+    declaration_preview_cancelled()?
+    .Declaration(DeclarationPreview { name: declaration.name.clone(), text: move text, size, fields: move fields })
+}
+
+priv fn declaration_preview_text(preview: DeclarationPreview) -> str {
+    let out = std.text.join([escape_control_characters(line) for line in preview.text.split("\n")], "\n")
+    if !out.ends_with("\n") { out.push("\n") }
+    if preview.size is .Some(size) { out.push("\n// Size ${counted(size, "byte")}\n") }
+    else { out.push("\n// Size unknown\n") }
+    for i in 0..preview.fields.len() {
+        let field = preview.fields[i]
+        let name = if field.name.is_empty() { "<anonymous $i>" } else { escape_control_characters(field.name) }
+        out.push("// Offset ${field.offset}  $name")
+        if field.bits is .Some(bits) { out.push("  bit ${bits.first}, width ${bits.count}") }
+        out.push("\n")
+    }
+    out
+}
