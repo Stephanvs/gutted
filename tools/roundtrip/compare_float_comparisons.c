@@ -5,10 +5,7 @@
 #include <stdlib.h>
 
 #include "float_comparisons.c"
-static uint32_t float_bits(float x) { return __builtin_bit_cast(uint32_t, x); }
-static uint64_t double_bits(double x) { return __builtin_bit_cast(uint64_t, x); }
-static float float_from_bits(uint32_t x) { return __builtin_bit_cast(float, x); }
-static double double_from_bits(uint64_t x) { return __builtin_bit_cast(double, x); }
+#include "../../include/gutted.h"
 #include <recovered.h>
 
 /* Equal and unequal finite values, signed zeros, infinities, and signed quiet NaNs. */

@@ -5,8 +5,7 @@
 
 #include "functions.c"
 /* The pseudocode uses these helpers at integer representation boundaries. */
-static uint32_t float_bits(float x) { return __builtin_bit_cast(uint32_t, x); }
-static uint64_t double_bits(double x) { return __builtin_bit_cast(uint64_t, x); }
+#include "../../include/gutted.h"
 #include <recovered.h>
 
 static uint64_t state = 88172645463325252ull;

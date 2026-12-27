@@ -1,0 +1,101 @@
+#ifndef GUTTED_H
+#define GUTTED_H
+
+/* Scalar helpers for Gutted's C output. Requires IEEE binary32 and binary64
+   with the same byte order as the corresponding unsigned integers. */
+#include <float.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+_Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&
+               sizeof(float) == sizeof(uint32_t), "expected binary32 float");
+_Static_assert(DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 &&
+               sizeof(double) == sizeof(uint64_t), "expected binary64 double");
+
+static inline uint32_t float_bits(float value)
+{
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static inline uint64_t double_bits(double value)
+{
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return bits;
+}
+
+static inline float float_from_bits(uint32_t bits)
+{
+    float value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static inline double double_from_bits(uint64_t bits)
+{
+    double value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+/* P-code rounds ties toward positive infinity. Adding 0.5 first would
+   incorrectly round the representable value immediately below 0.5 up. */
+static inline float pcode_roundf(float value)
+{
+    if (isnan(value)) return float_from_bits(UINT32_C(0x7fc00000));
+    if (isinf(value)) return value;
+    float below = floorf(value);
+    return below + (value - below >= 0.5f ? 1.0f : 0.0f);
+}
+
+static inline double pcode_round(double value)
+{
+    if (isnan(value)) {
+        uint64_t sign = double_bits(value) & UINT64_C(0x8000000000000000);
+        return double_from_bits(sign | UINT64_C(0x7ff8000000000000));
+    }
+    if (isinf(value)) return value;
+    double below = floor(value);
+    return below + (value - below >= 0.5 ? 1.0 : 0.0);
+}
+
+/* Scalar FLOAT_TRUNC saturates to a signed 64-bit integer before taking
+   the low bits. Check the range before performing a C float-to-int cast. */
+static inline int64_t pcode_trunc_i64(double value)
+{
+    if (isnan(value)) return 0;
+    if (value >= 0x1p63) return INT64_MAX;
+    if (value <= -0x1p63) return INT64_MIN;
+    return (int64_t)value;
+}
+
+static inline int32_t pcode_trunc_i32(double value)
+{
+    uint32_t bits = (uint32_t)pcode_trunc_i64(value);
+    int32_t result;
+    memcpy(&result, &bits, sizeof result);
+    return result;
+}
+
+static inline int16_t pcode_trunc_i16(double value)
+{
+    uint16_t bits = (uint16_t)pcode_trunc_i64(value);
+    int16_t result;
+    memcpy(&result, &bits, sizeof result);
+    return result;
+}
+
+static inline int8_t pcode_trunc_i8(double value)
+{
+    uint8_t bits = (uint8_t)pcode_trunc_i64(value);
+    int8_t result;
+    memcpy(&result, &bits, sizeof result);
+    return result;
+}
+
+#endif
