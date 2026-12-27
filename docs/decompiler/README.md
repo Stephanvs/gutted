@@ -14,7 +14,7 @@ In the control flow sample, run `gut rename-local gcd b divisor` and decompile `
 
 Use `gut comment gcd "Greatest common divisor" --position header` to annotate the function. [Positioned comments](../disassembly/README.md#annotate-a-program) follow the function entry and the instructions behind expressions and branches. A comment on an instruction that disappeared during simplification can be absent from the pseudocode.
 
-The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
+The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64 and little-endian AArch64. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
 An explicit `void *` parameter keeps its declaration. When the body reads integers through `const void *values`, the output can show `((const int *)values)[i]`. A store through a pointer to a read-only object gets an explicit cast. The writer preserves `const` on the target of a single pointer. It still omits `volatile`, qualifiers on the pointer itself and qualifiers inside multiple levels of indirection.
 
@@ -22,13 +22,15 @@ When a parameter or local points to a known structure, Gutted can print a scalar
 
 The [C writer](../design/decompiler.md) uses compiler builtins for overflow and bit counts. A leading-zero count on a zero input returns the operand's bit width. When the result only feeds a comparison, a simpler test can replace the count. For example, a 32-bit word has 32 leading zeros exactly when it equals zero.
 
-The decompiler can recover `x != 0` from the top bit of `x | -x` and `a < b` from a signed test of `((a > b) - (a < b)) < 0` on integers. A test of the high and low halves can become one comparison when both halves come from the same pair of values. Separate registers without that evidence stay separate.
+The decompiler can recover `x != 0` from the top bit of `x | -x` and `a < b` from a signed test of `((a > b) - (a < b)) < 0` on integers. A test of the high and low halves can become one comparison when both halves come from the same pair of values. Separate registers without that evidence stay separate. Inside a branch where `x < 6` holds, Gutted can also prove `x <= 8`. It tracks signed and unsigned comparisons separately and uses facts only on paths where they hold.
 
 In the [compiled examples](../../tools/roundtrip/functions.c), the optimized x86-64 and AArch64 versions of `remainder_256` both produce `return a % 256;`. The signed and unsigned product checks use `__builtin_mul_overflow` with the original result type. A choice between two integers can become `__builtin_elementwise_min` or `__builtin_elementwise_max` when the test compares exactly those operands. The writer leaves floating-point choices explicit because NaNs and signed zeros can change the result.
 
 An imported compiler helper such as `__udivdi3` can appear as an unsigned division. Gutted also recognizes scalar arithmetic helpers such as `__addsf3` and `__muldf3`. A conflicting declaration keeps the original call. A direct ordering call used as a condition can read `strcmp(a, b) != 0`, while a caller that needs the full result still gets it.
 
 An integer or floating-point load from a complete, read-only scalar in the file can appear as a literal. The original load remains visible in `gut ir NAME`. Mutable regions, volatile declarations, incomplete mappings and relocations keep the memory access visible.
+
+A quoted string requires readable, file-backed, immutable bytes through its terminating zero. Adjacent constant stores at the start of one local buffer can appear as `__builtin_memcpy(local_8, "hello", 6)`. The count includes the terminator. The original stores remain in the IR. Typed boolean constants print as `true` and `false` in the default number style.
 
 Three or more equality tests on one integer can become a `switch`, even without a jump table. Compare `gut ir NAME --stage narrow` with `gut ir NAME --stage choices` to see the change. A case can fall through to another case. When only one label can reach an arm, Gutted can use that value in the arm's expressions. A shared label or another incoming path prevents that substitution.
 
@@ -45,11 +47,13 @@ The compiler first tests whether the status is below 404. The recovered switch g
 
 Complementary logical shifts of one value can become a rotation such as `__builtin_rotateleft32(x, 7)`. Gutted also recognizes byte swaps such as `__builtin_bswap64(x)` when the masks and shifts account for each byte exactly once. It leaves the original operations visible when the widths, counts or source values disagree. Use Clang for C containing these builtins.
 
-For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. It counts width and precision arguments such as the two stars in `%*.*s`. It reads the compiler's size of `long` and accounts for the macOS arm64 rule that puts all unnamed arguments on the stack. Positional arguments, floating-point conversions and formats computed at run time can leave a call incomplete.
+For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. It counts width and precision arguments such as the two stars in `%*.*s`. It reads the compiler's size of `long` and accounts for the macOS arm64 rule that puts all unnamed arguments on the stack. With a numbered format such as `%3$*1$s %2$d`, the first argument supplies the width, the second the number and the third the string. Repeated positions refer to the same argument. Mixed numbering, gaps, conflicting types, floating-point conversions and runtime formats can leave the call incomplete.
 
-The decompiler refuses known signatures with unsupported values, including floating-point parameters and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+The decompiler refuses known signatures with unsupported values, including extended floating-point values, variadic signatures with floating-point parameters or results, and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
 ## Read floating-point arithmetic
+
+A declared scalar signature tells Gutted which registers and stack slots to read at entry and at direct calls, including tail calls. For `double mixed_sum(int bias, float x, double y)`, System V x86-64 uses `RDI`, `XMM0` and `XMM1`. Windows x64 uses `RCX`, `XMM1` and `XMM2`. AArch64 uses `w0`, `s0` and `d1`. The result comes from the low lane of `XMM0` or `d0`. See [parameter locations](../types/README.md#inspect-parameter-locations) to check a stored signature.
 
 Try the linked list in [data_types.c](../../samples/src/data_types.c).
 
@@ -70,7 +74,7 @@ The C output can omit an adjacent `float` to `double` to `float` conversion when
 
 Some names in the output describe operations in pseudocode. `float_from_bits` and `double_from_bits` read a bit pattern without changing its representation. `float_bits` and `double_bits` give the integer bits back. These helpers preserve nonfinite constants and make mixed uses visible. `pcode_round` and `pcode_roundf` break ties toward positive infinity. `pcode_trunc_iN` truncates toward zero, clamps to signed 64-bit range, treats NaN as zero and keeps the low N bits. Provide definitions for any such helpers before compiling the output.
 
-For a function with no calls or declared result, Gutted checks the scalar return register on every returning path. On x86-64 and AArch64 it can also recognize a function that returns a single read-only `float` or `double` directly from memory. This uses the width of the load and the return register when the file only supplies the size of the object. Conflicting widths, stores or a plausible integer result can prevent recovery. Floating-point parameters, mixed calling conventions, fused arithmetic and extended precision still need work.
+For a function with no calls or declared result, Gutted checks the scalar return register on every returning path. On x86-64 and AArch64 it can also recognize a function that returns a single read-only `float` or `double` directly from memory. This uses the width of the load and the return register when the file only supplies the size of the object. Conflicting widths, stores or a plausible integer result can prevent recovery. Inferring undeclared floating-point parameters, nondefault calling conventions, fused arithmetic and extended precision still need work.
 
 ## Trace a constant to an instruction
 
