@@ -68,10 +68,10 @@ class CheckWorkTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(contents, encoding="utf-8")
 
-    def write_work(self, name, files, workflows):
+    def write_work(self, name, files, workflows, *, requires=()):
         manifest = {
             "title": f"Implement {name}",
-            "requires": [],
+            "requires": list(requires),
             "files": files,
             "features": {f"analysis.{name}": "The CLI shows the result."},
             "workflows": workflows,
@@ -393,6 +393,67 @@ class CheckWorkTests(unittest.TestCase):
         for options in (("a",), ("--base", base), ("--files", "core/a.blood"), ("--validate",)):
             with self.subTest(options=options):
                 error = self.assert_rejected("--affected", "--affected", base, *options)
+                self.assertIn("--affected", error.splitlines()[-1])
+                self.assertNotIn("unrecognized arguments", error)
+
+    def test_affected_expands_file_and_manifest_changes_through_downstream_work(self):
+        items = {
+            "z": (["reading"], ["u"]),
+            "b": (["navigation", "reading"], ["z"]),
+            "d": (["prototype"], ["z", "v"]),
+            "a": (["report:copy-context", "navigation"], ["b", "d"]),
+            "c": ([], ["a"]),
+            "e": (["graph:viewport", "report:copy-context"], ["c"]),
+            "u": (["graph:selection"], []),
+            "v": (["report:commands-narrow"], []),
+        }
+        self.write("docs/analysis/features.tsv", "id\tstatus\n" + "".join(
+            f"analysis.{name}\tplanned\n" for name in items
+        ))
+        for name, (workflows, requires) in items.items():
+            self.write_work(name, [f"core/{name}.blood"], workflows, requires=requires)
+        source = "core/z.blood"
+        manifest_path = "tools/work_items/z.json"
+        self.write(source)
+        manifest = json.loads((self.root / manifest_path).read_text(encoding="utf-8"))
+        base = self.commit_base()
+
+        for path, contents in (
+            (source, "changed prerequisite\n"),
+            (manifest_path, json.dumps({**manifest, "title": "Changed prerequisite metadata"})),
+        ):
+            original = (self.root / path).read_text(encoding="utf-8")
+            with self.subTest(path=path):
+                self.write(path, contents)
+                result = self.invoke("--affected", base, "--list")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    "Workflows: report:copy-context navigation reading prototype graph:viewport",
+                    result.stdout.splitlines(),
+                )
+                self.assertIn("Directly affected work items: z", result.stderr.splitlines())
+                self.assertIn("Downstream work items: a, b, c, d, e", result.stderr.splitlines())
+                self.assertIn("Affected work items with no registered checks: c", result.stderr.splitlines())
+
+                direct = self.invoke("--affected", base, "--direct-only", "--list")
+                self.assertEqual(direct.returncode, 0, direct.stderr)
+                self.assertIn("Workflows: reading", direct.stdout.splitlines())
+                self.assertIn("Directly affected work items: z", direct.stderr.splitlines())
+                self.assertIn("Downstream work items: skipped with --direct-only", direct.stderr.splitlines())
+            self.write(path, original)
+
+        self.write(source, "changed prerequisite\n")
+        for options in (("--base", base), ("--files", source)):
+            with self.subTest(options=options):
+                explicit = self.invoke("z", *options)
+                self.assertEqual(explicit.returncode, 0, explicit.stderr)
+                self.assertIn("Checked ownership of 1 paths", explicit.stdout)
+                self.assertIn("Workflows: reading", explicit.stdout.splitlines())
+
+    def test_direct_only_requires_affected_selection(self):
+        for options in ((), ("a",), ("--validate",), ("a", "--files", "core/a.blood"), ("a", "--base", "HEAD")):
+            with self.subTest(options=options):
+                error = self.assert_rejected("--direct-only", "--direct-only", *options)
                 self.assertIn("--affected", error.splitlines()[-1])
                 self.assertNotIn("unrecognized arguments", error)
 

@@ -92,6 +92,7 @@ Use the [structure byte edits](../tools/work_items/struct-bytes.json) as an exam
 
 ```sh
 python -B tools/check_work.py --affected BASE --list
+python -B tools/check_work.py --affected BASE --direct-only --list
 python -B tools/check_work.py --affected BASE --gut ./gut --jobs 6
 python -B tools/check_work.py struct-bytes --base BASE
 python -B tools/check_work.py struct-bytes --files core/requests/record_bytes.blood
@@ -103,7 +104,7 @@ python -B tools/check_work.py offline-graph-viewport graph-ir-data-flow --gut ./
 python -B tools/check_work.py --validate
 ```
 
-Use `--affected BASE` to find checks for the files changed since a commit, including local edits. Changing a work manifest also selects its checks. Review the warnings for unclaimed paths and items with no registered checks. Shared files such as request registration still need broader tests. Use `--base BASE` with specific work IDs for the separate ownership audit.
+Use `--affected BASE` to find checks for the files changed since a commit, including local edits. Changing a work manifest also selects its checks. The runner follows prerequisites in reverse to include every downstream item, even if an intermediate item has no checks. It lists direct and downstream matches separately. Add `--direct-only` for a faster first pass on the files you edited. Review the warnings for unclaimed paths and items with no registered checks. Shared files such as request registration still need broader tests. Use `--base BASE` with specific work IDs for the separate ownership audit.
 
 The runner combines the declared workflows and runs each once. Give the check author a sample and expected outputs independent of the implementation. For example, the [byte edit workflow](../tools/workflow_struct_bytes.py) compares the original record with a native C layout from Python's `ctypes`. It also checks the bytes of the project files after refused edits. Add a dedicated acceptance check when a work item only lists related regression tests. CI validates workflow names and requires a registered check and finished prerequisites for completed items.
 

@@ -2,6 +2,7 @@
 
 import argparse
 from collections.abc import Iterable
+from graphlib import TopologicalSorter
 from importlib import import_module
 import os
 from pathlib import Path
@@ -96,18 +97,32 @@ def changed_files(base: str) -> set[str]:
     }
 
 
-def affected_work(work: dict, changed: set[str]) -> list[str]:
+def affected_work(work: dict, changed: set[str], *, direct_only: bool = False) -> list[str]:
     paths = sorted(changed)
-    names = []
+    direct = set()
     matched = set()
     for name, item in work.items():
         claims = [*item["files"], f"tools/work_items/{name}.json"]
         if matches := overlapping_edits(claims, paths):
-            names.append(name)
+            direct.add(name)
             matched.update(matches)
+    selected = direct.copy()
+    if direct and not direct_only:
+        prerequisites = {name: item["requires"] for name, item in work.items()}
+        for name in TopologicalSorter(prerequisites).static_order():
+            if selected.intersection(prerequisites[name]):
+                selected.add(name)
+
+    names = sorted(selected)
+    direct_names = ", ".join(sorted(direct)) or "none"
+    downstream_names = ", ".join(sorted(selected - direct)) or "none"
+    if direct_only:
+        downstream_names = "skipped with --direct-only"
     unclaimed = ", ".join(repr(path) for path in paths if path not in matched)
     missing = ", ".join(name for name in names if not work[name]["workflows"])
     print("Affected mode selects a subset of checks based on changed paths.", file=sys.stderr)
+    print(f"Directly affected work items: {direct_names}", file=sys.stderr)
+    print(f"Downstream work items: {downstream_names}", file=sys.stderr)
     print(f"Unclaimed paths: {unclaimed or 'none'}", file=sys.stderr)
     print(f"Affected work items with no registered checks: {missing or 'none'}", file=sys.stderr)
     return names
@@ -139,7 +154,8 @@ def main() -> int:
     audit.add_argument("--base", metavar="REV",
                        help="audit changes from this revision plus staged, unstaged, and untracked files")
     audit.add_argument("--affected", metavar="BASE",
-                       help="select work items affected by changes since BASE, including local edits")
+                       help="select work items and downstream dependents from changes since BASE, including local edits")
+    parser.add_argument("--direct-only", action="store_true", help="limit --affected to work items with changed paths")
     parser.add_argument("--dry-run", "--list", action="store_true", help="list workflows without running them")
     parser.add_argument("--validate", action="store_true", help="validate all declared workflow names and exit")
     args = parser.parse_args()
@@ -147,6 +163,8 @@ def main() -> int:
         parser.error("--jobs must be positive")
     if args.affected is not None and (args.work_ids or args.validate):
         parser.error("--affected cannot be combined with WORK_ID or --validate")
+    if args.direct_only and args.affected is None:
+        parser.error("--direct-only requires --affected")
     if args.validate:
         if (args.work_ids or args.gut or args.graph or args.browser or args.jobs
                 or args.files or args.base is not None or args.dry_run):
@@ -156,7 +174,7 @@ def main() -> int:
     try:
         work = read_work()
         if args.affected is not None:
-            names = affected_work(work, changed_files(args.affected))
+            names = affected_work(work, changed_files(args.affected), direct_only=args.direct_only)
         else:
             names = list(dict.fromkeys(args.work_ids))
         workflows = workflows_for(work, work if args.validate else names)
