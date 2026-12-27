@@ -58,6 +58,24 @@ Run `gut identify FILE` to see the architectures in a universal Mach-O file or t
 
 These are example file names. If several choices are possible, `open` asks you to choose one. The project keeps a copy of the selected bytes. Thin archives contain paths, so you need to open the object file itself. Reading a Mach-O signature shows metadata and does not verify its authenticity.
 
+## Browse archives and compressed files
+
+Identify ZIP, tar, cpio, gzip and Zstandard files directly. ZIP supports stored and deflated members without passwords. List archive entries before opening or extracting them.
+
+```sh
+gut identify package.zip
+gut members package.zip --limit 50
+gut members package.zip --folder src --limit 50
+gut members package.zip --limit 50 --after TOKEN
+gut --output main.o extract package.zip:src/main.o
+gut open package.zip:src/main.o
+gut open outer.zip:inner.tar:bin/tool
+```
+
+`members` shows immediate files and folder prefixes ending in `/`, with storage and logical byte counts when available. Use `--folder` to list immediate entries in a folder and `--limit` with the returned `--after` token to page through results. `open` descends automatically when an archive has only one member. Select nested members with up to eight `FILE:NAME` levels.
+
+Gzip and Zstandard streams expose a member named `data`, except gzip uses its stored `FNAME` when present. `extract` requires an explicit member selector and a new `--output` path. It writes the selected member's exact bytes, without following archive-provided output paths or overwriting files. The selected path has a shared 64 MiB budget for decoded ZIP, gzip and Zstandard data. A damaged ZIP member is marked `damaged` when its local record cannot be read. Other intact members remain available when the central directory is valid.
+
 ## Open property lists and hex images
 
 Binary property lists, Intel HEX, MOS Technology HEX and Motorola S-record files can be identified and opened directly. Run `gut list comments` to see each plist object and its original file offset. Inspect its raw bytes in file space. For hex images, use an address from the loaded memory.
