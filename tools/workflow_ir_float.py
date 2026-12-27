@@ -106,6 +106,11 @@ def windows(gut):
     comparison = gut("decompile", "0x140007490")["Pseudocode"]["text"]["text"]
     check.assertIn("isnan(", comparison)
     check.assertNotRegex(comparison, r"FLOAT_(?:NAN|EQUAL|LESS)\(")
+    # A self-comparison can represent a genuine NaN test, which remains visible.
+    styled = gut("decompile", "0x140007490", "--hide-nan-checks")["Pseudocode"]
+    check.assertIn("isnan(", styled["text"]["text"])
+    exported, = gut("export", "c", "0x140007490", "--hide-nan-checks")["Source"]["functions"]
+    check.assertEqual(exported["body"]["Recovered"], {"text": styled["text"], "warnings": styled["warnings"]})
     # Check the whole x87 comparison, including the two separate NaN tests.
     extended = [(v["name"], v["op"], v["width"], [a["width"] for a in args], v["float_widths"])
                 for v, args in effects(wide) if v["at"] == "0x14000693e" and v["op"] == "named"]

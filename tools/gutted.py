@@ -1367,6 +1367,7 @@ class Gutted(CliClient):
         blank_lines: bool = False,
         align_assignments: bool = False,
         hide_casts: bool = False,
+        hide_nan_checks: bool = False,
         numbers: str | None = None,
         case_labels: str | None = None,
         literal: str | None = None,
@@ -1402,6 +1403,8 @@ class Gutted(CliClient):
             '    Align neighboring assignments\n'
             'hide_casts\n'
             '    Hide casts for reading only. This can change the meaning of the C code.\n'
+            'hide_nan_checks\n'
+            '    Simplify compiler-generated floating-point comparisons when unordered behavior is preserved\n'
             'numbers\n'
             '    Integer constant format: natural, decimal, hex, octal, binary or char\n'
             'case_labels\n'
@@ -1433,6 +1436,7 @@ class Gutted(CliClient):
                 ('blank_lines', 'bool', blank_lines),
                 ('align_assignments', 'bool', align_assignments),
                 ('hide_casts', 'bool', hide_casts),
+                ('hide_nan_checks', 'bool', hide_nan_checks),
                 ('numbers', 'Option<str>', numbers),
                 ('case_labels', 'Option<str>', case_labels),
                 ('literal', 'Option<str>', literal),
@@ -1688,6 +1692,7 @@ class Gutted(CliClient):
         blank_lines: bool = False,
         align_assignments: bool = False,
         hide_casts: bool = False,
+        hide_nan_checks: bool = False,
         numbers: str | None = None,
         case_labels: str | None = None,
         integer_suffixes: bool = False,
@@ -1741,6 +1746,8 @@ class Gutted(CliClient):
             '    Align neighboring assignments\n'
             'hide_casts\n'
             '    Hide casts for reading only. This can change the meaning of the C code.\n'
+            'hide_nan_checks\n'
+            '    Simplify compiler-generated floating-point comparisons when unordered behavior is preserved\n'
             'numbers\n'
             '    Integer constant format: natural, decimal, hex, octal, binary or char\n'
             'case_labels\n'
@@ -1790,6 +1797,7 @@ class Gutted(CliClient):
                 ('blank_lines', 'bool', blank_lines),
                 ('align_assignments', 'bool', align_assignments),
                 ('hide_casts', 'bool', hide_casts),
+                ('hide_nan_checks', 'bool', hide_nan_checks),
                 ('numbers', 'Option<str>', numbers),
                 ('case_labels', 'Option<str>', case_labels),
                 ('integer_suffixes', 'bool', integer_suffixes),

@@ -229,6 +229,7 @@ gut export html main --callees --syntax --hide-casts --show-convention --line-co
 | `--width N` | Wrap at spaces near columns 20 through 256. The default, 0, leaves lines intact. Long tokens, comments and quoted strings can exceed the margin. |
 | `--single-line-prototype` | Exempt the function declaration from wrapping. |
 | `--hide-casts` | Hide integer and pointer casts for reading. Keep conversions to floating-point types and the parentheses needed to group operands. |
+| `--hide-nan-checks` | Combine scalar floating-point flags into one comparison when the result agrees for ordered inputs and every placement of NaN. The default keeps explicit checks. |
 | `--numbers MODE` | Choose `natural` (default), `decimal`, `hex`, `octal`, `binary` or `char`. Binary literals use the C23 `0b` prefix. |
 | `--case-labels MODE` | Use any of the same modes for all `case` labels in this request. By default they follow `--numbers`. |
 | `--literal N=MODE` | In `decompile`, override `--numbers` and `--case-labels` for the Nth printed integer token. Count from 1. Choose any `--numbers` mode, `negate`, `complement`, `enum:NAME` or `field:NAME`. |
@@ -260,6 +261,8 @@ gut decompile main --literal 11=complement
 The enum prints `ReadBit | ModeBit`. An exact member takes precedence over a combination. All bits must be accounted for. A name already used in the function is ambiguous. The structure prints `offsetof(struct Packet, answer)` because `answer` starts at byte 84. Padding, bit fields and offsets inside a member are refused. Use `gut layout "struct Packet"` to check a member's position. Include `<stddef.h>` and the declarations if you reuse the expression in C.
 
 Both expressions retain a cast to the printed integer type. The other two requests produce `(-(-84ll))` and `(~(-85ll))`. The signed minimum cannot be negated in its own type. Choose its complement instead. Named spans link to their type and keep the original instruction address. The syntax tree and later requests still contain the original value.
+
+With `--hide-nan-checks`, the [comparison pass](../../core/decompile/nan_checks.blood) can turn `!isnan(b) && !isnan(a) && !(b < a) && !(b == a)` into `a < b`. Its opposite prints as `!(a < b)` because `a >= b` would be false on NaN. The pass recognizes adjacent x86-64 flags and AArch64 flag branches for `float` and `double`. Standalone NaN tests, shared flags and extended precision remain explicit. A local name or type edit keeps the ordinary layout for that function. The option affects the rendered tree and C, leaving every IR stage unchanged. The equivalence covers Boolean results, not floating-point exception flags.
 
 **Hidden casts can change the meaning of C code.** In `main`, `((int64_t *)local_40)[3]` reads as `local_40[3]` with `--hide-casts`. The hidden pointer type determines how many bytes the index skips. Omit the option to see the casts again, particularly before reusing exported C. Declarations, compound literals, `NULL` and recovery warnings remain visible. The syntax tree in `gut tree` and `export html --syntax` keeps the recovered types and casts.
 
