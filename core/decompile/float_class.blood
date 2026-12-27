@@ -1,7 +1,7 @@
 namespace gutted.decompile
 
 @derive(Copy, Eq)
-priv enum FloatClass { Nan, Infinite, Finite }
+priv enum FloatClass { Nan(bool), Infinite(bool), Finite(bool) }
 
 priv struct Classification {
     input: gutted.ir.ValueId
@@ -12,20 +12,31 @@ priv struct Classification {
 /// Clang strips the sign either with AND or by doubling the bit pattern
 /// modulo the lane width. The unsigned order of magnitudes then puts
 /// infinity between the largest finite value and the first NaN.
-priv fn magnitude_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, kind: FloatClass) -> Option<Classification> {
+priv fn magnitude_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, exact: bool, inverted: bool) -> Option<Classification> {
     let width = f.width(bits)
     if !(width is 4 | 8) || !(f.op(bits) is .And | .Mul) { return .None }
-    let infinity = if width == 4 { 0x7f80_0000u64 } else { 0x7ff0_0000_0000_0000u64 }
-    let factor = f.constant(f.arg(bits, 1))?
-    if f.op(bits) == .And {
-        if factor != gutted.ir.mask_of(width) >> 1 || limit != infinity { return .None }
-    } else if factor != 2 || limit != infinity << 1 { return .None }
-    .Some(Classification { input: f.arg(bits, 0), kind, parts: [bits] })
+    let input = f.arg(bits, 0)
+    let factor = f.arg(bits, 1)
+    if f.width(input) != width || f.width(factor) != width { return .None }
+    let step = if f.op(bits) == .And { 1u64 } else { 2u64 }
+    let wanted = if step == 1 { gutted.ir.mask_of(width) >> 1 } else { step }
+    if f.constant(factor) != .Some(wanted) { return .None }
+    let infinity = (if width == 4 { 0x7f80_0000u64 } else { 0x7ff0_0000_0000_0000u64 }) * step
+    let kind = if exact {
+        if limit != infinity { return .None }
+        FloatClass.Infinite(inverted)
+    } else if limit > infinity - step && limit <= infinity {
+        // The cutoff is exclusive. No tested word falls between adjacent magnitudes.
+        FloatClass.Finite(inverted)
+    } else if limit > infinity && limit <= infinity + step {
+        FloatClass.Nan(!inverted)
+    } else { return .None }
+    .Some(Classification { input, kind, parts: [bits] })
 }
 
 /// A finite operand has an exponent strictly below the all-ones field.
 /// A rotate can supply the field when the mask also removes the wrapped bits.
-priv fn finite_exponent(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64) -> Option<Classification> {
+priv fn finite_exponent(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, inverted: bool) -> Option<Classification> {
     if !(limit is 0xff | 0x7ff) { return .None }
     let single = limit == 0xff
     let parts: Vec<gutted.ir.ValueId> = [bits]
@@ -52,21 +63,29 @@ priv fn finite_exponent(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u
     if f.op(shifted) != .Shr || f.width(shifted) != (if single { 4 } else { 8 }) ||
         f.constant(f.arg(shifted, 1)) != .Some(if single { 23 } else { 52 }) { return .None }
     let input = f.arg(shifted, 0)
-    if wrap is .Some(word) && word != input { return .None }
-    .Some(Classification { input, kind: .Finite, parts: move parts })
+    if f.width(input) != f.width(shifted) || wrap is .Some(word) && word != input { return .None }
+    .Some(Classification { input, kind: .Finite(inverted), parts: move parts })
 }
 
 priv fn float_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Classification> {
-    if !(f.op(id) is .Eq | .Less) { return .None }
+    let op = f.op(id)
+    if !(op is .Eq | .Ne | .Less | .LessEqual) || f.width(id) != 1 { return .None }
     let left = f.arg(id, 0)
     let right = f.arg(id, 1)
+    if f.width(left) != f.width(right) { return .None }
     let reverse = f.constant(left).is_some()
     let bits = if reverse { right } else { left }
     let limit = f.constant(if reverse { left } else { right })?
-    let kind = if f.op(id) == .Eq { FloatClass.Infinite } else if reverse { FloatClass.Nan } else { FloatClass.Finite }
-    let found = if kind == .Finite && limit is 0xff | 0x7ff {
-        finite_exponent(f, bits, limit)?
-    } else { magnitude_class(f, bits, limit, kind)? }
+    let exact = op is .Eq | .Ne
+    let inverted = if exact { op == .Ne } else { reverse }
+    // Express each ordered test as `bits < limit` or its complement.
+    if !exact && ((op == .LessEqual) != reverse) {
+        if limit == std.u64.MAX { return .None }
+        limit += 1
+    }
+    let found = if !exact && limit is 0xff | 0x7ff {
+        finite_exponent(f, bits, limit, inverted)?
+    } else { magnitude_class(f, bits, limit, exact, inverted)? }
     if f.op(found.input) != .Input { return .None }
     .Some(move found)
 }
@@ -115,11 +134,15 @@ priv fn collect_classes(mut e: Expresser) {
 }
 
 priv fn class_expression(mut e: Expresser, input: gutted.ir.ValueId, kind: FloatClass, origin: gutted.ir.OriginId) -> ExpressionId {
-    let name = match kind { .Nan => "isnan", .Infinite => "isinf", .Finite => "isfinite" }
-    // C promises a nonzero result, while the machine predicate produces exactly one.
+    let (name, inverted) = match kind {
+        .Nan(negate) => ("isnan", negate),
+        .Infinite(negate) => ("isinf", negate),
+        .Finite(negate) => ("isfinite", negate),
+    }
+    // A math.h predicate may return any nonzero value. The comparison produces exactly one.
     let integer = CType.integer(4, true)
     let arg = e.read(input)
     let result = e.tree.express(.Call { name, at: .None, arguments: [arg] }, integer, origin)
     let zero = e.number(0, integer)
-    e.tree.express(.Binary { operator: .NotEqual, left: result, right: zero }, BOOL, origin)
+    e.tree.express(.Binary { operator: if inverted { .Equal } else { .NotEqual }, left: result, right: zero }, BOOL, origin)
 }

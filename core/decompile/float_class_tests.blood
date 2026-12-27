@@ -1,10 +1,10 @@
 namespace gutted.decompile
 
-priv fn class_leaf(input: gutted.ir.Input, width: u8, op: gutted.ir.Op, mask: u64, limit: u64, reverse: bool = false) -> gutted.ir.Function {
+priv fn class_leaf(input: gutted.ir.Input, width: u8, op: gutted.ir.Op, factor: u64, limit: u64, reverse: bool = false, word: gutted.ir.Op = .And) -> gutted.ir.Function {
     let f = gutted.ir.Function.new(64)
     let x = f.input(input, width)
-    let m = f.push(.Constant, width, [], mask, gutted.ir.NOWHERE)
-    let bits = f.push(.And, width, [x, m], 0, f.one_origin(68))
+    let m = f.push(.Constant, width, [], factor, gutted.ir.NOWHERE)
+    let bits = f.push(word, width, [x, m], 0, f.one_origin(68))
     let infinity = f.push(.Constant, width, [], limit, gutted.ir.NOWHERE)
     let flag = f.push(op, 1, if reverse { [infinity, bits] } else { [bits, infinity] }, 0, f.one_origin(72))
     let result = f.push(.ZeroExtend, 4, [flag], 0, f.one_origin(76))
@@ -31,20 +31,66 @@ test "float classification recovers both precisions and preserves the mask and c
     }
 }
 
+test "float classification recovers inclusive and inverted tests at the finite, infinity and NaN endpoints" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    let program = gutted.model.Program.new([], [])
+    for (width, infinity, scalar) in [(4u8, 0x7f80_0000u64, "float"), (8, 0x7ff0_0000_0000_0000, "double")] {
+        let mask = gutted.ir.mask_of(width) >> 1
+        for (word, factor, step) in [(gutted.ir.Op.And, mask, 1u64), (.Mul, 2, 2)] {
+            let pivot = infinity * step
+            for (op, reverse, limit, name, inverted) in [
+                (gutted.ir.Op.LessEqual, false, pivot - step, "isfinite", false),
+                (.LessEqual, true, pivot, "isfinite", true),
+                (.LessEqual, true, pivot + step, "isnan", false),
+                (.LessEqual, false, pivot, "isnan", true),
+                (.Less, false, pivot + 1, "isnan", true),
+                (.Less, true, pivot - step, "isfinite", true),
+                (.Ne, true, pivot, "isinf", true),
+            ] {
+                let f = class_leaf(.Register(16), width, op, factor, limit, reverse, word)
+                assert f.faults() == []
+                for magnitude in [0u64, infinity - 1, infinity, infinity + 1, mask] {
+                    let classified = if name == "isfinite" { magnitude < infinity }
+                        else if name == "isinf" { magnitude == infinity } else { magnitude > infinity }
+                    let expected = if classified != inverted { 1u64 } else { 0u64 }
+                    for sign in [0u64, mask + 1] {
+                        let world = gutted.ir.World.new()
+                        assert f.run([magnitude | sign], mut world, 1) == .Returned(.Some(expected))
+                    }
+                }
+                let inputs = float_inputs(f, abi) ?? fail NotFound {}
+                let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, inputs)
+                let text = tree.write_c(source).text
+                let relation = if inverted { "==" } else { "!=" }
+                assert text.contains("($scalar a)") && text.contains("return $name(a) $relation 0;")
+                assert tree.expressions.any({ exp => exp.form is .Call { name: called, .. } && called == name &&
+                    source.addresses(exp.origin) == [68, 72] })
+            }
+        }
+    }
+}
+
 test "float classification rejects extra mask bits, signed tests, integer registers and raw escapes" {
     let abi = return_abi()
     abi.float_arguments = [16]
     let mask = 0x7fff_ffffu64
     let inf = 0x7f80_0000u64
-    for (op, bits, limit) in [(gutted.ir.Op.Eq, mask - 1, inf), (.Less, mask, inf + 1), (.SignedLess, mask, inf)] {
+    for (op, bits, limit) in [(gutted.ir.Op.Eq, mask - 1, inf), (.Less, mask, inf + 2), (.LessEqual, mask, inf - 2), (.SignedLess, mask, inf)] {
         let f = class_leaf(.Register(16), 4, op, bits, limit)
         assert f.faults() == [] && float_inputs(f, abi).is_none()
     }
-    let integer = class_leaf(.Register(0), 4, .Less, mask, inf)
+    for (op, factor, limit) in [(gutted.ir.Op.Ne, 2u64, inf * 2 + 1), (.LessEqual, 3, inf * 2 - 1), (.Less, 2, inf * 2 + 3)] {
+        let f = class_leaf(.Register(16), 4, op, factor, limit, false, .Mul)
+        assert f.faults() == [] && float_inputs(f, abi).is_none()
+    }
+    let maximum = class_leaf(.Register(16), 8, .LessEqual, gutted.ir.mask_of(8) >> 1, std.u64.MAX)
+    assert maximum.faults() == [] && float_inputs(maximum, abi).is_none()
+    let integer = class_leaf(.Register(0), 4, .LessEqual, mask, inf - 1)
     assert float_inputs(integer, abi).is_none()
     assert !scalar_body(move integer, gutted.model.Program.new([], [])).contains("isfinite(")
     for escaped in [0u32, 2] {
-        let f = class_leaf(.Register(16), 4, .Eq, mask, inf)
+        let f = class_leaf(.Register(16), 4, .LessEqual, mask, inf, true)
         let address = f.push(.Constant, 8, [], 128, gutted.ir.NOWHERE)
         let store = f.push(.Store, 0, [address, .{ index: escaped }], 0, f.one_origin(70))
         f.blocks[0].effects.push(store)
@@ -67,10 +113,18 @@ test "float classification requires the exact exponent shift and the same word i
         let turn = f.push(.Or, 8, [low, high], 0, origin)
         let mask = f.push(.Constant, 8, [], 0x7ff, origin)
         let bits = f.push(.And, 8, [turn, mask], 0, origin)
-        let flag = f.push(.Less, 1, [bits, mask], 0, origin)
-        f.blocks.push(.{ end: .Return { value: .Some(flag) } })
-        assert f.faults() == []
-        assert float_class(f, flag).is_some() == (mode == 0)
-        assert float_inputs(f, abi).is_some() == (mode == 0)
+        let bound = f.push(.Constant, 8, [], 0x7fe, origin)
+        let strict = f.push(.Less, 1, [bits, mask], 0, origin)
+        let inclusive = f.push(.LessEqual, 1, [bits, bound], 0, origin)
+        let inverted = f.push(.LessEqual, 1, [mask, bits], 0, origin)
+        f.blocks.push(.{})
+        for (flag, negate) in [(strict, false), (inclusive, false), (inverted, true)] {
+            f.blocks[0].end = .Return { value: .Some(flag) }
+            assert f.faults() == []
+            let found = float_class(f, flag)
+            assert found.is_some() == (mode == 0)
+            if found is .Some(check) { assert check.kind == .Finite(negate) }
+            assert float_inputs(f, abi).is_some() == (mode == 0)
+        }
     }
 }
