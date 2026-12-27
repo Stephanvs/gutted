@@ -12,6 +12,10 @@ The counts describe the current project, including edits. Instructions count onl
 
 Run `gut list properties` to see the build ID, minimum system version from the ABI tag, GNU properties, and compiler and linker comments when present. The loader reads both note sections and program headers. When they cover the same bytes, each note is read once. Recognized processor flags appear under `protections`. Other GNU properties include the property number and up to 64 bytes of data in hexadecimal. The loader reports truncated ABI tags and property records in `gut list problems`.
 
+## Inspect ELF symbol versions
+
+Run `gut symbols --property export` to see versioned dynamic exports alongside their plain names. For example, `read_data@@V2` names the default version and `read_data@V1` names an older version. Use the qualified spelling with `gut show` to select a specific version. Imported symbols keep their required library and version in `gut list imports`.
+
 ## Export assembly
 
 ```sh
