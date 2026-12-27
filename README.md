@@ -55,6 +55,8 @@ The project is saved in `control_flow-O0.gut` in the current folder. Open `gcd.s
 
 Open `values.html` in a browser to follow the optimized values through the loop. Choose **Explore**, search for `rem` and press **Enter** to center the remainder operation. Select **From selection** under **Trace paths** to see where its result goes. The [graph viewer](docs/graphs/README.md#explore-a-graph-in-the-offline-viewer) works offline.
 
+To see block transfers alongside the values, run `./gut --output combined.html graph ir-combined gcd --format html --layout condensed`. Under **Explore → Layout**, enable **Move nodes** to rearrange the drawing. **Pin selected** keeps important nodes in place when you run a force layout. These edits last until you reset or close the page.
+
 Run `./gut tree gcd` to inspect the [syntax tree](docs/decompiler/README.md#inspect-a-syntax-tree). The `Binary %` row links the remainder calculation to `0x1001f55`. Use `./gut comment gcd+0x15 "Compute the remainder" --position before` to leave a note above that calculation. You can [list the notes and review their history](docs/disassembly/README.md#annotate-a-program).
 
 Run `./gut prototype gcd` to [review the inferred return type and parameters](docs/decompiler/README.md#review-a-recovered-prototype). You can save the declaration as one undoable edit after checking it against the callers.

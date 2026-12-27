@@ -154,7 +154,9 @@ Choose `--format html` on `graph`, `program-graph` or `type-graph` to save a sel
 
 Use `matrix` for a square matrix of directed edge counts. Each row represents a source node, each column a destination, in the same order as the JSON nodes. `dimacs` writes a DIMACS shortest-path file with a `p sp` header and one unit-cost arc per edge. Node numbers start at 1. Both formats preserve self-loops and parallel edges and omit names. The matrix allows up to 2,000 nodes, and both formats allow up to 400,000 edges within the graph construction limits above.
 
-`--layout` accepts `layered`, `tree`, `radial`, `circle`, `force`, `levels`, `exploration`, `polar`, `balloon` or `balanced`. SVG and HTML use the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
+`--layout` accepts `layered`, `condensed`, `tree`, `radial`, `circle`, `force`, `levels`, `exploration`, `polar`, `balloon` or `balanced`. SVG and HTML use the layered layout by default. Choose `condensed` for tighter rows and narrower gaps between nodes and edge tracks. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
+
+Blood callers can tune the force layout with `LayoutOptions { force: .{ edge_length: 1.5, max_rounds: 120 } }`. The length multiplier scales the ideal distance between neighbors. `pull` and `push` scale attraction and repulsion, `damping` scales each movement and `stop_threshold` stops settling when no node moves more than that many pixels. The layout still separates overlapping boxes after settling.
 
 `levels` places one row per directed distance from each component's root. Predecessors sit above the root and successors below it. A node reachable in both directions takes its shorter distance, with ties on the outgoing side. `exploration` puts incoming nodes to the left and outgoing nodes to the right, in breadth-first discovery order.
 
@@ -200,6 +202,16 @@ Use **Full node** with a single selected block to read its entire label, includi
 Select one or more nodes and choose **Into selection**, **From selection** or **Both directions** under **Trace paths**. These modes follow visible edges as far as they go. To see the routes between two nodes, select the first and choose **Selection to hover**. Point to the second node. The viewer highlights the connecting routes, including cycles along the way. **Select trace** keeps the last highlighted route when the pointer leaves the graph for the controls.
 
 **All cycles** highlights every visible edge with a return path. **Loops at selection** limits the result to simple directed cycles through one selected node. The search stops after one million steps and reports the limit without displaying an incomplete trace.
+
+### Edit positions and run a force layout
+
+Under **Layout**, enable **Move nodes** to drag a node. Dragging a selected node moves the visible selection with it. Use **Pin selected** to hold nodes in place during force layout. Pinned nodes can still be moved by hand. **Edit bends** lets you drag edge bends or add one by double-clicking an edge. **Restore positions** and **Restore edge** undo manual changes for the selection.
+
+Choose **Run force layout** for one pass. Tune **Attraction**, **Repulsion**, **Gap** and **Edge length** to adjust how linked nodes pull together and how much space they leave. **Damping** and **Stop speed** affect settling. **Rounds** caps the work. The viewer limits this layout to 320 visible nodes, 2,000 visible edges and 2,000,000 work units.
+
+Enable **Live** to run a force pass when the visible graph changes. It stops after the pass settles unless **Keep live layout running** is checked. **Relayout after filtering** runs a pass only when filtering changes which nodes or edges are visible. **Animate** shows motion during a pass. **Lock layout** stops force motion and disables dragging and bend edits.
+
+Use **Reset graph** to restore the initial colors, positions, pins, filters and edge bends. Layout edits and settings last only while the HTML page is open.
 
 ### Adjust the drawing
 
