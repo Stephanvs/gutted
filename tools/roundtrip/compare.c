@@ -257,6 +257,18 @@ int main(void)
         SCALAR(is_positive_zero, &single);
         SCALAR(double_exponent, &wide);
 
+        /* Copy both signs onto zeros, infinities and NaNs without losing payload bits. */
+        static const uint32_t sign32[] = {0, 0x80000000u, 0x7f800000u, 0xffc12345u, 0x7f800123u};
+        static const uint64_t sign64[] = {
+            0, UINT64_C(0x8000000000000000), UINT64_C(0x7ff0000000000000),
+            UINT64_C(0xfff8123456789abc), UINT64_C(0x7ff0000000000123)
+        };
+        uint32_t mag32 = i < 10 ? sign32[i / 2] : (uint32_t)left;
+        uint64_t mag64 = i < 10 ? sign64[i / 2] : left;
+        uint64_t donor = i < 10 ? (i & 1 ? UINT64_MAX : 0) : right;
+        FLOATING(int32_t, copy_sign32, mag32, (uint32_t)donor);
+        FLOATING(int64_t, copy_sign64, mag64, donor);
+
         size_t text_size = i % (sizeof original.text / 2 + 1);
         ARRAY(format_double, text, text_size, i % 21 - 10, i % 7, wide, arg);
         ARRAY(format_utf8, text, text_size, arg);

@@ -540,6 +540,18 @@ EXAMPLE uint64_t double_exponent(const double *p)
     return (__builtin_bit_cast(uint64_t, *p) >> 52) & 2047;
 }
 
+EXAMPLE float copy_sign32(uint32_t magnitude, uint32_t donor)
+{
+    uint32_t sign = UINT32_C(1) << 31;
+    return __builtin_bit_cast(float, (magnitude & ~sign) | (donor & sign));
+}
+
+EXAMPLE double copy_sign64(uint64_t magnitude, uint64_t donor)
+{
+    uint64_t sign = UINT64_C(1) << 63;
+    return __builtin_bit_cast(double, (magnitude & ~sign) | (donor & sign));
+}
+
 INFER float scalar_product(float a, float b, float c)
 {
     return (a + b) * c;
