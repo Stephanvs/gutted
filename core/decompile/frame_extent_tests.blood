@@ -338,3 +338,147 @@ test "frame extent checks both the displaced start and exclusive end near the ad
         assert frame_extent_objects(f, []) == expected
     }
 }
+
+@derive(Copy)
+priv struct SignedFrameGuard {
+    op: gutted.ir.Op
+    limit: i64
+    swapped: bool = false
+    holds: bool = true
+    wide: bool = false
+}
+
+@derive(Copy)
+priv enum SignedFrameAccess { Guarded, BetweenGuards, AfterJoin, Escaped }
+
+priv fn frame_signed_branch(mut f: gutted.ir.Function, number: gutted.ir.ValueId, index: gutted.ir.ValueId,
+    guard: SignedFrameGuard, inside: gutted.ir.BlockId, outside: gutted.ir.BlockId,
+) -> gutted.ir.End {
+    let value = if guard.wide { index } else { number }
+    let width = f.width(value)
+    let limit = f.push(.Constant, width, [], guard.limit.to_u64() & gutted.ir.mask_of(width), gutted.ir.NOWHERE)
+    let condition = f.push(guard.op, 1, if guard.swapped { [limit, value] } else { [value, limit] }, 0, gutted.ir.NOWHERE)
+    .Branch { condition, yes: if guard.holds { inside } else { outside }, no: if guard.holds { outside } else { inside } }
+}
+
+priv fn frame_signed_index(first: SignedFrameGuard, second: SignedFrameGuard, access: SignedFrameAccess = .Guarded,
+    extension: Option<gutted.ir.Op> = .None,
+) -> (gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0)
+    let sp = f.input(.StackPointer, 8)
+    let number = f.input(.Parameter(0), if extension.is_some() { 4 } else { 8 })
+    let index = if extension is .Some(op) { f.push(op, 8, [number], 0, gutted.ir.NOWHERE) } else { number }
+    let address = indexed_frame_address(mut f, sp, -32, 8, index, true)
+    let scalar = address_in_frame(mut f, sp, -8)
+    let word = f.push(.Constant, 4, [], 0x4433_2211, gutted.ir.NOWHERE)
+    let initial = f.push(.Constant, 4, [], 0x8877_6655, gutted.ir.NOWHERE)
+    let indexed = f.push(.Store, 0, [address, word], 0, gutted.ir.NOWHERE)
+    let store = f.push(.Store, 0, [scalar, initial], 0, gutted.ir.NOWHERE)
+    let load = f.push(.Load, 4, [scalar], 0, gutted.ir.NOWHERE)
+    let next = gutted.ir.BlockId { index: 1 }
+    let inside = gutted.ir.BlockId { index: 2 }
+    let join = gutted.ir.BlockId { index: 3 }
+    let enter = frame_signed_branch(mut f, number, index, first, next, join)
+    let check = frame_signed_branch(mut f, number, index, second, inside, join)
+    let inner: Vec<gutted.ir.ValueId> = if access is .BetweenGuards { [] } else { [indexed] }
+    if access is .Escaped {
+        f.calls.push(.{ target: .Some(64), instruction: 24, is_jump: false })
+        inner.push(f.push(.Call, 0, [address], 0, gutted.ir.NOWHERE))
+    }
+    let joined: Vec<gutted.ir.ValueId> = []
+    if access is .AfterJoin { joined.push(f.push(.Store, 0, [address, word], 0, gutted.ir.NOWHERE)) }
+    joined.push(load)
+    f.blocks.push(.{ effects: [store], end: enter })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: if access is .BetweenGuards { [indexed] } else { [] }, end: check })
+    f.blocks.push(.{ before: [next], effects: move inner, end: .Jump(join) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, next, inside], effects: move joined, end: .Return { value: .Some(load) } })
+    (move f, indexed, load)
+}
+
+test "frame extent signed guards combine strict inclusive and swapped bounds on either edge" {
+    let cases: [(SignedFrameGuard, SignedFrameGuard); 3] = [
+        (.{ op: .SignedLess, limit: 0, holds: false }, .{ op: .SignedLess, limit: 4 }),
+        (.{ op: .SignedLessEqual, limit: 0, swapped: true }, .{ op: .SignedLess, limit: 3, swapped: true, holds: false }),
+        (.{ op: .SignedLess, limit: -1, swapped: true }, .{ op: .SignedLessEqual, limit: 3 }),
+    ]
+    for (lower, upper) in cases {
+        for (first, second) in [(lower, upper), (upper, lower)] {
+            let (f, _, scalar) = frame_signed_index(first, second)
+            let objects = frame_extent_objects(f, [0])
+            assert objects == [(-24, -8)]
+            assert slot_of(f, scalar, objects) == .Some((-8, 4))
+        }
+    }
+}
+
+test "frame extent signed guards leave the object open when either bound is ineffective" {
+    let lower = SignedFrameGuard { op: .SignedLess, limit: 0, holds: false }
+    let upper = SignedFrameGuard { op: .SignedLess, limit: 4 }
+    for (first, second) in [
+        (SignedFrameGuard { op: .SignedLessEqual, limit: -1, swapped: true }, upper),
+        (SignedFrameGuard { op: .SignedLess, limit: -2, swapped: true }, upper),
+        (SignedFrameGuard { holds: true, ..lower }, upper),
+        (lower, SignedFrameGuard { holds: false, ..upper }),
+        (lower, SignedFrameGuard { limit: 0x1_0001, ..upper }),
+    ] {
+        let (f, _, scalar) = frame_signed_index(first, second)
+        let objects = frame_extent_objects(f, [0])
+        assert objects == [(-24, 0)]
+        assert slot_of(f, scalar, objects).is_none()
+    }
+}
+
+test "frame extent signed guards must cover both sides of a join and keep escaping addresses shared" {
+    let lower = SignedFrameGuard { op: .SignedLess, limit: 0, holds: false }
+    let upper = SignedFrameGuard { op: .SignedLess, limit: 4 }
+    for (first, second, access) in [(lower, upper, SignedFrameAccess.BetweenGuards), (upper, lower, .BetweenGuards),
+        (lower, upper, .AfterJoin), (lower, upper, .Escaped)] {
+        let (f, _, scalar) = frame_signed_index(first, second, access)
+        let objects = frame_extent_objects(f, [0])
+        assert objects == [(-24, 0)]
+        assert slot_of(f, scalar, objects).is_none()
+    }
+}
+
+test "frame extent signed guards combine sign extended comparisons at either width" {
+    for (extension, wide_lower, expected) in [(gutted.ir.Op.SignExtend, false, -8i64), (.SignExtend, true, -8), (.ZeroExtend, true, 0)] {
+        let lower = SignedFrameGuard { op: .SignedLess, limit: 0, holds: false, wide: wide_lower }
+        let upper = SignedFrameGuard { op: .SignedLess, limit: 4, wide: !wide_lower }
+        let (f, _, scalar) = frame_signed_index(lower, upper, .Guarded, .Some(extension))
+        let objects = frame_extent_objects(f, [0])
+        assert objects == [(-24, expected)]
+        assert slot_of(f, scalar, objects).is_some() == (expected == -8)
+    }
+}
+
+test "frame extent signed guards preserve the return and shared memory after promotion" {
+    let lower = SignedFrameGuard { op: .SignedLess, limit: 0, holds: false }
+    let upper = SignedFrameGuard { op: .SignedLess, limit: 4 }
+    let (f, indexed, scalar) = frame_signed_index(lower, upper)
+    let saved = [-32i64, -16, 0]
+    assert frame_extent_objects(f, saved) == [(-24, -8)]
+    assert frame_extent_objects(f, [-32, -8, 0]) == [(-24, -8)]
+    let original = f.clone()
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0], result: 1, stack_pointer: 2, kept: [], popped: 0, stack_arguments: 0 }
+    assert promote_stack(mut f, abi, saved)
+    assert f.blocks[0].effects.is_empty() && f.blocks[2].effects == [indexed] && f.blocks[3].effects.is_empty()
+    assert f.settled(scalar) != scalar
+    f = f.normalize(gutted.ir.Rules.new(false)?)
+    assert f.faults() == []
+
+    let stack = 0x1000u64
+    let expected = gutted.ir.Outcome.Returned(.Some(0x8877_6655))
+    for number in [std.i64.MIN, -1, 0, 1, 2, 3, 4, std.i64.MAX] {
+        let input = [stack, number.to_u64()]
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        assert original.run(input, mut before, 8) == expected
+        assert f.run(input, mut after, 8) == expected
+        for offset in 0u64..4 {
+            let address = stack - 24 + offset * 4
+            let word: u64 = if number == offset.to_i64() { 0x4433_2211 } else { 0 }
+            assert before.load(address, 4) == word && after.load(address, 4) == word
+        }
+        assert before.load(stack - 8, 4) == 0x8877_6655 && after.load(stack - 8, 4) == 0
+    }
+}
