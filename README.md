@@ -9,7 +9,7 @@ The goal is to do everything that Ghidra and IDA Pro do. That means loading any 
 
 ## Try it
 
-You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, which needs Clang 16 or newer.
+You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.25, which needs Clang 16 or newer.
 
 ```sh
 git clone https://github.com/Stephanvs/gutted
