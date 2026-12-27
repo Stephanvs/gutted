@@ -76,7 +76,7 @@ priv fn float_return_candidates(
 /// promotion and every returning path supplies a value at that precision.
 priv fn choose_float_return(
     mut lens: gutted.model.Lens, move candidates: Vec<gutted.ir.Function>, abi: Convention,
-    rules: gutted.ir.Rules, stages: Stages, integer: bool,
+    rules: gutted.ir.Rules, stages: Stages, spills: [u64],
 ) -> Option<(gutted.ir.Function, Vec<i64>, Vec<(str, gutted.ir.Function)>)> {
     let selected: Option<(gutted.ir.Function, Vec<i64>, Vec<(str, gutted.ir.Function)>)> = .None
     for candidate in move candidates {
@@ -85,7 +85,7 @@ priv fn choose_float_return(
         let snapshots: Vec<(str, gutted.ir.Function)> = []
         let other = stack_stages(move candidate, abi, rules, mut slots, mut warnings, stages, mut snapshots, true)?
         if !supported_float_return(other) && !returns_pool_scalar(mut lens, other) { continue }
-        if integer && !scalar_spill_result(other, abi, rules) { continue }
+        if !spills.is_empty() && !scalar_spill_result(other, abi, rules, spills) { continue }
         if selected.is_some() { return .None }
         selected = .Some((move other, move slots, move snapshots))
     }
@@ -96,46 +96,58 @@ priv fn choose_float_return(
 /// arguments there, then discard the slot with pop rax just before ret.
 /// Check the unsimplified load and store before stack promotion combines
 /// the spilled values into an apparent integer result.
-priv fn discarded_spills(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> bool {
-    if !abi.shared_slots || f.blocks.len() != 2 { return false }
+priv fn discarded_spills(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Vec<u64> {
+    if !abi.shared_slots || f.blocks.len() != 2 { return [] }
     let body = f.blocks[1]
-    let .Return { value: .Some(result) } = body.end else { return false }
-    if f.op(result) != .Load || f.width(result) != 8 || body.effects.len() < 3 { return false }
+    let .Return { value: .Some(result) } = body.end else { return [] }
+    if f.op(result) != .Load || f.width(result) != 8 || body.effects.len() < 3 { return [] }
     let slot = f.arg(result, 0)
-    if f.op(slot) != .Sub || !is_stack_pointer(f, f.arg(slot, 0)) || f.constant(f.arg(slot, 1)) != .Some(8) { return false }
+    if f.op(slot) != .Sub || !is_stack_pointer(f, f.arg(slot, 0)) || f.constant(f.arg(slot, 1)) != .Some(8) { return [] }
     let push = body.effects[0]
-    if f.op(push) != .Store || f.arg(push, 0) != slot { return false }
+    if f.op(push) != .Store || f.arg(push, 0) != slot { return [] }
     let saved = f.arg(push, 1)
-    if f.op(saved) != .Input || f.inputs[f.values[saved.index].number] != .Register(abi.result) { return false }
-    let spill = false
+    if f.op(saved) != .Input || f.inputs[f.values[saved.index].number] != .Register(abi.result) { return [] }
+    let spills: Vec<u64> = []
+    let halves: u8 = 0
     for id in body.effects[1..] {
         if f.op(id) != .Store { continue }
         let address = f.arg(id, 0)
         let value = f.arg(id, 1)
-        if !(f.width(value) is 4 | 8) { return false }
+        if !(f.width(value) is 4 | 8) { return [] }
         if address != slot {
-            if f.width(value) != 4 || f.op(address) != .Add { return false }
+            if f.width(value) != 4 || f.op(address) != .Add { return [] }
             let a = f.arg(address, 0)
             let b = f.arg(address, 1)
-            if !(a == slot && f.constant(b) == .Some(4) || b == slot && f.constant(a) == .Some(4)) { return false }
+            if !(a == slot && f.constant(b) == .Some(4) || b == slot && f.constant(a) == .Some(4)) { return [] }
         }
         let input = if f.op(value) == .Truncate { f.arg(value, 0) } else { value }
-        if f.op(input) != .Input { return false }
-        let .Register(offset) = f.inputs[f.values[input.index].number] else { return false }
-        if !abi.float_arguments.contains(offset) { return false }
-        spill = true
+        if f.op(input) != .Input { return [] }
+        let .Register(offset) = f.inputs[f.values[input.index].number] else { return [] }
+        if !abi.float_arguments.contains(offset) && !(f.width(value) == 4 && abi.arguments.contains(offset)) { return [] }
+        let part: u8 = if f.width(value) == 8 { 3 } else if address == slot { 1 } else { 2 }
+        if halves & part != 0 || spills.contains(offset) { return [] }
+        halves |= part
+        spills.push(offset)
     }
-    let .Some(pop) = f.first_address(f.values[result.index].origin) else { return false }
+    let .Some(pop) = f.first_address(f.values[result.index].origin) else { return [] }
     let bytes: [u8; 2] = [0; 2]
-    spill && lens.read(gutted.model.Address.new(pop), mut bytes) == 2 && bytes[0] == 0x58 && bytes[1] == 0xc3
+    if lens.read(gutted.model.Address.new(pop), mut bytes) != 2 || bytes[0] != 0x58 || bytes[1] != 0xc3 { return [] }
+    move spills
 }
 
 /// A float in the low half of a wider register becomes an ordinary input
 /// after narrowing. Keep the candidate's actual stack stage unchanged.
-priv fn scalar_spill_result(f: gutted.ir.Function, abi: Convention, rules: gutted.ir.Rules) -> bool {
+priv fn scalar_spill_result(f: gutted.ir.Function, abi: Convention, rules: gutted.ir.Rules, spills: [u64]) -> bool {
     let proof = f.clone()
     narrow(mut proof)
-    float_inputs(proof.simplify(rules), abi, true).is_some()
+    let .Some(inputs) = float_inputs(proof.simplify(rules), abi) else { return false }
+    if spills.all({ reg => abi.float_arguments.contains(reg) }) {
+        return inputs.places.all({ place => place is .Register(reg) && abi.float_arguments.contains(reg) })
+    }
+    // A mixed pair must account for both disjoint halves of the discarded
+    // word and exactly the same two live arguments after stack promotion.
+    spills.len() == 2 && inputs.places.len() == 2 && inputs.floating.len() == 1 &&
+        inputs.places.all({ place => place is .Register(reg) && spills.any({ offset => offset == reg }) })
 }
 
 /// A width hint alone is insufficient. The selected lane must contain
