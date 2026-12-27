@@ -97,12 +97,12 @@ dispatchTabKey(assembly, 'F2');
 const title = el('snapshot-tab-title');
 check(!title.hidden && document.activeElement === title, 'F2 opens the selected tab rename field');
 const initialName = assembly.textContent;
-for (const invalid of ['   ', pseudocode.textContent.toUpperCase(), 'X'.repeat(65)]) {
+for (const invalid of ['   ', pseudocode.textContent.toUpperCase(), 'X'.repeat(65), 'Foo\u202eBar']) {
     title.value = invalid;
     dispatchTabKey(title,'Enter');
     check(title.getAttribute('aria-invalid') === 'true' && document.activeElement === title &&
           el('snapshot-tab-error').textContent && assembly.textContent === initialName,
-          'reject a blank, duplicate or oversized title without changing the open view');
+          'reject a blank, duplicate, oversized or misleading title without changing the open view');
 }
 dispatchTabKey(title,'Escape');
 check(document.activeElement === assembly && assembly.textContent === initialName,
