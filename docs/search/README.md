@@ -12,6 +12,27 @@ In **Assembly**, click one instruction mnemonic and Shift-click another to selec
 
 For exact byte bounds, click the starting instruction and choose **Select** or press Alt+S. Enter an **End address (inclusive)** or a positive **Byte length** in decimal or hexadecimal. Choose **Select range** to replace the current ranges, **Add range** to keep them, or **Clear ranges** to start over. The dialog lists main-memory addresses in order and joins overlapping or touching ranges. The selection stays active when you visit another function in the report.
 
+#### Select function listings
+
+Expand **Selection operations** in **Select addresses** to replace the selection with listing bytes.
+
+- **Select current function** selects its exported listing.
+- **Select all exported functions** selects every exported listing and skips gaps between them.
+- **Select touched functions** expands the selection to every exported listing it overlaps. Selecting one byte inside an instruction is enough.
+- **Invert within current function** selects the bytes in the current listing that were outside the selection.
+
+Choose **Restore previous selection** to recover the last set of ranges, including after clearing the selection. Choose it again to switch back.
+
+#### Keep marked addresses
+
+Expand **Marked addresses** and choose **Mark selection** to replace the marks with the current selection. **Add selection** adds the selected bytes to the marks. **Subtract selection** removes the selected bytes and can split a marked range. Marks appear with a dotted margin in the code panes and follow you as you visit other functions in the report. Choose **Select marked** to use those ranges as the current selection, or **Clear marks** to remove them.
+
+#### Browse selected and marked ranges
+
+Expand **Range table** and set **Source** to **Selected** or **Marked**. With **Rows** set to **Ranges**, the table shows each range's inclusive **Start** and **End** and its byte count. Choose **Listing items** to see whole listing items that overlap the ranges. **Select starts** and **Select ends** replace the selection with the boundary bytes from all pages of that view.
+
+Click a linked address to open its listing row. To step through the source ranges in address order, set **Range boundary** to **Start** or **End**, then choose **Previous range** or **Next range**. The buttons skip addresses outside the export and stop at either end. When a boundary falls inside an instruction, the status line shows the exact address and the listing opens at the instruction.
+
 ### Find in selected addresses
 
 In the unoptimized control flow sample, open `gcd` in **Assembly**. Ctrl-click or Cmd-click the mnemonics at `0x1001f41`, `0x1001f53`, and `0x1001f69`. Press Alt+F, turn on **In selection**, and type `mov`. The two selected `MOV` instructions match. Find searches a line when its instruction bytes overlap the recorded ranges.
