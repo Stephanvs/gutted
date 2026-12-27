@@ -9,8 +9,9 @@ priv struct InputLayout {
 
 /// A conditional value forwards its consumers' interpretation to each data arm.
 /// Visit each phi or select once per interpretation, including loop backedges.
-priv fn joined_inputs(f: gutted.ir.Function, move open: Vec<gutted.ir.ValueId>, floating: bool) -> Option<Set<gutted.ir.ValueId>> {
-    let inputs: Set<gutted.ir.ValueId> = Set.new()
+priv fn joined_inputs(
+    f: gutted.ir.Function, move open: Vec<gutted.ir.ValueId>, floating: bool, mut inputs: Set<gutted.ir.ValueId>,
+) -> Option<()> {
     let seen: Set<gutted.ir.ValueId> = Set.new()
     while open.try_pop() is .Some(id) {
         let op = f.op(id)
@@ -30,14 +31,27 @@ priv fn joined_inputs(f: gutted.ir.Function, move open: Vec<gutted.ir.ValueId>, 
             _ => {},
         }
     }
-    .Some(move inputs)
+    .Some(())
 }
 
 /// Each live input must have a consistent interpretation. A stack argument
 /// has no register class to tell us whether its bits represent a float.
-priv fn input_uses(f: gutted.ir.Function, abi: Convention, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], live: [bool]) -> Option<Set<gutted.ir.ValueId>> {
+priv fn input_uses(
+    f: gutted.ir.Function, abi: Convention, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], live: [bool],
+    call: Option<gutted.ir.ValueId> = .None, call_floats: [bool] = [],
+) -> Option<Set<gutted.ir.ValueId>> {
+    let floating: Set<gutted.ir.ValueId> = Set.new()
     let scalar_uses: Vec<gutted.ir.ValueId> = []
     let raw_uses: Vec<gutted.ir.ValueId> = []
+    if call is .Some(id) {
+        let args = f.args(id)
+        let forwarded: Vec<gutted.ir.ValueId> = []
+        for i in 0..args.len() {
+            if call_floats[i] { forwarded.push(args[i]) } else { raw_uses.push(args[i]) }
+        }
+        joined_inputs(f, move forwarded, true, mut floating)?
+        if floating.is_empty() { return .None }
+    }
     let classes = class_uses(f, abi, order, values, live)
     for block in order {
         if f.blocks[block.index].end.reads() is .Some(id) && f.op(id) is .Input | .Phi | .Select {
@@ -45,26 +59,25 @@ priv fn input_uses(f: gutted.ir.Function, abi: Convention, order: [gutted.ir.Blo
         }
     }
     for id in values {
+        if call == .Some(id) { continue }
         let op = f.op(id)
-        let floating = op.is_float() && op != .FloatFromInt || classes.contains(id)
+        let scalar = op.is_float() && op != .FloatFromInt || classes.contains(id)
         // A select's condition is used independently of how consumers read its arms.
         let args = f.args(id)
         let uses = if op == .Select { args[..1] } else { args }
         for arg in uses {
             if !(f.op(arg) is .Input | .Phi | .Select) { continue }
-            if floating { scalar_uses.push(arg) } else { raw_uses.push(arg) }
+            if scalar { scalar_uses.push(arg) } else { raw_uses.push(arg) }
         }
     }
-    let floating = joined_inputs(f, move scalar_uses, true)?
+    joined_inputs(f, move scalar_uses, true, mut floating)?
     if floating.is_empty() { return .None }
-    let raw = joined_inputs(f, move raw_uses, false)?
+    let raw: Set<gutted.ir.ValueId> = Set.new()
+    joined_inputs(f, move raw_uses, false, mut raw)?
     if values.any({ id => floating.contains(id) && raw.contains(id) }) { return .None }
     .Some(move floating)
 }
 
-/// Require a complete prefix with one live input per position. Only a
-/// shared-slot ABI orders integer and floating-point registers relative to
-/// each other. Stack arguments follow the exhausted register bank.
 priv fn float_inputs(f: gutted.ir.Function, abi: Convention) -> Option<InputLayout> {
     if abi.float_arguments.is_empty() || !f.calls.is_empty() || !f.inputs.any({ input =>
         input is .Register(offset) && abi.float_arguments.contains(offset) || input is .Stack(_)
@@ -72,6 +85,42 @@ priv fn float_inputs(f: gutted.ir.Function, abi: Convention) -> Option<InputLayo
     let order = f.order()
     let (values, live) = f.live_values(order)
     let floating = input_uses(f, abi, order, values, live)?
+    order_float_inputs(f, abi, values, move floating)
+}
+
+priv fn declared_scalar_call(mut lens: gutted.model.Lens, abi: Convention, target: u64) -> Option<(gutted.model.Prototype, BoundSignature)> {
+    let known = authoritative_prototype_at(mut lens, gutted.model.Address.new(target))?
+    if known.variadic { return .None }
+    let bound = bind_signature(abi, known).ok()?
+    if !bound.has_float_parameters { return .None }
+    .Some((move known, move bound))
+}
+
+/// A fixed direct call can establish the meaning of unchanged incoming bits.
+/// Its argument order supplies evidence about uses, independently of entry order.
+priv fn recover_float_inputs(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Option<InputLayout> {
+    if f.calls.is_empty() { return float_inputs(f, abi) }
+    if f.calls.len() != 1 || abi.float_arguments.is_empty() || abi.shared_slots && abi.arguments.len() != abi.float_arguments.len() { return .None }
+    let site = f.calls[0]
+    if site.double_arguments != 0 { return .None }
+    let (known, bound) = declared_scalar_call(mut lens, abi, site.target?)?
+    let order = f.order()
+    let (values, live) = f.live_values(order)
+    let calls = [id for id in values if f.op(id) == .Call]
+    if calls.len() != 1 { return .None }
+    let call = calls[0]
+    let args = f.args(call)
+    if args.len() != bound.arguments.len() || f.width(call) != bound.width { return .None }
+    for i in 0..args.len() { if f.width(args[i]) != bound.arguments[i].1 { return .None } }
+    let call_floats = [scalar_float(parameter.of).is_some() for parameter in known.parameters]
+    let floating = input_uses(f, abi, order, values, live, .Some(call), call_floats)?
+    order_float_inputs(f, abi, values, move floating)
+}
+
+/// Require a complete prefix with one live input per position. Only a
+/// shared-slot ABI orders integer and floating-point registers relative to
+/// each other. Stack arguments follow the exhausted register bank.
+priv fn order_float_inputs(f: gutted.ir.Function, abi: Convention, values: [gutted.ir.ValueId], move floating: Set<gutted.ir.ValueId>) -> Option<InputLayout> {
     let lanes: Set<u64> = Set.new()
     let stack: Vec<(i64, u8)> = []
     let shared = abi.shared_slots && abi.float_arguments.len() == abi.arguments.len()
