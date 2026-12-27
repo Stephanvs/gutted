@@ -61,6 +61,27 @@ Use the `limit` and `after` options when a request returns pages. Follow that me
 
 The client starts the configured executable locally without a shell, inherits the current environment, and makes no network requests. The executable has the current account's file access. Project names, comments, strings and pseudocode in results may be sensitive.
 
+## Use the local Python console
+
+Use Python 3.11 or later. From the repository root, open the sample once with `./gut open samples/bin/linux-x86_64/control_flow-O0`, then start the console.
+
+```sh
+python -B -m tools.console --gut ./gut --project control_flow-O0.gut
+```
+
+The console starts a temporary namespace with `gut` bound to the project and with `Gutted` and `GuttedError` available. Omit `--project` for an unbound client. `--gut` defaults to `gut`. Python code runs locally with your account's usual permissions. Starting the console leaves the project untouched. Explicit edits through `gut` save to the project.
+
+```pycon
+>>> result = gut.decompile("gcd")
+>>> print(result["Pseudocode"]["text"]["text"])
+```
+
+- `:history` lists up to 100 complete Python statements with their numbers. `:recall N` runs statement number `N` again, including any edits it makes.
+- `:complete gut.de` lists matching client methods. A bare prefix also matches names in the current namespace. On terminals with `readline`, press Tab after `gut.de` to complete the method name. `:help` lists console commands and client methods. Use `:help decompile` or `:help gut.decompile` for a method's help.
+- `:reset` restores the starting namespace and clears command history within the same Python session. Imported module state and saved project edits persist. Use `:quit` or send EOF to leave the console.
+
+For offline method help without a project, run `python -B -m tools.console --help-method decompile`.
+
 ## Analyze files in a batch
 
 From the repository root, use the Python batch tool with your built `gut` executable to import and analyze the matching samples. Replace `NEW_DIR` and `NEW_LOG` with paths that do not yet exist.

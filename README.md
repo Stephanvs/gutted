@@ -26,7 +26,7 @@ samples/bin/windows-x86_64/crackme-O2.exe: PE
 
 On Windows, the same command makes `gut.exe`. If you move the executable, put the `library` folder next to it or set `GUT_LIBRARY` to the absolute path of that folder.
 
-To automate a project from Python 3.11 or newer, see the [Python client](docs/scripting/README.md). Its methods follow the same request declarations as the CLI. You can inspect a listing, decompile functions and [review matches across builds](docs/comparison/README.md#track-function-matches-across-builds) from a script. The [batch runner](docs/scripting/README.md#analyze-files-in-a-batch) processes several files or saved projects concurrently and can discard changes after each run.
+To automate a project from Python 3.11 or newer, see the [Python client](docs/scripting/README.md). Its methods follow the same request declarations as the CLI. You can inspect a listing, decompile functions and [review matches across builds](docs/comparison/README.md#track-function-matches-across-builds) from a script. The [Python console](docs/scripting/README.md#use-the-local-python-console) supports interactive queries and offline method help. The [batch runner](docs/scripting/README.md#analyze-files-in-a-batch) processes several files or saved projects concurrently and can discard changes after each run.
 
 For a file inside an archive, use `./gut members package.zip` to browse the folders and `./gut open package.zip:bin/tool` to open a member directly. [Archive selectors](docs/loading/README.md#browse-archives-and-compressed-files) also work through nested containers.
 
