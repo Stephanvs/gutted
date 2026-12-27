@@ -75,13 +75,13 @@ python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs -
 python -B tools/related_work.py struct-members --limit 5
 ```
 
-For a batch focused on the Blood decompiler, select up to ten of the `decompile-*` briefs. This PowerShell example asks the planner for a wider selection before filtering it. It prints assignments without starting workers.
+The Blood decompiler queue has twelve independent briefs. Each can have one implementation owner and one test owner. This PowerShell example prints up to 24 assignments without starting workers. It skips work that overlaps local edits.
 
 ```powershell
-python -B tools/plan_work.py --jobs 64 --avoid-edits --briefs |
+python -B tools/plan_work.py --jobs 64 --avoid-edits --briefs --split-tests |
     ConvertFrom-Json |
     Where-Object { $_.id -like 'decompile-*' } |
-    Select-Object -First 10
+    Select-Object -First 24
 ```
 
 Each brief reserves its Blood implementation and a separate test file. Start by reproducing the missing behavior with that test. If a change also requires a shared interface, agree on the interface with the other owners and reserve the additional file before editing. The integrator runs the combined tests, recompiles the recovered sample functions and updates the feature tables. A passing example alone does not close a feature.
