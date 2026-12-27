@@ -1,0 +1,151 @@
+/// Opens the installed processors and checks the compiler bindings declared by their languages.
+namespace gutted.tools.processor_compatibility
+
+priv struct Problem { message: str }
+
+priv struct CompilerBinding { id: str, file: str }
+
+priv struct LanguageParts {
+    specification: str = ""
+    compilers: Vec<CompilerBinding> = []
+}
+
+priv fn attribute(scanner: xml.Scanner, token: xml.Token, name: str) -> str {
+    let bytes = scanner.buffer()
+    if token.attr(bytes, name) is .Some(value) { value.value(bytes) } else { "" }
+}
+
+priv fn language_parts(file: str, language: str) -> LanguageParts needs { gutted.model.Library } fails { Problem } {
+    let bytes = gutted.model.Library.read(file) ?? fail Problem { message: "cannot read $file" }
+    let folder = if (try file.rfind("/")).ok() is .Some(end) { file[..end + 1] } else { "" }
+    let scanner = xml.Scanner.new()
+    let document = bytes.view_of()
+    scanner.push(if document.starts_with(b"\xEF\xBB\xBF") { document[3..] } else { document })
+    scanner.finish()
+    let parts = LanguageParts {}
+    let seen: Set<str> = Set.new()
+    let inside = false
+    while true {
+        let step = scanner.next() catch { _error => fail Problem { message: "invalid XML in $file" } }
+        let .Token(token) = step else { break }
+        let buffer = scanner.buffer()
+        if token.kind is .EndTag && inside && token.named(buffer, "language") { break }
+        if !(token.kind is .StartTag | .EmptyTag) { continue }
+        if token.named(buffer, "language") {
+            inside = attribute(scanner, token, "id") == language
+            if inside { parts.specification = "$folder${attribute(scanner, token, "processorspec")}" }
+        }
+        if !inside || !token.named(buffer, "compiler") { continue }
+        let id = attribute(scanner, token, "id")
+        let spec = attribute(scanner, token, "spec")
+        if id.is_empty() || !spec.ends_with(".cspec") || !seen.insert(id.clone()) {
+            fail Problem { message: "invalid compiler binding '$id' for '$spec' in $file" }
+        }
+        parts.compilers.push(CompilerBinding { id, file: "$folder$spec" })
+    }
+    if parts.compilers.is_empty() { fail Problem { message: "no compiler bindings in $file" } }
+    parts
+}
+
+priv fn declared_files() -> Map<str, str> needs { gutted.model.Library } fails { Problem } {
+    let index = gutted.library.LANGUAGES
+    let bytes = gutted.model.Library.read(index) ?? fail Problem { message: "cannot read $index" }
+    let table = std.text.from_utf8(bytes) ?? fail Problem { message: "invalid text in $index" }
+    // The catalog has already checked the syntax and the language IDs of these rows.
+    let files: Map<str, str> = Map.new()
+    for line in table.lines() {
+        let cells = line.trim_end().split("\t")
+        if cells.len() == 2 { files.insert(cells[0].clone(), cells[1].clone()) }
+    }
+    files
+}
+
+priv fn check_context(processor: gutted.processors.Processor) -> Option<str> {
+    let alignment = processor.alignment().to_u64()
+    if alignment == 0 { return .Some("zero instruction alignment") }
+    for address in [0u64, 0x1000 - 0x1000 % alignment] {
+        let context = processor.default_context(address)
+        for variable in processor.context_variables() {
+            if variable.first_bit > variable.last_bit || variable.last_bit.to_u64() >= context.words().len() * 32 {
+                return .Some("context variable '${variable.name}' is outside the default context at $address")
+            }
+        }
+    }
+    .None
+}
+
+priv fn check_compiler(
+    processor: gutted.processors.Processor, binding: CompilerBinding, first: bool,
+) -> Option<str> needs { gutted.model.Library } {
+    let .Some(expected) = gutted.model.Library.read(binding.file) else { return .Some("cannot read compiler specification") }
+    let .Some(resolved) = gutted.library.compiler_spec(processor.id, binding.id) else { return .Some("cannot resolve the compiler binding") }
+    if resolved != expected { return .Some("compiler binding resolved to a different file") }
+    if first && gutted.library.compiler_spec(processor.id, "") != .Some(expected) {
+        return .Some("default compiler did not resolve to the first binding")
+    }
+    if gutted.library.open_convention(processor, binding.id).is_none() {
+        return .Some("cannot read the calling convention")
+    }
+    .None
+}
+
+priv fn run() -> u8 needs { gutted.model.Library, std.sys.Stdio } fails { gutted.library.CatalogError, Problem, std.sys.IoError } {
+    let catalog = gutted.library.processor_catalog()?
+    if catalog.is_empty() { fail Problem { message: "the catalog contains no languages" } }
+    let files = declared_files()?
+    let (languages_ok, compilers_ok, compilers_total): (u64, u64, u64) = (0, 0, 0)
+    for entry in catalog {
+        let language = entry.language
+        let parts = try language_parts(files.lookup(language) ?? "", language)
+        let .Ok(parts) = parts else {
+            let .Err(problem) = parts else { continue }
+            std.sys.Stdio.eprintln("$language: ${problem.message}")
+            continue
+        }
+        compilers_total += parts.compilers.len()
+        let opened = try gutted.library.open_processor(language)
+        let .Ok(processor) = opened else {
+            let .Err(reason) = opened else { continue }
+            std.sys.Stdio.eprintln("$language (${entry.definition}, ${parts.specification}): ${reason.to_text()}")
+            continue
+        }
+        let passed = true
+        if processor.id != language || processor.is_big_endian() != (entry.endian == "big") {
+            std.sys.Stdio.eprintln("$language (${entry.definition}): loaded processor metadata disagrees with the catalog")
+            passed = false
+        }
+        if check_context(processor) is .Some(problem) {
+            std.sys.Stdio.eprintln("$language (${parts.specification}): $problem")
+            passed = false
+        }
+        for i in 0..parts.compilers.len() {
+            let binding = parts.compilers[i]
+            if check_compiler(processor, binding, i == 0) is .Some(problem) {
+                std.sys.Stdio.eprintln("$language compiler '${binding.id}' (${binding.file}): $problem")
+                passed = false
+            } else { compilers_ok += 1 }
+        }
+        if passed {
+            languages_ok += 1
+            std.sys.Stdio.write_out("$language: loaded, ${parts.compilers.len()} compiler bindings checked\n")?
+        }
+    }
+    std.sys.Stdio.write_out("$languages_ok of ${catalog.len()} languages passed, $compilers_ok of $compilers_total compiler bindings passed\n")?
+    if languages_ok == catalog.len() && compilers_ok == compilers_total { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let folder = gutted.host.library_folder()
+    try {
+        provide { gutted.host.Library.Folder(move folder) } { run()? }
+    } catch {
+        gutted.library.CatalogError { message } | Problem { message } => {
+            std.sys.Stdio.eprintln("processor compatibility: $message")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("processor compatibility: $path: $kind")
+            1
+        },
+    }
+}

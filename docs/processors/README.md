@@ -15,6 +15,12 @@ gut --json processors
 
 Each row gives the language ID, processor name, data byte order, address size in bits, variant name, and the compiled `.sla` path relative to the library. Set `GUT_LIBRARY` to list a different installation. See how `gut` finds the [library](../../library/README.md).
 
+## Check an installation
+
+From the repository root, run `blood run gutted.tools.processor_compatibility.main` to open every listed processor. The check compares byte order and language IDs, checks default context ranges, resolves every declared compiler and opens its calling convention. It reports the language and file when a definition fails.
+
+The full workflow suite also compares the results with the XML manifests and checks diagnostics using temporary copies with missing and damaged files. These checks cover installation and configuration. Instruction decoding and execution need separate reference cases.
+
 ## Compile and test a definition
 
 The [SLEIGH compiler](../../core/sleigh/compile.blood) reads the instruction rules and generates a table for the decoder. The [library](../../library/README.md) includes Ghidra definitions, documented corrections to them and Gutted's own SM83 definition.

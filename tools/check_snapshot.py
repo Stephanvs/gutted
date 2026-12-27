@@ -87,8 +87,15 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None):
                 ("blood check", [blood, "check"]),
                 ("blood lint", [blood, "lint"]),
                 ("blood build", [blood, "build", "gutted.cli.main", "-o", "build/gut.exe"]),
-                ("CLI workflows", [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows]),
             ]
+            if "--only" not in workflows and "--report-only" not in workflows:
+                steps.extend([
+                    ("blood build gutted.tools.processor_compatibility.main",
+                     [blood, "build", "gutted.tools.processor_compatibility.main", "-o", "build/processors.exe"]),
+                    ("processor compatibility", [sys.executable, "-B", "tools/check_processor_compatibility.py",
+                                                 "build/processors.exe"]),
+                ])
+            steps.append(("CLI workflows", [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows]))
             if graph_browser is not None:
                 steps.extend([
                     ("blood build gutted.tools.graph.main",
