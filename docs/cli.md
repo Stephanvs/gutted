@@ -243,7 +243,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `merge-structures LEFT RIGHT TAG` | [Preview layouts by offset](types/README.md#merge-two-structure-layouts), choose conflicting fields with `--take`, and create the result with `--apply` |
 | `compare-types LEFT RIGHT` | [Compare two types in the same project](types/README.md#compare-two-types) side by side, including member offsets, bit widths and values |
 | `type-bit-layout NAME` | [Inspect each bit](types/README.md#view-a-type-as-bits-or-source) of a structure or union, including padding and overlapping fields. Page through bytes with `--limit` and `--after`. |
-| `type-source NAME...` | [Print C declarations or GNU assembler definitions](types/README.md#view-a-type-as-bits-or-source) with `--format c` or `--format asm`. Use `--output PATH` before the command to create an include file. |
+| `type-source NAME...` or `type-source --all` | [Print C declarations or GNU assembler definitions](types/README.md#view-a-type-as-bits-or-source) with `--format c` or `--format asm`. Use `--output PATH` before the command to create an include file. |
 | `copy-type SOURCE NAME` | Bring a type and its dependencies into the current project from another [saved project](comparison/README.md) |
 | `struct-from-data PLACE SIZE TAG` | Define a structure from typed data in a byte range, keeping gaps and item names |
 | `make-array PLACE COUNT` | Group a typed data item and the following bytes into one array |
@@ -271,7 +271,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `similar-symbols SOURCE` | [Rank similar names](comparison/README.md#match-similar-symbol-names) across builds by shared three-character sequences |
 | `comment`, `remove comment`, `list comments`, `comment-history` | [Edit positioned comments and review their history](disassembly/README.md#annotate-a-program) |
 | `export c` | Write [selected functions or a page of project pseudocode](decompiler/README.md#export-pseudocode) to standard output. Add `--callees` to follow calls from selected functions. Both C and HTML accept [`--argument-names`](decompiler/README.md#label-call-arguments). |
-| `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode |
+| `export listing`, `export html` | Save a [text listing](loading/README.md#export-assembly) or a [standalone code browser](interface/README.md#browse-an-offline-report) with assembly and pseudocode. Add `--types` to HTML for the [local type browser](types/README.md#browse-types-in-an-offline-report). |
 | `export ir` | [Save optimized SSA graphs as JSON](decompiler/README.md#export-optimized-ir) for a selection, its callees or the whole project |
 | `program-graph` | [Draw every known call or only calls between selected functions](graphs/README.md#draw-a-program-call-graph) |
 | `call-tree`, `graph flow`, `graph calls`, `graph callers`, `graph neighborhood` | Read a [call tree](graphs/README.md#read-a-call-tree) or export [basic blocks and call sites](graphs/README.md#draw-a-graph). Bound a neighborhood with `--incoming-depth`, `--outgoing-depth` and `--max-nodes`. |

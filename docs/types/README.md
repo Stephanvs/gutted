@@ -144,7 +144,21 @@ gut --output packet.inc type-source "struct Packet" Packet --format asm
 
 The bit layout shows one byte per row, with columns for bits 7 through 0. Each bit names its member, says `padding` when unused, or lists overlapping members in declaration order. The default page has 256 bytes. Use `--after` with the next byte offset to continue. The command accepts exact stored names and record typedefs, and does not change the project.
 
-`type-source` writes C declarations by default. Give one or more exact stored type names. `--format asm` writes assembler `.equ` definitions for sizes, member offsets and enum values. `--output` writes to a new file and preserves an existing file. If a selected type cannot be rendered, the command writes nothing.
+`type-source` writes C declarations by default. Give one or more exact stored type names to include their C dependencies, or use `--all` for every visible declaration. `--format asm` writes assembler `.equ` definitions for sizes, member offsets and enum values. `--output` writes to a new file and preserves an existing file. If a selected type cannot be rendered, the command writes nothing.
+
+### Transfer a C header between projects
+
+With the source project open, write the declarations to a new file.
+
+```sh
+gut --output project-types.h type-source --all
+```
+
+Open a second project with the same target ABI and run `gut import types project-types.h`. Use `gut layout NAME` and `gut enum-members NAME` to check the imported layout and constants. A C header transfers declarations. Project comments, edit history and the addresses where types were applied stay in the original project.
+
+The C writer orders dependencies and emits forward declarations for recursive pointers. Whole-project export includes loader definitions. When a loader and an imported header supply the same tag with identical fields, it appears once. Conflicting definitions stop the export. For a smaller header, give exact names instead of `--all`.
+
+Fixed enum bases use C23 syntax. Match the target's integer and pointer widths when compiling. Nonstandard integer widths can require definitions such as `uint24_t`. The output limit is 2 MiB. A name that cannot be represented in C, such as a generated constants group containing spaces, can also prevent whole-project export.
 
 ## Browse types in an offline report
 
@@ -157,6 +171,10 @@ gut export html gcd --types > types.html
 Open the file and choose **Commands** → **Types**. The report shows a filterable type list and a complete declaration preview. It includes structures, unions, enums, aliases and prototype aliases, with field byte offsets and sizes and comments on enum members. Links on named types in members and prototypes open the referenced definition, including through aliases. Types are included independently of which functions you select for export.
 
 Search the type list to narrow declarations. In the selected type's preview, search members by name, type or comment. Enter a decimal or `0x` byte offset and press Enter or **Go to** to select the member covering that offset. In a gap, selection moves to the next defined member. **Decimal** and **Hexadecimal** change displayed offsets and byte counts while keeping the current type and member selected.
+
+Choose **Back** or **Forward** to revisit types, or press Alt+[ or Alt+]. The viewer remembers up to 100 visits, including the member, filters and byte offset. Following a new type after going back starts a new path.
+
+Hover over a name in the list or focus a type link to preview its declaration and size. The viewer follows the **Code previews** setting. Use Page Up and Page Down to scroll a long preview from the keyboard. Escape dismisses the preview.
 
 The type catalog is an opt-in part of the read-only HTML snapshot and works offline without network access. The export is refused if the catalog exceeds 8 MiB or a declaration has more than 32 nested declarator levels. In either case, omit `--types` to export without the catalog.
 

@@ -170,6 +170,8 @@ Clipboard text uses tabs and optional headings. If the browser denies clipboard 
 
 In **Functions**, **Strings** or **Imports**, choose **Columns** and check **Table view**. Check the columns you want to show and use ↑ or ↓ to reorder them. Set **Width** from 4 to 96 characters and choose **Start**, **Center** or **End** under **Align**. For addresses and import ordinals, **Format** offers **Original**, **Hexadecimal** and **Decimal**.
 
+**File offset** and **Instruction bytes** are optional in all three views. In **Strings** and **Imports**, **Function entry** shows the start of the function containing the use. Missing values stay blank. These columns are also available in **Sort**, even while hidden.
+
 Leave at least one column visible and choose **Apply**. Filters, sorting and **Copy / CSV** use the original values. Each list keeps its own layout until you reload the report. Clear **Table view** and choose **Apply** to return to the list. Choose **Reset** and then **Apply** to restore the default layout and column settings.
 
 ### Find text and run commands
