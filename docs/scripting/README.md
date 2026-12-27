@@ -8,7 +8,9 @@ The full list is in [features.tsv](features.tsv).
 
 The checkout includes an optional Python 3.11 client built on the standard library. Run Python from the repository root to import it. No package install is needed. The default executable name is `gut`. Pass a path to your built CLI if it is not on `PATH`.
 
-`Gutted(executable="gut", project=None, *, cwd=None, suggest=False, timeout=None)` creates a client. `project`, request file paths and output paths are relative to `cwd`, which defaults to the current directory. An explicit executable path is resolved from the Python process directory. `suggest=True` forwards the CLI's `--suggest` option. `timeout` is a per-request timeout in seconds.
+`Gutted(executable="gut", project=None, *, cwd=None, cache=None, library=None, suggest=False, timeout=None)` creates a client. `project`, request file paths and output paths are relative to `cwd`, which defaults to the current directory. An explicit executable path is resolved from the Python process directory. `suggest=True` forwards the CLI's `--suggest` option. `timeout` is a per-request timeout in seconds.
+
+Pass `cache=` or `library=` to set `GUT_CACHE` or `GUT_LIBRARY` for the client's subprocesses. Both accept strings or path objects. Each `None` leaves the corresponding environment variable inherited from the Python process.
 
 This example opens the Linux x86-64 control-flow sample in a temporary workspace, then reads the project with a client bound to that project.
 
@@ -58,6 +60,53 @@ CLI positionals are regular arguments, and CLI options are keyword-only. Python 
 Use the `limit` and `after` options when a request returns pages. Follow that method's docstring for its row and output limits. The Python client does not raise them. `extract()` takes a container selector such as `archive.zip:docs/readme.txt`. Paths for `output` are relative to `cwd`.
 
 The client starts the configured executable locally without a shell, inherits the current environment, and makes no network requests. The executable has the current account's file access. Project names, comments, strings and pseudocode in results may be sensitive.
+
+## Analyze files in a batch
+
+From the repository root, use the Python batch tool with your built `gut` executable to import and analyze the matching samples. Replace `NEW_DIR` and `NEW_LOG` with paths that do not yet exist.
+
+```sh
+python -B -m tools.batch --gut ./gut --output NEW_DIR --recursive --match 'control_flow-*' --jobs 2 --listing --log NEW_LOG samples/bin/linux-x86_64
+```
+
+Pass one or more files or directories. The tool takes paths in argument order and scans each directory in lexical name order. Use `--recursive` to include subdirectories. Repeat `--match` to include basenames matching any of the case-sensitive globs. Discovery skips symbolic links inside directories and rejects them as explicit inputs. Each discovered path is processed once and gets a private `GUT_CACHE`. Set `--jobs` from 1 to 64 to control how many inputs run concurrently. The default is 1.
+
+Use `--projects` to select saved `.gut` directories and analyze them in place. Add `--read-only` to analyze temporary copies and discard changes. In import mode, `--read-only` imports into a temporary directory instead. You can export listings from either kind of temporary project.
+
+Use a new `--output` directory for persistent imports or any run with `--listing`. For the first input, the imported project goes in `NEW_DIR/0001/name.work/name.gut` and its optional UTF-8 assembly listing goes in `NEW_DIR/0001/listing.txt`. Later inputs get their own numbered directories. For a run without listings, omit `--output` when reanalyzing projects or using temporary imports.
+
+The tool writes one JSON record per input in discovery order, even with multiple jobs. `index` starts at 1 and `source` is an absolute path. `project` is `null` for temporary projects. `listing` and `functions` give the listing path and function count, or `null` when no listing was produced. `error` is `null` on success. Use `--log` to save the same JSON lines to a new file, and `--quiet` to suppress stdout. If any input fails, the run exits with a nonzero status. Successful inputs keep their results.
+
+The parent directories for the log and output must already exist. A failed import can leave its numbered directory for inspection. Use the Python API for custom processing.
+
+### Run a Python callback after analysis
+
+From the repository root, open `samples/bin/linux-x86_64/control_flow-O0` with `gut open` once or reuse `control_flow-O0.gut`. Run this Python script from the same directory.
+
+```python
+from pathlib import Path
+
+from tools.batch import run_batch
+
+
+def print_gcd(source, gut):
+    code = gut.decompile("gcd")["Pseudocode"]["text"]["text"]
+    print(source.name)
+    print(code)
+
+
+for result in run_batch(
+    [Path("control_flow-O0.gut")],
+    executable=Path("./gut"),
+    projects=True,
+    read_only=True,
+    after=print_gcd,
+):
+    if result.error is not None:
+        raise RuntimeError(result.error)
+```
+
+For each input, the callback receives its source path and a project-bound `Gutted` client after successful analysis and before any listing export. Client edits persist by default, including edits made before a callback raises an exception. `read_only=True`, the Python equivalent of `--read-only`, discards project changes and still allows listing export. With `jobs` greater than 1, callbacks can overlap and finish in any order. `run_batch` still yields results in discovery order.
 
 ## What it covers
 
