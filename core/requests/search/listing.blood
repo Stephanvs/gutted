@@ -1,0 +1,193 @@
+namespace gutted
+
+@derive(Copy, Eq, cli.Value, std.Json)
+pub enum ListingField { Address, Bytes, Label, Mnemonic, Operand, Data, Comment }
+
+priv enum ListingNeedle { Literal(StoredPattern), Regex(SearchRegex) }
+
+@derive(Copy)
+priv struct ListingCursor { at: gutted.model.Address, scanned: u64 = 0 }
+
+priv struct ListingSearch {
+    needle: ListingNeedle
+    fields: Vec<ListingField>
+    limit: u64
+    comparisons: u64 = 67_108_864
+    page: BoundedTable = new_bounded_table(["address", "field", "line"])
+}
+
+priv fn listing_field_name(field: ListingField) -> str {
+    match field {
+        .Address => "address",
+        .Bytes => "bytes",
+        .Label => "label",
+        .Mnemonic => "mnemonic",
+        .Operand => "operand",
+        .Data => "data",
+        .Comment => "comment",
+    }
+}
+
+priv fn bad_listing_cursor() -> Refusal {
+    Refusal.bad_input("Invalid listing search cursor.", "Use the --after value from the previous page of the same search.")
+}
+
+priv fn listing_cursor(raw: str) -> ListingCursor fails { Refusal } {
+    if raw.len() > 50 { fail bad_listing_cursor() }
+    let slash = raw.find("/") catch { _ => fail bad_listing_cursor() }
+    let at = gutted.model.Address.parse(raw[..slash]) ?? fail bad_listing_cursor()
+    let number = raw[slash + 1..]
+    if number.starts_with("+") { fail bad_listing_cursor() }
+    let scanned = std.num.parse_u64(number) catch { _ => fail bad_listing_cursor() }
+    .{ at, scanned }
+}
+
+priv fn listing_search_site(
+    session: Session, at: gutted.model.Address, scoped: bool, parts: [gutted.model.Extent], mut part: u64,
+) -> Option<gutted.model.Address> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let candidate = at
+    loop {
+        check_stored_cancelled()?
+        if scoped {
+            while part < parts.len() && parts[part].last() < candidate {
+                check_stored_cancelled()?
+                part += 1
+            }
+            if part == parts.len() { return .None }
+            let extent = parts[part]
+            if candidate < extent.start { candidate = extent.start }
+        }
+        let mapped = session.program.region_from(candidate) ?? return .None
+        let here = if candidate < mapped.extent.start { mapped.extent.start } else { candidate }
+        if scoped && here > parts[part].last() { part += 1; continue }
+        if here.space != gutted.model.Space.external() && here.space != gutted.model.Space.file() { return .Some(here) }
+        candidate = gutted.model.next_address(mapped.extent.last()) ?? return .None
+    }
+}
+
+priv fn find_listing(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .FindListing { query, function, field, regex, ignore_case, limit, after } = request else {
+        fail Refusal.bad_input("Expected a listing text search.", "")
+    }
+    if query.is_empty() || query.len() > 4096 { fail Refusal.bad_input("Enter between 1 and 4096 bytes of search text.", "") }
+    if limit == 0 || limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000.", "") }
+    check_stored_cancelled()?
+    let needle: ListingNeedle = if regex { .Regex(search_regex(query, ignore_case)?) } else {
+        .Literal(stored_pattern(query, ignore_case, false, false))
+    }
+    check_debug_file(session)?
+    let entry: Option<gutted.model.Address> = if function is .Some(place) {
+        .Some(function_containing(session, session.place(place)?)?)
+    } else { .None }
+    let parts: Vec<gutted.model.Extent> = if entry is .Some(at) { body_of(session, at) } else { [] }
+    let cursor = if after is .Some(raw) { listing_cursor(raw)? } else { ListingCursor { at: gutted.model.Address.new(0) } }
+    let search = ListingSearch { needle: move needle, fields: field.clone(), limit }
+    scan_listing_text(session, entry, parts, cursor, after.is_some(), mut search)?
+    .Table(move search.page.table)
+}
+
+priv fn scan_listing_text(
+    session: Session, entry: Option<gutted.model.Address>, parts: [gutted.model.Extent], cursor: ListingCursor,
+    resumed: bool, mut search: ListingSearch,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let part: u64 = 0
+    let next = listing_search_site(session, cursor.at, entry.is_some(), parts, mut part)?
+    if resumed && next != .Some(cursor.at) { fail bad_listing_cursor() }
+    let page = formatted_listing(.{ bytes: true, source: false })
+    page.function = entry
+    page.most_bytes = MAX_STORED_ITEM
+    page.most_spans = 4096
+    let left = SEARCH_WORK
+    while next is .Some(at) {
+        if left == 0 { search.page.table.more = .Some("$at/0"); return }
+        page.text.text.clear()
+        page.text.spans.clear()
+        page.lines = 0
+        page.most = 1
+        let end = print_from(session, mut page, at, .None)?
+        if page.lines == 0 { fail stored_item_limit(at) }
+        if !listing_search_lines(session, page.text, at, if at == cursor.at { cursor.scanned } else { 0 }, mut search)? { return }
+        left = left.saturating_sub(LONGEST_INSTRUCTION + page.text.text.len())
+        let following = end ?? gutted.model.next_address(at.space.at(std.u64.MAX)) ?? break
+        next = listing_search_site(session, following, entry.is_some(), parts, mut part)?
+    }
+}
+
+@derive(Copy)
+priv struct ListingSlice { field: ListingField, from: u64, to: u64 }
+
+/// A comment can include addresses, names and literals. Its first comment token
+/// owns everything through the end of the line, regardless of later token inks.
+priv fn listing_slices(text: str, spans: [gutted.model.Span], end: u64, mut slices: Vec<ListingSlice>) {
+    slices.clear()
+    let head = spans[0]
+    let body_count = spans.find_index({ span => span.ink is .Comment | .Warning }) ?? spans.len()
+    let body_end = if body_count == spans.len() { end } else { spans[body_count].from }
+    if head.ink == .Address && head.about is .Some(.Cover(_)) {
+        slices.push(.{ field: .Address, from: head.from, to: head.to })
+        if body_count >= 2 && spans[1].ink == .Number {
+            let bytes = spans[1]
+            slices.push(.{ field: .Bytes, from: bytes.from, to: bytes.to })
+            if body_count >= 3 && spans[2].ink == .Keyword {
+                let mnemonic_end = spans[2].to
+                for token in spans[3..body_count] {
+                    if token.ink != .Keyword || !text[mnemonic_end..token.from].trim().is_empty() { break }
+                    mnemonic_end = token.to
+                }
+                slices.push(.{ field: .Mnemonic, from: spans[2].from, to: mnemonic_end })
+                slices.push(.{ field: .Operand, from: mnemonic_end, to: body_end })
+            } else {
+                slices.push(.{ field: .Data, from: bytes.to, to: body_end })
+            }
+        }
+    } else if body_count >= 2 && head.ink == .Name && head.about is .Some(.Name(_)) &&
+        spans[1].ink == .Punctuation && text[spans[1].from..spans[1].to] == ":" {
+        slices.push(.{ field: .Label, from: head.from, to: head.to })
+    }
+    if body_count < spans.len() { slices.push(.{ field: .Comment, from: body_end, to: end }) }
+}
+
+priv fn listing_search_lines(
+    session: Session, text: gutted.model.Text, at: gutted.model.Address, scanned: u64, mut search: ListingSearch,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    let start: u64 = 0
+    let number: u64 = 0
+    let token: u64 = 0
+    let slices: Vec<ListingSlice> = []
+    while start < text.text.len() {
+        check_stored_cancelled()?
+        let from = start
+        let end = std.bytes.next_line(text.text, mut start)
+        while token < text.spans.len() && text.spans[token].to <= from { token += 1 }
+        let first = token
+        while token < text.spans.len() && text.spans[token].from < end { token += 1 }
+        if first == token { continue }
+        let spans = text.spans[first..token]
+        listing_slices(text.text, spans, end, mut slices)
+        for slice in slices {
+            number += 1
+            if number <= scanned || !search.fields.is_empty() && !search.fields.contains(slice.field) { continue }
+            let raw = text.text[slice.from..slice.to].trim()
+            let value = if slice.field == .Comment && raw.starts_with(";") { raw[1..].trim() } else { raw }
+            if value.is_empty() { continue }
+            let hit = match search.needle {
+                .Literal(pattern) => stored_matches(value, pattern, mut search.comparisons)?,
+                .Regex(pattern) => regex_matches(value, pattern, mut search.comparisons)?,
+            }
+            if !hit { continue }
+            let line = text.slice(from, end) ?? fail bad_listing_cursor()
+            let name = listing_field_name(slice.field)
+            let address = gutted.model.Text {}
+            let site = spans[0].at ?? at
+            address.write(session.address_text(site), .Address, .Some(site), spans[0].about)
+            if search.page.table.rows.len() == search.limit || !add_bounded_row(mut search.page, [
+                move address, cell(name, .Keyword, .None), move line,
+            ])? {
+                search.page.table.more = .Some("$at/${number - 1}")
+                return false
+            }
+        }
+    }
+    if scanned > number { fail bad_listing_cursor() }
+    true
+}

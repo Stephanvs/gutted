@@ -1,6 +1,7 @@
-"""Exercise the request JSON generator against temporary source files."""
+"""Exercise the Request generator against temporary source files."""
 
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -20,6 +21,7 @@ pub enum Request {
         file: str
         /// Match mode for member names
         r#match: SymbolMatch = .Contains
+        // This comment is for maintainers of the request source
         @cli.Command(default: "1000", help: "Entries per page")
         limit: u64 = 1000
         after: Option<str> = .None
@@ -61,6 +63,7 @@ class RequestJsonTests(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
         self.assertNotIn("Traceback", output)
+        return output
 
     def test_check_refuses_missing_or_stale_output_without_rewriting(self):
         self.assert_rejected("--check")
@@ -88,24 +91,73 @@ class RequestJsonTests(unittest.TestCase):
         self.assertEqual(self.generated.read_bytes(), expected)
         self.assertEqual(self.source.read_bytes(), source)
 
-    def test_preserves_json_schema_and_discards_cli_metadata(self):
+    def test_cli_docs_and_flags_make_generated_output_stale(self):
+        self.assert_succeeds("--write")
+        expected = self.generated.read_bytes()
+        for before, after in (
+            ("List installed processor variants", "Print available processor variants"),
+            ('@cli.Command(default: "1000"', '@cli.Command(default: "500"'),
+        ):
+            with self.subTest(replacement=after):
+                changed = SOURCE.replace(before, after).encode("utf-8")
+                self.source.write_bytes(changed)
+                self.assert_rejected("--check")
+                self.assertEqual(self.generated.read_bytes(), expected)
+                self.assertEqual(self.source.read_bytes(), changed)
+
+    def test_preserves_json_schema_and_cli_metadata(self):
         self.assert_succeeds("--write")
         generated = self.generated.read_text(encoding="utf-8")
 
-        self.assertRegex(generated, r"(?m)^\s*priv enum \w+\s*\{")
-        self.assertRegex(generated, r"(?m)^\s*@derive\([^\n)]*\bstd\.Json[^(\n)]*\)")
-        self.assertRegex(generated, r"(?m)^    Processors,?$")
+        derives = re.search(r"(?m)^@derive\(([^\n)]*)\)\npriv enum \w+ \{", generated)
+        self.assertIsNotNone(derives, generated)
+        self.assertEqual({name.strip() for name in derives[1].split(",")}, {"std.Json", "cli.Command"})
+        self.assertIn("impl std.Json for Request", generated)
+        self.assertIn("impl cli.Command for Request", generated)
+        self.assertIn("/// List installed processor variants\n    Processors", generated)
         self.assertIn("Members {", generated)
         self.assertIn("Remove {", generated)
-        self.assertIn("file: str", generated)
-        self.assertIn("r#match: SymbolMatch = .Contains", generated)
-        self.assertIn("limit: u64 = 1000", generated)
+        self.assertIn('@cli.Command(positional: true, help: "Container path (archive.zip:dir) and {member}")\n'
+                      '        file: str', generated)
+        self.assertIn("/// Match mode for member names\n        r#match: SymbolMatch = .Contains", generated)
+        self.assertIn('@cli.Command(default: "1000", help: "Entries per page")\n        limit: u64 = 1000', generated)
         self.assertIn("after: Option<str> = .None", generated)
         self.assertRegex(generated, r"@std\.Json\(omit_empty: true\)\s+also: Vec<str> = \[\]")
-        for marker in ("cli.Command", "List installed processor", "Match mode for member names",
-                       "generated structure commands", "Unrelated"):
+        for marker in ("generated structure commands", "This comment is for maintainers", "Unrelated"):
             with self.subTest(marker=marker):
                 self.assertNotIn(marker, generated)
+
+    def test_groups_commands_and_routes_acronyms_at_group_boundaries(self):
+        cases = [f"Case{index:02}" for index in range(1, 51)]
+        cases[23:25] = ["WriteHTTPFile", "StartTLS"]
+        cases[47:49] = ["ReadXMLFile", "OpenPDFReport"]
+        declaration = "\n".join(f"    {name}" for name in cases)
+        self.source.write_bytes(f"namespace gutted\n\npub enum Request {{\n{declaration}\n}}\n".encode("utf-8"))
+
+        self.assert_succeeds("--write")
+        generated = self.generated.read_text(encoding="utf-8")
+        groups = re.findall(r"(?ms)^priv enum (\w+) \{\n(.*?)^\}", generated)
+        self.assertEqual([body.split() for _, body in groups], [cases[:24], cases[24:48], cases[48:]])
+        routes = {
+            key: group
+            for choices, group in re.findall(r"(?m)^ +(.+?) => cli\.Command\.decode<(\w+)>\(", generated)
+            for key in re.findall(r'"([^"]+)"', choices)
+        }
+        for key, index in (("write-http-file", 0), ("start-tls", 1), ("read-xml-file", 1), ("open-pdf-report", 2)):
+            with self.subTest(key=key):
+                self.assertEqual(routes.get(key), groups[index][0])
+        self.assert_succeeds("--check")
+
+    def test_rejects_colliding_cli_names_without_writing(self):
+        self.assert_succeeds("--write")
+        expected = self.generated.read_bytes()
+        collision = SOURCE.replace("    Processors", "    HttpStatus\n    HTTPStatus").encode("utf-8")
+        self.source.write_bytes(collision)
+
+        output = self.assert_rejected("--write")
+        self.assertIn("http-status", output)
+        self.assertEqual(self.generated.read_bytes(), expected)
+        self.assertEqual(self.source.read_bytes(), collision)
 
     def test_rejects_unsupported_syntax_and_duplicates_without_writing(self):
         self.assert_succeeds("--write")
