@@ -26,6 +26,17 @@ The decompiler can recover `x != 0` from the top bit of `x | -x` and `a < b` fro
 
 Three or more equality tests on one integer can become a `switch`, even without a jump table. Compare `gut ir NAME --stage narrow` with `gut ir NAME --stage choices` to see the change. A case can fall through to another case. When only one label can reach an arm, Gutted can use that value in the arm's expressions. A shared label or another incoming path prevents that substitution.
 
+Try [`http_reason`](../../samples/src/control_flow.c) in the optimized Linux x86-64 sample.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O2
+gut ir 0x1001a60 --stage narrow
+gut ir 0x1001a60 --stage choices
+gut decompile 0x1001a60
+```
+
+The compiler first tests whether the status is below 404. The recovered switch groups 200, 301, 404, 418 and 500 under one selector. The default returns `"Unknown"`. The same example is at `0x10109ec` in the Linux AArch64 `control_flow-O2` sample. Gutted leaves a split in place if a label would move across a range boundary or the two sides disagree about the default.
+
 Complementary logical shifts of one value can become a rotation such as `__builtin_rotateleft32(x, 7)`. Gutted also recognizes byte swaps such as `__builtin_bswap64(x)` when the masks and shifts account for each byte exactly once. It leaves the original operations visible when the widths, counts or source values disagree. Use Clang for C containing these builtins.
 
 For known `printf` family prototypes, a literal format can tell Gutted how many arguments to recover from registers and stack slots. It counts width and precision arguments such as the two stars in `%*.*s`. It reads the compiler's size of `long` and accounts for the macOS arm64 rule that puts all unnamed arguments on the stack. Positional arguments, floating-point conversions and formats computed at run time can leave a call incomplete.
