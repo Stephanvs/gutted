@@ -245,6 +245,9 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `enum-value NAME VALUE` | [Explain an integer](types/README.md#read-an-enum-value) using an enum's constants and any remaining bits |
 | `layout NAME` | [Inspect member offsets, sizes and padding](types/README.md#inspect-a-record-layout) in nested structures and unions |
 | `duplicate-type NAME COPY` | Make an independently editable [copy of a declaration](types/README.md#duplicate-a-type) |
+| `rename-type NAME TO` | [Rename a type](types/README.md#rename-replace-or-combine-types) and update its references and bookmark |
+| `replace-type SOURCE DESTINATION` | Redirect stored uses to an existing compatible type and remove the source |
+| `combine-types SOURCE DESTINATION` | Merge compatible enums or unions into the destination and redirect their uses |
 | `type-uses NAME` | [Find stored uses](types/README.md#find-uses-of-a-type) through aliases, fields, variables, data and prototypes. Page with `--limit` and `--after`. |
 | `place-bitfield NAME MEMBER OFFSET BIT WIDTH` | [Place a bitfield](types/README.md#place-a-bitfield-at-exact-bits) within a fixed structure while preserving its size and neighboring members |
 | `merge-structures LEFT RIGHT TAG` | [Preview layouts by offset](types/README.md#merge-two-structure-layouts), choose conflicting fields with `--take`, and create the result with `--apply` |

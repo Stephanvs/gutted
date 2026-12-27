@@ -240,6 +240,35 @@ Use the exact stored name from `gut find-types`. The new name is a bare identifi
 
 Copying the typedef with `gut duplicate-type Packet MessageAlias` creates another alias of the original structure. Use the tag if you want to change the fields independently. To bring declarations into another project, use [`gut copy-type`](../comparison/README.md).
 
+## Rename, replace or combine types
+
+Use `gut type-uses NAME` to see which declarations, data, locals and prototypes depend on a type. The following example changes a tag and then replaces it with a compatible type that already exists.
+
+```sh
+gut paste-types "struct Point { int x, y; }; struct Position { int row, col; }; typedef struct Point *Handle;"
+gut type-bookmark --name "struct Point" --text "Coordinates in pixels"
+gut rename-type "struct Point" Pixel
+gut type-uses "struct Pixel"
+gut replace-type "struct Pixel" "struct Position"
+gut show type Handle
+gut type-bookmark --name "struct Position"
+gut undo
+```
+
+`rename-type` takes the exact stored name and a new identifier without the tag keyword. After the rename, `Handle` points to `struct Pixel`. The replacement changes its target to `struct Position`. Undoing that replacement restores both the pointer and the bookmark on `struct Pixel`.
+
+Use `combine-types` when you want to keep members from both declarations. Give two enum names or two union names. The destination keeps its name and member order. New members follow in source order. The command keeps a shared member once and refuses conflicting values, comments, field types or bit positions.
+
+```sh
+gut paste-types "enum Status { Ready = 1 }; enum MoreStatus { Busy = 2 };"
+gut combine-types "enum MoreStatus" "enum Status"
+gut enum-members "enum Status"
+```
+
+Each command records one undoable change. It updates references inside arrays, qualifiers, callbacks and recursive pointers. References through a typedef continue to use that typedef. A bookmark follows its type. If the two bookmarks have different descriptions, reconcile them with `gut type-bookmark` before retrying.
+
+Replacement checks the declaration kind, size, alignment and storage of the two types. Gutted refuses changes that would create a by-value cycle, overwrite part of a data item or change a stronger layer's claim. Combining unions can add alternatives, but Gutted refuses a change to the layout of a union passed or returned by value when it cannot guarantee the same calling convention.
+
 ## Compare two types
 
 After importing the [Packet header](#edit-a-fixed-layout) in a fresh project, make a variant and inspect the effect of inserting a gap.
