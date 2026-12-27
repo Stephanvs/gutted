@@ -39,12 +39,13 @@ def _snapshot_files(snapshot: Path):
     while pending:
         path = pending.pop()
         info = path.lstat()
-        if _is_link(info):
+        regular = stat.S_ISREG(info.st_mode)
+        if _is_link(info) or (regular and info.st_nlink > 1):
             raise ValueError(f"Snapshot contains a link at {path}")
         if stat.S_ISDIR(info.st_mode):
             pending.extend(path.iterdir())
             continue
-        if path == snapshot or not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+        if path == snapshot or not regular:
             raise ValueError(f"Unexpected snapshot file type at {path}")
         relative = path.relative_to(snapshot)
         if not _excluded(relative.parts):
@@ -73,7 +74,9 @@ def key(snapshot: Path, compiler: Path) -> str:
     add(platform.machine().encode("utf-8"))
     add(os.fsencode(compiler))
     add(_digest(compiler))
-    for name in ENVIRONMENT:
+    # Backend and test controls vary between Blood releases.
+    controls = {name for name in os.environ if name.startswith("BLOOD_")}
+    for name in sorted(controls.union(ENVIRONMENT)):
         value = os.environ.get(name)
         add(name.encode("ascii"))
         add(b"\0" if value is None else b"\1" + os.fsencode(value))

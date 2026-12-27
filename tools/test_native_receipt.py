@@ -81,7 +81,7 @@ class FingerprintTests(unittest.TestCase):
         self.assertNotEqual(self.fingerprint(), original)
 
     def test_environment_changes_invalidate_receipts(self):
-        for name in ("BLOOD_JOBS", "GUT_LIBRARY", "GUT_CACHE", "CC", "CFLAGS", "PATH"):
+        for name in ("BLOOD_JOBS", "BLOOD_TEST_VM", "BLOOD_TEST_CC", "GUT_LIBRARY", "GUT_CACHE", "CC", "CFLAGS", "PATH"):
             with self.subTest(name=name), patch.dict(os.environ):
                 os.environ.pop(name, None)
                 unset = self.fingerprint()
@@ -103,10 +103,21 @@ class FingerprintTests(unittest.TestCase):
         source = self.write("file.blood")
         link = self.snapshot / "README.md"
         os.link(source, link)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Snapshot contains a link"):
             self.fingerprint()
         link.unlink()
         self.assertRegex(self.fingerprint(), r"^[0-9a-f]{64}$")
+
+    def test_resolves_compiler_aliases_but_rejects_snapshot_symlinks(self):
+        alias = self.root / "alias.exe"
+        try:
+            alias.symlink_to(self.compiler)
+        except (NotImplementedError, OSError):
+            self.skipTest("Symbolic link creation is unavailable")
+        self.assertEqual(key(self.snapshot, alias), self.fingerprint())
+        (self.snapshot / "README.md").symlink_to(self.compiler)
+        with self.assertRaisesRegex(ValueError, "Snapshot contains a link"):
+            self.fingerprint()
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO creation is unavailable")
     def test_rejects_special_files(self):
