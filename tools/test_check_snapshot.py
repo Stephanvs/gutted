@@ -11,12 +11,23 @@ import tarfile
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, local
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import check_snapshot
 
 COMMIT = "4bc1405f" * 5
+PRIOR_COMMIT = "ead54270" * 5
+FINGERPRINT = "91887f0b" * 8
 ACCEPTANCE_RUNNERS = ("tools/check_cli.py", "tools/check_graph_view.py")
+FULL_WORKFLOW_STEPS = [
+    ["pkg", "fetch"], ["check"], ["lint"],
+    ["build", "gutted.cli.main", "-o", "build/gut.exe"],
+    ["build", "gutted.tools.processor_compatibility.main", "-o", "build/processors.exe"],
+    ["-B", "tools/check_processor_compatibility.py", "build/processors.exe"],
+    ["build", "gutted.tools.oracle.main", "-o", "build/oracle.exe"],
+    ["-B", "tools/check_oracle_legacy.py", "build/oracle.exe"],
+    ["-B", "tools/check_cli.py", "build/gut.exe"],
+]
 TOOLING_STEPS = [
     ["-B", "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"],
     ["-B", "tools/plan_work.py", "--check"],
@@ -37,6 +48,7 @@ def add(archive, name, data=b"", kind=tarfile.REGTYPE):
 class SnapshotTests(unittest.TestCase):
     def invoke(self, *args, fail=None, rewrite=None, overlap=0, acceptance_overlap=False, graph_first=False):
         self.runs = []
+        self.completed_runs = []
         self.folders = {}
         self.run_environments = []
         caller_jobs = os.environ.get("BLOOD_JOBS")
@@ -117,6 +129,7 @@ class SnapshotTests(unittest.TestCase):
                 self.assertEqual((cwd / argv[3]).read_bytes(), b"built here")
             if rewrite in argv[1:3]:
                 (cwd / "package.lock").write_bytes(b"changed")
+            self.completed_runs.append(argv[1:])
             return subprocess.CompletedProcess(argv, status, stdout="")
 
         output = StringIO()
@@ -131,6 +144,33 @@ class SnapshotTests(unittest.TestCase):
         for folder in self.folders:
             self.assertFalse(folder.exists(), folder)
         return status, output.getvalue()
+
+    def invoke_with_native_reuse(self, *, prior=None, fail=None, rewrite=None):
+        receipt = Mock(spec_set=["key", "lookup", "record"])
+        receipt_path = check_snapshot.ROOT / "build" / "verification" / "native.json"
+        full_steps = [["pkg", "fetch"], ["test"], *FULL_WORKFLOW_STEPS, *TOOLING_STEPS]
+
+        def key(folder, blood):
+            self.assertEqual((folder / "package.lock").read_bytes(), b"locked")
+            self.assertEqual((folder / "core/tests.blood").read_bytes(), b"committed")
+            self.assertFalse((folder / ".blood").exists())
+            self.assertFalse((folder / "build").exists())
+            return FINGERPRINT
+
+        def record(path, fingerprint, commit):
+            self.assertCountEqual(self.completed_runs, full_steps)
+
+        receipt.key.side_effect = key
+        receipt.lookup.return_value = prior
+        receipt.record.side_effect = record
+        with patch.object(check_snapshot, "native_receipt", receipt), \
+                patch.object(check_snapshot, "snapshot", wraps=check_snapshot.snapshot) as archive:
+            status, output = self.invoke("--reuse-native", "--workflows", "--tooling", fail=fail, rewrite=rewrite)
+        archive.assert_called_once()
+        original = archive.call_args.args[2]
+        receipt.key.assert_called_once_with(original, Path(sys.executable).absolute())
+        receipt.lookup.assert_called_once_with(receipt_path, FINGERPRINT)
+        return status, output, receipt.record
 
     def test_one_commit_and_forwarded_test_selection(self):
         status, output = self.invoke("--rev", "HEAD~2", "--", "-k", "call sites", "-k", "metrics")
@@ -210,6 +250,62 @@ class SnapshotTests(unittest.TestCase):
                     check_snapshot.main(options)
                 self.assertEqual(refused.exception.code, 2)
                 self.assertIn("--native-jobs", errors.getvalue())
+                git_resolve.assert_not_called()
+                subprocess_run.assert_not_called()
+
+    def test_native_receipt_hit_skips_only_the_native_suite(self):
+        status, output, record = self.invoke_with_native_reuse(prior=PRIOR_COMMIT)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(len(self.folders), 2)
+        self.assertCountEqual(self.runs, [*FULL_WORKFLOW_STEPS, *TOOLING_STEPS])
+        self.assertNotIn("Running blood test", output)
+        self.assertIn(PRIOR_COMMIT, output)
+        self.assertIn(f"Passed snapshot check for {COMMIT}", output)
+        record.assert_not_called()
+
+    def test_native_receipt_miss_records_a_passing_bundle(self):
+        status, output, record = self.invoke_with_native_reuse()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(len(self.folders), 3)
+        record.assert_called_once_with(
+            check_snapshot.ROOT / "build" / "verification" / "native.json", FINGERPRINT, COMMIT,
+        )
+        self.assertIn(f"Passed snapshot check for {COMMIT}", output)
+
+    def test_native_receipt_miss_leaves_failures_unrecorded(self):
+        for stage in ("test", "tools/check_cli.py", TOOLING_STEPS[-1][1]):
+            with self.subTest(stage=stage):
+                status, output, record = self.invoke_with_native_reuse(fail=stage)
+                self.assertEqual(status, 17, output)
+                self.assertNotIn("Passed snapshot check", output)
+                record.assert_not_called()
+        status, output, record = self.invoke_with_native_reuse(rewrite=TOOLING_STEPS[-1][1])
+        self.assertEqual(status, 1, output)
+        self.assertIn("changed package.lock", output)
+        record.assert_not_called()
+
+    def test_native_receipt_is_opt_in(self):
+        receipt = Mock(spec_set=["key", "lookup", "record"])
+        with patch.object(check_snapshot, "native_receipt", receipt):
+            status, output = self.invoke("--workflows", "--tooling")
+        self.assertEqual(status, 0, output)
+        self.assertIn(["test"], self.runs)
+        self.assertEqual(receipt.mock_calls, [])
+
+    def test_native_reuse_rejects_partial_runs_before_accessing_git(self):
+        full = ("--workflows", "--tooling")
+        for options in [
+            (), ("--workflows",), ("--tooling",), ("--workflows-only", "--tooling"),
+            (*full, "--only", "dump"), (*full, "--browser", sys.executable, "--report-only", "coverage-view"),
+            (*full, "--native-jobs", "2"), (*full, "--", "-k", "metrics"),
+        ]:
+            with self.subTest(options=options), redirect_stderr(StringIO()) as errors, \
+                    patch.object(check_snapshot.subprocess, "check_output") as git_resolve, \
+                    patch.object(check_snapshot.subprocess, "run") as subprocess_run:
+                with self.assertRaises(SystemExit) as refused:
+                    check_snapshot.main(("--reuse-native", *options))
+                self.assertEqual(refused.exception.code, 2)
+                self.assertIn("--reuse-native", errors.getvalue().splitlines()[-1])
                 git_resolve.assert_not_called()
                 subprocess_run.assert_not_called()
 

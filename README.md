@@ -185,6 +185,10 @@ python -B tools/check_snapshot.py --workflows --only discovery diff_records -- -
 
 `--jobs` limits concurrent CLI workflows. `--only` selects CLI checks. Arguments after `--` go to `blood test`. The first line tests every workflow and the offline reports. With `--tooling`, a separate copy of the same commit runs the Python unit tests, validates work assignments and checks generated bindings while the Blood suites run. The second runs a focused selection in both suites.
 
+For repeated full checks on a trusted local machine, add `--reuse-native` to the first command. A successful run saves the native test result in `build/verification/native.json`. On later runs the [snapshot runner](tools/check_snapshot.py) may reuse that result when only documentation, feature tables, work assignments or Python clients and workflows changed. It still rebuilds the CLI and runs all requested workflows, browser checks and Python tests.
+
+The [fingerprint](tools/native_receipt.py) covers the compiler, platform, selected environment settings, verification driver and native inputs including tests, samples and dependency pins. Only use receipts created by your own runs. Omit the option after changes to system libraries or other external tools, or whenever you want a fresh native run. CI always runs the native tests.
+
 If another worker already covers native tests for the same commit, use `--workflows-only` for a single isolated CLI build. Add `--report-only` with a browser to exercise just the affected report views. Use `--rev` with the same commit ID on both workers.
 
 ```sh

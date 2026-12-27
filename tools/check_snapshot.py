@@ -11,6 +11,11 @@ import tarfile
 from tempfile import TemporaryDirectory, TemporaryFile
 from time import perf_counter
 
+if __package__:
+    from . import native_receipt
+else:
+    import native_receipt
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -85,7 +90,10 @@ def run_suite(folder, commit, commands, *, parallel_checks=(), native_jobs=None)
 
 
 def check(root, revision, test_args, workflows=None, *, graph_browser=None, graph_jobs=None, tooling=False,
-          native_jobs=None):
+          native_jobs=None, reuse_native=False):
+    if reuse_native and (test_args != [] or not tooling or workflows is None or native_jobs is not None
+                         or "--only" in workflows or "--report-only" in workflows):
+        raise ValueError("Native reuse requires full workflow and tooling checks with default native settings.")
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
         cwd=root, text=True,
@@ -100,6 +108,13 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
     with TemporaryDirectory(prefix="gut-test-") as temp:
         folder = Path(temp).resolve() / ("workflows" if test_args is None else "native")
         snapshot(root, commit, folder)
+        receipt = root / "build" / "verification" / "native.json"
+        if reuse_native:
+            fingerprint = native_receipt.key(folder, blood)
+            previous = native_receipt.lookup(receipt, fingerprint)
+            if previous is not None:
+                print(f"Reusing full native tests from {previous} for unchanged native inputs.", flush=True)
+                test_args = None
         suites = {}
         cli = None
         parallel_checks = ()
@@ -174,6 +189,8 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None, grap
                      for path, steps in suites.items()]
             for task in as_completed(tasks):
                 task.result()
+    if reuse_native and test_args is not None:
+        native_receipt.record(receipt, fingerprint, commit)
     print(f"Passed snapshot check for {commit}", flush=True)
 
 
@@ -188,6 +205,8 @@ def main(argv=None):
     parser.add_argument("--graph-viewer", action="store_true",
                         help="build the graph converter and run its browser probes alongside CLI workflows with --jobs > 1")
     parser.add_argument("--jobs", type=int, help="maximum concurrent CLI workflows and browser probes")
+    parser.add_argument("--reuse-native", action="store_true",
+                        help="reuse a local full native result for unchanged native inputs with --workflows --tooling")
     parser.add_argument("--native-jobs", type=int, help="Blood test worker count (1 to 64, default inherited)")
     parser.add_argument("--only", metavar="NAME", nargs="+", action="extend", help="select CLI workflows (repeatable)")
     parser.add_argument("--report-only", metavar="NAME", nargs="+", action="extend", help="select browser probes (repeatable)")
@@ -197,6 +216,9 @@ def main(argv=None):
         parser.error("put blood test arguments after --")
     if args.workflows_only and args.tests:
         parser.error("--workflows-only cannot be combined with native test arguments")
+    if args.reuse_native and (not args.workflows or not args.tooling or args.only or args.report_only
+                              or args.tests or args.native_jobs is not None):
+        parser.error("--reuse-native requires --workflows --tooling with no filters or native job override")
     if args.native_jobs is not None:
         if args.workflows_only:
             parser.error("--native-jobs cannot be combined with --workflows-only")
@@ -227,7 +249,7 @@ def main(argv=None):
     try:
         check(ROOT, args.rev, None if args.workflows_only else args.tests[1:], options if run_cli else None,
               graph_browser=browser if args.graph_viewer else None, graph_jobs=args.jobs, tooling=args.tooling,
-              native_jobs=args.native_jobs)
+              native_jobs=args.native_jobs, reuse_native=args.reuse_native)
     except subprocess.CalledProcessError as error:
         print(f"Snapshot check failed, {error}", file=sys.stderr)
         return error.returncode
