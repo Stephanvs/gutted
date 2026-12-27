@@ -99,7 +99,7 @@ Rule { from: "(sub x (mul (div x y) y))", to: "(rem x y)" }
 Rule { from: "(shl x C)", to: "(mul x (shl 1 C))", when: "(le C (top x))" }
 ```
 
-Small letters stand for any value, `p` and `q` for conditions, and capitals for constants other than 0. The condition is a term of the same language and has to fold to 1. The slice has 109 rows. The table is sorted by the operation at the top when it loads.
+Small letters stand for any value, `p` and `q` for conditions, and capitals for constants other than 0. The condition is a term of the same language and has to fold to 1. The builder indexes the [rule table](../../core/ir/rules.blood) by the outer operation when it loads.
 
 **Tests come with the table.** Two properties hold for every row, and the tests check them without work from the author:
 
@@ -111,6 +111,10 @@ These tests refuted six of my own rows. One of them had passed about 20,000 runs
 **Rewrites that need more than a pattern** are functions in the builder: widths, sums with common parts, and divisions by constants. They follow the same order by hand, and a depth limit protects against mistakes. The proof of termination does not cover them. A test builds 3,000 random expressions twice, once as they are and once through the builder, and both have to give the same numbers. It finds a wrong rewrite in seconds and names the expression. I wrote it late, and it should have been the first test. `divide.blood` puts a division back only after it has checked that the fraction gives the right quotient for every number of that width.
 
 **Integer comparisons.** The [three-way matcher](../../core/ir/three_way.blood) evaluates the outer comparison on the three possible results at the width of the subtraction. For example, an unsigned comparison treats `-1` as the largest value. The [wide comparison matcher](../../core/ir/wide_order.blood) checks that the two halves cover the same pair of source values. The high half determines the sign and the low half breaks ties as an unsigned value. The [branchless rules](../../core/ir/branchless.blood) keep the difference between a logical shift that yields one and an arithmetic shift that fills the word with ones.
+
+The [bounds pass](../../core/ir/bounds.blood) tracks signed and unsigned limits along with bits that must be set or clear. For example, `(x & 63) < 64` always holds. An overlapping range, an unknown shift count or an exhausted search budget can leave the comparison unchanged. An odd factor cancels from an equality test even if the multiplication wraps. An even factor can lose bits.
+
+**Split arithmetic.** The [wide arithmetic matcher](../../core/ir/wide_arithmetic.blood) checks both slices of each source, the position of the high word and the carry or borrow from the low operation. It can recover addition and subtraction of known wide values. Independent registers still need evidence that they represent the same variable. For [signed division](../../core/ir/divide.blood), the correction for negative inputs must match the divisor. A shift alone rounds negative inputs down.
 
 **Sparse switches.** The [comparison pass](../../core/decompile/shape/switches.blood) collects at least three distinct labels on one selector before changing the graph. It follows the unmatched edge of equality tests and both sides of signed or unsigned range tests. Each label must satisfy every range test on its path. For a table indexed by a widened difference, the pass undoes the offset at the original width. Table holes still go to the default.
 
@@ -130,11 +134,13 @@ The pass preserves blocks with multiple predecessors, phis, effects or a divisio
 
 **Aliasing.** Loads and stores keep their order. A load moves into the statement that uses it only if no store or call lies between. A call can change all memory except slots that became values.
 
-**Globals** are loads and stores at constants. Planned: a load from memory that nothing can write folds to its value, and a global with a name prints as the name.
+**Globals** are loads and stores at constant addresses. The [constant reader](../../core/decompile/constants.blood) can show a scalar load as a literal in C while retaining its address, origin and position in SSA. Every byte must belong to one readable, immutable region with file backing. The reader checks the target byte order, data definitions, imports and overlapping fixups. Reading through the program lens makes a byte edit invalidate the result. General global naming and propagation through the graph remain open.
 
 **Volatile memory** needs one more kind of effect, which counts as used even when nobody reads its result. The region says which addresses these are.
 
 ## 5. Calls
+
+The C writer can recover [integer operations](../../core/decompile/runtime_integer.blood) and [scalar floating-point operations](../../core/decompile/runtime_float.blood) from compiler runtime imports. It checks the unmodified symbol, import record, operand widths and any declared prototype. An import thunk can supply the symbol. A conflicting local name or prototype keeps the call visible. The original call remains an ordered effect in SSA.
 
 `Convention` says which registers hold arguments and the result, which ones survive a call, and what a return takes off the stack. A session obtains that information from the compiler's `.cspec` file. The decompiler accepts eight-byte general-purpose registers and stack slots on x86-64 and little-endian AArch64. Passing structures in multiple registers and returning them through a hidden pointer still require more information.
 
@@ -214,9 +220,9 @@ Small or round numbers appear in decimal. Tokens can carry their source address,
 
 Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang and LLD on the path. Clang needs the x86-64 and AArch64 targets, plus headers and a linker for the host.
 
-1. The [driver](../../tools/roundtrip.blood) builds [45 functions](../../tools/roundtrip/functions.c) as freestanding Linux executables for both processors at `-O0` and `-O2`. Examples cover ten-argument calls, overlapping pointer arguments, escaped stack addresses, signed division, high products, arithmetic overflow, bit counts, rotations and byte swaps. Zero inputs exercise the [x86 bit scan correction](../../library/corrections/README.md).
+1. The [driver](../../tools/roundtrip.blood) builds [52 functions](../../tools/roundtrip/functions.c) as freestanding Linux executables for both processors at `-O0` and `-O2`. Examples cover ten-argument calls, overlapping pointer arguments, escaped stack addresses, signed division and remainder, integer minimum and maximum, high products, arithmetic overflow, bit counts, rotations and byte swaps. Zero inputs exercise the [x86 bit scan correction](../../library/corrections/README.md).
 2. It supplies the C signatures and asks the decompiler to recover each body. A warning or missing function fails the run.
-3. Clang builds the [comparison program](../../tools/roundtrip/compare.c) with the original and recovered C on the host. The program compares return values and entire caller buffers for 1,000 deterministic inputs per function. It runs the same 180,000 cases at both native optimization levels, for 360,000 comparisons.
+3. Clang builds the [comparison program](../../tools/roundtrip/compare.c) with the original and recovered C on the host. The program compares return values and entire caller buffers for 1,000 deterministic inputs per function. It runs the same 208,000 cases at both native optimization levels, for 416,000 comparisons.
 
 The comparison only covers the branches those inputs reach. It supplies the signatures, so [separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 

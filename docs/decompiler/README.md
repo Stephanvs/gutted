@@ -24,6 +24,12 @@ The [C writer](../design/decompiler.md) uses compiler builtins for overflow and 
 
 The decompiler can recover `x != 0` from the top bit of `x | -x` and `a < b` from a signed test of `((a > b) - (a < b)) < 0` on integers. A test of the high and low halves can become one comparison when both halves come from the same pair of values. Separate registers without that evidence stay separate.
 
+In the [compiled examples](../../tools/roundtrip/functions.c), the optimized x86-64 and AArch64 versions of `remainder_256` both produce `return a % 256;`. The signed and unsigned product checks use `__builtin_mul_overflow` with the original result type. A choice between two integers can become `__builtin_elementwise_min` or `__builtin_elementwise_max` when the test compares exactly those operands. The writer leaves floating-point choices explicit because NaNs and signed zeros can change the result.
+
+An imported compiler helper such as `__udivdi3` can appear as an unsigned division. Gutted also recognizes scalar arithmetic helpers such as `__addsf3` and `__muldf3`. A conflicting declaration keeps the original call. A direct ordering call used as a condition can read `strcmp(a, b) != 0`, while a caller that needs the full result still gets it.
+
+An integer or floating-point load from a complete, read-only scalar in the file can appear as a literal. The original load remains visible in `gut ir NAME`. Mutable regions, volatile declarations, incomplete mappings and relocations keep the memory access visible.
+
 Three or more equality tests on one integer can become a `switch`, even without a jump table. Compare `gut ir NAME --stage narrow` with `gut ir NAME --stage choices` to see the change. A case can fall through to another case. When only one label can reach an arm, Gutted can use that value in the arm's expressions. A shared label or another incoming path prevents that substitution.
 
 Try [`http_reason`](../../samples/src/control_flow.c) in the optimized Linux x86-64 sample.
