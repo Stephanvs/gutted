@@ -772,7 +772,7 @@ enum ViewerStatus : signed char { ViewerFailed = -1, ViewerReady = 2 };
             gut("undo")
             return result
         if fixture == "refusal":
-            gut("retype", "classify", "double classify(void)")
+            gut("retype", "classify", "double classify(int value, ...)")
             return export(fixture, "classify")
         raise ValueError(f"Unknown report fixture {fixture}")
 
