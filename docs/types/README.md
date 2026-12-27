@@ -146,6 +146,28 @@ The bit layout shows one byte per row, with columns for bits 7 through 0. Each b
 
 `type-source` writes C declarations by default. Give one or more exact stored type names. `--format asm` writes assembler `.equ` definitions for sizes, member offsets and enum values. `--output` writes to a new file and preserves an existing file. If a selected type cannot be rendered, the command writes nothing.
 
+## Place a bitfield at exact bits
+
+After importing a structure with integer members, use `place-bitfield` to set one member's byte offset and bit range. For example, with this declaration in `bits.h`:
+
+```c
+struct PacketBits {
+    unsigned char head : 3;
+    unsigned word;
+    unsigned char tail;
+};
+```
+
+```sh
+gut import types bits.h
+gut place-bitfield "struct PacketBits" word 2 6 5
+gut type-bit-layout "struct PacketBits"
+gut undo
+gut redo
+```
+
+The arguments are the exact stored structure name, unique member name, byte offset, first bit and width. Bit 0 is the least significant bit of the storage unit. The target byte order determines which bytes hold the selected bits. The member keeps its type and the record keeps its size. Placement fails for a union, noninteger storage, an ambiguous member, a range outside the member's storage or overlapping occupied bits. Two bitfields can share bytes when their occupied bits do not overlap. Bit offset accepts 0 to 255 and width accepts 1 to 255. Undo and redo restore the full placement as one edit.
+
 ## Duplicate a type
 
 Use the exact stored name from `gut find-types`. The new name is a bare identifier. For example, after importing the header below, run `gut duplicate-type "struct Packet" Message` and inspect the new structure with `gut layout "struct Message"`. You can edit it without changing `struct Packet`. A pointer to the original structure inside its own definition becomes a pointer to the duplicate. Other named dependencies stay shared.
@@ -165,6 +187,25 @@ gut compare-types "struct Packet" "struct Extended"
 On Linux x86-64, the comparison shows `count` unchanged and `data` moving from offset 8 to 12. It pairs members by name in declaration order. Repeated names, including anonymous bit fields, pair by occurrence. The left column sets the order, followed by any additions on the right. The first row compares the definitions. Named references keep their stored identity, so compare a nested declaration separately to inspect its fields.
 
 Use the full names from `gut find-types`. Use `--limit` and `--after` to page through long comparisons. To compare declarations across projects, see [type differences](../comparison/README.md).
+
+## Merge two structure layouts
+
+After importing two partial structures, preview their members by byte offset. With `struct MergeLeft` and `struct MergeRight` from `merge.h`, preview and then create a result by choosing the left field at offset 0, the left value at offset 4 and the right field at offset 12:
+
+```c
+struct MergeLeft { unsigned char left_tag; unsigned left_value; unsigned common; unsigned short left_tail; };
+struct MergeRight { unsigned char right_tag; unsigned short right_flag; unsigned short right_low; unsigned short right_high; unsigned common; unsigned right_end; };
+```
+
+```sh
+gut import types merge.h
+gut merge-structures "struct MergeLeft" "struct MergeRight" Merged
+gut merge-structures "struct MergeLeft" "struct MergeRight" Merged --size 16 --take left:left_tag --take left:left_value --take right:right_end --apply
+gut layout "struct Merged"
+gut undo
+```
+
+Without `--apply`, the command only previews a table with `offset`, `left`, `right` and `status`. Repeat `--take left:MEMBER` or `--take right:MEMBER` to resolve overlaps. Identical fields at the same offset are kept once. `--size` defaults to the larger input size. Choose an unused tag for the result. It keeps chosen offsets and padding, and every field must fit within its size. Apply refuses unresolved overlaps, duplicate result names, bitfields and fields extending past the result end. It creates a new structure in one journal edit, so `undo` removes it and leaves both inputs unchanged.
 
 ## Edit a fixed layout
 
@@ -227,6 +268,22 @@ The first search finds both `Packet` and `struct Packet`. The second requires fi
 - Sizes, offsets and values accept decimal or `0x` hexadecimal numbers. Enum values use the sign shown by `gut show type`, so `-1` and `255` differ. With `--member`, the named constant must have the requested value or the named field must start at one of the requested offsets.
 
 Each type appears once in name order, with up to eight matching members and a count of the rest. Use `--limit` to request 1 to 1000 types per page. Repeat the same search with the printed `--after` number to continue.
+
+## Find uses of a type
+
+After importing `sample.h`, save and import this additional declaration:
+
+```c
+struct Envelope { Packet payload; };
+```
+
+```sh
+gut import types uses.h
+gut type-uses "struct Packet" --limit 1
+gut type-uses "struct Packet" --limit 1 --after 1
+```
+
+`type-uses` lists visible data, prototypes, locals, typedefs and structure or union fields that refer to the exact stored type. The table shows `kind`, `owner`, `path`, `via` and `author`. `path` follows pointer, array, result, parameter and field wrappers. `via` names any typedefs along the reference. The default limit is 1000, with 1 to 1000 rows accepted. Use the decimal `more` cursor as `--after` to continue. Unknown names and cursors past the last use are rejected. Searches stop at a 4,000,000-step work limit.
 
 ## Choose a floating-point storage width
 

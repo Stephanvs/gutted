@@ -1,0 +1,205 @@
+namespace gutted
+
+priv struct MergeSource {
+    about: gutted.model.Slot
+    record: RecordDraft
+    chosen: Set<u64> = Set.new()
+    dropped: Set<u64> = Set.new()
+    unresolved: Set<u64> = Set.new()
+}
+
+priv fn merge_source(
+    program: gutted.model.Program, sizes: gutted.types.Sizes, name: str,
+) -> MergeSource needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    let id = gutted.model.TypeId.of(name)
+    if program.declaration(id).is_none() {
+        id = gutted.model.TypeId.of("struct $name")
+        if program.declaration(id).is_none() {
+            fail Refusal { reason: .NotFound, message: "There is no type '$name' in this program.", hint: "Use 'gut find-types --kind struct' to see structure names." }
+        }
+    }
+    let bad = Refusal.bad_input("Expected a structure or a typedef of one.", "Use 'gut find-types --kind struct'.")
+    let .Some(.Named(target)) = stored_type(program, .Named(id)) else { fail bad }
+    let known = program.declaration(target) ?? fail bad
+    .{ about: .Type(target), record: record_draft(program, sizes, known.value.shape)? }
+}
+
+priv fn merge_choices(mut left: MergeSource, mut right: MergeSource, take: [str]) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if take.is_empty() { return }
+    if take.len() > 2 * MAX_RECORD_FIELDS { fail Refusal.bad_input("Too many --take choices.", "") }
+    let by_name: Map<str, (bool, u64)> = Map.new()
+    for i in 0..left.record.fields.len() {
+        if i % 256 == 0 { check_stored_cancelled()? }
+        by_name.insert("left:${left.record.fields[i].name}", (true, i))
+    }
+    for j in 0..right.record.fields.len() {
+        if j % 256 == 0 { check_stored_cancelled()? }
+        by_name.insert("right:${right.record.fields[j].name}", (false, j))
+    }
+    for k in 0..take.len() {
+        if k % 256 == 0 { check_stored_cancelled()? }
+        let choice = take[k]
+        let (from_left, index) = by_name.lookup(choice) ?? fail Refusal.bad_input(
+            "There is no member for --take '$choice'.", "Choose left:MEMBER or right:MEMBER using the preview."
+        )
+        if from_left { let _ = left.chosen.insert(index) } else { let _ = right.chosen.insert(index) }
+    }
+}
+
+priv fn merge_overlaps(mut left: MergeSource, mut right: MergeSource) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let overlaps: Vec<(u64, u64)> = []
+    let (i, j): (u64, u64) = (0, 0)
+    while i < left.record.fields.len() && j < right.record.fields.len() {
+        check_stored_cancelled()?
+        let a = left.record.fields[i]
+        let b = right.record.fields[j]
+        let end_a = a.offset + left.record.widths[i]
+        let end_b = b.offset + right.record.widths[j]
+        if a.offset < end_b && b.offset < end_a {
+            if a == b {
+                let _ = right.dropped.insert(j)
+            } else {
+                let keep_a = left.chosen.contains(i)
+                let keep_b = right.chosen.contains(j)
+                if keep_a && keep_b {
+                    fail Refusal.bad_input("The choices keep overlapping members '${a.name}' and '${b.name}'.", "Choose a nonoverlapping set of members.")
+                }
+                if keep_a { let _ = right.dropped.insert(j) }
+                if keep_b { let _ = left.dropped.insert(i) }
+                overlaps.push((i, j))
+            }
+        }
+        if end_a <= end_b { i += 1 }
+        if end_b <= end_a { j += 1 }
+    }
+    // One choice can remove a member that had overlapped several unchosen members.
+    for k in 0..overlaps.len() {
+        if k % 256 == 0 { check_stored_cancelled()? }
+        let (a, b) = overlaps[k]
+        if left.dropped.contains(a) || right.dropped.contains(b) { continue }
+        let _ = left.unresolved.insert(a)
+        let _ = right.unresolved.insert(b)
+    }
+}
+
+priv fn merge_member_end(source: MergeSource, i: u64) -> u64 {
+    source.record.fields[i].offset + source.record.widths[i]
+}
+
+priv fn merge_member_cell(program: gutted.model.Program, source: MergeSource, index: Option<u64>) -> gutted.model.Text {
+    let .Some(i) = index else { return gutted.model.Text {} }
+    let field = source.record.fields[i]
+    cell("${type_text(program, field.of, field.name)} (${source.record.widths[i]} bytes)", .Type, .Some(source.about))
+}
+
+priv fn merge_row_status(left: MergeSource, right: MergeSource, a: Option<u64>, b: Option<u64>, size: u64) -> str {
+    if a is .Some(i) && left.unresolved.contains(i) || b is .Some(j) && right.unresolved.contains(j) { return "conflict" }
+    let keep_a = a is .Some(i) && !left.dropped.contains(i)
+    let keep_b = b is .Some(j) && !right.dropped.contains(j)
+    if keep_a && a is .Some(i) && merge_member_end(left, i) > size ||
+        keep_b && b is .Some(j) && merge_member_end(right, j) > size { return "outside size" }
+    if a is .Some(i) && b is .Some(j) {
+        if left.record.fields[i] == right.record.fields[j] { return "same" }
+        if keep_a { return "take left" }
+        if keep_b { return "take right" }
+    } else {
+        if keep_a { return "left only" }
+        if keep_b { return "right only" }
+    }
+    "discarded"
+}
+
+priv fn merge_structure_preview(
+    program: gutted.model.Program, left: MergeSource, right: MergeSource, size: u64,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let table = Table { columns: ["offset", "left", "right", "status"], rows: [] }
+    let widths: [u64; 4] = [0; 4]
+    let remaining = MAX_STORED_OUTPUT - std.json.encode(table).len()
+    let (i, j): (u64, u64) = (0, 0)
+    while i < left.record.fields.len() || j < right.record.fields.len() {
+        check_stored_cancelled()?
+        let offset_a = if i < left.record.fields.len() { left.record.fields[i].offset } else { std.u64.MAX }
+        let offset_b = if j < right.record.fields.len() { right.record.fields[j].offset } else { std.u64.MAX }
+        let offset = std.num.min(offset_a, offset_b)
+        let a: Option<u64> = if offset_a == offset { .Some(i) } else { .None }
+        let b: Option<u64> = if offset_b == offset { .Some(j) } else { .None }
+        let row = Row { cells: [
+            cell("$offset", .Number, .None), merge_member_cell(program, left, a), merge_member_cell(program, right, b),
+            cell(merge_row_status(left, right, a, b, size), .Keyword, .None),
+        ] }
+        let width: u64 = 0
+        for column in 0..row.cells.len() {
+            widths[column] = std.num.max(widths[column], escape_control_characters(row.cells[column].text).len())
+            width += widths[column] + 2
+        }
+        let bytes = std.json.encode(row).len() + 1
+        if bytes > remaining || width > MAX_STORED_OUTPUT / (table.rows.len() + 1) {
+            fail Refusal.bad_input("The merge preview exceeds 2 MiB.", "Compare smaller structures.")
+        }
+        remaining -= bytes
+        table.rows.push(move row)
+        if a.is_some() { i += 1 }
+        if b.is_some() { j += 1 }
+    }
+    .Table(move table)
+}
+
+priv fn merge_structure_fields(move left: MergeSource, move right: MergeSource, size: u64) -> Vec<gutted.model.Field> needs { gutted.analysis.Monitor } fails { Refusal } {
+    if !left.unresolved.is_empty() || !right.unresolved.is_empty() {
+        fail Refusal.bad_input("The structures still have overlapping members.", "Preview the merge and resolve each conflict with --take left:MEMBER or --take right:MEMBER.")
+    }
+    let fields: Vec<gutted.model.Field> = []
+    let names: Set<str> = Set.new()
+    let remaining = MAX_STORED_OUTPUT
+    let sources = [move left, move right]
+    for source in sources {
+        for i in 0..source.record.fields.len() {
+            if i % 256 == 0 { check_stored_cancelled()? }
+            if source.dropped.contains(i) { continue }
+            let field = source.record.fields[i]
+            if merge_member_end(source, i) > size {
+                fail Refusal.bad_input("Member '${field.name}' extends beyond the requested $size-byte result.", "Choose a larger --size.")
+            }
+            if fields.len() == MAX_RECORD_FIELDS || field.name.len() > remaining { fail type_edit_limit() }
+            let bytes = std.json.encode(field).len() + 1
+            if bytes > remaining { fail type_edit_limit() }
+            remaining -= bytes
+            if !names.insert(field.name.clone()) {
+                fail Refusal.bad_input("The result would have more than one member named '${field.name}'.", "Rename one of those members first.")
+            }
+            fields.push(field.clone())
+        }
+    }
+    fields.sort_by { a, b => a.offset.cmp(b.offset) }
+    move fields
+}
+
+priv fn merge_structures(
+    mut session: Session, asker: Asker, left: str, right: str, tag: str, size: Option<u64>, take: [str], apply: bool,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_stored_cancelled()?
+    let program = session.program
+    let sizes = stored_sizes(session.target, program.declarations())?
+    let a = merge_source(program, sizes, left)?
+    let b = merge_source(program, sizes, right)?
+    let total = size ?? std.num.max(a.record.size, b.record.size)
+    merge_choices(mut a, mut b, take)?
+    merge_overlaps(mut a, mut b)?
+    if !apply { return .{ answer: merge_structure_preview(program, a, b, total)? } }
+    let destination = new_record_name(program, tag)?
+    let id = gutted.model.TypeId.of(destination)
+    let author = if asker.role is .Person { PERSON } else { ASSISTANT }
+    let writing = program.layer_of(author) ?? fail Refusal.bad_input("There is no type journal for this author.", "")
+    for layer in session.layers {
+        if layer < writing && program.layer(layer).facts.denials.find(.Type(id), .{}).is_some() {
+            fail Refusal.bad_input("The program explicitly excludes '$destination'.", "Choose another structure tag.")
+        }
+    }
+    let fields = merge_structure_fields(move a, move b, total)?
+    let label = "Created $destination by merging $left and $right."
+    let edits: Vec<gutted.model.Edit> = [.Say(.Type(.{ name: move destination, shape: .Struct { size: total, fields: move fields } }))]
+    check_type_edit_entry(asker, label, edits)?
+    check_stored_cancelled()?
+    change(mut session, asker, label, move edits)
+}

@@ -201,7 +201,7 @@ A damaged file is not a failure. The command answers with what it could read, an
 
 ## How it stays small
 
-The library has one type for everything that a front end can ask, `Request`, and one for what comes back, `Answer`. Blood derives both the command line parser and the JSON format from `Request`. The command does four things:
+The library has one type for everything that a front end can ask, `Request`, and one for what comes back, `Answer`. Blood derives the command line parser from `Request`. The [JSON generator](../tools/request_json.py) splits the same declarations into small groups for Blood’s JSON derive. Each message still uses the original command name and fields. The command does four things.
 
 1. It turns the words into a `Request`.
 2. It hands the library the bytes of the project.
@@ -234,6 +234,9 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `enum-value NAME VALUE` | [Explain an integer](types/README.md#read-an-enum-value) using an enum's constants and any remaining bits |
 | `layout NAME` | [Inspect member offsets, sizes and padding](types/README.md#inspect-a-record-layout) in nested structures and unions |
 | `duplicate-type NAME COPY` | Make an independently editable [copy of a declaration](types/README.md#duplicate-a-type) |
+| `type-uses NAME` | [Find stored uses](types/README.md#find-uses-of-a-type) through aliases, fields, variables, data and prototypes. Page with `--limit` and `--after`. |
+| `place-bitfield NAME MEMBER OFFSET BIT WIDTH` | [Place a bitfield](types/README.md#place-a-bitfield-at-exact-bits) within a fixed structure while preserving its size and neighboring members |
+| `merge-structures LEFT RIGHT TAG` | [Preview layouts by offset](types/README.md#merge-two-structure-layouts), choose conflicting fields with `--take`, and create the result with `--apply` |
 | `compare-types LEFT RIGHT` | [Compare two types in the same project](types/README.md#compare-two-types) side by side, including member offsets, bit widths and values |
 | `type-bit-layout NAME` | [Inspect each bit](types/README.md#view-a-type-as-bits-or-source) of a structure or union, including padding and overlapping fields. Page through bytes with `--limit` and `--after`. |
 | `type-source NAME...` | [Print C declarations or GNU assembler definitions](types/README.md#view-a-type-as-bits-or-source) with `--format c` or `--format asm`. Use `--output PATH` before the command to create an include file. |

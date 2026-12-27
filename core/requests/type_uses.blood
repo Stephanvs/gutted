@@ -1,0 +1,200 @@
+namespace gutted
+
+priv const MOST_TYPE_USE_STEPS: u64 = 4_000_000
+
+priv struct TypeUseSite {
+    kind: str
+    owner: str
+    at: Option<gutted.model.Address> = .None
+    slot: gutted.model.Slot
+    by: gutted.model.LayerId
+}
+
+priv struct TypeUseSearch {
+    wanted: gutted.model.TypeId
+    skip: u64
+    limit: u64
+    output: BoundedTable
+    steps: u64 = 0
+    matches: u64 = 0
+    aliases: Vec<gutted.model.TypeId> = []
+}
+
+priv fn TypeUseSearch.spend(mut search: TypeUseSearch, count: u64 = 1) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if (count != 1 || search.steps % 256 == 0) && gutted.analysis.Monitor.cancelled() {
+        fail Refusal { reason: .Cancelled, message: "Type use search cancelled." }
+    }
+    if count > MOST_TYPE_USE_STEPS - search.steps {
+        fail Refusal.bad_input("Type use search exceeds its work limit.", "")
+    }
+    search.steps += count
+}
+
+priv fn TypeUseSearch.record(
+    mut search: TypeUseSearch, program: gutted.model.Program, site: TypeUseSite, path: str, via: str,
+) -> bool fails { Refusal } {
+    search.matches += 1
+    if search.matches <= search.skip { return true }
+    let rows = search.output.table.rows.len()
+    if rows == search.limit {
+        search.output.table.more = .Some("${search.skip + rows}")
+        return false
+    }
+    if site.owner.len() > MAX_STORED_ITEM { fail Refusal.bad_input("A type use owner exceeds the $MAX_STORED_ITEM byte limit.", "") }
+    let owner = gutted.model.Text {}
+    owner.write(site.owner, if site.at.is_some() { .Address } else { .Type }, site.at, .Some(site.slot))
+    if !add_bounded_row(mut search.output, [
+        cell(site.kind, .Keyword, .None), move owner, cell(path, .Text, .Some(site.slot)),
+        cell(via, .Type, .None), cell(program.layer(site.by).author, .Text, .None),
+    ])? {
+        search.output.table.more = .Some("${search.skip + rows}")
+        return false
+    }
+    true
+}
+
+/// Stop at named records and enums. Their own fields are inspected independently.
+/// A typedef's underlying type belongs to the use, so keep following it along this path.
+priv fn TypeUseSearch.follow(
+    mut search: TypeUseSearch, program: gutted.model.Program, site: TypeUseSite, of: gutted.model.Type,
+    path: str, via: str = "", depth: u64 = 0,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    search.spend()?
+    if depth > MOST_NESTING { fail Refusal.bad_input("A type use exceeds the nesting limit of $MOST_NESTING.", "") }
+    if path.len() > MAX_STORED_ITEM || via.len() > MAX_STORED_ITEM {
+        fail Refusal.bad_input("A type use path exceeds the $MAX_STORED_ITEM byte limit.", "")
+    }
+    let next = depth + 1
+    match of {
+        .Named(id) => {
+            if id == search.wanted { return search.record(program, site, path, via)? }
+            if search.aliases.contains(id) { return true }
+            let known = program.declaration(id) ?? return true
+            let .Alias(inner) = known.value.shape else { return true }
+            let trail = if via.is_empty() { known.value.name.clone() } else { "$via -> ${known.value.name}" }
+            search.aliases.push(id)
+            let more = search.follow(program, site, inner, path, trail, next)?
+            let _ = search.aliases.try_pop()
+            more
+        },
+        .Pointer(inner) => search.follow(program, site, inner, "$path pointer", via, next)?,
+        .Array { of: inner, count } => search.follow(program, site, inner, "$path array[$count]", via, next)?,
+        .Const(inner) => search.follow(program, site, inner, "$path const", via, next)?,
+        .Volatile(inner) => search.follow(program, site, inner, "$path volatile", via, next)?,
+        .Function(prototype) => search.signature(program, site, prototype, "$path ", via, next)?,
+        _ => true,
+    }
+}
+
+priv fn TypeUseSearch.signature(
+    mut search: TypeUseSearch, program: gutted.model.Program, site: TypeUseSite, prototype: gutted.model.Prototype,
+    prefix: str = "", via: str = "", depth: u64 = 0,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    if !search.follow(program, site, prototype.result, "${prefix}result", via, depth)? { return false }
+    for i in 0..prototype.parameters.len() {
+        let parameter = prototype.parameters[i]
+        let path = "${prefix}parameter ${i + 1} ${parameter.name}".trim_end()
+        if !search.follow(program, site, parameter.of, path, via, depth)? { return false }
+    }
+    true
+}
+
+priv struct TypeUsePlaces {
+    covers: Vec<gutted.model.Address> = []
+    prototypes: Vec<gutted.model.Address> = []
+    locals: Vec<gutted.model.Local> = []
+    declarations: Vec<gutted.model.TypeId> = []
+}
+
+/// Collect positions from all layers, then resolve each through the program's visible facts.
+priv fn type_use_places(session: Session, mut search: TypeUseSearch) -> TypeUsePlaces needs { gutted.analysis.Monitor } fails { Refusal } {
+    let places = TypeUsePlaces {}
+    for layer in session.layers {
+        let facts = session.program.layer(layer).facts
+        for count in [facts.cover.len(), facts.prototypes.len(), facts.local_types.len(), facts.types.len()] { search.spend(count)? }
+        facts.cover.for_each { at, _, cover =>
+            places.covers.push(at)
+            // A weaker data item may first become visible just after a stronger cover.
+            if at.plus(std.num.max(1, cover.size())) is .Some(end) { places.covers.push(end) }
+        }
+        facts.prototypes.for_each { at, _, _ => places.prototypes.push(at) }
+        facts.local_types.for_each { local, _, _ => places.locals.push(local) }
+        facts.types.for_each { id, _, _ => places.declarations.push(id) }
+    }
+    places.covers.sort()
+    places.covers.dedup()
+    places.prototypes.sort()
+    places.prototypes.dedup()
+    places.locals.sort()
+    places.locals.dedup()
+    places.declarations.sort()
+    places.declarations.dedup()
+    move places
+}
+
+priv fn TypeUseSearch.scan(
+    mut search: TypeUseSearch, session: Session, places: TypeUsePlaces,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let program = session.program
+    let seen_data: Set<gutted.model.Address> = Set.new()
+    for at in places.covers {
+        search.spend()?
+        let found = program.cover_at(at) ?? continue
+        let .Data { of, .. } = found.value else { continue }
+        if !seen_data.insert(found.begins) { continue }
+        let site = TypeUseSite { kind: "data", owner: session.address_text(at), at: .Some(at), slot: .Cover(found.begins), by: found.by }
+        if !search.follow(program, site, of, "value")? { return }
+    }
+    for at in places.prototypes {
+        search.spend()?
+        let known = program.prototype_at(at) ?? continue
+        let site = TypeUseSite { kind: "prototype", owner: session.address_text(at), at: .Some(at), slot: .Prototype(at), by: known.by }
+        if !search.signature(program, site, known.value)? { return }
+    }
+    for local in places.locals {
+        search.spend()?
+        let known = program.local_type(local) ?? continue
+        let at = local.function
+        let site = TypeUseSite { kind: "local", owner: session.address_text(at), at: .Some(at), slot: .LocalType(local), by: known.by }
+        let where = storage_text(session, local.storage)
+        let from = session.address_text(local.set_at)
+        let label = if program.local_name(local) is .Some(name) && !name.value.is_empty() { "local ${name.value}" } else { "local" }
+        if !search.follow(program, site, known.value, "$label at $where from $from")? { return }
+    }
+    for id in places.declarations {
+        search.spend()?
+        let known = program.declaration(id) ?? continue
+        let name = known.value.name.clone()
+        match known.value.shape {
+            .Alias(of) => {
+                let site = TypeUseSite { kind: "typedef", owner: move name, slot: .Type(id), by: known.by }
+                search.aliases.push(id)
+                let more = search.follow(program, site, of, "typedef")?
+                let _ = search.aliases.try_pop()
+                if !more { return }
+            },
+            .Struct { fields, .. } | .Union { fields, .. } => {
+                let site = TypeUseSite { kind: "field", owner: move name, slot: .Type(id), by: known.by }
+                for i in 0..fields.len() {
+                    let field = fields[i]
+                    let path = if field.name.is_empty() { "field ${i + 1}" } else { "field ${field.name}" }
+                    if !search.follow(program, site, field.of, path)? { return }
+                }
+            },
+            .Enum { .. } => {},
+        }
+    }
+}
+
+priv fn type_uses(session: Session, name: str, limit: u64, after: Option<str>) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let skip = comparison_cursor(limit, after)?
+    let _ = local_type(session.program, name)?
+    let search = TypeUseSearch {
+        wanted: gutted.model.TypeId.of(name), skip, limit,
+        output: new_bounded_table(["kind", "owner", "path", "via", "author"]),
+    }
+    let places = type_use_places(session, mut search)?
+    search.scan(session, places)?
+    if skip > search.matches { fail Refusal.bad_input("The cursor is past the end of the type uses.", "Leave out --after to start again.") }
+    .Table(move search.output.table)
+}
