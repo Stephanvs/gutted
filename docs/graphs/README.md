@@ -33,6 +33,8 @@ Run `gut export html main --callees > calls.html` on the control flow sample. Op
 
 The tree follows the function you visit. Clear **Follow code** to hold the root still while navigating. **Use as root** pins the selected function instead. On an import, it opens the incoming calls. **Full names** shows recovered prototypes or library names when available.
 
+Set **Depth** to 1 and choose **Expand level** to open every branch immediately below the root, including branches on other pages. **Collapse level** closes those branches together. Depth 0 selects the root. Set **Calls per node** to 1 to keep the first call site on each branch. The count beside a branch tells you how many calls were hidden. Clear the limit to see them again.
+
 Use the up and down arrows to select a row. Right opens a branch or enters its first child. Left closes a branch or returns to its parent. **Enter** opens the selected function, **Shift+Enter** goes to the call instruction and **Target** opens the function receiving the call. For example, in the callers of `gcd`, selecting `main` lets you open `main`, visit its instruction at `0x1002267` or return to `gcd`.
 
 The tree includes confirmed calls from exported instructions to functions and imports in the same report. An import has no local body. A row marked *none in export* may have other callers or callees outside this file. The report supports 65,536 distinct calls. The tree shows 100 rows per page and expands up to 64 levels or 65,537 rows including the root. Collapse another branch or choose a new root to continue.
@@ -117,6 +119,8 @@ The command writes DOT by default. Choose `--format svg` for an image, `json` fo
 Use `matrix` for a square matrix of directed edge counts. Each row represents a source node, each column a destination, in the same order as the JSON nodes. `dimacs` writes a DIMACS shortest-path file with a `p sp` header and one unit-cost arc per edge. Node numbers start at 1. Both formats preserve self-loops and parallel edges and omit names. The matrix allows up to 2,000 nodes, and both formats allow up to 400,000 edges within the graph construction limits above.
 
 `--layout` accepts `layered`, `tree`, `radial`, `circle` or `force`. SVG uses the layered layout by default. JSON includes coordinates and routes only when you request a layout. Use `--format json` to get the graph itself. The global `--json` option wraps the exported text in a normal command response.
+
+Open the SVG in a browser and hover over a node to see its number, kind, key when present, and up to eight lines of its label. Each line shows up to 120 characters, even when the box clips it. Hover over an arrow to see the reference kind, the numbered endpoints and the edge label. Edge numbers distinguish parallel arrows, including arrows whose labels match.
 
 ## What it covers
 
