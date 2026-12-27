@@ -172,6 +172,10 @@ Open the file and choose **Commands** → **Types**. The report shows a filterab
 
 Search the type list to narrow declarations. In the selected type's preview, search members by name, type or comment. Enter a decimal or `0x` byte offset and press Enter or **Go to** to select the member covering that offset. In a gap, selection moves to the next defined member. **Decimal** and **Hexadecimal** change displayed offsets and byte counts while keeping the current type and member selected.
 
+Choose **Copy as C** for the selected type. The viewer puts forward declarations first, followed by the required definitions in dependency order. A record and its recursive pointer types appear only once. If clipboard access is unavailable, the viewer selects the text for manual copying. Changing the selection clears this text.
+
+The viewer can still display types when a declaration cannot be expressed as C or the combined source exceeds 2 MiB. In that case the report omits its C source and disables **Copy as C**. Use `gut type-source NAME` in the original project to export a supported subset.
+
 Choose **Back** or **Forward** to revisit types, or press Alt+[ or Alt+]. The viewer remembers up to 100 visits, including the member, filters and byte offset. Following a new type after going back starts a new path.
 
 Hover over a name in the list or focus a type link to preview its declaration and size. The viewer follows the **Code previews** setting. Use Page Up and Page Down to scroll a long preview from the keyboard. Escape dismisses the preview.
