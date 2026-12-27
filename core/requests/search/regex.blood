@@ -1,0 +1,319 @@
+namespace gutted
+
+priv const REGEX_INPUT: u64 = 4096
+priv const REGEX_STATES: u64 = 2048
+priv const REGEX_DEPTH: u64 = 32
+priv const REGEX_EOF: u32 = 0x11_0000
+
+@derive(Copy)
+priv enum RegexKind { Digit, Word, Space }
+
+@derive(Copy)
+priv enum RegexItem {
+    Range { low: u32, high: u32 }
+    Kind { category: RegexKind, negated: bool = false }
+}
+
+priv struct RegexClass { items: Vec<RegexItem>, negated: bool }
+
+@derive(Copy)
+priv enum RegexOp {
+    Jump
+    Split { other: u64 }
+    Begin
+    End
+    Any
+    Item { item: RegexItem }
+    Class { index: u64 }
+    Accept
+}
+
+@derive(Copy)
+priv struct RegexState { op: RegexOp, next: u64 }
+
+priv struct SearchRegex {
+    states: Vec<RegexState>
+    classes: Vec<RegexClass>
+    start: u64
+    ignore_case: bool
+}
+
+/// One entry and one unfinished transition. Branches join before that transition.
+@derive(Copy)
+priv struct RegexFragment { start: u64, tail: u64 }
+
+priv struct RegexReader {
+    tokens: Vec<u32>
+    at: u64 = 0
+    states: Vec<RegexState> = []
+    classes: Vec<RegexClass> = []
+}
+
+priv fn bad_regex(why: str) -> Refusal { Refusal.bad_input("Invalid regular expression. $why", "") }
+
+priv fn RegexReader.peek(reader: RegexReader, ahead: u64 = 0) -> u32 {
+    let at = reader.at + ahead
+    if at < reader.tokens.len() { reader.tokens[at] } else { REGEX_EOF }
+}
+
+priv fn RegexReader.take(mut reader: RegexReader) -> u32 {
+    let char = reader.peek()
+    if char != REGEX_EOF { reader.at += 1 }
+    char
+}
+
+priv fn RegexReader.eat(mut reader: RegexReader, char: u32) -> bool {
+    if reader.peek() != char { return false }
+    reader.at += 1
+    true
+}
+
+priv fn RegexReader.state(mut reader: RegexReader, op: RegexOp, next: u64 = 0) -> u64 fails { Refusal } {
+    let index = reader.states.len()
+    if index == REGEX_STATES { fail bad_regex("The expression exceeds $REGEX_STATES states.") }
+    reader.states.push(RegexState { op, next })
+    index
+}
+
+priv fn RegexReader.atom(mut reader: RegexReader, op: RegexOp) -> RegexFragment fails { Refusal } {
+    let start = reader.state(op)?
+    RegexFragment { start, tail: start }
+}
+
+priv fn regex_literal(char: u32) -> RegexItem { .Range { low: char, high: char } }
+
+priv fn RegexReader.hex_digit(mut reader: RegexReader) -> u32 fails { Refusal } {
+    let char = reader.take()
+    if char > 127 { fail bad_regex("Expected a hexadecimal digit in the escape.") }
+    let digit = std.enc.hex_nibble(char.to_u8()) ?? fail bad_regex("Expected a hexadecimal digit in the escape.")
+    digit.to_u32()
+}
+
+priv fn RegexReader.hex_escape(mut reader: RegexReader, unicode: bool) -> RegexItem fails { Refusal } {
+    let value = 0u32
+    if unicode && reader.eat('{') {
+        let digits = 0u64
+        while !reader.eat('}') {
+            if digits == 6 { fail bad_regex("A Unicode escape needs one to six hexadecimal digits.") }
+            value = (value << 4) | reader.hex_digit()?
+            digits += 1
+        }
+        if digits == 0 { fail bad_regex("A Unicode escape cannot be empty.") }
+    } else {
+        let count = if unicode { 4u64 } else { 2u64 }
+        for _ in 0..count { value = (value << 4) | reader.hex_digit()? }
+    }
+    if value >= REGEX_EOF || (value >= 0xD800 && value <= 0xDFFF) {
+        fail bad_regex("A Unicode escape must denote a scalar value.")
+    }
+    regex_literal(value)
+}
+
+priv fn RegexReader.escape(mut reader: RegexReader) -> RegexItem fails { Refusal } {
+    let char = reader.take()
+    match char {
+        'd' => .Kind { category: .Digit },
+        'D' => .Kind { category: .Digit, negated: true },
+        'w' => .Kind { category: .Word },
+        'W' => .Kind { category: .Word, negated: true },
+        's' => .Kind { category: .Space },
+        'S' => .Kind { category: .Space, negated: true },
+        'n' => regex_literal(10),
+        'r' => regex_literal(13),
+        't' => regex_literal(9),
+        'f' => regex_literal(12),
+        'v' => regex_literal(11),
+        'x' => reader.hex_escape(false)?,
+        'u' => reader.hex_escape(true)?,
+        '\\' | '.' | '^' | '$' | '[' | ']' | '(' | ')' | '|' | '*' | '+' | '?' | '{' | '}' | '-' | '/' =>
+            regex_literal(char),
+        REGEX_EOF => fail bad_regex("An escape is missing its character."),
+        _ => fail bad_regex("Unsupported escape. Backreferences and word-boundary assertions are unavailable."),
+    }
+}
+
+priv fn RegexReader.class_item(mut reader: RegexReader) -> RegexItem fails { Refusal } {
+    match reader.take() {
+        REGEX_EOF => fail bad_regex("Unterminated character class."),
+        '\\' => reader.escape()?,
+        char => regex_literal(char),
+    }
+}
+
+priv fn RegexReader.character_class(mut reader: RegexReader) -> RegexOp fails { Refusal } {
+    let negated = reader.eat('^')
+    let items: Vec<RegexItem> = []
+    while !reader.eat(']') {
+        let first = reader.class_item()?
+        if reader.peek() != '-' || reader.peek(1) == ']' {
+            items.push(first)
+            continue
+        }
+        let _ = reader.take()
+        let last = reader.class_item()?
+        let .Range { low, .. } = first else { fail bad_regex("A range endpoint must be a character.") }
+        let .Range { high, .. } = last else { fail bad_regex("A range endpoint must be a character.") }
+        if low > high { fail bad_regex("A character range is reversed.") }
+        items.push(.Range { low, high })
+    }
+    if items.is_empty() { fail bad_regex("A character class cannot be empty.") }
+    let index = reader.classes.len()
+    reader.classes.push(RegexClass { items: move items, negated })
+    .Class { index }
+}
+
+priv fn regex_quantifier(char: u32) -> bool { char is '*' | '+' | '?' }
+
+priv fn RegexReader.unit(mut reader: RegexReader, depth: u64) -> RegexFragment fails { Refusal } {
+    let char = reader.take()
+    let atom = match char {
+        '(' => {
+            if depth == REGEX_DEPTH { fail bad_regex("Groups exceed $REGEX_DEPTH levels of nesting.") }
+            if reader.eat('?') && !reader.eat(':') { fail bad_regex("Only ordinary and noncapturing groups are supported.") }
+            let group = reader.expression(depth + 1)?
+            if !reader.eat(')') { fail bad_regex("Unterminated group.") }
+            group
+        },
+        '[' => {
+            let op = reader.character_class()?
+            reader.atom(op)?
+        },
+        '\\' => {
+            let item = reader.escape()?
+            reader.atom(.Item(item))?
+        },
+        '^' => reader.atom(.Begin)?,
+        '$' => reader.atom(.End)?,
+        '.' => reader.atom(.Any)?,
+        '*' | '+' | '?' => fail bad_regex("A repetition has no preceding expression."),
+        '{' | '}' => fail bad_regex("Counted repetitions are unavailable. Escape literal braces."),
+        ']' => fail bad_regex("Unexpected closing bracket."),
+        _ => reader.atom(.Item(regex_literal(char)))?,
+    }
+    let repeat = reader.peek()
+    if !regex_quantifier(repeat) { return atom }
+    if char is '^' | '$' { fail bad_regex("An anchor cannot be repeated.") }
+    let _ = reader.take()
+    if regex_quantifier(reader.peek()) { fail bad_regex("Only one repetition operator may follow an expression.") }
+    let tail = reader.state(.Jump)?
+    let split = reader.state(.Split(tail), atom.start)?
+    reader.states[atom.tail].next = if repeat == '?' { tail } else { split }
+    RegexFragment { start: if repeat == '+' { atom.start } else { split }, tail }
+}
+
+priv fn RegexReader.sequence(mut reader: RegexReader, depth: u64) -> RegexFragment fails { Refusal } {
+    if reader.peek() is REGEX_EOF | ')' | '|' { return reader.atom(.Jump)? }
+    let sequence = reader.unit(depth)?
+    while !(reader.peek() is REGEX_EOF | ')' | '|') {
+        let next = reader.unit(depth)?
+        reader.states[sequence.tail].next = next.start
+        sequence.tail = next.tail
+    }
+    sequence
+}
+
+priv fn RegexReader.expression(mut reader: RegexReader, depth: u64) -> RegexFragment fails { Refusal } {
+    let expression = reader.sequence(depth)?
+    while reader.eat('|') {
+        let another = reader.sequence(depth)?
+        let tail = reader.state(.Jump)?
+        let start = reader.state(.Split(another.start), expression.start)?
+        reader.states[expression.tail].next = tail
+        reader.states[another.tail].next = tail
+        expression = RegexFragment { start, tail }
+    }
+    expression
+}
+
+priv fn search_regex(query: str, ignore_case: bool) -> SearchRegex fails { Refusal } {
+    if query.is_empty() || query.len() > REGEX_INPUT { fail bad_regex("Use 1 to $REGEX_INPUT bytes.") }
+    let tokens: Vec<u32> = []
+    for char in query.chars() { tokens.push(char.to_u64().to_u32()) }
+    let reader = RegexReader { tokens: move tokens }
+    let root = reader.expression(0)?
+    if reader.peek() != REGEX_EOF { fail bad_regex("Unexpected closing parenthesis.") }
+    let end = reader.state(.Accept)?
+    reader.states[root.tail].next = end
+    SearchRegex { states: move reader.states, classes: move reader.classes, start: root.start, ignore_case }
+}
+
+priv fn regex_other_case(char: u32, ignore_case: bool) -> u32 {
+    if !ignore_case { return char }
+    if char >= 'A' && char <= 'Z' { return char + 32 }
+    if char >= 'a' && char <= 'z' { return char - 32 }
+    char
+}
+
+priv fn regex_item_matches(item: RegexItem, char: u32, other: u32) -> bool {
+    match item {
+        .Range { low, high } => (low <= char && char <= high) || (low <= other && other <= high),
+        .Kind { category, negated } => {
+            let digit = char >= '0' && char <= '9'
+            let found = match category {
+                .Digit => digit,
+                .Word => digit || char == '_' || (char >= 'A' && char <= 'Z') || (char >= 'a' && char <= 'z'),
+                .Space => char == ' ' || (char >= 9 && char <= 13),
+            }
+            found != negated
+        },
+    }
+}
+
+priv fn regex_class_matches(
+    class: RegexClass, char: u32, other: u32, mut left: u64,
+) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    for item in class.items {
+        stored_comparisons(mut left, 1)?
+        if regex_item_matches(item, char, other) { return !class.negated }
+    }
+    class.negated
+}
+
+/// Visit each NFA state at most once per text position. Starting again at every position
+/// allows an unanchored search without revisiting any previous position or path.
+priv fn regex_matches(text: str, pattern: SearchRegex, mut left: u64) -> bool needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    let pending: Vec<u64> = Vec.with_capacity(pattern.states.len())
+    let following: Vec<u64> = Vec.with_capacity(pattern.states.len())
+    let seen = Vec.filled(pattern.states.len(), 0u64)
+    let position = 0u64
+    let stamp = 1u64
+    loop {
+        let end = position == text.len()
+        let (char, width) = if end { (REGEX_EOF, 0u64) } else {
+            let decoded = text.decode_char(position)
+            (decoded.c.to_u64().to_u32(), decoded.len)
+        }
+        let other = regex_other_case(char, pattern.ignore_case)
+        let cursor = 0u64
+        pending.push(pattern.start)
+        while cursor < pending.len() {
+            let index = pending[cursor]
+            cursor += 1
+            stored_comparisons(mut left, 1)?
+            if seen[index] == stamp { continue }
+            seen[index] = stamp
+            let state = pattern.states[index]
+            match state.op {
+                .Accept => return true,
+                .Jump => pending.push(state.next),
+                .Split(second) => {
+                    pending.push(state.next)
+                    pending.push(second)
+                },
+                .Begin => if position == 0 { pending.push(state.next) },
+                .End => if end { pending.push(state.next) },
+                .Any => if !end && !(char is 10 | 13 | 0x2028 | 0x2029) { following.push(state.next) },
+                .Item(item) => if !end && regex_item_matches(item, char, other) { following.push(state.next) },
+                .Class(index) => if !end && regex_class_matches(pattern.classes[index], char, other, mut left)? {
+                    following.push(state.next)
+                },
+            }
+        }
+        if end { return false }
+        position += width
+        stamp += 1
+        pending.clear()
+        std.mem.swap(mut pending, mut following)
+    }
+}
