@@ -137,6 +137,27 @@ EXAMPLE int count_runs(const char *s)
     return runs;
 }
 
+EXAMPLE void copy_short_string(char *out)
+{
+    __builtin_memcpy(out, "hello", sizeof "hello");
+}
+
+EXAMPLE void copy_overlap_string(char *out)
+{
+    __builtin_memcpy(out, "gutted", sizeof "gutted");
+}
+
+EXAMPLE void copy_vector_string(char *out)
+{
+    __builtin_memcpy(out, "Pack my box with five red mugs.", sizeof "Pack my box with five red mugs.");
+}
+
+EXAMPLE int stack_string_runs(void)
+{
+    char text[] = "aaabbbcca";
+    return count_runs(text);
+}
+
 EXAMPLE int sort_words(int *a, int n)
 {
     int swaps = 0;

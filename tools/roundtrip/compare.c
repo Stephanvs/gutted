@@ -130,6 +130,26 @@ int main(void)
         original.text[n] = 0;
         copy = original;
         check("count_runs", i, count_runs(original.text), recovered_count_runs(copy.text));
+        check("stack_string_runs", i, stack_string_runs(), recovered_stack_string_runs());
+
+        int text_offset = 1 + i % 64;
+        memset(original.text, 0xAA, sizeof original.text);
+        copy = original;
+        copy_short_string(original.text + text_offset);
+        recovered_copy_short_string(copy.text + text_offset);
+        check("copy_short_string", i, 0, 0);
+
+        memset(original.text, 0xAA, sizeof original.text);
+        copy = original;
+        copy_overlap_string(original.text + text_offset);
+        recovered_copy_overlap_string(copy.text + text_offset);
+        check("copy_overlap_string", i, 0, 0);
+
+        memset(original.text, 0xAA, sizeof original.text);
+        copy = original;
+        copy_vector_string(original.text + text_offset);
+        recovered_copy_vector_string(copy.text + text_offset);
+        check("copy_vector_string", i, 0, 0);
 
         n = next() % 30;
         for (int j = 0; j < n; j++)
