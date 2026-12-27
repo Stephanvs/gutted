@@ -163,19 +163,21 @@ class SnapshotTests(unittest.TestCase):
 
     def test_graph_viewer_runs_after_cli_workflows_in_the_same_store(self):
         browser = str(Path(__file__).resolve())
-        status, output = self.invoke("--workflows-only", "--browser", browser, "--graph-viewer")
-        self.assertEqual(status, 0, output)
-        self.assertEqual(len(self.folders), 1)
-        self.assertEqual(self.runs[-3:], [
-            ["-B", "tools/check_cli.py", "build/gut.exe", "--browser", browser],
-            ["build", "gutted.tools.graph.main", "-o", "build/graph.exe"],
-            ["-B", "tools/check_graph_view.py", "build/graph.exe", "--browser", browser],
-        ])
-        self.assertEqual([line for line in output.splitlines() if line.startswith("Running ")][-3:], [
-            f"Running CLI workflows on {COMMIT}",
-            f"Running blood build gutted.tools.graph.main on {COMMIT}",
-            f"Running graph viewer probes on {COMMIT}",
-        ])
+        for jobs in ([], ["--jobs", "2"]):
+            with self.subTest(jobs=jobs):
+                status, output = self.invoke("--workflows-only", "--browser", browser, "--graph-viewer", *jobs)
+                self.assertEqual(status, 0, output)
+                self.assertEqual(len(self.folders), 1)
+                self.assertEqual(self.runs[-3:], [
+                    ["-B", "tools/check_cli.py", "build/gut.exe", "--browser", browser, *jobs],
+                    ["build", "gutted.tools.graph.main", "-o", "build/graph.exe"],
+                    ["-B", "tools/check_graph_view.py", "build/graph.exe", "--browser", browser, *jobs],
+                ])
+                self.assertEqual([line for line in output.splitlines() if line.startswith("Running ")][-3:], [
+                    f"Running CLI workflows on {COMMIT}",
+                    f"Running blood build gutted.tools.graph.main on {COMMIT}",
+                    f"Running graph viewer probes on {COMMIT}",
+                ])
 
     def test_graph_viewer_propagates_probe_failures_and_checks_the_lock(self):
         options = ("--workflows", "--browser", str(Path(__file__).resolve()), "--graph-viewer")

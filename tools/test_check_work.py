@@ -188,7 +188,7 @@ class CheckWorkTests(unittest.TestCase):
         invocation = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))
         self.assertEqual(invocation["args"], [
             str((self.root / "graph folder/graph.exe").resolve()),
-            "--browser", str((self.root / "chrome.exe").resolve()), "--only", "selection", "viewport",
+            "--browser", str((self.root / "chrome.exe").resolve()), "--jobs", "2", "--only", "selection", "viewport",
         ])
         self.assertFalse(invocation["after_cli"])
         self.assertFalse((self.root / "invoked.json").exists())
@@ -198,15 +198,18 @@ class CheckWorkTests(unittest.TestCase):
         self.write_work("a", ["core/a/"], ["reading", "report:copy-context", "graph:viewport"])
         for path in ("gut.exe", "graph.exe", "chrome.exe"):
             self.write(path)
-        result = self.invoke("a", "--gut", "gut.exe", "--graph", "graph.exe", "--browser", "chrome.exe")
+        result = self.invoke("a", "--gut", "gut.exe", "--graph", "graph.exe", "--browser", "chrome.exe", "--jobs", "3")
         self.assertEqual(result.returncode, 7, result.stderr)
         invocation = json.loads((self.root / "invoked.json").read_text(encoding="utf-8"))
         self.assertEqual(invocation, [
-            str((self.root / "gut.exe").resolve()), "--browser", str((self.root / "chrome.exe").resolve()),
+            str((self.root / "gut.exe").resolve()), "--jobs", "3", "--browser", str((self.root / "chrome.exe").resolve()),
             "--report-only", "copy-context", "--only", "reading",
         ])
         invocation = json.loads((self.root / "invoked-graph.json").read_text(encoding="utf-8"))
-        self.assertEqual(invocation["args"][-2:], ["--only", "viewport"])
+        self.assertEqual(invocation["args"], [
+            str((self.root / "graph.exe").resolve()),
+            "--browser", str((self.root / "chrome.exe").resolve()), "--jobs", "3", "--only", "viewport",
+        ])
         self.assertTrue(invocation["after_cli"])
         self.assertFalse((self.root / "invoked-report.json").exists())
 
@@ -219,6 +222,8 @@ class CheckWorkTests(unittest.TestCase):
         self.assert_rejected("--graph is required", "a", "b", "--gut", "gut.exe", "--browser", "chrome.exe")
         self.assert_rejected("Cannot find missing.exe", "a", "b", "--gut", "gut.exe", "--graph", "missing.exe",
                              "--browser", "chrome.exe")
+        self.assert_rejected("--jobs must be positive", "a", "--graph", "graph.exe", "--browser", "chrome.exe",
+                             "--jobs", "0")
 
     def test_lists_and_validates_graph_probes_without_running_them(self):
         self.write_work("a", ["core/a/"], ["graph:viewport", "graph:selection"])

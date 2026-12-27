@@ -61,7 +61,7 @@ def run_suite(folder, commit, blood, commands):
             raise ValueError(f"{stage} changed package.lock")
 
 
-def check(root, revision, test_args, workflows=None, *, graph_browser=None):
+def check(root, revision, test_args, workflows=None, *, graph_browser=None, graph_jobs=None):
     commit = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
         cwd=root, text=True,
@@ -101,11 +101,14 @@ def check(root, revision, test_args, workflows=None, *, graph_browser=None):
                 ])
             steps.append(("CLI workflows", [sys.executable, "-B", "tools/check_cli.py", "build/gut.exe", *workflows]))
             if graph_browser is not None:
+                graph_options = ["--browser", str(graph_browser)]
+                if graph_jobs is not None:
+                    graph_options += ["--jobs", str(graph_jobs)]
                 steps.extend([
                     ("blood build gutted.tools.graph.main",
                      [blood, "build", "gutted.tools.graph.main", "-o", "build/graph.exe"]),
                     ("graph viewer probes", [sys.executable, "-B", "tools/check_graph_view.py", "build/graph.exe",
-                                             "--browser", str(graph_browser)]),
+                                             *graph_options]),
                 ])
             suites[cli] = steps
         with ThreadPoolExecutor(max_workers=len(suites)) as pool:
@@ -124,7 +127,7 @@ def main(argv=None):
     parser.add_argument("--browser", type=Path, help="Chromium executable for offline browser checks")
     parser.add_argument("--graph-viewer", action="store_true",
                         help="build the graph converter and run its browser probes after CLI workflows")
-    parser.add_argument("--jobs", type=int, help="maximum concurrent CLI workflows")
+    parser.add_argument("--jobs", type=int, help="maximum concurrent CLI workflows and browser probes")
     parser.add_argument("--only", metavar="NAME", nargs="+", action="extend", help="select CLI workflows (repeatable)")
     parser.add_argument("--report-only", metavar="NAME", nargs="+", action="extend", help="select browser probes (repeatable)")
     parser.add_argument("tests", nargs=argparse.REMAINDER, help="pass test options after --")
@@ -157,7 +160,7 @@ def main(argv=None):
         options += ["--report-only", *args.report_only]
     try:
         check(ROOT, args.rev, None if args.workflows_only else args.tests[1:], options if run_cli else None,
-              graph_browser=browser if args.graph_viewer else None)
+              graph_browser=browser if args.graph_viewer else None, graph_jobs=args.jobs)
     except subprocess.CalledProcessError as error:
         print(f"Snapshot check failed, {error}", file=sys.stderr)
         return error.returncode

@@ -63,13 +63,12 @@ def run_workflows(
     commands = []
     options = ["--jobs", str(jobs)] if jobs is not None else []
     if cli:
-        if reports:
-            options.extend(["--browser", str(browser), "--report-only", *reports])
-        commands.append(["check_cli.py", gut, *options, "--only", *cli])
+        report_options = ["--browser", str(browser), "--report-only", *reports] if reports else []
+        commands.append(["check_cli.py", gut, *options, *report_options, "--only", *cli])
     elif reports:
         commands.append(["check_report.py", gut, browser, *options, "--only", *reports])
     if graphs:
-        commands.append(["check_graph_view.py", graph, "--browser", browser, "--only", *graphs])
+        commands.append(["check_graph_view.py", graph, "--browser", browser, *options, "--only", *graphs])
 
     status = 0
     for script, *args in commands:
@@ -134,7 +133,7 @@ def main() -> int:
     parser.add_argument("--gut", type=Path, help="path to the built gut executable for CLI workflows and report probes")
     parser.add_argument("--graph", type=Path, help="path to the built converter for graph probes")
     parser.add_argument("--browser", type=Path, help="path to Chrome or Chromium when running report or graph probes")
-    parser.add_argument("--jobs", type=int, help="maximum concurrent workflows")
+    parser.add_argument("--jobs", type=int, help="maximum concurrent checks")
     audit = parser.add_mutually_exclusive_group()
     audit.add_argument("--files", nargs="+", action="extend", metavar="PATH", help="audit these repository-relative files")
     audit.add_argument("--base", metavar="REV",
