@@ -6,6 +6,18 @@ A program can hold millions of instructions, and only a few of them matter for t
 
 Open an [HTML export](../interface/README.md#find-text-and-run-commands). Press Alt+F to find text across the pseudocode and assembly of the current function. Enter advances and Shift+Enter goes back, including across page boundaries. To [find rows without hiding their neighbors](../interface/README.md#filter-sort-and-share-results), choose **Highlight in place** in the sidebar filter and step through matches with the arrow keys.
 
+### Select address ranges
+
+In **Assembly**, click one instruction mnemonic and Shift-click another to select the bytes between them, including both instructions. With assembly focused, use Shift+↑ or Shift+↓ to extend the range. Ctrl-click or Cmd-click adds a separate instruction. Hold Ctrl or Cmd with Shift to add a range.
+
+For exact byte bounds, click the starting instruction and choose **Select** or press Alt+S. Enter an **End address (inclusive)** or a positive **Byte length** in decimal or hexadecimal. Choose **Select range** to replace the current ranges, **Add range** to keep them, or **Clear ranges** to start over. The dialog lists main-memory addresses in order and joins overlapping or touching ranges. The selection stays active when you visit another function in the report.
+
+### Find in selected addresses
+
+In the unoptimized control flow sample, open `gcd` in **Assembly**. Ctrl-click or Cmd-click the mnemonics at `0x1001f41`, `0x1001f53`, and `0x1001f69`. Press Alt+F, turn on **In selection**, and type `mov`. The two selected `MOV` instructions match. Find searches a line when its instruction bytes overlap the recorded ranges.
+
+Press Enter or Shift+Enter to cycle through results in the recorded scope. Use **Mark match** to mark or unmark the current result. **Select matches** replaces the address selection with the marked matches, or the current match when none are marked. Choose **Restore scope** to recover all three ranges, including the selected `XOR`. Editing the query searches the current address selection.
+
 ## Jump to code
 
 Press **G** in an [offline report](../interface/README.md#browse-an-offline-report), or click the address beside the function name. Type `gcd+0x15` and check the preview for `DIV`. Enter goes there. Press **G** again and type `-2` to go back two bytes to `XOR`. Relative jumps start at the selected instruction or the function entry. An address must be an instruction start or a function entry in this export.

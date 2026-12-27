@@ -192,4 +192,103 @@ check(findCount.textContent === '1 / 4096+' && markedText().length === 4096,
       'cap regex highlights at the same limit as literal matches');
 """
 
-EXTRA_PROBES = {"find-long": ("find-long", LONG, "390,844"), "find-limit": ("find-limit", LIMITS)}
+SCOPED = CONTROLS + r"""
+const scope = el('find-scope'), pick = el('find-pick-match');
+const convert = el('find-select-matches'), restore = el('find-restore-scope');
+const first = '0x1001f41', middle = '0x1001f58', last = '0x1001f69', xor = '0x1001f53';
+const addressOf = row => row?.querySelector('.Address[data-at]')?.dataset.at;
+const matchAddress = () => addressOf(currentLine());
+const highlighted = () => markedText().map(range => addressOf(range.startContainer.parentElement.closest('.row')));
+const selectedAddresses = () => all('#assembly .row.address-selected').map(addressOf);
+function expectAddresses(actual, expected, message) {
+    check(actual.join() === expected.join(), `${message} (${actual.join()})`);
+}
+function addAddress(at) {
+    const row = all('#assembly .row').find(line => addressOf(line) === at);
+    check(!!row, 'fixture shows instruction at ' + at);
+    row.dispatchEvent(new MouseEvent('click', {ctrlKey:true,bubbles:true,cancelable:true}));
+}
+function selectionRanges() {
+    click('#address-selection-open');
+    const ranges = all('#address-selection-ranges li').map(item => item.textContent.trim());
+    click('#address-selection-close');
+    return ranges;
+}
+
+click('[data-layout=assembly]');
+click('#find-code');
+check(scope.getAttribute('aria-pressed') === 'false' && findBar.scrollWidth <= findBar.clientWidth &&
+      findText.clientWidth > 60, 'scoped Find starts off and its controls fit in the viewport');
+scope.click();
+find('mov');
+check(findCount.textContent === 'No selected addresses' && !markedText().length &&
+      el('find-next').disabled && el('find-prev').disabled && pick.disabled && convert.disabled,
+      'an empty address scope does not search the whole listing');
+scope.click();
+check(highlighted().length > 2 && highlighted().includes(middle), 'whole-function search includes the intervening match');
+
+for (const at of [first,xor,last]) addAddress(at);
+expectAddresses(selectedAddresses(), [first,xor,last], 'Ctrl-click selects three disjoint instructions');
+const originalScope = ['0x1001f41–0x1001f43', '0x1001f53–0x1001f54', '0x1001f69–0x1001f6b'];
+expectAddresses(selectionRanges(), originalScope, 'the selection dialog shows all three exact address ranges');
+scope.click();
+check(scope.getAttribute('aria-pressed') === 'true' && findCount.textContent === '1 / 2' && matchAddress() === first,
+      'search only the chosen address ranges and start at the first match');
+expectAddresses(highlighted(), [first,last], 'scoped highlights skip MOV instructions between the selected ranges');
+
+addAddress(middle);
+expectAddresses(selectedAddresses(), [first,xor,middle,last], 'the live selection can change while Find is open');
+findKey('Enter');
+check(findCount.textContent === '2 / 2' && matchAddress() === last, 'next match uses the captured scope');
+click('#find-next');
+check(findCount.textContent === '1 / 2' && matchAddress() === first, 'next wraps without adopting the newer selection');
+findKey('Enter',true);
+check(findCount.textContent === '2 / 2' && matchAddress() === last, 'previous wraps within the same captured scope');
+click('#find-prev');
+check(matchAddress() === first, 'the previous button also stays within the captured scope');
+
+pick.click();
+check(pick.getAttribute('aria-pressed') === 'true', 'mark the first match for conversion');
+click('#find-next');
+check(pick.getAttribute('aria-pressed') === 'false', 'the other match starts unmarked');
+pick.click();
+check(pick.getAttribute('aria-pressed') === 'true', 'mark another match independently');
+pick.click();
+check(pick.getAttribute('aria-pressed') === 'false', 'unmark the current match without unmarking the first');
+convert.click();
+expectAddresses(selectedAddresses(), [first], 'convert the marked match even though a different result is current');
+check(matchAddress() === last && findCount.textContent === '2 / 2' && !restore.disabled,
+      'conversion keeps the results active and allows their scope to be restored');
+restore.click();
+expectAddresses(selectionRanges(), originalScope, 'restore the exact recorded scope after changing the live selection');
+
+find('MOV');
+pick.click();
+click('#find-next');
+pick.click();
+convert.click();
+expectAddresses(selectedAddresses(), [first,last], 'multiple chosen results become disjoint address ranges');
+expectAddresses(selectionRanges(), [originalScope[0],originalScope[2]], 'conversion preserves both full instruction extents');
+restore.click();
+expectAddresses(selectedAddresses(), [first,xor,last], 'restore also recovers the scoped instruction with no match');
+
+addAddress(middle);
+find('mov');
+expectAddresses(highlighted(), [first,middle,last], 'a new query captures the current address ranges');
+find('xor');
+check(findCount.textContent === '1 / 1' && matchAddress() === xor, 'use the scope to search for a different mnemonic');
+convert.click();
+expectAddresses(selectedAddresses(), [xor], 'convert the current match when none are marked');
+find('');
+check(findCount.textContent === '' && !markedText().length && el('find-next').disabled && convert.disabled,
+      'clearing a scoped query removes its matches and disables conversion');
+findKey('Escape');
+check(findBar.hidden, 'Escape closes scoped Find');
+"""
+
+EXTRA_PROBES = {
+    "find-long": ("find-long", LONG, "390,844"),
+    "find-limit": ("find-limit", LIMITS),
+    "find-scope": ("functions", SCOPED),
+    "find-scope-narrow": ("functions", SCOPED, "390,844"),
+}
