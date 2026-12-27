@@ -16,6 +16,9 @@ from graph_display_probe import PROBE as DISPLAY
 from graph_history_probe import PROBE as HISTORY
 from graph_lasso_probe import PROBE as LASSO
 from graph_overview_probe import PROBE as OVERVIEW
+from graph_move_probe import PROBE as MOVE
+from graph_bends_probe import PROBE as BENDS
+from graph_relayout_probe import PROBE as RELAYOUT
 from graph_traces_probe import LOOP_FIXTURE, LOOP_PROBE, PROBE as TRACES
 
 
@@ -258,6 +261,7 @@ for _name, _checks in {
     "selection": SELECTION, "filters": FILTERS, "navigation": NAVIGATION,
     "colors": COLORS, "display": DISPLAY, "history": HISTORY, "lasso": LASSO,
     "overview": OVERVIEW, "traces": TRACES,
+    "move": MOVE, "bends": BENDS, "relayout": RELAYOUT,
 }.items():
     PROBES["explorer-" + _name] = ("explorer", EXPLORER_CHECKS.replace("/* explorer checks */", _checks), False)
 
