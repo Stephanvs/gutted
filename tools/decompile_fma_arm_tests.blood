@@ -1,0 +1,114 @@
+namespace gutted.tools.decompile
+
+priv fn arm_fma_input(f: gutted.ir.Function, id: gutted.ir.ValueId, abi: gutted.decompile.Convention) -> (u32, bool) fails { NotFound } {
+    let negative = false
+    let value = id
+    while f.op(value) == .FloatNegate {
+        assert f.args(value).len() == 1
+        negative = !negative
+        value = f.arg(value, 0)
+    }
+    let v = f.values[value.index]
+    assert v.op == .Input
+    let .Register(offset) = f.inputs[v.number] else { fail NotFound {} }
+    let index = abi.float_arguments.find_index({ register => register == offset }) ?? fail NotFound {}
+    (index.to_u32(), negative)
+}
+
+priv fn arm_fma_source_input(tree: gutted.decompile.Tree, id: gutted.decompile.ExpressionId) -> (u32, bool) fails { NotFound } {
+    let negative = false
+    let value = id
+    while tree.expressions[value.index].form is .Negate(inner) {
+        negative = !negative
+        value = inner
+    }
+    let .Variable(variable) = tree.expressions[value.index].form else { fail NotFound {} }
+    let index = tree.parameters.find_index({ parameter => parameter == variable }) ?? fail NotFound {}
+    (index.to_u32(), negative)
+}
+
+test "AArch64 scalar fused operations keep arguments, signs and one rounding" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        d.include_syntax = true
+        // The instruction uses operand registers 0, 1, 2 and writes register 0.
+        // ARM's fmsub is c - a*b; fnmadd is -(a*b+c); fnmsub is a*b-c.
+        for (opcode_byte, product_negative, addend_negative) in [
+            (0x01u8, false, false), (0x01, true, false), (0x21, true, true), (0x21, false, true)
+        ] {
+            // Subtract forms set bit 15; derive it from their distinct sign pairs.
+            let subtract = product_negative != addend_negative
+            for width in [4u8, 8] {
+                let format = if width == 4 { 0u8 } else { 0x40u8 }
+                let bytes: Vec<u8> = [0x00, if subtract { 0x88u8 } else { 0x08u8 }, opcode_byte | format, 0x1f, 0xc0, 0x03, 0x5f, 0xd6]
+                let program = code_fragment(bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+                    result: .Float(width), parameters: [
+                        .{ name: "a", of: .Float(width) }, .{ name: "b", of: .Float(width) }, .{ name: "c", of: .Float(width) }
+                    ]
+                } }])
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty()
+                let returned: Option<gutted.ir.ValueId> = .None
+                for block in f.order() {
+                    if f.blocks[block.index].end is .Return { value: .Some(id) } { returned = .Some(id) }
+                }
+                let value = returned ?? fail NotFound {}
+                let outer_negative = false
+                while f.op(value) == .FloatNegate {
+                    assert f.width(value) == width && f.args(value).len() == 1
+                    outer_negative = !outer_negative
+                    value = f.arg(value, 0)
+                }
+                assert f.op(value) == .FloatFma && f.width(value) == width
+                assert f.first_address(f.values[value.index].origin) == .Some(0x1000)
+                let args = f.args(value)
+                assert args.len() == 3 && [f.width(arg) for arg in args] == [width, width, width]
+                let x = arm_fma_input(f, args[0], d.convention)?
+                let y = arm_fma_input(f, args[1], d.convention)?
+                let z = arm_fma_input(f, args[2], d.convention)?
+                assert ((x.0 == 0 && y.0 == 1) || (x.0 == 1 && y.0 == 0)) && z.0 == 2
+                assert ((x.1 != y.1) != outer_negative) == product_negative
+                assert (z.1 != outer_negative) == addend_negative
+
+                // (1 + ulp)^2 minus its rounded product leaves 2^-46 or 2^-104.
+                let factor: u64 = if width == 4 { 0x3f80_0001 } else { 0x3ff0_0000_0000_0001 }
+                let rounded: u64 = if width == 4 { 0x3f80_0002 } else { 0x3ff0_0000_0000_0002 }
+                let sign: u64 = if width == 4 { 0x8000_0000 } else { 0x8000_0000_0000_0000 }
+                let rest: u64 = if width == 4 { 0x2880_0000 } else { 0x3970_0000_0000_0000 }
+                let c = if product_negative == addend_negative { rounded ^ sign } else { rounded }
+                let expected = if product_negative { rest ^ sign } else { rest }
+                let world = gutted.ir.World.new()
+                let inputs = [if input == .Register(d.convention.float_arguments[2]) { c } else { factor } for input in f.inputs]
+                assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && world.calls.is_empty()
+
+                let source = d.decompile(mut gutted.model.Lens.new(program), 0x1000, { _, _ => {} })
+                assert source.troubles.is_empty()
+                let tree = source.tree
+                let call_name = if width == 4 { "fmaf" } else { "fma" }
+                let source_return: Option<gutted.decompile.ExpressionId> = .None
+                for statement in tree.statements {
+                    if statement is .Return(.Some(id)) { source_return = .Some(id) }
+                }
+                let source_value = source_return ?? fail NotFound {}
+                let source_negative = false
+                while tree.expressions[source_value.index].form is .Negate(inner) {
+                    source_negative = !source_negative
+                    source_value = inner
+                }
+                let call = tree.expressions[source_value.index]
+                let .Call { name, at, arguments } = call.form else { fail NotFound {} }
+                assert name == call_name && at == .None && arguments.len() == 3
+                assert call.of == gutted.decompile.CType.floating(width)
+                let a = arm_fma_source_input(tree, arguments[0])?
+                let b = arm_fma_source_input(tree, arguments[1])?
+                let c = arm_fma_source_input(tree, arguments[2])?
+                assert ((a.0 == 0 && b.0 == 1) || (a.0 == 1 && b.0 == 0)) && c.0 == 2
+                assert ((a.1 != b.1) != source_negative) == product_negative
+                assert (c.1 != source_negative) == addend_negative
+                assert source.text.spans.any({ span => span.at == .Some(gutted.model.Address.new(0x1000)) && source.text.text[span.from..span.to] == call_name })
+            }
+        }
+    }
+}

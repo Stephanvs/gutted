@@ -1,0 +1,100 @@
+namespace gutted.tools.decompile
+
+priv fn x86_fma_leaf(
+    d: gutted.decompile.Decompiler, move bytes: Vec<u8>, width: u8,
+) -> (gutted.decompile.Decompiled, gutted.ir.Function, gutted.ir.ValueId) fails { NotFound } {
+    let program = code_fragment(move bytes, [])
+    let answer = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+    assert answer.troubles.is_empty()
+    let prototype = answer.tree.recovered_prototype().ok() ?? fail NotFound {}
+    assert prototype.result == .Float(width) && !prototype.variadic
+    assert [parameter.of.clone() for parameter in prototype.parameters] == [.Float(width), .Float(width), .Float(width)]
+
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+    assert troubles.is_empty() && f.faults().is_empty() && f.float_result == .Some(width)
+    let block = f.blocks.find_index({ block => block.end is .Return { .. } }) ?? fail NotFound {}
+    let value = f.blocks[block].end.reads() ?? fail NotFound {}
+    assert f.width(value) == width
+    (move answer, move f, value)
+}
+
+priv fn x86_fma_bits(value: f64, width: u8) -> u64 {
+    if width == 4 { value.to_f32().to_bits().to_u64() } else { value.to_bits() }
+}
+
+priv fn x86_fma_returns(f: gutted.ir.Function, abi: gutted.decompile.Convention, arguments: [u64; 3], expected: u64) -> bool {
+    let places = [gutted.ir.Input.Register(abi.float_arguments[i]) for i in 0..3]
+    let inputs: Vec<u64> = [if places.find_index({ place => place == input }) is .Some(i) { arguments[i] } else { 0 } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && world.calls.is_empty()
+}
+
+test "x86 scalar FMA keeps the addend and both multiplicands through optimized IR and C" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for (width, vex, name, factor, rounded, residue) in [
+            (4u8, 0x71u8, "fmaf", 0x3F80_0001u64, 0x3F80_0002u64, 0x2880_0000u64),
+            (8, 0xF1, "fma", 0x3FF0_0000_0000_0001, 0x3FF0_0000_0000_0002, 0x3970_0000_0000_0000),
+        ] {
+            let sign = gutted.ir.sign_of(width)
+            // The encodings all use xmm0, xmm1, xmm2. VEX.W selects ss or sd.
+            for (opcode, addend, negate_product, negate_addend, ordinary) in [
+                (0x99u8, 1u64, false, false, 17.0f64), // vfmadd132: a*c+b
+                (0xA9, 2, false, false, 13.0),        // vfmadd213: b*a+c
+                (0xB9, 0, false, false, 23.0),        // vfmadd231: b*c+a
+                (0x9B, 1, false, true, 11.0),         // vfmsub132: a*c-b
+                (0xAD, 2, true, false, 1.0),          // vfnmadd213: -(b*a)+c
+                (0xBF, 0, true, true, -23.0),         // vfnmsub231: -(b*c)-a
+            ] {
+                let (answer, f, value) = x86_fma_leaf(d, [0xC4, 0xE2, vex, opcode, 0xC2, 0xC3], width)?
+                assert f.op(value) == .FloatFma && [f.width(arg) for arg in f.args(value)] == [width, width, width]
+                assert f.addresses(f.values[value.index].source_origin()).contains(0x1000)
+                let arguments: Vec<str> = []
+                for arg in f.args(value) {
+                    let negated = f.op(arg) == .FloatNegate
+                    let input = if negated { f.arg(arg, 0) } else { arg }
+                    assert f.op(input) == .Input
+                    let place = f.inputs[f.values[input.index].number]
+                    let at = d.convention.float_arguments.find_index({ offset => place == .Register(offset) }) ?? fail NotFound {}
+                    assert at < 3
+                    let parameter = ["a", "b", "c"][at].clone()
+                    arguments.push(if negated { "-$parameter" } else { parameter })
+                }
+                // Follow the live IR operands when checking the printer so the
+                // test accepts either multiplicand order or choice of negated factor.
+                let printed = std.text.join(arguments, ", ")
+                assert answer.text.text.contains("return $name($printed);")
+
+                let values: [u64; 3] = [x86_fma_bits(2.0, width), x86_fma_bits(3.0, width), x86_fma_bits(7.0, width)]
+                assert x86_fma_returns(f, d.convention, values, x86_fma_bits(ordinary, width))
+                // (1 + u)^2 has a rounded product of 1 + 2u. Cancel that
+                // rounded part to observe the single-rounding residue +/-u^2.
+                let cancellation: [u64; 3] = [factor, factor, factor]
+                cancellation[addend] = rounded | (if negate_product == negate_addend { sign } else { 0 })
+                let expected = residue | (if negate_product { sign } else { 0 })
+                assert x86_fma_returns(f, d.convention, cancellation, expected)
+            }
+        }
+    }
+}
+
+test "x86 scalar multiply and add instructions keep two rounding steps" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for (width, prefix, factor, addend) in [
+            (4u8, 0xF3u8, 0x3F80_0001u64, 0xBF80_0002u64),
+            (8, 0xF2, 0x3FF0_0000_0000_0001, 0xBFF0_0000_0000_0002),
+        ] {
+            // mulss xmm0, xmm1; addss xmm0, xmm2; ret (or mulsd/addsd).
+            let (answer, f, value) = x86_fma_leaf(d, [prefix, 0x0F, 0x59, 0xC1, prefix, 0x0F, 0x58, 0xC2, 0xC3], width)?
+            assert f.op(value) == .FloatAdd
+            assert f.args(value).any({ arg => f.op(arg) == .FloatMult })
+            assert !f.values.any({ v => v.op == .FloatFma })
+            assert !answer.text.text.contains("fma(") && !answer.text.text.contains("fmaf(")
+            assert x86_fma_returns(f, d.convention, [factor, factor, addend], 0)
+        }
+    }
+}

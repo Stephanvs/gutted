@@ -1,0 +1,105 @@
+namespace gutted.ir
+
+test "fused IR has exactly three operands of the same scalar floating width" {
+    let op = Op.FloatFma
+    assert op.is_float() && op.has_effect() && op.float_opcode().is_none()
+    assert !op.float_predicate() && !op.compares() && !op.commutes()
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 4)
+    let y = f.input(.Parameter(1), 8)
+    let id = f.push(op, 4, [x, x, x], 0, NOWHERE)
+    f.blocks.push(.{ effects: [id], end: .Return { value: .Some(id) } })
+    assert f.faults() == [] && !f.is_bool(id)
+
+    let world = World.new()
+    let args: Vec<ValueId> = []
+    for _ in 0..5 {
+        f.set_args(id, args)
+        if args.len() != 3 {
+            assert f.faults() == ["float_fma 2 has the wrong number of operands"]
+            assert f.run([0, 0], mut world, 1) == .Unsupported(.FloatFma)
+        }
+        args.push(x)
+    }
+    for operands in [[y, x, x], [x, y, x], [x, x, y]] {
+        f.set_args(id, operands)
+        assert f.faults() == ["float_fma 2 has an invalid width"]
+        assert f.run([0, 0], mut world, 1) == .Unsupported(.FloatFma)
+    }
+    f.set_args(id, [x, x, ValueId { index: 42 }])
+    assert f.faults() == ["value 2 reads an invalid operand 42"]
+    f.set_args(id, [x, x, x])
+    for width in [0u8, 1, 2, 3, 8, 10, 16] {
+        f.values[id.index].width = width
+        assert f.faults() == ["float_fma 2 has an invalid width"]
+        assert f.run([0, 0], mut world, 1) == .Unsupported(.FloatFma)
+    }
+    f.values[id.index].width = 4
+    f.values[id.index].number = 5
+    assert f.faults() == ["float_fma 2 has an invalid rounding mode"]
+    assert f.run([0, 0], mut world, 1) == .Unsupported(.FloatFma)
+    f.values[id.index].number = 0
+    for access in [MemoryAccess.PreserveRead, .Volatile] {
+        f.values[id.index].access = access
+        assert f.faults() == ["float_fma 2 has an invalid memory access requirement"]
+        assert f.run([0, 0], mut world, 1) == .Unsupported(.FloatFma)
+    }
+    f.values[id.index].access = .Ordinary
+    f.values[id.index].ordered_division = true
+    assert f.faults() == ["float_fma 2 cannot be an ordered division"]
+    assert f.run([0, 0], mut world, 1) == .Unsupported(.FloatFma)
+    f.values[id.index].ordered_division = false
+    f.blocks[0].effects.clear()
+    assert f.faults() == ["effect 2 is outside a block"]
+    assert world.calls.is_empty()
+}
+
+test "fused IR rounds cancellation once at single and double precision" {
+    // (1 + e) * (1 - e) - 1 is -e^2. Rounding the intermediate product yields 1.
+    for (width, a, b, one, minus_one, fused) in [
+        (4u8, 0x3F80_0001u64, 0x3F7F_FFFEu64, 0x3F80_0000u64, 0xBF80_0000u64, 0xA880_0000u64),
+        (8u8, 0x3FF0_0000_0000_0001u64, 0x3FEF_FFFF_FFFF_FFFE, 0x3FF0_0000_0000_0000, 0xBFF0_0000_0000_0000, 0xB970_0000_0000_0000),
+    ] {
+        assert float_returns(.FloatFma, width, width, [a, b, minus_one], fused)
+        assert float_returns(.FloatMult, width, width, [a, b], one)
+        assert float_returns(.FloatAdd, width, width, [one, minus_one], 0)
+    }
+}
+
+test "simplification keeps both fused effects in order and lists all three operands" {
+    let rules = Rules.new(true)?
+    let b = Builder.new(Function.new(0), rules)
+    let address = b.f.input(.Parameter(0), 8)
+    let zero = b.constant(4, 0, NOWHERE)
+    let a = b.constant(4, 0x3F80_0001, NOWHERE)
+    let y = b.constant(4, 0x3F7F_FFFE, NOWHERE)
+    let c = b.constant(4, 0xBF80_0000, NOWHERE)
+    let first = b.make(.FloatFma, 4, [a, y, c], 0, b.f.one_origin(0x10))
+    let clear = b.make(.Store, 0, [address, zero], 0, b.f.one_origin(0x14))
+    let second = b.make(.FloatFma, 4, [a, y, c], 0, b.f.one_origin(0x18))
+    let save = b.make(.Store, 0, [address, second], 0, b.f.one_origin(0x1C))
+    let reload = b.make(.Load, 4, [address], 0, b.f.one_origin(0x20))
+    assert first != second
+    b.f.blocks.push(.{ effects: [first, clear, save, second, reload], end: .Return { value: .Some(reload) } })
+    assert b.f.faults() == ["effect ${save.index} reads an operand too early"]
+    b.f.blocks[0].effects = [first, clear, second, save, reload]
+    assert b.f.faults() == []
+
+    let f = b.f.simplify(rules)
+    assert f.faults() == []
+    let effects = f.blocks[0].effects
+    assert [f.op(id) for id in effects] == [Op.FloatFma, .Store, .FloatFma, .Store, .Load]
+    assert [f.first_address(f.values[id.index].source_origin()) for id in effects] == [.Some(0x10), .Some(0x14), .Some(0x18), .Some(0x1C), .Some(0x20)]
+    assert f.arg(effects[3], 1) == effects[2]
+    let world = World.new()
+    assert f.run([16], mut world, 1) == .Returned(.Some(0xA880_0000))
+    assert world.load(16, 4) == 0xA880_0000 && world.calls.is_empty()
+    assert f.run_wide([Word { low: 16 }], mut world, 1) == .Returned(.Some(Word { low: 0xA880_0000 }))
+
+    let out = std.bytes.Bytes.new()
+    f.write_text(mut out)
+    let listing = out.to_str()?
+    for id in [effects[0], effects[2]] {
+        assert listing.contains("  v${id.index}:4 = float_fma 0x3f800001 0x3f7ffffe 0xbf800000\n")
+    }
+}

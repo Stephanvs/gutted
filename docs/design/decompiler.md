@@ -246,6 +246,10 @@ Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang 
 
 8. The [sign suite](../../tools/roundtrip/sign.c) checks negation, absolute value and sign copying at both precisions. Each function must reduce to one return expression. The [runner](../../tools/roundtrip/compare_sign.c) compares the exact result bits, including signed zeros and NaN payloads, with both a bit-mask calculation and the original C function. Across x86-64, AArch64 and the three RV64 calling conventions, the two target and host optimization levels give 24,960 comparisons.
 
+9. The [bitcast suite](../../tools/roundtrip/bitcast.c) checks transfers between floating-point and integer registers. The [runner](../../tools/roundtrip/compare_bitcast.c) compares raw bits for 4,096 inputs per precision, including signaling NaNs. It checks signs, exponents, significands and masked values across the same targets and optimization levels for 983,040 comparisons.
+
+10. The [fused suite](../../tools/roundtrip/fused.c) pairs each sign combination of a fused multiply-add with a separate product and sum. The [runner](../../tools/roundtrip/compare_fused.c) uses a volatile rounded product as the reference for separate instructions. It compares exact bits except when both results are NaNs. Cancellation, intermediate overflow, signed zeros and deterministic random triples give 10,225,280 comparisons. Run this suite alone with `blood run gutted.tools.roundtrip.main -- fused`.
+
 The comparison only covers the branches those inputs reach. [Separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 
 ## 11. Size and hostility
