@@ -105,17 +105,46 @@ priv fn table_rotation(f: gutted.ir.Function, a: gutted.ir.ValueId, b: gutted.ir
     .Some((source, .Rotate { amount, parts: [left, right, left_literal, right_literal] }))
 }
 
-/// Prove the byte positions of a zero-extended selector even when its zero lanes disappeared.
+priv fn table_literal_step(f: gutted.ir.Function, value: gutted.ir.ValueId) -> Option<(gutted.ir.ValueId, TableStep)> {
+    let op = f.op(value)
+    if !(op is .Add | .Sub | .Xor | .Mul) { return .None }
+    let width = f.width(value)
+    let args = f.args(value)
+    if args.len() != 2 || f.width(args[0]) != width || f.width(args[1]) != width { return .None }
+    let swapped = f.op(args[0]) is .Constant
+    let (next, literal) = if swapped { (args[1], args[0]) } else { (args[0], args[1]) }
+    let number = f.constant(literal)?
+    let transform: TableTransform = match op {
+        .Xor => .Xor(number),
+        .Sub if swapped => .Reverse(number),
+        .Sub => .Offset(0u64.wrapping_sub(number)),
+        .Mul => {
+            if (number & 1) == 0 { return .None }
+            let inverse = 1u64
+            // One low bit is correct for any odd factor. Each step doubles that count.
+            for _ in 0u32..6 {
+                inverse = inverse.wrapping_mul(2u64.wrapping_sub(number.wrapping_mul(inverse)))
+            }
+            .Scale { factor: number, inverse }
+        },
+        .Add => .Offset(number),
+        _ => return .None,
+    }
+    .Some((next, TableStep { value, width, literal: .Some(literal), transform }))
+}
+
+/// Prove the byte positions of a zero-extended value even when its zero lanes disappeared.
 priv fn table_zero_lane_swap(
-    f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId,
+    f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId, allow_transform: bool,
     mut origins: Vec<gutted.ir.OriginId>,
-) -> Option<TableTransform> {
+) -> Option<(gutted.ir.ValueId, TableTransform)> {
     let width = f.width(index)
     let from = f.width(selector)
     if !(width is 2 | 4 | 8) || from == 0 || from >= width { return .None }
     let all = gutted.ir.mask_of(from)
     let pieces: Vec<Piece> = [.{ value: index, mask: gutted.ir.mask_of(width), offset: 0 }]
     let seen = 0u64
+    let word: Option<gutted.ir.ValueId> = .None
     for _ in 0..64 {
         let .Some(piece) = pieces.try_pop() else { break }
         let value = piece.value
@@ -124,10 +153,15 @@ priv fn table_zero_lane_swap(
         let mask = piece.mask & gutted.ir.mask_of(part_width)
         if mask == 0 { continue }
         let offset = piece.offset
-        if value == selector {
+        // Every live lane must trace to one value, which may be one reversible step from the selector.
+        let terminal = value == selector || word == .Some(value) || allow_transform && part_width == from &&
+            table_literal_step(f, value) is .Some((input, _)) && input == selector
+        if terminal {
+            if word.is_some() && word != .Some(value) { return .None }
             let bit = mask.trailing_zeros()
             if bit % 8 != 0 || mask >> bit != 255 || seen & mask != 0 ||
                 bit.to_i64() + offset != 8 * (width.to_i64() - 1) - bit.to_i64() { return .None }
+            word = .Some(value)
             seen |= mask
             continue
         }
@@ -171,7 +205,8 @@ priv fn table_zero_lane_swap(
         }
         pieces.push(.{ value: inner, mask, offset })
     }
-    if pieces.is_empty() && seen == all { .Some(.PromotedSwap { from }) } else { .None }
+    if !pieces.is_empty() || seen != all { return .None }
+    .Some((word?, .PromotedSwap { from }))
 }
 
 /// Walk back to the selector through at most two transforms and one extension.
@@ -219,9 +254,11 @@ priv fn table_steps(
         }
         if op is .Or | .Shl | .Mul {
             let first = origins.len()
-            if table_zero_lane_swap(f, value, selector, mut origins) is .Some(transform) {
+            if table_zero_lane_swap(f, value, selector, operations == 0, mut origins) is .Some((next, transform)) {
                 steps[i] = .Some(TableStep { value, width, transform })
-                return .Some(steps)
+                operations += 1
+                value = next
+                continue
             }
             origins.truncate(first)
         }
@@ -231,26 +268,8 @@ priv fn table_steps(
             value = next
             continue
         }
-        let swapped = f.op(left) is .Constant
-        let (next, literal) = if swapped { (right, left) } else { (left, right) }
-        let number = f.constant(literal)?
-        let transform: TableTransform = match op {
-            .Xor => .Xor(number),
-            .Sub if swapped => .Reverse(number),
-            .Sub => .Offset(0u64.wrapping_sub(number)),
-            .Mul => {
-                if (number & 1) == 0 { return .None }
-                let inverse = 1u64
-                // One low bit is correct for any odd factor. Each step doubles that count.
-                for _ in 0u32..6 {
-                    inverse = inverse.wrapping_mul(2u64.wrapping_sub(number.wrapping_mul(inverse)))
-                }
-                .Scale { factor: number, inverse }
-            },
-            .Add => .Offset(number),
-            _ => return .None,
-        }
-        steps[i] = .Some(TableStep { value, width, literal: .Some(literal), transform })
+        let (next, step) = table_literal_step(f, value)?
+        steps[i] = .Some(step)
         operations += 1
         value = next
     }
@@ -259,6 +278,7 @@ priv fn table_steps(
 
 priv fn TableStep.undo(step: TableStep, key: u64) -> Option<u64> {
     let mask = gutted.ir.mask_of(step.width)
+    if key & mask != key { return .None }
     match step.transform {
         .Offset(delta) => .Some(key.wrapping_sub(delta) & mask),
         .Reverse(limit) => .Some(limit.wrapping_sub(key) & mask),
