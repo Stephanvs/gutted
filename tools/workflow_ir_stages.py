@@ -101,6 +101,34 @@ def verify_preserved_reads(gut):
     check.assertEqual(gut("decompile", "gcd")["Pseudocode"], original)
 
 
+def verify_preserved_divisions(gut):
+    option = "--keep-unused-divisions"
+    # One DIV produces both results. Only the remainder is used by this loop.
+    for flags in [(option,), (option, "--keep-unused-reads")]:
+        graph, = gut("export", "ir", "gcd", *flags)["IrExport"]["page"]["functions"]
+        divisions = [op for op in graph["operations"] if op["value"]["op"] in ("rem", "div")]
+        division, = divisions
+        value = division["value"]
+        check.assertTrue(value["ordered_division"])
+        check.assertEqual((value["op"], value["width"]), ("rem", 4))
+        check.assertEqual(int(value["at"], 16) - int(graph["at"], 16), 21)
+        check.assertEqual(division["guarded_by"], value["block"])
+        stage = ("--stage", "optimized", *flags)
+        listing = gut("ir", "gcd", *stage)["Ir"]["text"]
+        check.assertEqual(listing.count(" = rem ordered "), 1)
+        check.assertNotIn(" = div ", listing)
+        block = gut("ir-block", "gcd", str(value["block"]), *stage)["IrBlock"]["page"]
+        check.assertIn(value, [op["definition"] for op in block["operations"] if op["live"]])
+        uses = gut("ir-uses", "gcd", str(value["id"]), *stage)["IrUses"]
+        check.assertEqual(uses["definition"], value)
+        text = gut("decompile", "gcd", *flags)["Pseudocode"]["text"]["text"]
+        check.assertEqual(text.count(" % "), 1)
+        check.assertNotIn(" / ", text)
+        check.assertNotIn("uint64_t", text)
+    original, = gut("export", "ir", "gcd")["IrExport"]["page"]["functions"]
+    check.assertFalse(any(op["value"]["ordered_division"] for op in original["operations"]))
+
+
 def verify_stages(gut):
     for args in (("ir", "gcd"), ("ir-uses", "gcd", "v14"), ("ir-block", "gcd", "b4")):
         check.assertEqual(gut(*args), gut(*args, "--stage", "lift"))
@@ -135,6 +163,7 @@ def verify_stages(gut):
     check.assertNotIn(" = load ", listings["stack"]["text"])
     verify_export(gut, listings["optimized"], graph)
     verify_preserved_reads(gut)
+    verify_preserved_divisions(gut)
 
 
 def verify_diagnostics(gut):

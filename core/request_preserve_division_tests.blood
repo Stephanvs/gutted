@@ -1,0 +1,125 @@
+namespace gutted
+
+test "keep-unused-divisions round trips with and without keep-unused-reads" {
+    for command in PRESERVATION_COMMANDS {
+        for (options, keep_reads, keep_divisions) in [
+            ("", false, false), (" --keep-unused-reads", true, false),
+            (" --keep-unused-divisions", false, true), (" --keep-unused-reads --keep-unused-divisions", true, true),
+        ] {
+            let request = cli.parse<Request>("$command$options".split(" "))?
+            let encoded = std.json.encode(request)
+            assert encoded.contains(r#""keep_unused_divisions":true"#) == keep_divisions
+            assert encoded.contains(r#""keep_unused_reads":true"#) == keep_reads
+            assert std.json.encode(std.json.decode<Request>(encoded)?) == encoded
+        }
+    }
+    for older in [
+        r#"{"Decompile":{"place":"entry","keep_unused_reads":true}}"#,
+        r#"{"Ir":{"place":"entry","keep_unused_reads":true}}"#,
+        r#"{"IrUses":{"place":"entry","value":"v3","keep_unused_reads":true}}"#,
+        r#"{"IrBlock":{"place":"entry","block":"b0","keep_unused_reads":true}}"#,
+        r#"{"Export":{"kind":"Html","keep_unused_reads":true}}"#,
+    ] {
+        let encoded = std.json.encode(std.json.decode<Request>(older)?)
+        assert encoded.contains(r#""keep_unused_reads":true"#) && encoded.contains(r#""keep_unused_divisions":false"#)
+    }
+    assert (try cli.parse<Request>(["disassemble", "entry", "--keep-unused-divisions"])).is_err()
+    assert (try cli.parse<Request>(["export-memory", "raw", "--keep-unused-divisions"])).is_err()
+}
+
+priv fn discarded_division_session() -> Session needs { gutted.model.Library } fails { Refusal, NotFound } {
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    discarded_effect_session([
+        0x8B, 0x0C, 0x25, 0x00, 0x20, 0x00, 0x00 // mov ecx, [0x2000]
+        0x89, 0xF8                              // mov eax, edi
+        0x31, 0xD2                              // xor edx, edx
+        0xF7, 0xF6                              // div esi
+        0x31, 0xC0                              // xor eax, eax
+        0xC3                                    // ret
+    ], [.{ name: "dividend", of: word.clone() }, .{ name: "divisor", of: word.clone() }])?
+}
+
+priv fn mentions_division(text: str) -> bool { text.contains(" / ") || text.contains(" % ") }
+
+test "keep-unused-divisions reaches C and paged HTML independently of preserved reads" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = discarded_division_session()?
+        for (keep_reads, keep_divisions) in [(false, false), (true, false), (false, true), (true, true)] {
+            let request = Request.Decompile { place: "0x1000", keep_unused_reads: keep_reads, keep_unused_divisions: keep_divisions }
+            let reply = session.ask(request, asker("source"))?
+            let .Pseudocode { text, warnings, .. } = reply.answer else { fail NotFound {} }
+            assert warnings.is_empty() && reply.additions == Saved {}
+            assert text.text.contains("return 0;")
+            assert mentions_preserved_word(text.text) == keep_reads && mentions_division(text.text) == keep_divisions
+
+            if keep_reads && keep_divisions {
+                let c = cli.parse<Request>(["export", "c", "0x1000", "--keep-unused-reads", "--keep-unused-divisions"])?
+                let .Source { functions, .. } = session.ask(c, asker("C export"))?.answer else { fail NotFound {} }
+                assert functions.len() == 1 && functions[0].body == .Recovered { text: text.clone(), warnings: [] }
+            }
+        }
+
+        let html = cli.parse<Request>("export html --limit 1 --indent 2 --syntax --keep-unused-reads --keep-unused-divisions".split(" "))?
+        let .Report(report) = session.ask(html, asker("first page"))?.answer else { fail NotFound {} }
+        assert report.functions.len() == 1 && report.syntax && report.functions[0].listing.at == at(0x1000)
+        assert report.functions[0].source is .Recovered { text: first, .. } && mentions_preserved_word(first.text) && mentions_division(first.text)
+        let cursor = report.more ?? fail NotFound {}
+        for option in [" --indent 2", " --keep-unused-reads", " --keep-unused-divisions"] { assert report.source_options.contains(option) }
+        let next = cli.parse<Request>("export html --limit 1 --syntax${report.source_options} --after $cursor".split(" "))?
+        let .Report(last) = session.ask(next, asker("second page"))?.answer else { fail NotFound {} }
+        assert last.more.is_none() && last.functions.len() == 1 && last.functions[0].listing.at == at(0x1010) && last.syntax
+        assert last.functions[0].source is .Recovered { text: second, .. } && mentions_preserved_word(second.text) && mentions_division(second.text)
+
+        let listing = cli.parse<Request>(["export", "listing", "0x1000", "--keep-unused-divisions"])?
+        let refusal = (try session.ask(listing, asker("invalid"))).err() ?? fail NotFound {}
+        assert refusal.reason == .BadInput && refusal.message.contains("--keep-unused-divisions")
+        let combined = Request.Export { kind: .Listing, functions: ["0x1000"], keep_unused_reads: true, keep_unused_divisions: true }
+        assert (try session.ask(combined, asker("invalid combination"))).err() is .Some(why) && why.reason == .BadInput
+    } }
+}
+
+test "keep-unused-divisions presents an ordered definition in optimized IR requests" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = discarded_division_session()?
+        let place = "0x1000"
+        for (keep_reads, keep_divisions) in [(false, false), (true, false), (false, true), (true, true)] {
+            let request = Request.Ir {
+                place: place.clone(), stage: .Optimized, keep_unused_reads: keep_reads, keep_unused_divisions: keep_divisions
+            }
+            let .Ir { text, warnings, .. } = session.ask(request, asker("IR listing"))?.answer else { fail NotFound {} }
+            assert warnings.is_empty() && text.contains(" = load") == keep_reads
+            assert (text.contains(" = div") || text.contains(" = rem")) == keep_divisions
+
+            let export = Request.Export {
+                kind: .Ir, functions: [place.clone()], keep_unused_reads: keep_reads, keep_unused_divisions: keep_divisions
+            }
+            let .IrExport(page) = session.ask(export, asker("IR export"))?.answer else { fail NotFound {} }
+            assert page.functions.len() == 1 && page.functions[0].refusal.is_none()
+            let function = page.functions[0]
+            assert function.operations.any({ op => op.value.op == "load" }) == keep_reads
+            assert function.operations.any({ op => op.value.ordered_division }) == keep_divisions
+            if !keep_divisions { continue }
+
+            let op = function.operations.find_index({ op => op.value.ordered_division }) ?? fail NotFound {}
+            let division = function.operations[op].value
+            assert division.at == .Some(at(0x100B)) && division.op is "div" | "rem"
+            let block = division.block ?? fail NotFound {}
+            assert function.blocks.any({ candidate => candidate.id == block && candidate.effects.contains(division.id) })
+
+            let ir_block = Request.IrBlock {
+                place: place.clone(), block: "b$block", stage: .Optimized,
+                keep_unused_reads: keep_reads, keep_unused_divisions: true,
+            }
+            let .IrBlock(inspected) = session.ask(ir_block, asker("IR block"))?.answer else { fail NotFound {} }
+            assert inspected.operations.any({ operation => operation.live && operation.definition == division })
+
+            let ir_uses = Request.IrUses {
+                place: place.clone(), value: "v${division.id}", stage: .Optimized,
+                keep_unused_reads: keep_reads, keep_unused_divisions: true,
+            }
+            let reply = session.ask(ir_uses, asker("IR uses"))?
+            let .IrUses { definition, inputs, .. } = reply.answer else { fail NotFound {} }
+            assert definition == division && inputs.len() == 2 && reply.answer.to_text().contains(" ordered")
+        }
+    } }
+}
