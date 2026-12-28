@@ -1,0 +1,162 @@
+namespace gutted.ir
+
+test "split literal equality recovers a missing difference by zero in either word" {
+    let rules = Rules.new(true)?
+    for (upper, lower, op) in [
+        (0x8000_0000u64, 0u64, Op.Xor), (0, 5, .Xor),
+        (0x8000_0000, 0, .Add), (0, 5, .Add), (0x1234_5678, 0, .Add),
+    ] {
+        let literal = upper << 32 | lower
+        for relation in [Op.Eq, .Ne] {
+            for reverse in [false, true] {
+                let f = Function.new(0)
+                let value = f.input(.Parameter(0), 8)
+                let (high, low) = order_slices(mut f, value, .Shr, true, 10)
+                let slice = if upper == 0 { low } else { high }
+                let plain = if upper == 0 { high } else { low }
+                let part = upper | lower
+                let delta = if op is .Add { 0u64.wrapping_sub(part) & 0xffff_ffff } else { part }
+                let word = f.push(.Constant, 4, [], delta, f.one_origin(20))
+                let difference = f.push(op, 4, if reverse { [word, slice] } else { [slice, word] }, 0, f.one_origin(21))
+                let args = if reverse { [plain, difference] } else { [difference, plain] }
+                let merged = f.push(.Or, 4, args, 0, f.one_origin(22))
+                let zero = f.push(.Constant, 4, [], 0, f.one_origin(23))
+                let test_value = f.push(relation, 1, [merged, zero], 0, f.one_origin(24))
+                f.blocks.push(.{ end: .Return { value: .Some(test_value) } })
+
+                let simplified = f.clone().simplify(rules)
+                let id = result_of(simplified)?
+                assert simplified.op(id) == relation && simplified.width(simplified.arg(id, 0)) == 8
+                assert simplified.constant(simplified.arg(id, 1)) == .Some(literal)
+                assert simplified.addresses(simplified.values[id.index].origin) == [10, 11, 12, 20, 21, 22, 23, 24]
+                assert f.faults() == [] && simplified.faults() == []
+                let world = World.new()
+                for sample in [0u64, 0x7fff_ffff_ffff_ffff, literal - 1, literal, literal + 1, literal ^ (1u64 << 32)] {
+                    let expected = bit((sample == literal) == (relation is .Eq))
+                    assert f.run([sample], mut world, 1) == .Returned(.Some(expected))
+                    assert simplified.run([sample], mut world, 1) == .Returned(.Some(expected))
+                }
+            }
+        }
+    }
+}
+
+test "split literal zero tests keep partial and unrelated slices" {
+    let rules = Rules.new(true)?
+    let minimum = sign_of(8)
+    for (shift, low_width, use_other, sample, other, expected) in [
+        (31u64, 4u8, false, minimum, 0u64, 0u64),
+        (32, 2, false, minimum + 0x1_0000, 0, 1),
+        (32, 4, true, minimum, 1, 0),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 8)
+        let y = f.input(.Parameter(1), 8)
+        let count = f.push(.Constant, 8, [], shift, NOWHERE)
+        let shifted = f.push(.Shr, 8, [x, count], 0, NOWHERE)
+        let high = f.push(.Truncate, 4, [shifted], 0, NOWHERE)
+        let low = f.push(.Truncate, low_width, [if use_other { y } else { x }], 0, NOWHERE)
+        let plain = if low_width == 4 { low } else { f.push(.ZeroExtend, 4, [low], 0, NOWHERE) }
+        let word = f.push(.Constant, 4, [], 0x8000_0000, NOWHERE)
+        let difference = f.push(.Xor, 4, [high, word], 0, NOWHERE)
+        let merged = f.push(.Or, 4, [plain, difference], 0, NOWHERE)
+        let zero = f.push(.Constant, 4, [], 0, NOWHERE)
+        let test_value = f.push(.Eq, 1, [merged, zero], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(test_value) } })
+        let simplified = f.clone().simplify(rules)
+        assert expected != bit(sample == minimum)
+        let id = result_of(simplified)?
+        assert simplified.op(id) == .Eq && simplified.width(simplified.arg(id, 0)) == 4
+        assert f.faults() == [] && simplified.faults() == []
+        let world = World.new()
+        assert f.run([sample, other], mut world, 1) == .Returned(.Some(expected))
+        assert simplified.run([sample, other], mut world, 1) == .Returned(.Some(expected))
+    }
+}
+
+priv fn widened_minimum_high_terms(mut f: Function, high: ValueId, low: ValueId, high_word: u64, limit: u64, high_test: Op, low_test: Op) -> (ValueId, ValueId) {
+    let upper = f.push(.Constant, 4, [], high_word, f.one_origin(20))
+    let lower = f.push(.Constant, 4, [], limit, f.one_origin(21))
+    let zero = f.push(.Constant, 4, [], 0, f.one_origin(22))
+    let one = f.push(.Constant, 4, [], 1, f.one_origin(23))
+    let difference = f.push(.Xor, 4, [high, upper], 0, f.one_origin(24))
+    let high_args = if high_test is .Less { [zero, difference] } else { [difference, zero] }
+    let high_cmp = f.push(high_test, 1, high_args, 0, f.one_origin(25))
+    let low_cmp = f.push(low_test, 1, [low, lower], 0, f.one_origin(26))
+    let widened_high = f.push(.ZeroExtend, 4, [high_cmp], 0, f.one_origin(27))
+    let widened_low = f.push(.ZeroExtend, 4, [low_cmp], 0, f.one_origin(28))
+    let low_at_least = f.push(.Xor, 4, [widened_low, one], 0, f.one_origin(29))
+    (widened_high, low_at_least)
+}
+
+test "widened RV32 minimum high word comparison recovers a signed 64 bit cutoff" {
+    let rules = Rules.new(true)?
+    let minimum = sign_of(8)
+    for (limit, high_test, reverse) in [(2u64, Op.Less, false), (2, .Ne, true), (7, .Ne, false)] {
+        let b = Builder.new(Function.new(0), rules)
+        let value = b.f.input(.Parameter(0), 8)
+        let (high, low) = order_slices(mut b.f, value, .Shr, true, 10)
+        let (upper, lower) = widened_minimum_high_terms(mut b.f, high, low, 0x8000_0000, limit, high_test, .Less)
+        let args = if reverse { [lower, upper] } else { [upper, lower] }
+        let at = b.f.one_origin(30)
+        let test_value = b.f.push(.Or, 4, args, 0, at)
+        b.f.blocks.push(.{ end: .Return { value: .Some(test_value) } })
+
+        let cutoff = minimum + limit - 1
+        let direct = b.make(.Or, 4, args, 0, at)
+        let direct_cmp = b.f.arg(direct, 0)
+        assert b.f.op(direct) == .ZeroExtend && b.f.width(direct) == 4
+        assert b.f.op(direct_cmp) == .SignedLess && b.f.arg(direct_cmp, 1) == value
+        assert b.f.constant(b.f.arg(direct_cmp, 0)) == .Some(cutoff)
+
+        let simplified = b.f.clone().simplify(rules)
+        let result = result_of(simplified)?
+        let compare = simplified.arg(result, 0)
+        assert simplified.op(result) == .ZeroExtend && simplified.width(result) == 4
+        assert simplified.op(compare) == .SignedLess && simplified.width(simplified.arg(compare, 1)) == 8
+        assert simplified.constant(simplified.arg(compare, 0)) == .Some(cutoff)
+        let origins: Vec<u64> = [10, 11, 12, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+        assert b.f.addresses(b.f.values[direct_cmp.index].origin) == origins
+        assert simplified.addresses(simplified.values[compare.index].origin) == origins
+        assert simplified.addresses(simplified.values[result.index].origin) == origins
+        assert b.f.faults() == [] && simplified.faults() == []
+        let world = World.new()
+        for sample in [minimum, cutoff, cutoff + 1, cutoff + 2, minimum + 0xffff_ffff, minimum + 0x1_0000_0000, 0, minimum - 1, std.u64.MAX] {
+            let expected = bit(signed(cutoff, 8) < signed(sample, 8))
+            assert b.f.run([sample], mut world, 1) == .Returned(.Some(expected))
+            assert simplified.run([sample], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}
+
+test "widened high word comparisons keep incompatible tie breaks" {
+    let rules = Rules.new(true)?
+    let minimum = sign_of(8)
+    for (shift, low_width, use_other, high_word, low_test, sample, other, expected) in [
+        (31u64, 4u8, false, 0x8000_0000u64, Op.Less, minimum, 0u64, 1u64),
+        (32, 2, false, 0x8000_0000, .Less, minimum + 0x1_0000, 0, 0),
+        (32, 4, true, 0x8000_0000, .Less, minimum, 2, 1),
+        (32, 4, false, 0x8000_0000, .SignedLess, minimum + 0x8000_0000, 0, 0),
+        (32, 4, false, 0x8000_0001, .Less, minimum, 0, 1),
+    ] {
+        let b = Builder.new(Function.new(0), rules)
+        let x = b.f.input(.Parameter(0), 8)
+        let y = b.f.input(.Parameter(1), 8)
+        let count = b.f.push(.Constant, 8, [], shift, NOWHERE)
+        let shifted = b.f.push(.Shr, 8, [x, count], 0, NOWHERE)
+        let high = b.f.push(.Truncate, 4, [shifted], 0, NOWHERE)
+        let low = b.f.push(.Truncate, low_width, [if use_other { y } else { x }], 0, NOWHERE)
+        let low = if low_width == 4 { low } else { b.f.push(.ZeroExtend, 4, [low], 0, NOWHERE) }
+        let (upper, lower) = widened_minimum_high_terms(mut b.f, high, low, high_word, 2, .Ne, low_test)
+        let args = [upper, lower]
+        assert wide_order(mut b, .Or, 4, args, NOWHERE).is_none()
+        let original = b.f.push(.Or, 4, args, 0, NOWHERE)
+        b.f.blocks.push(.{ end: .Return { value: .Some(original) } })
+        let simplified = b.f.clone().simplify(rules)
+        assert expected != bit(signed(minimum + 1, 8) < signed(sample, 8))
+        assert b.f.faults() == [] && simplified.faults() == []
+        let world = World.new()
+        assert b.f.run([sample, other], mut world, 1) == .Returned(.Some(expected))
+        assert simplified.run([sample, other], mut world, 1) == .Returned(.Some(expected))
+    }
+}
