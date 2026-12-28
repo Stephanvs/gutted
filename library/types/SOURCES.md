@@ -24,6 +24,9 @@ added during normalization. The `_Noreturn` annotations come from declarations.
   [stdio declarations](https://sourceware.org/git/?p=glibc.git;a=blob;f=libio/bits/stdio2-decl.h).
   The check flag precedes the format string. The buffer variants also take
   the object size. The macOS control flow sample uses `__snprintf_chk`.
+* The `__isoc99_scanf`, `__isoc99_sscanf` and `__isoc99_fscanf` declarations
+  follow the ISO C99 redirects in glibc's
+  [stdio.h](https://sourceware.org/git/?p=glibc.git;a=blob;f=libio/stdio.h).
 * The [LSB interface for `__stack_chk_fail`](https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/baselib---stack-chk-fail-1.html)
   takes no arguments and never returns. The Linux and macOS samples both use it.
 * The `warn`, `warnx`, `err` and `errx` declarations follow the BSD
