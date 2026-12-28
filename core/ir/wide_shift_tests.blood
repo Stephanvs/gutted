@@ -1,0 +1,170 @@
+namespace gutted.ir
+
+@derive(Copy, Eq)
+priv enum SplitShiftForm { Halves, Scaled, FusedHigh, FullHigh }
+
+priv fn test_split_shift_step(mut f: Function, kind: Op, input: ValueId, count: u64, scaled: bool, at: u64) -> ValueId {
+    let width = f.width(input)
+    if kind is .Shl && scaled {
+        let literal = f.push(.Constant, width, [], 1u64 << count, f.one_origin(at + 1))
+        return f.push(.Mul, width, [literal, input], 0, f.one_origin(at))
+    }
+    let literal = f.push(.Constant, width, [], count, f.one_origin(at + 1))
+    f.push(kind, width, [input, literal], 0, f.one_origin(at))
+}
+
+priv fn test_split_shift(mut f: Function, x: ValueId, kind: Op, count: u64, joins: (Op, Op), form: SplitShiftForm) -> ValueId {
+    let width = f.width(x)
+    let half = width / 2
+    let bits = 8 * half.to_u64()
+    let (h, l) = order_slices(mut f, x, if form is .Scaled { .Sar } else { .Shr }, true, 10)
+    let extract_count = f.arg(without_truncate(f, h), 1)
+    f.values[extract_count.index].origin = f.one_origin(13)
+    let scaled = form is .Scaled
+    let low = test_split_shift_step(mut f, if kind is .Shl { .Shl } else { .Shr }, l, count, scaled, 14)
+    let high = if form is .FusedHigh | .FullHigh {
+        let shifted = test_split_shift_step(mut f, kind, x, bits + count, false, 16)
+        if form is .FusedHigh { f.push(.Truncate, half, [shifted], 0, f.one_origin(26)) } else { shifted }
+    } else {
+        test_split_shift_step(mut f, kind, h, count, scaled, 16)
+    }
+    let spill = if kind is .Shl { test_split_shift_step(mut f, .Shr, l, bits - count, false, 18) }
+        else { test_split_shift_step(mut f, .Shl, h, bits - count, scaled, 18) }
+    let (bottom, top) = if kind is .Shl {
+        (low, f.push(joins.1, half, if scaled { [spill, high] } else { [high, spill] }, 0, f.one_origin(20)))
+    } else {
+        (f.push(joins.1, half, if scaled { [low, spill] } else { [spill, low] }, 0, f.one_origin(20)), high)
+    }
+    let extended = if form is .FullHigh { top }
+        else { f.push(if scaled { .SignExtend } else { .ZeroExtend }, width, [top], 0, f.one_origin(21)) }
+    let placed = test_split_shift_step(mut f, .Shl, extended, bits, scaled && width <= 8, 22)
+    let lower = f.push(.ZeroExtend, width, [bottom], 0, f.one_origin(24))
+    f.push(joins.0, width, if scaled { [lower, placed] } else { [placed, lower] }, 0, f.one_origin(25))
+}
+
+priv fn shift_halves_word(width: u8, low: u64, high: u64) -> Word {
+    if width == 16 { Word { low, high } } else { Word { low: low | high << (4 * width.to_u64()) } }
+}
+
+test "wide IR rejoins constant shifts over complementary halves" {
+    let rules = Rules.new(true)?
+    for width in [2u8, 4, 8, 16] {
+        let half = width / 2
+        let bits = 8 * half.to_u64()
+        let mask = mask_of(half)
+        let sign = sign_of(half)
+        for kind in [Op.Shl, .Shr, .Sar] {
+            for count in [1u64, bits / 2, bits - 1] {
+                for (outer, inner, form) in [
+                    (Op.Or, Op.Or, SplitShiftForm.Halves), (.Add, .Xor, .Scaled), (.Xor, .Add, .Halves),
+                    (.Xor, .Or, .FusedHigh), (.Or, .Xor, .FullHigh),
+                ] {
+                    if kind is .Shl && form is .FusedHigh | .FullHigh { continue }
+                    let f = Function.new(0)
+                    let x = f.input(.Parameter(0), width)
+                    let joined = test_split_shift(mut f, x, kind, count, (outer, inner), form)
+                    f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+                    let optimized = f.clone().simplify(rules)
+                    let id = result_of(optimized)?
+                    assert f.faults() == [] && optimized.faults() == []
+                    assert optimized.width(id) == width && optimized.values.len() == 3
+                    if kind is .Shl && width < 16 {
+                        assert optimized.op(id) == .Mul && optimized.constant(optimized.arg(id, 1)) == .Some(1u64 << count)
+                    } else {
+                        assert optimized.op(id) == kind && optimized.constant(optimized.arg(id, 1)) == .Some(count)
+                    }
+                    let world = World.new()
+                    for (low, high) in [
+                        (0u64, 0u64), (mask, 0), (0, mask), (mask, mask), (sign, sign - 1), (sign - 1, sign),
+                        (1, sign), (sign | 3, 5), (mask / 3, 2 * (mask / 3)),
+                    ] {
+                        let input = shift_halves_word(width, low, high)
+                        let a = fold(if kind is .Shl { .Shl } else { .Shr }, half, half, low, count, 0) ?? fail NotFound {}
+                        let c = fold(kind, half, half, high, count, 0) ?? fail NotFound {}
+                        let spill = if kind is .Shl { fold(.Shr, half, half, low, bits - count, 0) }
+                            else { fold(.Shl, half, half, high, bits - count, 0) }
+                        let carried = spill ?? fail NotFound {}
+                        let expected = if kind is .Shl { shift_halves_word(width, a, c | carried) }
+                            else { shift_halves_word(width, a | carried, c) }
+                        assert f.run_wide([input], mut world, 1) == .Returned(.Some(expected))
+                        assert optimized.run_wide([input], mut world, 1) == .Returned(.Some(expected))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "wide IR shift recovery keeps the origins of the split operations and their counts" {
+    let rules = Rules.new(true)?
+    for kind in [Op.Shl, .Shr, .Sar] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        f.values[x.index].origin = f.one_origin(9)
+        let joined = test_split_shift(mut f, x, kind, 13, (.Or, .Or), .Halves)
+        f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+        let b = Builder.adopt(f.clone(), rules)
+        let direct = b.make(.Or, 16, f.args(joined), 0, f.values[joined.index].origin)
+        let origins = b.f.addresses(b.f.values[direct.index].origin)
+        assert b.f.op(direct) == kind && b.f.arg(direct, 0) == x
+        assert origins == [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25]
+        let optimized = f.simplify(rules)
+        let id = result_of(optimized)?
+        let normalized_origins = optimized.addresses(optimized.values[id.index].origin)
+        let input = optimized.arg(id, 0)
+        assert optimized.addresses(optimized.values[input.index].origin) == [9]
+        for at in [10u64, 11, 12, 13, 14, 16, 18, 20, 21, 22, 23, 24, 25] {
+            assert normalized_origins.contains(at)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SplitShiftMismatch {
+    OtherSource, Overlap, WrongHighCount, WrongExtraction, WrongPlacement, WrongWidth, SignedSpill, SignedBottom, DynamicCount, OtherScale
+}
+
+test "wide IR preserves split shifts that lack a shared source or disjoint halves" {
+    let rules = Rules.new(true)?
+    for mismatch in [
+        SplitShiftMismatch.OtherSource, .Overlap, .WrongHighCount, .WrongExtraction, .WrongPlacement, .WrongWidth,
+        .SignedSpill, .SignedBottom, .DynamicCount, .OtherScale,
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        let y = f.input(.Parameter(1), 16)
+        let varying = f.input(.Parameter(2), 8)
+        let joined = test_split_shift(mut f, x, .Shl, 7, (.Or, .Or), .Halves)
+        let (top, bottom) = (f.arg(joined, 0), f.arg(joined, 1))
+        let pair = f.arg(f.arg(top, 0), 0)
+        let (high, spill) = (f.arg(pair, 0), f.arg(pair, 1))
+        let shifted = f.arg(f.arg(high, 0), 0)
+        match mismatch {
+            .OtherSource => f.set_args(shifted, [y, f.arg(shifted, 1)]),
+            .Overlap => f.values[f.arg(spill, 1).index].number = 56,
+            .WrongHighCount => f.values[f.arg(high, 1).index].number = 6,
+            .WrongExtraction => f.values[f.arg(shifted, 1).index].number = 63,
+            .WrongPlacement => f.values[f.arg(top, 1).index].number = 63,
+            .WrongWidth => {
+                let narrowed = f.push(.Truncate, 4, [f.arg(bottom, 0)], 0, NOWHERE)
+                f.set_args(bottom, [narrowed])
+            },
+            .SignedSpill => f.values[spill.index].op = .Sar,
+            .SignedBottom => f.values[bottom.index].op = .SignExtend,
+            .DynamicCount => f.set_args(spill, [f.arg(spill, 0), varying]),
+            .OtherScale => {
+                f.values[high.index].op = .Mul
+                f.values[f.arg(high, 1).index].number = 129
+            },
+        }
+        f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+        let b = Builder.adopt(f.clone(), rules)
+        assert b.make(.Or, 16, [top, bottom], 0, NOWHERE) == joined
+        let optimized = f.clone().simplify(rules)
+        assert optimized.op(result_of(optimized)?) == .Or
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        let input = [Word { low: 0x8100_0000_0000_001F, high: 0x0123_4567_89AB_CDEF }, Word { high: 1 }, Word { low: 56 }]
+        assert f.run_wide(input, mut world, 1) == optimized.run_wide(input, mut world, 1)
+    }
+}

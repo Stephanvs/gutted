@@ -75,7 +75,18 @@ pub fn Builder.make(mut b: Builder, op: Op, width: u8, args: [ValueId], number: 
         if better.is_none() && width == 1 && op.compares() { better = three_way(mut b, op, width, args, origin) }
         if better.is_none() && width == 1 && op.compares() { better = bounded_comparison(mut b, op, width, args, origin) }
         if better.is_none() && width == 1 && op is .And | .Or | .Select | .Eq | .Ne { better = wide_order(mut b, op, width, args, origin) }
-        if better.is_none() && width >= 2 && op is .Or | .Add | .Xor { better = wide_arithmetic(mut b, op, width, args, origin) }
+        if better.is_none() && width == 1 && op is .Or | .Ne | .Eq | .Xor {
+            better = borrow_order(mut b, op, width, args, origin)
+            if better.is_none() { better = carry_order(mut b, op, width, args, origin) }
+        }
+        if better.is_none() && width >= 2 && op is .Or | .Add | .Xor &&
+            (b.f.op(args[0]) == .ZeroExtend || b.f.op(args[1]) == .ZeroExtend) {
+            better = wide_arithmetic(mut b, op, width, args, origin)
+            if better.is_none() { better = wide_choice(mut b, op, width, args, origin) }
+            if better.is_none() { better = wide_shift(mut b, op, width, args, origin) }
+            if better.is_none() { better = wide_unary(mut b, op, width, args, origin) }
+            if better.is_none() { better = wide_product(mut b, op, width, args, origin) }
+        }
         if better.is_none() { better = branchless(mut b, op, width, args, origin) }
         if better.is_none() && op is .Add | .Sub | .Mul | .Shl { better = linear_product(mut b, op, width, args, origin) }
         if better.is_none() { better = b.convert(op, width, args, home, origin) }
@@ -261,8 +272,10 @@ priv fn Builder.convert(mut b: Builder, op: Op, width: u8, args: [ValueId], numb
             if op is .Sar && from == 4 && inner.op is .Truncate {
                 let half = b.f.arg(x, 0)
                 if b.f.width(half) == 8 && b.f.op(half) is .Shr | .Sar && b.f.constant(b.f.arg(half, 1)) == .Some(32) && count < 32 {
-                    let whole = b.make(.Sar, 8, [b.f.arg(half, 0), b.constant(8, 32 + count, origin)], 0, origin)
-                    return .Some(b.make(.Truncate, 4, [whole], 0, origin))
+                    let source = origin
+                    for part in [x, y, half, b.f.arg(half, 1)] { source = b.f.join_origins(source, b.f.values[part.index].origin) }
+                    let whole = b.make(.Sar, 8, [b.f.arg(half, 0), b.constant(8, 32 + count, source)], 0, source)
+                    return .Some(b.make(.Truncate, 4, [whole], 0, source))
                 }
             }
             if op is .Sar && b.f.bits(x) < 8 * from.to_u32() { return .Some(b.make(.Shr, width, args, 0, origin)) }
@@ -321,7 +334,8 @@ priv fn Builder.convert(mut b: Builder, op: Op, width: u8, args: [ValueId], numb
             if from == 1 && op is .Eq | .Ne && c is .Some(value) && b.f.is_condition(x, 0) {
                 if value > 1 { return .Some(b.constant(1, if op is .Ne { 1 } else { 0 }, origin)) }
                 if (op is .Ne) == (value == 0) { return .Some(x) }
-                if value == 0 && b.inverted(x, origin) is .Some(opposite) { return .Some(opposite) }
+                let both = b.f.join_origins(b.f.join_origins(origin, inner.origin), b.f.values[y.index].origin)
+                if value == 0 && b.inverted(x, both) is .Some(opposite) { return .Some(opposite) }
                 return if value == 0 { .None } else { .Some(b.make(.Eq, 1, [x, b.constant(1, 0, origin)], 0, origin)) }
             }
             // The sign of such a difference is the comparison itself.
@@ -383,19 +397,43 @@ priv fn Builder.fold_wide(mut b: Builder, op: Op, x: ValueId, c: Option<u64>, or
 
 /// A number whose halves were in two registers, as the dividend of a division is.
 priv fn Builder.join_halves(mut b: Builder, width: u8, x: ValueId, y: ValueId, c: Option<u64>, origin: OriginId) -> Option<ValueId> {
+    if !(width is 8 | 16) || b.f.width(x) != width || b.f.width(y) != width { return .None }
     if c == .Some(0) { return .Some(x) }
     if b.f.constant(x) == .Some(0) { return .Some(y) }
-    let half = 4 * width.to_u64()
+    let half = width / 2
+    let bits = 8 * half.to_u64()
     for high in [x, y] {
         let low = if high == x { y } else { x }
         // A shift to the left by half of 8 bytes is a product by now.
-        let amount = b.f.constant(if b.f.op(high) is .Shl | .Mul { b.f.arg(high, 1) } else { continue })
-        if b.f.op(high) is .Mul && half >= 64 { continue }
-        if amount != .Some(if b.f.op(high) is .Shl { half } else { 1u64 << half }) || !(b.f.op(b.f.arg(high, 0)) is .Shr) { continue }
-        let whole = b.f.arg(b.f.arg(high, 0), 0)
-        if b.f.constant(b.f.arg(b.f.arg(high, 0), 1)) != .Some(half) { continue }
-        let part = b.make(.Truncate, width / 2, [whole], 0, origin)
-        if b.make(.ZeroExtend, width, [part], 0, origin) == low { return .Some(whole) }
+        let expected = if b.f.op(high) is .Shl { bits }
+            else if b.f.op(high) is .Mul && width == 8 { 1u64 << bits }
+            else { continue }
+        let count = b.f.arg(high, 1)
+        let placed = b.f.arg(high, 0)
+        if b.f.width(count) != width || b.f.width(placed) != width || b.f.constant(count) != .Some(expected) { continue }
+        // The left shift discards any sign fill of the upper half.
+        let slice = if b.f.op(placed) is .ZeroExtend | .SignExtend {
+            let part = b.f.arg(placed, 0)
+            if b.f.op(part) != .Truncate || b.f.width(part) != half { continue }
+            part
+        } else { placed }
+        let .Some(shifted) = upper_shift(b.f, slice, width) else { continue }
+        let whole = b.f.arg(shifted, 0)
+        let narrowed = if b.f.op(low) is .ZeroExtend { b.f.arg(low, 0) } else { low }
+        let part = if b.f.op(narrowed) is .Truncate && b.f.width(narrowed) == half && b.f.arg(narrowed, 0) == whole {
+            narrowed
+        } else {
+            // The low half may have simplified when it was truncated.
+            let part = b.make(.Truncate, half, [whole], 0, NOWHERE)
+            if b.make(.ZeroExtend, width, [part], 0, NOWHERE) != low { continue }
+            part
+        }
+        let origins = b.f.values[whole.index].origin
+        for id in [low, part, high, count, placed, slice, shifted, b.f.arg(shifted, 1)] {
+            origins = b.f.join_origins(origins, b.f.values[id.index].origin)
+        }
+        b.f.values[whole.index].origin = b.f.join_origins(origins, origin)
+        return .Some(whole)
     }
     .None
 }
@@ -725,7 +763,11 @@ priv fn Builder.truncate(mut b: Builder, width: u8, x: ValueId, origin: OriginId
             let with_sign = b.f.op(b.f.arg(product, 0)) is .SignExtend || b.f.op(b.f.arg(product, 1)) is .SignExtend
             let left = b.narrowed(b.f.arg(product, 0), width, with_sign, origin)?
             let right = b.narrowed(b.f.arg(product, 1), width, with_sign, origin)?
-            .Some(b.make(if with_sign { .SignedMulHigh } else { .MulHigh }, width, [left, right], 0, origin))
+            let source = origin
+            for part in [x, b.f.arg(x, 1), product, b.f.arg(product, 0), b.f.arg(product, 1)] {
+                source = b.f.join_origins(source, b.f.values[part.index].origin)
+            }
+            .Some(b.make(if with_sign { .SignedMulHigh } else { .MulHigh }, width, [left, right], 0, source))
         },
         _ => .None,
     }

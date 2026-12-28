@@ -1,0 +1,137 @@
+namespace gutted.ir
+
+priv fn product_cast(f: Function, id: ValueId, width: u8, from: u8) -> Option<ValueId> {
+    let v = f.values[id.index]
+    if v.width != width || v.count != 1 { return .None }
+    let part = f.arg(id, 0)
+    if f.width(part) == from { .Some(part) } else { .None }
+}
+
+priv fn product_pair(f: Function, id: ValueId, width: u8) -> Option<(ValueId, ValueId)> {
+    let v = f.values[id.index]
+    if v.width != width || v.count != 2 { return .None }
+    let (a, c) = (f.arg(id, 0), f.arg(id, 1))
+    if f.width(a) == width && f.width(c) == width { .Some((a, c)) } else { .None }
+}
+
+priv fn product_shift(f: Function, id: ValueId) -> Option<(ValueId, ValueId)> {
+    let (value, count) = product_pair(f, id, 16)?
+    if f.constant(count) == .Some(64) { .Some((value, count)) } else { .None }
+}
+
+priv fn product_low_source(f: Function, id: ValueId, mut used: Vec<ValueId>) -> Option<ValueId> {
+    if f.op(id) != .Truncate { return .None }
+    let source = product_cast(f, id, 8, 16)?
+    used.push(id)
+    .Some(source)
+}
+
+/// A widened low product is exact only when both low halves are zero-extended.
+priv fn product_low_inputs(f: Function, id: ValueId, mut used: Vec<ValueId>) -> Option<(ValueId, ValueId)> {
+    let width = f.width(id)
+    if width == 8 && f.op(id) is .Mul | .MulHigh {
+        let (a, c) = product_pair(f, id, 8)?
+        return .Some((product_low_source(f, a, mut used)?, product_low_source(f, c, mut used)?))
+    }
+    if f.op(id) != .Mul { return .None }
+    let (a, c) = product_pair(f, id, 16)?
+    if f.op(a) != .ZeroExtend || f.op(c) != .ZeroExtend { return .None }
+    let (l, r) = (product_cast(f, a, 16, 8)?, product_cast(f, c, 16, 8)?)
+    for inside in [id, a, c] { used.push(inside) }
+    .Some((product_low_source(f, l, mut used)?, product_low_source(f, r, mut used)?))
+}
+
+/// These casts preserve the low 64 bits, the only bits kept by the final shift.
+priv fn product_modulo_half(f: Function, start: ValueId, mut used: Vec<ValueId>) -> Option<ValueId> {
+    let value = start
+    for _ in 0..2 {
+        let op = f.op(value)
+        if !(op is .ZeroExtend | .SignExtend | .Truncate) { break }
+        let part = if op is .Truncate { product_cast(f, value, 8, 16) } else { product_cast(f, value, 16, 8) }
+        used.push(value)
+        value = part?
+    }
+    .Some(value)
+}
+
+priv fn product_cross_shift(f: Function, factors: (ValueId, ValueId), high: ValueId, low: ValueId) -> Option<(ValueId, ValueId)> {
+    for (shifted, other) in [factors, (factors.1, factors.0)] {
+        if other != low || !(f.op(shifted) is .Shr | .Sar) { continue }
+        let .Some((source, count)) = product_shift(f, shifted) else { continue }
+        if source == high { return .Some((shifted, count)) }
+    }
+    .None
+}
+
+/// The high half is a sum of the unsigned carry and the two cross-products.
+/// Counting occurrences also handles the two identical cross-products in a square.
+priv fn product_high_terms(f: Function, high: ValueId, x: ValueId, y: ValueId, mut used: Vec<ValueId>) -> Option<()> {
+    let open: Vec<ValueId> = [high]
+    let crosses: Vec<(ValueId, ValueId)> = []
+    let carry = false
+    // A binary sum with three terms has five positions. The builder can
+    // turn the addition of identical terms into a multiplication by two.
+    for _ in 0..5 {
+        let .Some(part) = open.try_pop() else { break }
+        let value = product_modulo_half(f, part, mut used)?
+        let op = f.op(value)
+        let width = f.width(value)
+        if !(width is 8 | 16) { return .None }
+        used.push(value)
+        if op is .Add | .Mul | .Shl {
+            let (a, c) = product_pair(f, value, width)?
+            if op is .Add {
+                open.push(a)
+                open.push(c)
+            } else if op is .Mul && f.constant(a) == .Some(2) {
+                used.push(a)
+                open.push(c)
+                open.push(c)
+            } else if op is .Mul && f.constant(c) == .Some(2) || op is .Shl && f.constant(c) == .Some(1) {
+                used.push(c)
+                open.push(a)
+                open.push(a)
+            } else if op is .Mul {
+                crosses.push((product_modulo_half(f, a, mut used)?, product_modulo_half(f, c, mut used)?))
+            } else { return .None }
+        } else {
+            if carry { return .None }
+            let product = if op is .MulHigh && width == 8 { value }
+                else if op is .Shr | .Sar {
+                    let (p, count) = product_shift(f, value)?
+                    used.push(count)
+                    p
+                } else { return .None }
+            let inputs = product_low_inputs(f, product, mut used)?
+            if inputs != (x, y) && inputs != (y, x) { return .None }
+            carry = true
+        }
+    }
+    if !open.is_empty() || !carry || crosses.len() != 2 { return .None }
+    for (a, c) in [(crosses[0], crosses[1]), (crosses[1], crosses[0])] {
+        let .Some((left, left_count)) = product_cross_shift(f, a, x, y) else { continue }
+        let .Some((right, right_count)) = product_cross_shift(f, c, y, x) else { continue }
+        for inside in [left, left_count, right, right_count] { used.push(inside) }
+        return .Some(())
+    }
+    .None
+}
+
+priv fn wide_product(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if width != 16 || args.len() != 2 || !(op is .Or | .Add | .Xor) { return .None }
+    let (bottom, top) = if b.f.op(args[0]) is .ZeroExtend { (args[0], args[1]) } else { (args[1], args[0]) }
+    if b.f.op(bottom) != .ZeroExtend || b.f.op(top) != .Shl { return .None }
+    let low = product_cast(b.f, bottom, 16, 8)?
+    let (high, count) = product_shift(b.f, top)?
+    let used: Vec<ValueId> = [bottom, top, count, low]
+    let product = match b.f.op(low) {
+        .Mul => low,
+        .Truncate => product_cast(b.f, low, 8, 16)?,
+        _ => return .None,
+    }
+    let (x, y) = product_low_inputs(b.f, product, mut used)?
+    product_high_terms(b.f, high, x, y, mut used)?
+    let whole = origin
+    for id in used { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+    .Some(b.make(.Mul, 16, [x, y], 0, whole))
+}

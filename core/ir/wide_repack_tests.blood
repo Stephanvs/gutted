@@ -1,0 +1,92 @@
+namespace gutted.ir
+
+priv fn repack_register_halves(mut f: Function, source: ValueId, extract: Op, extend: Op, reversed: bool) -> ValueId {
+    let low = f.push(.Truncate, 8, [source], 0, f.one_origin(0x10))
+    let bottom = f.push(.ZeroExtend, 16, [low], 0, f.one_origin(0x11))
+    let extract_count = f.push(.Constant, 16, [], 64, f.one_origin(0x12))
+    let shifted = f.push(extract, 16, [source, extract_count], 0, f.one_origin(0x13))
+    let high = f.push(.Truncate, 8, [shifted], 0, f.one_origin(0x14))
+    let extended = f.push(extend, 16, [high], 0, f.one_origin(0x15))
+    let place_count = f.push(.Constant, 16, [], 64, f.one_origin(0x16))
+    let top = f.push(.Shl, 16, [extended, place_count], 0, f.one_origin(0x17))
+    f.push(.Or, 16, if reversed { [top, bottom] } else { [bottom, top] }, 0, f.one_origin(0x18))
+}
+
+test "repacking wide register halves returns the original input and preserves origins" {
+    let rules = Rules.new(true)?
+    for (extract, extend) in [(Op.Shr, Op.ZeroExtend), (.Shr, .SignExtend), (.Sar, .ZeroExtend), (.Sar, .SignExtend)] {
+        for reversed in [false, true] {
+            let f = Function.new(0)
+            let source = f.input(.Parameter(0), 16)
+            let packed = repack_register_halves(mut f, source, extract, extend, reversed)
+            f.blocks.push(.{ end: .Return { value: .Some(packed) } })
+            let optimized = f.clone().simplify(rules)
+            let value = result_of(optimized)?
+            assert f.faults() == [] && optimized.faults() == []
+            assert optimized.values.len() == 1 && optimized.op(value) == .Input && optimized.width(value) == 16
+            assert optimized.addresses(optimized.values[value.index].origin) == [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18]
+            let world = World.new()
+            let max = std.u64.MAX
+            for sample in [
+                Word {}, Word { low: max }, Word { high: 0x8000_0000_0000_0000 },
+                Word { low: 0x0123_4567_89AB_CDEF, high: 0xFEDC_BA98_7654_3210 }, Word { low: max, high: max },
+            ] {
+                assert f.run_wide([sample], mut world, 1) == .Returned(.Some(sample))
+                assert optimized.run_wide([sample], mut world, 1) == .Returned(.Some(sample))
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RepackMismatch { Source, ExtractCount, PlaceCount, LowWidth, HighWidth, SignedLow }
+
+test "wide register halves with different sources, counts or widths stay separate" {
+    let rules = Rules.new(true)?
+    let x = Word { low: 0xFEDC_BA98_7654_3210, high: 0x89AB_CDEF_0123_4567 }
+    let y = Word { low: 1, high: 2 }
+    for mismatch in [RepackMismatch.Source, .ExtractCount, .PlaceCount, .LowWidth, .HighWidth, .SignedLow] {
+        let f = Function.new(0)
+        let a = f.input(.Parameter(0), 16)
+        let b = f.input(.Parameter(1), 16)
+        let low = f.push(.Truncate, if mismatch is .LowWidth { 4 } else { 8 }, [a], 0, NOWHERE)
+        let bottom = f.push(if mismatch is .SignedLow { .SignExtend } else { .ZeroExtend }, 16, [low], 0, NOWHERE)
+        let extract_count = f.push(.Constant, 16, [], if mismatch is .ExtractCount { 63 } else { 64 }, NOWHERE)
+        let shifted = f.push(.Shr, 16, [if mismatch is .Source { b } else { a }, extract_count], 0, NOWHERE)
+        let high = f.push(.Truncate, if mismatch is .HighWidth { 4 } else { 8 }, [shifted], 0, NOWHERE)
+        let extended = f.push(.ZeroExtend, 16, [high], 0, NOWHERE)
+        let place_count = f.push(.Constant, 16, [], if mismatch is .PlaceCount { 63 } else { 64 }, NOWHERE)
+        let top = f.push(.Shl, 16, [extended, place_count], 0, NOWHERE)
+        let packed = f.push(.Or, 16, [top, bottom], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(packed) } })
+        let optimized = f.clone().simplify(rules)
+        assert f.faults() == [] && optimized.faults() == []
+        assert optimized.op(result_of(optimized)?) == .Or
+        let world = World.new()
+        let .Returned(.Some(expected)) = f.run_wide([x, y], mut world, 1) else { fail NotFound {} }
+        assert expected != x
+        assert optimized.run_wide([x, y], mut world, 1) == .Returned(.Some(expected))
+    }
+}
+
+test "repacking both halves of a volatile wide load reads once" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let loaded = f.push(.Load, 16, [address], 0, f.one_origin(0x20))
+    f.mark_volatile(loaded)
+    let packed = repack_register_halves(mut f, loaded, .Sar, .SignExtend, false)
+    f.blocks.push(.{ effects: [loaded], end: .Return { value: .Some(packed) } })
+    let optimized = f.simplify(Rules.new(true)?)
+    let value = result_of(optimized)?
+    assert optimized.faults() == []
+    assert optimized.blocks[0].effects == [value] && optimized.is_volatile(value)
+    assert optimized.addresses(optimized.values[value.index].origin) == [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x20]
+    let world = World.new()
+    let sample = Word { low: 0x0123_4567_89AB_CDEF, high: 0xFEDC_BA98_7654_3210 }
+    world.store(16, 8, sample.low)
+    world.store(24, 8, sample.high)
+    world.trace_limit = 1
+    assert optimized.run_wide([Word { low: 16 }], mut world, 1) == .Returned(.Some(sample))
+    assert world.trace == [MemoryEvent { op: .Load, address: 16, width: 16, value: sample, instruction: .Some(0x20), access: .Volatile }]
+    assert !world.trace_overflow
+}

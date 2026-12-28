@@ -1,0 +1,125 @@
+namespace gutted.ir
+
+@derive(Copy, Eq)
+priv enum BorrowOrderForm { Exact, OtherLow, ReversedLow, SignedLow, OffShift, ReversedHigh, OtherAdjustment, WideSign }
+
+priv fn compare_by_borrow(mut f: Function, x: ValueId, y: ValueId, op: Op, swaps: (bool, bool), form: BorrowOrderForm) -> ValueId {
+    let (swap_outer, swap_overflow) = swaps
+    let (h, l) = order_slices(mut f, x, .Shr, true, 10)
+    let (k, r) = order_slices(mut f, y, if swap_outer { .Sar } else { .Shr }, true, 20)
+    let h = if form is .OffShift {
+        let count = f.push(.Constant, 16, [], 65, NOWHERE)
+        let shifted = f.push(.Shr, 16, [x, count], 0, NOWHERE)
+        f.push(.Truncate, 8, [shifted], 0, NOWHERE)
+    } else { h }
+    let r = if form is .OtherLow {
+        let z = f.input(.Parameter(2), 16)
+        f.push(.Truncate, 8, [z], 0, NOWHERE)
+    } else { r }
+    let low = f.push(if form is .SignedLow { .SignedLess } else { .Less }, 1, if form is .ReversedLow { [r, l] } else { [l, r] }, 0, f.one_origin(30))
+    let borrow = f.push(.ZeroExtend, 8, [low], 0, f.one_origin(31))
+    let difference = f.push(.Sub, 8, [h, k], 0, f.one_origin(32))
+    let flag: Op = if op is .Or { .Less } else { .SignedBorrow }
+    let high = f.push(flag, 1, if form is .ReversedHigh { [k, h] } else { [h, k] }, 0, f.one_origin(33))
+    let step = f.push(flag, 1, [difference, borrow], 0, f.one_origin(34))
+    if op is .Or { return f.push(op, 1, if swap_outer { [step, high] } else { [high, step] }, 0, f.one_origin(39)) }
+
+    let overflow = f.push(.Xor, 1, if swap_overflow { [step, high] } else { [high, step] }, 0, f.one_origin(35))
+    let extra = if form is .OtherAdjustment { f.push(.Constant, 8, [], 0, NOWHERE) } else { borrow }
+    let adjusted = f.push(.Sub, 8, [difference, extra], 0, f.one_origin(36))
+    let size: u8 = if form is .WideSign { 16 } else { 8 }
+    let result = if size == 16 { f.push(.ZeroExtend, 16, [adjusted], 0, NOWHERE) } else { adjusted }
+    let zero = f.push(.Constant, size, [], 0, f.one_origin(37))
+    let sign = f.push(.SignedLess, 1, [result, zero], 0, f.one_origin(38))
+    f.push(op, 1, if swap_outer { [sign, overflow] } else { [overflow, sign] }, 0, f.one_origin(39))
+}
+
+priv fn borrow_order_samples() -> Vec<Word> {
+    let sign = sign_of(8)
+    let max = std.u64.MAX
+    [
+        Word {}, Word { low: 1 }, Word { low: sign - 1 }, Word { low: sign }, Word { low: max },
+        Word { high: 1 }, Word { high: 1, low: max }, Word { high: sign - 1 },
+        Word { high: sign - 1, low: max }, Word { high: sign }, Word { high: sign, low: 1 },
+        Word { high: sign, low: max }, Word { high: max, low: max },
+    ]
+}
+
+test "wide comparisons recover unsigned and signed order from subtraction flags" {
+    let rules = Rules.new(true)?
+    let samples = borrow_order_samples()
+    for (op, swap_outer, swap_overflow, reverse, relation) in [
+        (Op.Or, false, false, false, Op.Less), (.Or, true, false, true, .Less),
+        (.Ne, false, false, false, .SignedLess), (.Ne, false, true, false, .SignedLess),
+        (.Ne, true, false, false, .SignedLess), (.Ne, true, true, true, .SignedLess),
+        (.Xor, true, false, false, .SignedLess), (.Eq, true, true, false, .SignedLessEqual),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        let y = f.input(.Parameter(1), 16)
+        let (left, right) = if reverse { (y, x) } else { (x, y) }
+        let original = compare_by_borrow(mut f, left, right, op, (swap_outer, swap_overflow), .Exact)
+        f.blocks.push(.{ end: .Return { value: .Some(original) } })
+
+        let b = Builder.adopt(f.clone(), rules)
+        let result = b.make(op, 1, f.args(original), 0, f.values[original.index].origin)
+        let (a, c) = if op is .Eq { (right, left) } else { (left, right) }
+        assert b.f.op(result) == relation && b.f.width(result) == 1
+        assert b.f.arg(result, 0) == a && b.f.arg(result, 1) == c
+        let origins: Vec<u64> = if op is .Or {
+            [10, 11, 12, 20, 21, 22, 30, 31, 32, 33, 34, 39]
+        } else { [10, 11, 12, 20, 21, 22, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }
+        assert b.f.addresses(b.f.values[result.index].origin) == origins
+
+        let optimized = f.clone().simplify(rules)
+        let result = result_of(optimized)?
+        assert optimized.op(result) == relation && optimized.values.len() == 3
+        assert optimized.width(optimized.arg(result, 0)) == 16 && optimized.width(optimized.arg(result, 1)) == 16
+        assert optimized.addresses(optimized.values[result.index].origin) == origins
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        for a in samples {
+            for c in samples {
+                let (left, right) = if reverse { (c, a) } else { (a, c) }
+                let signed_lt = (left.high.to_i64(), left.low) < (right.high.to_i64(), right.low)
+                let holds = if op is .Or { left < right } else { signed_lt != (op is .Eq) }
+                let expected = Word { low: bit(holds) }
+                assert f.run_wide([a, c], mut world, 1) == .Returned(.Some(expected))
+                assert optimized.run_wide([a, c], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+test "wide comparisons reject unrelated borrows, slices and overflow flags" {
+    let rules = Rules.new(true)?
+    let samples = borrow_order_samples()
+    for (op, form) in [
+        (Op.Or, BorrowOrderForm.OtherLow), (.Or, .ReversedLow), (.Or, .SignedLow), (.Or, .OffShift),
+        (.Or, .ReversedHigh), (.Ne, .ReversedHigh), (.Ne, .OtherAdjustment), (.Ne, .WideSign),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        let y = f.input(.Parameter(1), 16)
+        let original = compare_by_borrow(mut f, x, y, op, (false, false), form)
+        let origin = f.values[original.index].origin
+        f.blocks.push(.{ end: .Return { value: .Some(original) } })
+        let b = Builder.adopt(f.clone(), rules)
+        assert borrow_order(mut b, op, 1, f.args(original), origin).is_none()
+
+        let optimized = f.clone().simplify(rules)
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        let differs = false
+        for a in samples {
+            for c in samples {
+                let inputs = [a, c, Word {}]
+                let .Returned(.Some(before)) = f.run_wide(inputs, mut world, 1) else { fail NotFound {} }
+                let holds = if op is .Or { a < c } else { (a.high.to_i64(), a.low) < (c.high.to_i64(), c.low) }
+                if before.low != bit(holds) { differs = true }
+                assert optimized.run_wide(inputs, mut world, 1) == .Returned(.Some(before))
+            }
+        }
+        assert differs
+    }
+}

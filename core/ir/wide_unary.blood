@@ -1,0 +1,145 @@
+namespace gutted.ir
+
+priv fn wide_unary_pair(f: Function, id: ValueId) -> Option<(ValueId, ValueId)> {
+    let args = f.args(id)
+    let width = f.width(id)
+    if args.len() != 2 || f.width(args[0]) != width || f.width(args[1]) != width { return .None }
+    .Some((args[0], args[1]))
+}
+
+/// Only the low 64 bits of a high-half operation survive the final shift.
+priv fn wide_unary_literal(f: Function, id: ValueId) -> Option<u64> {
+    if f.constant(id) is .Some(number) { return .Some(number) }
+    if f.width(id) != 16 || f.op(id) != .SignExtend { return .None }
+    let part = f.arg(id, 0)
+    if f.width(part) != 8 { return .None }
+    f.constant(part)
+}
+
+priv fn wide_unary_operand(f: Function, id: ValueId, complement: bool) -> Option<ValueId> {
+    let op = f.op(id)
+    if !(op is .Sub | .Xor | .Mul) { return .None }
+    let (a, c) = wide_unary_pair(f, id)?
+    let fixed = if complement { std.u64.MAX } else { 0u64 }
+    if op is .Sub { return if wide_unary_literal(f, a) == .Some(fixed) { .Some(c) } else { .None } }
+    if complement != (op is .Xor) { return .None }
+    for (x, literal) in [(a, c), (c, a)] {
+        if wide_unary_literal(f, literal) == .Some(std.u64.MAX) { return .Some(x) }
+    }
+    .None
+}
+
+priv fn wide_unary_upper(f: Function, part: ValueId, source: ValueId) -> bool {
+    let shifted = if f.width(part) == 8 && f.op(part) is .Truncate { f.arg(part, 0) } else { part }
+    upper_shift(f, shifted, 16) is .Some(upper) && shifted == upper && f.arg(upper, 0) == source
+}
+
+/// Both the low limb and its wrapping negative are zero in exactly the
+/// same case. Unsigned comparisons with zero and carry out detect the borrow.
+priv fn wide_unary_predicate(f: Function, flag: ValueId, low: ValueId, neg: ValueId, nonzero: bool) -> bool {
+    if f.width(flag) != 1 || !(f.op(flag) is .Eq | .Ne | .Less | .LessEqual | .Carry) { return false }
+    let (a, c) = (f.arg(flag, 0), f.arg(flag, 1))
+    if f.width(a) != 8 || f.width(c) != 8 { return false }
+    match f.op(flag) {
+        .Eq | .Ne => nonzero == (f.op(flag) is .Ne) &&
+            ((a == low || a == neg) && f.constant(c) == .Some(0) || (c == low || c == neg) && f.constant(a) == .Some(0)),
+        .Less => if nonzero { f.constant(a) == .Some(0) && (c == low || c == neg) }
+            else { (a == low || a == neg) && f.constant(c) == .Some(1) },
+        .LessEqual => !nonzero && (a == low || a == neg) && f.constant(c) == .Some(0),
+        .Carry => nonzero && ((a, c) == (low, neg) || (a, c) == (neg, low)),
+        _ => false,
+    }
+}
+
+/// Match a bit, an added negative borrow, or the carry into a complemented
+/// high limb. A widened low negation also encodes the borrow in its high bits.
+priv fn wide_unary_adjustment(f: Function, id: ValueId, low: ValueId, neg: ValueId, negative: bool, nonzero: bool) -> bool {
+    let expected = if negative { std.u64.MAX } else { 1u64 }
+    let size = f.width(id)
+    if f.op(id) is .Select {
+        let (flag, yes, no) = (f.arg(id, 0), f.arg(id, 1), f.arg(id, 2))
+        if f.width(yes) != size || f.width(no) != size { return false }
+        let arms = (wide_unary_literal(f, yes), wide_unary_literal(f, no))
+        return arms == (.Some(expected), .Some(0)) && wide_unary_predicate(f, flag, low, neg, nonzero) ||
+            arms == (.Some(0), .Some(expected)) && wide_unary_predicate(f, flag, low, neg, !nonzero)
+    }
+    let resized = if negative { wide_unary_operand(f, id, false) ?? id } else { id }
+    if f.op(resized) is .ZeroExtend && (!negative || resized != id) {
+        return wide_unary_predicate(f, f.arg(resized, 0), low, neg, nonzero)
+    }
+    if !nonzero { return false }
+    let .Some((shifted, count)) = wide_right_shift(f, id, 16) else { return false }
+    let arithmetic = f.arg(shifted, 0)
+    if count != 64 && count != 127 || count == 127 && negative != (f.op(shifted) is .Sar) || count == 64 && !negative { return false }
+    let .Some(widened) = wide_unary_operand(f, arithmetic, false) else { return false }
+    // Multiplication by a 128-bit constant with only 64 bits set is not
+    // full-width negation. This borrow proof depends on the entire result.
+    f.op(arithmetic) is .Sub && f.constant(f.arg(arithmetic, 0)) == .Some(0) &&
+        f.op(widened) is .ZeroExtend && f.arg(widened, 0) == low
+}
+
+priv fn wide_unary_negated_upper(f: Function, high: ValueId, source: ValueId, low: ValueId, neg: ValueId) -> bool {
+    // -(high + borrow)
+    if wide_unary_operand(f, high, false) is .Some(sum) && f.op(sum) is .Add && wide_unary_pair(f, sum) is .Some((a, c)) {
+        for (part, extra) in [(a, c), (c, a)] {
+            if wide_unary_upper(f, part, source) && wide_unary_adjustment(f, extra, low, neg, false, true) { return true }
+        }
+    }
+    if !(f.op(high) is .Add | .Sub) { return false }
+    let .Some((a, c)) = wide_unary_pair(f, high) else { return false }
+    // Scalar rules turn (-borrow) + (-high) into (-borrow) - high.
+    if f.op(high) is .Sub && wide_unary_upper(f, c, source) && wide_unary_adjustment(f, a, low, neg, true, true) { return true }
+    // -high - borrow, -high + (-borrow), or ~high + (low == 0).
+    for (part, extra) in [(a, c), (c, a)] {
+        if f.op(high) is .Sub && part != a { continue }
+        if wide_unary_operand(f, part, false) is .Some(limb) && wide_unary_upper(f, limb, source) &&
+            wide_unary_adjustment(f, extra, low, neg, f.op(high) is .Add, true) { return true }
+        if f.op(high) is .Add && wide_unary_operand(f, part, true) is .Some(limb) && wide_unary_upper(f, limb, source) &&
+            wide_unary_adjustment(f, extra, low, neg, false, false) { return true }
+    }
+    false
+}
+
+/// Recover a 128-bit complement or negation from two limbs of one SSA value.
+priv fn wide_unary(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if width != 16 || args.len() != 2 || !(op is .Or | .Add | .Xor) { return .None }
+    let f = b.f
+    let (bottom, top) = if f.op(args[0]) is .ZeroExtend { (args[0], args[1]) } else { (args[1], args[0]) }
+    if f.op(bottom) != .ZeroExtend || f.width(bottom) != 16 || f.op(top) != .Shl || f.width(top) != 16 { return .None }
+    let (upper, count) = wide_unary_pair(f, top)?
+    if f.constant(count) != .Some(64) { return .None }
+    let low = f.arg(bottom, 0)
+    if f.width(low) != 8 { return .None }
+    let complement = wide_unary_operand(f, low, true).is_some()
+    let part = wide_unary_operand(f, low, complement)?
+    if f.op(part) != .Truncate { return .None }
+    let source = f.arg(part, 0)
+    if f.width(source) != 16 { return .None }
+    let high = if f.op(upper) is .ZeroExtend | .SignExtend {
+        let narrow = f.arg(upper, 0)
+        if f.width(narrow) != 8 { return .None }
+        if f.op(narrow) is .Truncate && f.width(f.arg(narrow, 0)) == 16 { f.arg(narrow, 0) } else { narrow }
+    } else { upper }
+    if complement {
+        if !wide_unary_upper(f, wide_unary_operand(f, high, true)?, source) { return .None }
+    } else if !wide_unary_negated_upper(f, high, source, part, low) { return .None }
+
+    // The matched expressions have bounded depth. Keep origins on the
+    // replacement without pulling in the retained operand's own origins.
+    let pending: Vec<ValueId> = [bottom, top]
+    let whole = origin
+    for _ in 0..64 {
+        let .Some(id) = pending.try_pop() else {
+            if !complement { return .Some(b.make(.Sub, 16, [b.constant(16, 0, NOWHERE), source], 0, whole)) }
+            let ones = b.constant(16, std.u64.MAX, NOWHERE)
+            let count = b.constant(16, 64, NOWHERE)
+            let shifted = b.make(.Shl, 16, [ones, count], 0, NOWHERE)
+            let mask = b.make(.Or, 16, [shifted, ones], 0, NOWHERE)
+            return .Some(b.make(.Xor, 16, [source, mask], 0, whole))
+        }
+        if id == source { continue }
+        whole = b.f.join_origins(whole, b.f.values[id.index].origin)
+        for arg in b.f.args(id) { pending.push(arg) }
+    }
+    .None
+}

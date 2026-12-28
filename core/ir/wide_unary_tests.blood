@@ -1,0 +1,209 @@
+namespace gutted.ir
+
+priv fn join_unary_limbs(mut f: Function, low: ValueId, high: ValueId, join: Op,
+    placement: u64 = 64, low_extension: Op = .ZeroExtend) -> ValueId {
+    let up = if f.width(high) < 16 { f.push(.SignExtend, 16, [high], 0, f.one_origin(40)) } else { high }
+    let count = f.push(.Constant, 16, [], placement, f.one_origin(41))
+    let top = f.push(.Shl, 16, [up, count], 0, f.one_origin(42))
+    let bottom = f.push(low_extension, 16, [low], 0, f.one_origin(43))
+    f.push(join, 16, if join is .Or { [top, bottom] } else { [bottom, top] }, 0, f.one_origin(44))
+}
+
+priv fn split_complement(mut f: Function, source: ValueId, join: Op, form: u8) -> ValueId {
+    let (h, l) = order_slices(mut f, source, if form == 0 { .Sar } else { .Shr }, form == 0, 10)
+    let ones = f.push(.Constant, 8, [], std.u64.MAX, f.one_origin(20))
+    let low = f.push(.Xor, 8, [ones, l], 0, f.one_origin(30))
+    let upper_mask = if form == 0 { ones } else { f.push(.SignExtend, 16, [ones], 0, f.one_origin(21)) }
+    let high = f.push(.Sub, f.width(h), [upper_mask, h], 0, f.one_origin(31))
+    let part = if form == 1 { f.push(.Truncate, 8, [high], 0, f.one_origin(32)) } else { high }
+    join_unary_limbs(mut f, low, part, join)
+}
+
+test "wide complement recovers both limbs before and after scalar normalization" {
+    let rules = Rules.new(true)?
+    for (join, form) in [(Op.Or, 0u8), (.Add, 1), (.Xor, 2)] {
+        let f = Function.new(0)
+        let source = f.input(.Parameter(0), 16)
+        let joined = split_complement(mut f, source, join, form)
+        f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+        let b = Builder.adopt(f.clone(), rules)
+        let raw = b.make(join, 16, f.args(joined), 0, f.values[joined.index].origin)
+        assert b.f.op(raw) == .Xor && b.f.width(raw) == 16 && b.f.arg(raw, 0) == source
+        let origins = b.f.addresses(b.f.values[raw.index].origin)
+        if form == 0 { assert origins == [10, 11, 12, 20, 30, 31, 40, 41, 42, 43, 44] }
+        else if form == 1 { assert origins == [10, 12, 20, 21, 30, 31, 32, 40, 41, 42, 43, 44] }
+        else { assert origins == [10, 12, 20, 21, 30, 31, 41, 42, 43, 44] }
+
+        let optimized = f.clone().simplify(rules)
+        let result = result_of(optimized)?
+        assert optimized.op(result) == .Xor && optimized.width(result) == 16 && optimized.values.len() == 6
+        assert optimized.op(optimized.arg(result, 0)) == .Input
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        for value in [Word {}, Word { high: sign_of(8) }, Word { low: sign_of(8), high: 1 },
+            Word { low: std.u64.MAX, high: 0x1234_5678_89AB_CDEF }, Word { low: std.u64.MAX, high: std.u64.MAX }] {
+            let expected = Word { low: ~value.low, high: ~value.high }
+            assert f.run_wide([value], mut world, 1) == .Returned(.Some(expected))
+            assert optimized.run_wide([value], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum UnaryBorrowForm { Subtract, NegateSum, AddMask, AddSelect, IncrementComplement, Widened }
+
+priv fn split_unary_negation(mut f: Function, source: ValueId, form: UnaryBorrowForm, join: Op) -> ValueId {
+    let (h, low_src) = order_slices(mut f, source, .Sar, form != .Widened, 10)
+    let zero = f.push(.Constant, 8, [], 0, f.one_origin(20))
+    let low = f.push(.Sub, 8, [zero, low_src], 0, f.one_origin(30))
+    let high = if form is .Widened {
+        let wide_low = f.push(.ZeroExtend, 16, [low_src], 0, f.one_origin(22))
+        let wide_zero = f.push(.Constant, 16, [], 0, f.one_origin(23))
+        let difference = f.push(.Sub, 16, [wide_zero, wide_low], 0, f.one_origin(31))
+        let count = f.push(.Constant, 16, [], 127, f.one_origin(24))
+        let mask = f.push(.Sar, 16, [difference, count], 0, f.one_origin(32))
+        let negated = f.push(.Sub, 16, [wide_zero, h], 0, f.one_origin(33))
+        f.push(.Add, 16, [negated, mask], 0, f.one_origin(34))
+    } else {
+        let flag = match form {
+            .IncrementComplement => f.push(.Eq, 1, [low_src, zero], 0, f.one_origin(31)),
+            .NegateSum => f.push(.Carry, 1, [low_src, low], 0, f.one_origin(31)),
+            .AddMask => f.push(.Less, 1, [zero, low], 0, f.one_origin(31)),
+            _ => f.push(.Less, 1, [zero, low_src], 0, f.one_origin(31)),
+        }
+        let borrow = f.push(.ZeroExtend, 8, [flag], 0, f.one_origin(32))
+        let minus_one = f.push(.Constant, 8, [], std.u64.MAX, f.one_origin(21))
+        let fixed = if form is .IncrementComplement { minus_one } else { zero }
+        match form {
+            .NegateSum => {
+                let sum = f.push(.Add, 8, [borrow, h], 0, f.one_origin(33))
+                f.push(.Mul, 8, [minus_one, sum], 0, f.one_origin(34))
+            },
+            .AddMask | .AddSelect => {
+                let mask = if form is .AddMask { f.push(.Sub, 8, [zero, borrow], 0, f.one_origin(35)) }
+                    else { f.push(.Select, 8, [flag, minus_one, zero], 0, f.one_origin(35)) }
+                let negated = f.push(.Sub, 8, [zero, h], 0, f.one_origin(33))
+                f.push(.Add, 8, [mask, negated], 0, f.one_origin(34))
+            },
+            _ => {
+                let adjusted = f.push(.Sub, 8, [fixed, h], 0, f.one_origin(33))
+                f.push(if form is .IncrementComplement { .Add } else { .Sub }, 8, [adjusted, borrow], 0, f.one_origin(34))
+            },
+        }
+    }
+    join_unary_limbs(mut f, low, high, join)
+}
+
+test "wide negation proves the low borrow in split arithmetic" {
+    let rules = Rules.new(true)?
+    for (form, join) in [(UnaryBorrowForm.Subtract, Op.Or), (.NegateSum, .Add), (.AddMask, .Xor),
+        (.AddSelect, .Or), (.IncrementComplement, .Xor), (.Widened, .Or)] {
+        let f = Function.new(0)
+        let source = f.input(.Parameter(0), 16)
+        let joined = split_unary_negation(mut f, source, form, join)
+        f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+        let b = Builder.adopt(f.clone(), rules)
+        let raw = b.make(join, 16, f.args(joined), 0, f.values[joined.index].origin)
+        assert b.f.op(raw) == .Sub && b.f.width(raw) == 16 && b.f.arg(raw, 1) == source
+        assert b.f.constant(b.f.arg(raw, 0)) == .Some(0)
+        let origins = b.f.addresses(b.f.values[raw.index].origin)
+        if form is .Subtract { assert origins == [10, 11, 12, 20, 30, 31, 32, 33, 34, 40, 41, 42, 43, 44] }
+        if form is .Widened { assert origins == [10, 12, 20, 22, 23, 24, 30, 31, 32, 33, 34, 41, 42, 43, 44] }
+        let optimized = f.clone().simplify(rules)
+        let result = result_of(optimized)?
+        assert optimized.op(result) == .Sub && optimized.width(result) == 16 && optimized.values.len() == 3
+        assert optimized.constant(optimized.arg(result, 0)) == .Some(0) && optimized.op(optimized.arg(result, 1)) == .Input
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        for low in [0u64, 1, sign_of(8) - 1, sign_of(8), std.u64.MAX] {
+            for high in [0u64, 1, sign_of(8) - 1, sign_of(8), std.u64.MAX] {
+                let value = Word { low, high }
+                let expected = Word { low: 0u64.wrapping_sub(low), high: 0u64.wrapping_sub(high).wrapping_sub(bit(low != 0)) }
+                assert f.run_wide([value], mut world, 1) == .Returned(.Some(expected))
+                assert optimized.run_wide([value], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+test "wide unary recovery retains a single volatile load and store" {
+    let rules = Rules.new(true)?
+    for complement in [false, true] {
+        let f = Function.new(0)
+        let from = f.input(.Parameter(0), 8)
+        let to = f.input(.Parameter(1), 8)
+        let source = f.push(.Load, 16, [from], 0, f.one_origin(1))
+        f.mark_volatile(source)
+        let result = if complement { split_complement(mut f, source, .Or, 0) }
+            else { split_unary_negation(mut f, source, .AddSelect, .Xor) }
+        let store = f.push(.Store, 0, [to, result], 0, f.one_origin(2))
+        f.mark_volatile(store)
+        f.blocks.push(.{ effects: [source, store], end: .Return { value: .None } })
+        let optimized = f.simplify(rules)
+        assert optimized.faults() == [] && optimized.blocks[0].effects.len() == 2
+        let (load, write) = (optimized.blocks[0].effects[0], optimized.blocks[0].effects[1])
+        let result = optimized.arg(write, 1)
+        assert optimized.is_volatile(load) && optimized.is_volatile(write)
+        assert optimized.op(result) == (if complement { .Xor } else { .Sub })
+        assert optimized.arg(result, if complement { 0 } else { 1 }) == load
+        let world = World.new()
+        world.trace_limit = 3
+        let value = Word { low: 0x8000_0000_0000_0001, high: 0x1234_5678_89AB_CDEF }
+        let expected = Word { low: if complement { ~value.low } else { 0u64.wrapping_sub(value.low) }, high: ~value.high }
+        world.store(16, 8, value.low)
+        world.store(24, 8, value.high)
+        assert optimized.run([16, 32], mut world, 1) == .Returned(.None)
+        assert world.trace == [memory_event(.Load, 16, 16, value, .Some(1), .Volatile),
+            memory_event(.Store, 32, 16, expected, .Some(2), .Volatile)]
+    }
+}
+
+@derive(Copy, Eq)
+priv enum UnarySplitMismatch { OtherUpper, UpperOffset, UpperWidth, LowerSign, Placement, PartialMask, OtherFlag, SignedFlag, ReversedFlag, MissingBorrow }
+
+test "wide unary recovery preserves mismatched limbs and unproven borrows" {
+    let rules = Rules.new(true)?
+    for mismatch in [UnarySplitMismatch.OtherUpper, .UpperOffset, .UpperWidth, .LowerSign, .Placement, .PartialMask,
+        .OtherFlag, .SignedFlag, .ReversedFlag, .MissingBorrow] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        let y = f.input(.Parameter(1), 16)
+        let size = if mismatch is .UpperWidth { 4u8 } else { 8u8 }
+        let high_src = if mismatch is .OtherUpper { y } else { x }
+        let count = f.push(.Constant, 16, [], if mismatch is .UpperOffset { 63 } else { 64 }, NOWHERE)
+        let shifted = f.push(.Shr, 16, [high_src, count], 0, NOWHERE)
+        let h = f.push(.Truncate, size, [shifted], 0, NOWHERE)
+        let l = f.push(.Truncate, 8, [x], 0, NOWHERE)
+        let complement = !(mismatch is .OtherFlag | .SignedFlag | .ReversedFlag | .MissingBorrow)
+        let (low, high) = if complement {
+            let low_ones = f.push(.Constant, 8, [], std.u64.MAX, NOWHERE)
+            let high_ones = f.push(.Constant, size, [], mask_of(size) - bit(mismatch is .PartialMask), NOWHERE)
+            (f.push(.Xor, 8, [l, low_ones], 0, NOWHERE), f.push(.Xor, size, [h, high_ones], 0, NOWHERE))
+        } else {
+            let zero = f.push(.Constant, 8, [], 0, NOWHERE)
+            let low = f.push(.Sub, 8, [zero, l], 0, NOWHERE)
+            let partial = f.push(.Sub, 8, [zero, h], 0, NOWHERE)
+            let tested = if mismatch is .OtherFlag { f.push(.Truncate, 8, [y], 0, NOWHERE) } else { l }
+            let flag = f.push(if mismatch is .SignedFlag { .SignedLess } else { .Less }, 1,
+                if mismatch is .ReversedFlag { [tested, zero] } else { [zero, tested] }, 0, NOWHERE)
+            let borrow = f.push(.ZeroExtend, 8, [flag], 0, NOWHERE)
+            (low, if mismatch is .MissingBorrow { partial } else { f.push(.Sub, 8, [partial, borrow], 0, NOWHERE) })
+        }
+        let joined = join_unary_limbs(mut f, low, high, .Or, if mismatch is .Placement { 63 } else { 64 },
+            if mismatch is .LowerSign { .SignExtend } else { .ZeroExtend })
+        f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+        let b = Builder.adopt(f.clone(), rules)
+        let raw = b.make(.Or, 16, f.args(joined), 0, NOWHERE)
+        assert raw == joined
+        let optimized = f.clone().simplify(rules)
+        assert f.faults() == [] && optimized.faults() == []
+        assert optimized.op(result_of(optimized)?) == .Or
+        let world = World.new()
+        let a = Word { low: if mismatch is .LowerSign { 1 } else { sign_of(8) }, high: 0xD234_5678_89AB_CDEF }
+        let c = Word { high: 0xAA55_1234_5678_9ABC }
+        let result = f.run_wide([a, c], mut world, 1)
+        let expected = Word { low: if complement { ~a.low } else { 0u64.wrapping_sub(a.low) }, high: ~a.high }
+        assert result != .Returned(.Some(expected))
+        assert optimized.run_wide([a, c], mut world, 1) == result
+    }
+}

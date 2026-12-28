@@ -1,0 +1,103 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv struct SplitShift {
+    op: Op, input: ValueId, literal: ValueId, count: u64
+}
+
+priv fn split_shift_step(f: Function, id: ValueId, width: u8) -> Option<SplitShift> {
+    let op = f.op(id)
+    if f.width(id) != width || !(op is .Shl | .Mul | .Shr | .Sar) { return .None }
+    let (a, c) = (f.arg(id, 0), f.arg(id, 1))
+    let (input, literal) = if op is .Mul && f.op(a) is .Constant { (c, a) } else { (a, c) }
+    if f.width(input) != width || f.width(literal) != width { return .None }
+    let number = f.constant(literal)?
+    // At scalar widths the builder writes a constant left shift as a product.
+    let count = if op is .Mul {
+        if number.popcount() != 1 { return .None }
+        number.trailing_zeros()
+    } else { number }
+    if count == 0 || count >= 8 * width.to_u64() { return .None }
+    .Some(SplitShift { op: if op is .Mul { .Shl } else { op }, input, literal, count })
+}
+
+priv fn split_shift_pair(f: Function, pair: ValueId, half: u8) -> Option<(ValueId, SplitShift, ValueId, SplitShift)> {
+    if f.width(pair) != half || !(f.op(pair) is .Or | .Add | .Xor) { return .None }
+    let (a, c) = (f.arg(pair, 0), f.arg(pair, 1))
+    let (first, second) = (split_shift_step(f, a, half)?, split_shift_step(f, c, half)?)
+    let (left, right, l, r) = if first.op is .Shl { (a, c, first, second) } else { (c, a, second, first) }
+    if l.op != .Shl || r.op != .Shr || l.count + r.count != 8 * half.to_u64() { return .None }
+    .Some((left, l, right, r))
+}
+
+priv fn split_shift_low(f: Function, id: ValueId, width: u8) -> Option<ValueId> {
+    if f.width(id) != width / 2 || f.op(id) != .Truncate { return .None }
+    let source = f.arg(id, 0)
+    if f.width(source) == width { .Some(source) } else { .None }
+}
+
+priv fn split_shift_high(f: Function, id: ValueId, width: u8) -> Option<(ValueId, SplitShift)> {
+    let shifted = split_shift_low(f, id, width)?
+    let half = split_shift_step(f, shifted, width)?
+    if !(half.op is .Shr | .Sar) || half.count != 4 * width.to_u64() { return .None }
+    .Some((shifted, half))
+}
+
+/// Rejoin shifts on the two halves of one SSA value. The complementary
+/// distances make the two terms in the crossed half occupy disjoint bits.
+priv fn wide_shift(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if args.len() != 2 || !(width is 2 | 4 | 8 | 16) || !(op is .Or | .Add | .Xor) { return .None }
+    let (bottom, top) = if b.f.op(args[0]) is .ZeroExtend { (args[0], args[1]) } else { (args[1], args[0]) }
+    if b.f.op(bottom) != .ZeroExtend || b.f.width(bottom) != width { return .None }
+    let half = width / 2
+    let low = b.f.arg(bottom, 0)
+    if b.f.width(low) != half { return .None }
+    let bits = 8 * half.to_u64()
+    // At a one-bit remainder a zero extension followed by scaling can
+    // already be a choice between the high half's unit and zero.
+    let choice = b.f.op(top) == .Select
+    let placed = if choice {
+        let (flag, yes, no) = (b.f.arg(top, 0), b.f.arg(top, 1), b.f.arg(top, 2))
+        if width != 2 || b.f.width(top) != width || b.f.width(flag) != 1 || !b.f.is_bool(flag) ||
+            b.f.constant(yes) != .Some(1u64 << bits) || b.f.constant(no) != .Some(0) { return .None }
+        SplitShift { op: .Shl, input: flag, literal: yes, count: bits }
+    } else { split_shift_step(b.f, top, width)? }
+    if placed.op != .Shl || placed.count != bits { return .None }
+    let upper = placed.input
+    // The final shift discards any sign extension of the upper half.
+    let high = if b.f.op(upper) is .ZeroExtend | .SignExtend { b.f.arg(upper, 0) } else { upper }
+    if high != upper && b.f.width(high) != half { return .None }
+    let whole = origin
+    let (kind, source, count) = if b.f.op(low) is .Shl | .Mul {
+        let main = split_shift_step(b.f, low, half)?
+        let (left, l, right, r) = split_shift_pair(b.f, high, half)?
+        let source = split_shift_low(b.f, main.input, width)?
+        let (extracted, h) = split_shift_high(b.f, l.input, width)?
+        if main.count != l.count || r.input != main.input || h.input != source { return .None }
+        for id in [main.input, main.literal, left, l.input, l.literal, right, r.literal, extracted, h.literal] {
+            whole = b.f.join_origins(whole, b.f.values[id.index].origin)
+        }
+        (Op.Shl, source, main.count)
+    } else {
+        let (left, l, right, r) = split_shift_pair(b.f, low, half)?
+        let source = split_shift_low(b.f, r.input, width)?
+        let (extracted, h) = split_shift_high(b.f, l.input, width)?
+        if h.input != source { return .None }
+        let shifted = without_truncate(b.f, high)
+        let upper_shift = split_shift_step(b.f, shifted, b.f.width(shifted))?
+        if !(upper_shift.op is .Shr | .Sar) { return .None }
+        if shifted == high && b.f.width(high) == half {
+            if upper_shift.input != l.input || upper_shift.count != r.count { return .None }
+        } else {
+            // A shift of the extracted upper half can already be fused with its extraction.
+            if b.f.width(shifted) != width || upper_shift.input != source || upper_shift.count != bits + r.count { return .None }
+        }
+        for id in [left, l.input, l.literal, right, r.input, r.literal, extracted, h.literal, shifted, upper_shift.literal] {
+            whole = b.f.join_origins(whole, b.f.values[id.index].origin)
+        }
+        (upper_shift.op, source, r.count)
+    }
+    for id in [bottom, top, placed.literal, low, upper, high] { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+    if choice { whole = b.f.join_origins(whole, b.f.values[b.f.arg(top, 2).index].origin) }
+    .Some(b.make(kind, width, [source, b.constant(width, count, NOWHERE)], 0, whole))
+}
