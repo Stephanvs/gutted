@@ -1,0 +1,126 @@
+namespace gutted.decompile
+
+/// Recover a complete guarded lookup on the rendering copy. The low-bit
+/// expression reduces every nonzero input to one of the checked singletons.
+priv fn trailing_table_view(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, big: bool,
+) -> Option<gutted.ir.Function> {
+    if f.blocks.len() != 3 || f.float_result.is_some() || !f.blocks.any({ block => !block.effects.is_empty() }) { return .None }
+    let entry = f.blocks[0]
+    let .Branch { condition, yes, no } = entry.end else { return .None }
+    if !entry.effects.is_empty() || yes == no || !f.faults().is_empty() { return .None }
+    let guard = f.op(condition)
+    if !(guard is .Eq | .Ne) { return .None }
+    let (input, zero) = trailing_literal_operand(f, condition)?
+    let width = f.width(input)
+    if zero != 0 || f.op(input) != .Input || !(width is 4 | 8) { return .None }
+    let bits = width.to_u64() * 8
+
+    let (on_zero, on_nonzero) = if guard == .Eq { (yes, no) } else { (no, yes) }
+    let empty = f.blocks[on_zero.index]
+    let lookup = f.blocks[on_nonzero.index]
+    if !empty.effects.is_empty() || lookup.effects.is_empty() || lookup.effects.len() > 2 { return .None }
+    let .Return { value: .Some(zero_result) } = empty.end else { return .None }
+    if f.width(zero_result) != width || f.constant(zero_result) != .Some(bits) { return .None }
+    let .Return { value: .Some(result) } = lookup.end else { return .None }
+    if f.width(result) != width || f.op(result) != .ZeroExtend { return .None }
+    let load = f.arg(result, 0)
+    if !trailing_ordinary_load(f, load, 1) || lookup.effects[lookup.effects.len() - 1] != load { return .None }
+
+    let address = f.arg(load, 0)
+    if f.width(address) != 8 || f.op(address) != .Add { return .None }
+    let (encoded, base) = trailing_literal_operand(f, address)?
+    let index = if width == 4 {
+        if f.op(encoded) != .ZeroExtend { return .None }
+        f.arg(encoded, 0)
+    } else { encoded }
+    let shift = if width == 4 { 27u64 } else { 58u64 }
+    if f.width(index) != width || f.op(index) != .Shr || f.constant(f.arg(index, 1)) != .Some(shift) { return .None }
+    let product = f.arg(index, 0)
+    if f.op(product) != .Mul { return .None }
+    let (a, b) = (f.arg(product, 0), f.arg(product, 1))
+    let (low_bit, factor) = if f.op(a) == .And { (a, b) } else { (b, a) }
+    if !trailing_isolated_bit(f, low_bit, input) { return .None }
+
+    let multiplier = if lookup.effects.len() == 1 {
+        f.constant(factor)?
+    } else {
+        if lookup.effects[0] != factor || !trailing_ordinary_load(f, factor, width) { return .None }
+        let pool = f.constant(f.arg(factor, 0))?
+        let value = immutable_scalar(mut lens, pool, width, big)?
+        let bytes: [u8; 8] = [0; 8]
+        if !trailing_file_bytes(mut lens, gutted.model.Address.new(pool), mut bytes[..width.to_u64()]) { return .None }
+        value
+    }
+    let table = gutted.model.Address.new(base)
+    let mapping = text_mapping(mut lens, table)?
+    if !immutable_text_range(mut lens, table, mapping, bits) { return .None }
+    let bytes: [u8; 64] = [0; 64]
+    if !trailing_file_bytes(mut lens, table, mut bytes[..bits]) ||
+        !trailing_singletons_match(bytes[..bits], multiplier, width, shift) { return .None }
+
+    let view = f.clone()
+    let origin = gutted.ir.NOWHERE
+    let (live, _) = f.live_values(f.order())
+    for id in live {
+        let v = f.values[id.index]
+        origin = view.join_origins(origin, v.origin)
+        origin = view.join_origins(origin, v.source_origin())
+    }
+    for block in f.blocks { origin = view.join_origins(origin, block.end_origin) }
+    let count = view.push(.TrailingZeros, width, [input], 0, origin)
+    view.blocks = [gutted.ir.Block { end: .Return { value: .Some(count) }, end_origin: origin }]
+    view = view.normalize(gutted.ir.Rules.none())
+    if !view.faults().is_empty() { return .None }
+    .Some(move view)
+}
+
+priv fn trailing_literal_operand(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<(gutted.ir.ValueId, u64)> {
+    let (a, b) = (f.arg(id, 0), f.arg(id, 1))
+    if f.constant(b) is .Some(number) { return .Some((a, number)) }
+    .Some((b, f.constant(a)?))
+}
+
+priv fn trailing_ordinary_load(f: gutted.ir.Function, id: gutted.ir.ValueId, width: u8) -> bool {
+    f.op(id) == .Load && f.width(id) == width && f.values[id.index].access == .Ordinary &&
+        f.width(f.arg(id, 0)) == 8
+}
+
+priv fn trailing_isolated_bit(f: gutted.ir.Function, id: gutted.ir.ValueId, input: gutted.ir.ValueId) -> bool {
+    if f.op(id) != .And || f.width(id) != f.width(input) { return false }
+    let (a, b) = (f.arg(id, 0), f.arg(id, 1))
+    let negated = if a == input { b } else if b == input { a } else { return false }
+    if f.op(negated) == .Sub {
+        return f.constant(f.arg(negated, 0)) == .Some(0) && f.arg(negated, 1) == input
+    }
+    if f.op(negated) != .Mul { return false }
+    let .Some((operand, factor)) = trailing_literal_operand(f, negated) else { return false }
+    operand == input && factor == gutted.ir.mask_of(f.width(input))
+}
+
+/// Require the mapped bytes to agree with the file, even when an edit to
+/// the multiplier and table together would describe another valid lookup.
+priv fn trailing_file_bytes(mut lens: gutted.model.Lens, at: gutted.model.Address, mut bytes: [u8]) -> bool {
+    let .Some(mapping) = lens.region_at(at) else { return false }
+    if mapping.value.hex_pairs { return false }
+    let .Some(file) = lens.file_address(at) else { return false }
+    let raw: [u8; 64] = [0; 64]
+    let size = bytes.len()
+    if size > raw.len() || gutted.model.Extent.new(at, size).is_none() ||
+        gutted.model.Extent.new(file, size).is_none() { return false }
+    if lens.read(at, mut bytes) != size || lens.read(file, mut raw[..size]) != size { return false }
+    for i in 0..size {
+        let offset = at.space.at(at.offset() + i)
+        if lens.file_address(offset) != .Some(file.space.at(file.offset() + i)) || bytes[i] != raw[i] { return false }
+    }
+    !lens.was_limited()
+}
+
+@overflow(wrap)
+priv fn trailing_singletons_match(bytes: [u8], multiplier: u64, width: u8, shift: u64) -> bool {
+    for bit in 0..bytes.len() {
+        let hash = ((1u64 << bit) * multiplier & gutted.ir.mask_of(width)) >> shift
+        if hash >= bytes.len() || bytes[hash].to_u64() != bit { return false }
+    }
+    true
+}

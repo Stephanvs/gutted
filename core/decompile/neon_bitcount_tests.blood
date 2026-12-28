@@ -1,0 +1,129 @@
+namespace gutted.decompile
+
+priv fn count_register_bytes(
+    mut f: gutted.ir.Function, input: gutted.ir.ValueId, width: u32, repeated: bool,
+) -> gutted.ir.ValueId {
+    let place = new_places([(1, 0x5000, width)], false, 1)
+    let reg = gutted.ir.ENTRY
+    let move_to_vector = f.one_origin(0x10)
+    let count = f.one_origin(0x14)
+    let initial = resized(mut f, input, width.to_u8(), move_to_vector)
+    write_place(mut place, mut f, reg, 1, 0x5000, width, initial, move_to_vector)
+    for i in 0..width.to_u64() {
+        let source = if repeated && i == 1 { 0x5000i64 } else { 0x5000 + i.to_i64() }
+        let lane = read_place(mut place, mut f, reg, 1, source, 1, count)
+        let counted = f.push(.PopCount, 1, [lane], 0, count)
+        write_place(mut place, mut f, reg, 1, 0x5000 + i.to_i64(), 1, counted, count)
+    }
+    let sum = f.one_origin(0x18)
+    read_place(mut place, mut f, reg, 1, 0x5000, width, sum)
+}
+
+test "AArch64 byte count and widening reduction recover one scalar count" {
+    for width in [4u8, 8] {
+        let f = gutted.ir.Function.new(0)
+        let x = f.input(.Parameter(0), width)
+        let source_origin = f.one_origin(0x0c)
+        // Make the source definition distinct from the copy into the SIMD register.
+        let mask = f.literal(width, 0x55AA, source_origin)
+        let source = f.push(.Xor, width, [x, mask], 0, source_origin)
+        let vector = count_register_bytes(mut f, source, 8, false)
+        let reduction = f.one_origin(0x18)
+        let bytes = f.literal(1, 1, reduction)
+        let total = lane_operation(mut f, "NEON_uaddlv", [vector, bytes], 2, reduction) ?? fail NotFound {}
+        assert f.op(total) == .PopCount && f.arg(total, 0) == source && f.width(total) == 2
+        let origin = f.values[total.index].origin
+        let expected: Vec<u64> = if width == 4 { [0x0c, 0x10, 0x14, 0x18] } else { [0x0c, 0x14, 0x18] }
+        assert f.addresses(origin) == expected
+        f.blocks.push(.{ end: .Return { value: .Some(total) } })
+        let compact = f.clone().simplify(gutted.ir.Rules.new(true)?)
+        assert [v for v in compact.values if v.op is .PopCount].len() == 1
+        for body in [f, compact] {
+            assert body.faults() == []
+            let world = gutted.ir.World.new()
+            for input in [0u64, 1, 0x80000000, 0x0102_0304_0506_0708, std.u64.MAX] {
+                let expected = ((input & gutted.ir.mask_of(width)) ^ 0x55AA).popcount()
+                assert body.run([input], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+test "AArch64 widening reduction covers both halves of a sixteen-byte count" {
+    let f = gutted.ir.Function.new(0)
+    let lo = f.input(.Parameter(0), 8)
+    let hi = f.input(.Parameter(1), 8)
+    let origin = f.one_origin(0x10)
+    let shift = f.literal(16, 64, origin)
+    let upper = f.push(.Shl, 16, [resized(mut f, hi, 16, origin), shift], 0, origin)
+    let source = f.push(.Or, 16, [resized(mut f, lo, 16, origin), upper], 0, origin)
+    let vector = count_register_bytes(mut f, source, 16, false)
+    let reduction = f.one_origin(0x18)
+    let bytes = f.literal(1, 1, reduction)
+    let total = lane_operation(mut f, "NEON_uaddlv", [vector, bytes], 2, reduction) ?? fail NotFound {}
+    assert f.op(total) == .PopCount && f.width(f.arg(total, 0)) == 16 && f.width(total) == 2
+    f.blocks.push(.{ end: .Return { value: .Some(total) } })
+    assert f.faults() == []
+    let world = gutted.ir.World.new()
+    for (x, y) in [(0u64, 0u64), (0, std.u64.MAX), (std.u64.MAX, 0), (std.u64.MAX, std.u64.MAX), (0x1234, 0x5555)] {
+        assert f.run([x, y], mut world, 1) == .Returned(.Some(x.popcount() + y.popcount()))
+    }
+}
+
+test "AArch64 reduction keeps an ordinary sum when a count byte uses another lane" {
+    let f = gutted.ir.Function.new(0)
+    let x = f.input(.Parameter(0), 8)
+    let vector = count_register_bytes(mut f, x, 8, true)
+    let reduction = f.one_origin(0x18)
+    let bytes = f.literal(1, 1, reduction)
+    let total = lane_operation(mut f, "NEON_uaddlv", [vector, bytes], 2, reduction) ?? fail NotFound {}
+    assert f.op(total) == .Add && lane_popcount(mut f, vector, bytes, reduction).is_none()
+    f.blocks.push(.{ end: .Return { value: .Some(total) } })
+    let world = gutted.ir.World.new()
+    assert f.faults() == []
+    assert f.run([0x00ff], mut world, 1) == .Returned(.Some(9))
+    assert f.run([0xff00], mut world, 1) == .Returned(.Some(0))
+}
+
+test "AArch64 reduction leaves another use of the packed byte counts intact" {
+    let f = gutted.ir.Function.new(0)
+    let x = f.input(.Parameter(0), 8)
+    let flag = f.input(.Parameter(1), 1)
+    let vector = count_register_bytes(mut f, x, 8, false)
+    let reduction = f.one_origin(0x18)
+    let bytes = f.literal(1, 1, reduction)
+    let total = lane_operation(mut f, "NEON_uaddlv", [vector, bytes], 2, reduction) ?? fail NotFound {}
+    assert f.op(total) == .PopCount
+    let packed = gutted.ir.BlockId { index: 1 }
+    let scalar = gutted.ir.BlockId { index: 2 }
+    f.blocks.push(.{ end: .Branch { condition: flag, yes: packed, no: scalar }, end_origin: f.one_origin(0x1c) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(vector) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(total) } })
+    assert f.faults() == []
+    let world = gutted.ir.World.new()
+    assert f.run([0x807f_4020_1008_0402, 1], mut world, 3) == .Returned(.Some(0x0107_0101_0101_0101))
+    assert f.run([0x807f_4020_1008_0402, 0], mut world, 3) == .Returned(.Some(14))
+}
+
+test "AArch64 reduction keeps both paths when a branch skips the byte count" {
+    let f = gutted.ir.Function.new(0)
+    let x = f.input(.Parameter(0), 8)
+    let flag = f.input(.Parameter(1), 1)
+    let counted = count_register_bytes(mut f, x, 8, false)
+    let counted_path = gutted.ir.BlockId { index: 1 }
+    let direct_path = gutted.ir.BlockId { index: 2 }
+    let join = gutted.ir.BlockId { index: 3 }
+    let reduction = f.one_origin(0x18)
+    let vector = f.push(.Phi, 8, [counted, x], 0, reduction)
+    let bytes = f.literal(1, 1, reduction)
+    let result = lane_operation(mut f, "NEON_uaddlv", [vector, bytes], 2, reduction) ?? fail NotFound {}
+    assert f.op(result) == .Add
+    f.blocks.push(.{ end: .Branch { condition: flag, yes: counted_path, no: direct_path } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+    f.blocks.push(.{ before: [counted_path, direct_path], phis: [vector], end: .Return { value: .Some(result) } })
+    let world = gutted.ir.World.new()
+    assert f.faults() == []
+    assert f.run([0x0203, 0], mut world, 4) == .Returned(.Some(5))
+    assert f.run([0x0203, 1], mut world, 4) == .Returned(.Some(3))
+}

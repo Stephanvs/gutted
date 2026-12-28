@@ -126,6 +126,10 @@ The pass preserves blocks with multiple predecessors, phis, effects or a divisio
 
 **Next.** The unit that owns the rules adds a third property. For each pair of rows whose left sides overlap, both orders should lead to the same result. Pairs that do not are a list to look at, because then the output depends on the order of the table.
 
+The IR counts trailing zero bits in the original operand width. For zero the result is 8, 16, 32, 64 or 128. A [masked population count](../../core/ir/trailing_zero_mask.blood) can produce the same result. The [software population count](../../core/ir/swar_popcount.blood) checks the source, masks and shifts at every stage of the reduction. On AArch64, [byte counts followed by a widening sum](../../core/decompile/neon_bitcount.blood) can use one scalar count when every source byte contributes exactly once.
+
+Two whole-function patterns change only the C view. A [shift loop](../../core/decompile/trailing_loop.blood) must insert a high bit on each iteration so that zero stops after one word's worth of shifts. A [table lookup](../../core/decompile/trailing_table.blood) must return the width for zero and isolate the lowest set bit otherwise. This leaves only 32 or 64 possible nonzero operands of the multiplication. Gutted checks the table result for every one of them against the file-backed, immutable data. The interpreter retains the original loop or memory reads.
+
 ## 4. Memory
 
 **The stack pointer** is an input value. Every address in the frame is that input plus a constant after simplification, whatever register holds it, so a frame pointer needs no special case. Planned: `and rsp, -16`, with the alignment that the convention promises.
@@ -240,7 +244,7 @@ Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang 
 
 5. The [record cases](../../tools/roundtrip/records.c) exercise 36 functions on optimized x86-64, AArch64 and RV64 code. The driver imports the authored header and checks the C export for one definition per record, fixed and variable indices through padded structures and unions, enum comparisons with exact and ambiguous low-byte projections, bit fields, volatile access counts and store order. The [runner](../../tools/roundtrip/compare_records.c) checks field layout, return bits, memory writes and guard bytes over 65,536 inputs per target and host optimization level. This adds 393,216 record vectors.
 
-6. The [34 wide integer functions](../../tools/roundtrip/wide.c) and [five byte operations](../../tools/roundtrip/bytes.c) follow the same header import and C export path. The runners check both halves of a 128-bit result, comparisons against two-word literals, aligned stack arguments, RV64 register and stack splits, bounded string scans, zero-length scans and fills, and the difference between overlapping forward copies and moves.
+6. The [34 wide integer functions](../../tools/roundtrip/wide.c) and [eight byte operations](../../tools/roundtrip/bytes.c) follow the same header import and C export path. The runners check both halves of a 128-bit result, comparisons against two-word literals, aligned stack arguments, RV64 register and stack splits, bounded string scans, zero-length scans and fills, and the difference between overlapping forward copies and moves. The byte scans also check the returned end address and a count that includes the terminator.
 
 7. For Linux RV64, the driver builds [15 integer functions](../../tools/roundtrip/integer.c) and [24 scalar floating-point functions](../../tools/roundtrip/scalars.c) at both optimization levels. The scalar suite runs separately for LP64, LP64F and LP64D. The native runners check the regenerated C at both levels, giving 348,576 comparisons. Cases include a ninth floating-point argument with and without integer registers left, mixed calls and values kept across a call.
 
@@ -249,6 +253,8 @@ Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang 
 9. The [bitcast suite](../../tools/roundtrip/bitcast.c) checks transfers between floating-point and integer registers. The [runner](../../tools/roundtrip/compare_bitcast.c) compares raw bits for 4,096 inputs per precision, including signaling NaNs. It checks signs, exponents, significands and masked values across the same targets and optimization levels for 983,040 comparisons.
 
 10. The [fused suite](../../tools/roundtrip/fused.c) pairs each sign combination of a fused multiply-add with a separate product and sum. The [runner](../../tools/roundtrip/compare_fused.c) uses a volatile rounded product as the reference for separate instructions. It compares exact bits except when both results are NaNs. Cancellation, intermediate overflow, signed zeros and deterministic random triples give 10,225,280 comparisons. Run this suite alone with `blood run gutted.tools.roundtrip.main -- fused`.
+
+11. The [bit operations suite](../../tools/roundtrip/bitops.c) compares two trailing-zero idioms and two magnitude calculations at 32 and 64 bits. The [runner](../../tools/roundtrip/compare_bitops.c) checks zero, every individual set bit, signed limits and deterministic random inputs. The driver requires a guarded count and rejects residual table addresses before executing the recovered C. Both target and host optimization levels across three architectures give 393,216 comparisons.
 
 The comparison only covers the branches those inputs reach. [Separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 

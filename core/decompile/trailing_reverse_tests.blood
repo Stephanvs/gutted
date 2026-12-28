@@ -1,0 +1,122 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum ReverseVariant { Exact, WrongMask, WrongShift, OtherWord, NarrowPart, Partial }
+
+priv fn reversal_fixture(
+    mut f: gutted.ir.Function, input: gutted.ir.ValueId, variant: ReverseVariant,
+    products: bool, commute: bool,
+) -> gutted.ir.ValueId {
+    let width = f.width(input)
+    let low_masks = [
+        0x5555_5555_5555_5555u64, 0x3333_3333_3333_3333, 0x0F0F_0F0F_0F0F_0F0F,
+        0x00FF_00FF_00FF_00FF, 0x0000_FFFF_0000_FFFF, 0x0000_0000_FFFF_FFFF,
+    ]
+    let stages = if width == 4 { 5u32 } else { 6u32 }
+    let all = gutted.ir.mask_of(width)
+    let word = input
+    for stage in 0u32..stages {
+        if stage == 0 && variant == .Partial { continue }
+        let origin = f.one_origin(0x100 + 4 * stage.to_u64())
+        let lower = word
+        let upper = word
+        if stage != stages - 1 {
+            let low = low_masks[stage] & all
+            let high = all ^ low
+            let low = if stage == 0 && variant == .WrongMask { low ^ 1 } else { low }
+            let low = f.push(.Constant, width, [], low, origin)
+            let high = f.push(.Constant, width, [], high, origin)
+            let other = if stage == 0 && variant == .OtherWord { f.input(.Register(8), width) } else { word }
+            let args = if commute { [low, other] } else { [other, low] }
+            lower = f.push(.And, width, args, 0, origin)
+            upper = f.push(.And, width, [word, high], 0, origin)
+        }
+        let distance = 1u64 << stage
+        let right = if stage == 0 && variant == .WrongShift { distance + 1 } else { distance }
+        let right = f.push(.Constant, width, [], right, origin)
+        let left = f.push(.Constant, width, [], if products { 1u64 << distance } else { distance }, origin)
+        let left_op: gutted.ir.Op = if products { .Mul } else { .Shl }
+        let args = if products && commute { [left, lower] } else { [lower, left] }
+        let left = f.push(left_op, width, args, 0, origin)
+        let right = if stage == 0 && variant == .NarrowPart {
+            let narrow = width / 2
+            let upper = f.push(.Truncate, narrow, [upper], 0, origin)
+            let right = f.push(.Constant, narrow, [], distance, origin)
+            let right = f.push(.Shr, narrow, [upper, right], 0, origin)
+            f.push(.ZeroExtend, width, [right], 0, origin)
+        } else {
+            f.push(.Shr, width, [upper, right], 0, origin)
+        }
+        word = f.push(.Or, width, if commute { [left, right] } else { [right, left] }, 0, origin)
+    }
+    word
+}
+
+test "full bit reversal followed by CLZ recovers CTZ at the original width" {
+    for width in [4u8, 8] {
+        for products in [true, false] {
+            for commute in [true, false] {
+                let f = gutted.ir.Function.new(0x100)
+                let input = f.input(.Register(0), width)
+                let reversed = reversal_fixture(mut f, input, .Exact, products, commute)
+                let count = f.push(.LeadingZeros, width, [reversed], 0, f.one_origin(0x120))
+                let dead = f.push(.LeadingZeros, width, [reversed], 0, f.one_origin(0x124))
+                f.blocks.push(.{ end: .Return { value: .Some(count) } })
+                assert f.faults() == []
+                let original = f.clone()
+                assert recover_trailing_reverse(mut f)
+                assert !recover_trailing_reverse(mut f)
+                assert f.faults() == []
+                assert f.op(count) == .TrailingZeros && f.width(count) == width && f.args(count) == [input]
+                assert f.op(dead) == .LeadingZeros
+                let stages = if width == 4 { 5u64 } else { 6u64 }
+                let origins = [0x100 + 4 * stage for stage in 0..stages]
+                origins.push(0x120)
+                assert f.addresses(f.values[count.index].origin) == origins
+                let bits = 8 * width.to_u64()
+                let world = gutted.ir.World.new()
+                assert original.run([0], mut world, 1) == .Returned(.Some(bits))
+                assert f.run([0], mut world, 1) == .Returned(.Some(bits))
+                for index in 0..bits {
+                    assert original.run([1u64 << index], mut world, 1) == .Returned(.Some(index))
+                    assert f.run([1u64 << index], mut world, 1) == .Returned(.Some(index))
+                }
+            }
+        }
+    }
+}
+
+test "reverse CTZ preserves another use of the reverse and evaluates the input call once" {
+    let f = gutted.ir.Function.new(0x100)
+    f.calls.push(.{ target: .Some(0x200), instruction: 0xFC })
+    let input = f.push(.Call, 8, [], 0, f.one_origin(0xFC))
+    let reversed = reversal_fixture(mut f, input, .Exact, true, false)
+    let count = f.push(.LeadingZeros, 8, [reversed], 0, f.one_origin(0x120))
+    let sum = f.push(.Add, 8, [count, reversed], 0, f.one_origin(0x124))
+    f.blocks.push(.{ effects: [input], end: .Return { value: .Some(sum) } })
+    let before = gutted.ir.World.new()
+    let expected = f.run([], mut before, 1)
+    assert recover_trailing_reverse(mut f)
+    assert f.faults() == [] && f.args(sum) == [count, reversed] && f.args(count) == [input]
+    assert f.op(reversed) == .Or && f.blocks[0].effects == [input]
+    assert f.addresses(f.values[input.index].origin) == [0xFC]
+    let after = gutted.ir.World.new()
+    assert f.run([], mut after, 1) == expected
+    assert after.calls == before.calls && after.calls.len() == 1
+}
+
+test "reverse CTZ leaves incomplete or inexact stages as leading-zero counts" {
+    for variant in [ReverseVariant.WrongMask, .WrongShift, .OtherWord, .NarrowPart, .Partial] {
+        for width in [4u8, 8] {
+            let f = gutted.ir.Function.new(0x100)
+            let input = f.input(.Register(0), width)
+            let reversed = reversal_fixture(mut f, input, variant, true, false)
+            let count = f.push(.LeadingZeros, width, [reversed], 0, f.one_origin(0x120))
+            f.blocks.push(.{ end: .Return { value: .Some(count) } })
+            assert f.faults() == []
+            assert !recover_trailing_reverse(mut f)
+            assert f.op(count) == .LeadingZeros && f.args(count) == [reversed]
+            assert f.addresses(f.values[count.index].origin) == [0x120]
+        }
+    }
+}
