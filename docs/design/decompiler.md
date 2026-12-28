@@ -190,6 +190,8 @@ Functions that call each other are one unit. The analysis starts with no paramet
 
 The ARMv7 processor description serves both AAPCS variants. Gutted selects a variant only after matching the register layout and the ELF32 EABI5 flags. `Convention.from_library` and `Convention.locations` let the lifter and the argument-storage request share that selection. A failed binding on a selected profile produces an unsupported location for the entire signature.
 
+The integer binder rounds the next core register up to an even number for an eight-byte scalar. If this leaves only the stack, the entire argument occupies one aligned slot. A skipped register stays unused. The lifter joins the low and high words at entry, passes both words at calls and reads `r0:r1` for a doubleword result. Outgoing stack loads form each address at pointer width. The checker independently places the words and fills the skipped register with a distinct value to catch accidental reads.
+
 The loader retains each `$a`, `$t` or `$d` mapping until the next marker or the end of its section. The mapping is independent of a data type or a decoded instruction. At each reachable A32 word, the lifter checks the four bytes against the mapped instruction set, executable regions, authoritative covers and point context. A conflicting marker or unproved mode change stops the lift. The link proof uses the target before the processor masks its low bit. A stack reload must read the incoming link from an aligned, private slot whose contents survived every path to the exit.
 
 ## 6. Types

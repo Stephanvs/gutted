@@ -36,11 +36,13 @@ Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
 ### ARM32 in A32 mode
 
-Gutted recognizes little-endian ELF32 files with EABI version 5 and an explicit base or VFP calling convention. Both variants pass the first four integer or pointer arguments in `r0` through `r3`. Further arguments start at the incoming stack pointer. For instance, in [`i386_stack_args`](../../tools/roundtrip/i386.c) compiled for ARM, the signed halfword `e` occupies the word at `sp+0`, and the last argument `h` is at `sp+12`. `gut argument-storage NAME` shows these locations for a stored prototype.
+Gutted recognizes little-endian ELF32 files with EABI version 5 and an explicit base or VFP calling convention. Both variants pass up to four integer or pointer words in `r0` through `r3`. Further arguments start at the incoming stack pointer. For instance, in [`i386_stack_args`](../../tools/roundtrip/i386.c) compiled for ARM, the signed halfword `e` occupies the word at `sp+0`, and the last argument `h` is at `sp+12`. `gut argument-storage NAME` shows these locations for a stored prototype.
+
+A declared 64-bit integer occupies `r0:r1`, `r2:r3` or an eight-byte-aligned stack slot. The low word comes first. In [`arm_pair_r1_hole`](../../tools/roundtrip/arm_pair.c), `lead` uses `r0`, `value` skips `r1` and uses `r2:r3`, and `tail` starts at `sp+0`. A 64-bit result uses `r0:r1`. Run `blood run gutted.tools.roundtrip.main -- arm_pair` to check the register gaps and stack alignment.
 
 Run `blood run gutted.tools.roundtrip.main -- i386` to compile those examples for both A32 variants and compare the recovered C with the originals. The `i386_pointers` and `rv32` suites also exercise A32 memory access, loops and stack arguments.
 
-The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a call can remain unresolved. Fixed signatures currently accept one-, two- and four-byte integers and 32-bit pointers. Floating-point, aggregate and variadic signatures remain unsupported here.
+The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a call can remain unresolved. Fixed signatures currently accept one-, two-, four- and eight-byte integers and 32-bit pointers. Floating-point, aggregate and variadic signatures remain unsupported here.
 
 ### Linux RV32
 
