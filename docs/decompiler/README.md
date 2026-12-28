@@ -40,7 +40,9 @@ Gutted recognizes little-endian ELF32 files with EABI version 5 and an explicit 
 
 A declared 64-bit integer occupies `r0:r1`, `r2:r3` or an eight-byte-aligned stack slot. The low word comes first. In [`arm_pair_r1_hole`](../../tools/roundtrip/arm_pair.c), `lead` uses `r0`, `value` skips `r1` and uses `r2:r3`, and `tail` starts at `sp+0`. A 64-bit result uses `r0:r1`. Run `blood run gutted.tools.roundtrip.main -- arm_pair` to check the register gaps and stack alignment.
 
-Run `blood run gutted.tools.roundtrip.main -- i386` to compile those examples for both A32 variants and compare the recovered C with the originals. The `i386_pointers` and `rv32` suites also exercise A32 memory access, loops and stack arguments.
+The [stack selection example](../../tools/roundtrip/rv32_wide.c) can compile to a choice of two addresses followed by a load. Gutted recovers a choice between the two 64-bit arguments when both addresses refer to declared, nonvolatile parameter slots and neither address escapes. The `rv32_wide` suite checks this case.
+
+Run `blood run gutted.tools.roundtrip.main -- i386` to compare recovered integer functions with the originals on both A32 variants. The `i386_pointers` and `rv32` suites also exercise A32 memory access, loops and stack arguments.
 
 The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a call can remain unresolved. Fixed signatures currently accept one-, two-, four- and eight-byte integers and 32-bit pointers. Floating-point, aggregate and variadic signatures remain unsupported here.
 
@@ -66,11 +68,11 @@ For a declared `const char *`, Gutted can replace a byte-at-a-time loop with `__
 
 Variadic signatures, quad-precision calling conventions and reduced-register RV32E are outside this model. Missing ELF flags also prevent selecting this convention.
 
-### Read 64-bit arithmetic on i386 and RV32
+### Read 64-bit arithmetic on i386, RV32 and A32
 
 When a declaration identifies both halves of a 64-bit value, Gutted can recover a product, negation, signed or unsigned comparison, and logical shifts with a variable count. It can also follow two carries or borrows in one calculation. For example, the [addition fixture](../../tools/roundtrip/pair_math.c) returns `a + b + (carry & 1)`. The mask shows that only the low bit of the third argument contributes.
 
-Run `blood run gutted.tools.roundtrip.main -- pair_math` to compile the examples for i386, RV32IM and RV32IMAC and compare the recovered C with [independent calculations on smaller words](../../tools/roundtrip/compare_pair_math.c). If the two halves use different sources or the shift counts disagree, the individual operations can remain visible.
+Run `blood run gutted.tools.roundtrip.main -- pair_math` to compile the examples for i386, RV32IM, RV32IMAC and both A32 calling conventions. The test compares the recovered C with [independent calculations on smaller words](../../tools/roundtrip/compare_pair_math.c). If the two halves use different sources or the shift counts disagree, the individual operations can remain visible.
 
 The [bit operations and comparisons](../../tools/roundtrip/pair_bits.c) show how Gutted recovers arithmetic right shifts, rotations, byte swaps, signed and unsigned minimum and maximum, and comparisons with 64-bit constants. For example, a pair of shifts with a separate path for a count of zero can become `__builtin_rotateleft64(value, count)`. A bounded arithmetic shift retains its `count & 63` even when the machine tests the sign and shifts the complemented value on one path. Run `blood run gutted.tools.roundtrip.main -- pair_bits` to check the output against [word-by-word calculations](../../tools/roundtrip/compare_pair_bits.c).
 
