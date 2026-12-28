@@ -49,7 +49,7 @@ int function_1001b30(int *a, int b, int c) {
 
 **Pure values float.** `Builder.make` returns the existing value when the same operation on the same operands is there already, folds constants, and applies the rules. Dead code needs no pass, because nothing copies a value that nobody reads.
 
-**Division is the exception.** It can fault, so it remembers its block in `Value.number`, and nobody may compute it before that block has run. A division by a constant other than 0 is free.
+**Integer division** records its home block index plus one in `Value.number`. A zero value means there is no guard. When requested on x86, [division preservation](../../core/ir/ordered_division.blood) schedules potentially faulting divisions alongside the other effects before simplification. The lifter uses the bits read from the result registers to choose a single representative for the quotient and remainder of one instruction. A proven nonzero divisor releases the effect. The original effect site stays separate from the origins contributed by later rewrites.
 
 **An edit is an append and a redirect.** Both cost a constant amount. `Function.normalize` then copies what is still in use into a new function, follows the redirects, and joins blocks. Nobody maintains lists of uses, and the old function is still there to compare with. A copy costs about 5 to 10 microseconds for each value.
 
@@ -138,7 +138,7 @@ The pass preserves blocks with multiple predecessors, phis, effects or a divisio
 
 **Globals** are loads and stores at constant addresses. The [constant reader](../../core/decompile/constants.blood) can show a scalar load as a literal in C while retaining its address, origin and position in SSA. Every byte must belong to one readable, immutable region with file backing. The reader checks the target byte order, data definitions, imports and overlapping fixups. Reading through the program lens makes a byte edit invalidate the result. General global naming and propagation through the graph remain open.
 
-**Volatile memory** needs one more kind of effect, which counts as used even when nobody reads its result. The region says which addresses these are.
+**Volatile memory** keeps the load or store at its original position. The [access pass](../../core/decompile/volatile.blood) checks overlapping data declarations and qualified parameters, including [private stack spills](../../core/decompile/volatile_spills.blood). The memory trace records the value, width, address and exact transfer instruction. Ordinary unused reads can also remain observable on request.
 
 ## 5. Calls
 
@@ -230,7 +230,7 @@ Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang 
 
 4. The [floating-point cases](../../tools/roundtrip/float_comparisons.c) run with explicit NaN guards and with `--hide-nan-checks`. The [runner](../../tools/roundtrip/compare_float_comparisons.c) pairs eight inputs on each side for all six relations, an unordered test and a conditional store. Six more functions use inferred signatures to classify both signs of nine magnitudes, including subnormal boundaries and quiet and signaling NaNs. Across both Linux targets and both target and host optimization levels this adds 9,920 comparisons, for 705,920 in total.
 
-5. The [record cases](../../tools/roundtrip/records.c) exercise 13 functions on optimized x86-64 and AArch64 code. The driver imports the authored header and checks the C export for one definition per record, exact volatile access counts and store order. The [runner](../../tools/roundtrip/compare_records.c) checks field layout, return bits, memory writes and guard bytes over 65,536 inputs per target and host optimization level. This adds 262,144 record vectors.
+5. The [record cases](../../tools/roundtrip/records.c) exercise 17 functions on optimized x86-64 and AArch64 code. The driver imports the authored header and checks the C export for one definition per record, element paths through arrays of padded structures and unions, exact volatile access counts and store order. The [runner](../../tools/roundtrip/compare_records.c) checks field layout, return bits, memory writes and guard bytes over 65,536 inputs per target and host optimization level. This adds 262,144 record vectors.
 
 The comparison only covers the branches those inputs reach. [Separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 
