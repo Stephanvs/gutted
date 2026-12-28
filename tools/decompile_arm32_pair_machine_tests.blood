@@ -1,0 +1,147 @@
+namespace gutted.tools.decompile
+
+priv const ARM_PAIR_ENTRY: u64 = 0x1000
+priv const ARM_PAIR_STOP: u64 = 0x2000
+priv const ARM_PAIR_STACK: u64 = 0x8000
+
+priv struct ArmPairSample {
+    code: Vec<u8>
+    prototype: gutted.model.Prototype
+    locations: Vec<(gutted.ir.Input, Option<gutted.decompile.UpperHalf>)>
+    registers: [u64; 4]
+    stack: [u64; 4] = [0; 4]
+    arguments: Vec<u64>
+    expected: u64
+}
+
+priv fn arm_pair_emulate(
+    p: gutted.processors.Processor, regs: [gutted.pcode.Varnode], sample: ArmPairSample, seed: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    e.state.write(.{ space: ram, offset: ARM_PAIR_ENTRY, size: sample.code.len().to_u32() }, sample.code)?
+    for i in 0u64..4 {
+        e.state.set(regs[i], sample.registers[i])?
+        e.state.set(.{ space: ram, offset: ARM_PAIR_STACK + 4 * i, size: 4 }, sample.stack[i])?
+    }
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    e.state.set(sp, ARM_PAIR_STACK)?
+    e.state.set(lr, ARM_PAIR_STOP)?
+    // Vary incidental flag reads independently of the argument registers.
+    e.set_filling(.Some(.{ seed, registers: true, regions: [] }))
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_PAIR_ENTRY)
+    context.set(variables[mode], 0)
+    e.jump_with(p, ARM_PAIR_ENTRY, context)
+    e.finish_at(ARM_PAIR_STOP)
+    assert e.run(p, 16) == .Finished
+    let read = e.filled_reads()
+    assert read.count == read.first.len() && read.first.all({ item => item.place.size == 1 })
+    assert e.state.get(sp) == .Some(ARM_PAIR_STACK) && e.state.get(lr) == .Some(ARM_PAIR_STOP)
+    let low = e.state.get(regs[0]) ?? fail NotFound {}
+    let high = e.state.get(regs[1]) ?? fail NotFound {}
+    low | high << 32
+}
+
+priv fn arm_pair_ir(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, regs: [gutted.pcode.Varnode], sample: ArmPairSample,
+) fails { NotFound } {
+    let entry = gutted.model.Address.new(ARM_PAIR_ENTRY)
+    let program = code_fragment(sample.code.clone(), [
+        .Mode { at: entry, mode: .{ variable: "TMode", value: 0 } },
+        .Prototype { at: entry, prototype: sample.prototype.clone() },
+    ])
+    let answer = d.pseudocode(mut gutted.model.Lens.new(program), ARM_PAIR_ENTRY)
+    assert answer.troubles.is_empty() && answer.tree.recovered_prototype().ok() == .Some(sample.prototype.clone())
+
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_PAIR_ENTRY, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+        let returned = f.blocks.find_index({ block => block.end is .Return { value: .Some(_) } }) ?? fail NotFound {}
+        let value = f.blocks[returned].end.reads() ?? fail NotFound {}
+        assert f.width(value) == 8
+
+        let world = gutted.ir.World.new()
+        for i in 0u64..4 { world.store(ARM_PAIR_STACK + 4 * i, 4, sample.stack[i]) }
+        let inputs = [match input {
+            .Parameter(index) => sample.arguments[index],
+            .StackPointer => ARM_PAIR_STACK,
+            .Stack(offset) => world.load(ARM_PAIR_STACK.wrapping_add(offset.to_u64()), 8),
+            .Register(offset) if offset == lr.offset => ARM_PAIR_STOP,
+            .Register(offset) => if regs.find_index({ reg => reg.offset == offset }) is .Some(i) { sample.registers[i] } else { 0u64 },
+        } for input in f.inputs]
+        assert f.run(inputs, mut world, 32) == .Returned(.Some(sample.expected))
+    }
+}
+
+test "A32 integer pairs use even register lanes and eight-aligned stack storage" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let regs: Vec<gutted.pcode.Varnode> = []
+        for i in 0u64..4 { regs.push(p.register_named("r$i") ?? fail NotFound {}) }
+        let (r0, r1, r2, r3) = (regs[0].offset, regs[1].offset, regs[2].offset, regs[3].offset)
+        let number = gutted.model.Type.Integer { size: 4, signed: false }
+        let pair = gutted.model.Type.Integer { size: 8, signed: false }
+        let signed_pair = gutted.model.Type.Integer { size: 8, signed: true }
+        let left: u64 = 0x1122_3344_5566_7788
+        let right: u64 = 0xA1B2_C3D4_E5F6_0718
+        let marker: u64 = 0xDEAD_BEEF
+        let stacked: u64 = 0x9ABC_DEF0_1234_5678
+
+        let samples: Vec<ArmPairSample> = [
+            .{
+                // eor r0,r0,r2; eor r1,r1,r3; bx lr.
+                code: [0x02, 0x00, 0x20, 0xE0, 0x03, 0x10, 0x21, 0xE0, 0x1E, 0xFF, 0x2F, 0xE1],
+                prototype: .{ result: pair.clone(), parameters: [
+                    .{ name: "left", of: pair.clone() }, .{ name: "right", of: pair.clone() }
+                ] },
+                locations: [(.Register(r0), .Some(.Register(r1))), (.Register(r2), .Some(.Register(r3)))],
+                registers: [0x5566_7788, 0x1122_3344, 0xE5F6_0718, 0xA1B2_C3D4],
+                arguments: [left, right], expected: left ^ right,
+            },
+            .{
+                // eor r0,r0,r2; mov r1,r3; bx lr. The padding register r1 is poisoned.
+                code: [0x02, 0x00, 0x20, 0xE0, 0x03, 0x10, 0xA0, 0xE1, 0x1E, 0xFF, 0x2F, 0xE1],
+                prototype: .{ result: signed_pair.clone(), parameters: [
+                    .{ name: "marker", of: number.clone() }, .{ name: "value", of: signed_pair.clone() }
+                ] },
+                locations: [(.Register(r0), .None), (.Register(r2), .Some(.Register(r3)))],
+                registers: [marker, 0xBAAD_F00D, 0xE5F6_0718, 0xA1B2_C3D4],
+                arguments: [marker, right], expected: right ^ marker,
+            },
+            .{
+                // ldr r12,[sp]; ldr r0,[sp,#8]; ldr r1,[sp,#12]; eor r0,r0,r12; bx lr.
+                code: [
+                    0x00, 0xC0, 0x9D, 0xE5, 0x08, 0x00, 0x9D, 0xE5, 0x0C, 0x10, 0x9D, 0xE5,
+                    0x0C, 0x00, 0x20, 0xE0, 0x1E, 0xFF, 0x2F, 0xE1
+                ],
+                prototype: .{ result: pair.clone(), parameters: [
+                    .{ name: "a", of: number.clone() }, .{ name: "b", of: number.clone() },
+                    .{ name: "c", of: number.clone() }, .{ name: "d", of: number.clone() },
+                    .{ name: "marker", of: number.clone() }, .{ name: "value", of: pair.clone() }
+                ] },
+                locations: [
+                    (.Register(r0), .None), (.Register(r1), .None), (.Register(r2), .None), (.Register(r3), .None),
+                    (.Stack(0), .None), (.Stack(8), .None)
+                ],
+                registers: [11, 22, 33, 44],
+                stack: [marker, 0xBEEF_F00D, 0x1234_5678, 0x9ABC_DEF0],
+                arguments: [11, 22, 33, 44, marker, stacked], expected: stacked ^ marker,
+            },
+        ]
+        for detail in [0x0500_0200u32, 0x0500_0400] {
+            let machine = gutted.library.Machine { container: .Elf, bits: 32, number: 40, detail }
+            let spec = gutted.library.open_convention(p, "default", .Some(machine)) ?? fail NotFound {}
+            let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+            for sample in samples {
+                assert gutted.decompile.scalar_locations(p, spec, sample.prototype) == .Some(sample.locations.clone())
+                for seed in [11u64, 82] { assert arm_pair_emulate(p, regs, sample, seed)? == sample.expected }
+                arm_pair_ir(p, d, regs, sample)?
+            }
+        }
+    } }
+}
