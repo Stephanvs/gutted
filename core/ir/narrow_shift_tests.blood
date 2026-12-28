@@ -1,0 +1,150 @@
+namespace gutted.ir
+
+priv fn narrow_shift_immediate(mut f: Function, op: Op, source: ValueId, literal: u64) -> ValueId {
+    let width = f.width(source)
+    let immediate = f.push(.Constant, width, [], literal, NOWHERE)
+    f.push(op, width, [source, immediate], 0, NOWHERE)
+}
+
+test "a mask only narrows a logical right shift when it discards all bits from the high word" {
+    let rules = Rules.new(true)?
+    for (mask, narrowed) in [(0x5555_5555u64, true), (0xd555_5555, false)] {
+        let f = Function.new(0)
+        let word = f.input(.Parameter(0), 8)
+        let count = f.push(.Constant, 8, [], 1, f.one_origin(1))
+        let shifted = f.push(.Shr, 8, [word, count], 0, f.one_origin(2))
+        let low = f.push(.Truncate, 4, [shifted], 0, f.one_origin(3))
+        let literal = f.push(.Constant, 4, [], mask, f.one_origin(4))
+        let masked = f.push(.And, 4, [low, literal], 0, f.one_origin(5))
+        f.blocks.push(.{ end: .Return { value: .Some(masked) } })
+
+        let optimized = f.clone().simplify(rules)
+        let result = result_of(optimized)?
+        assert optimized.faults() == [] && optimized.op(result) == .And
+        let inner = optimized.arg(result, 0)
+        if narrowed {
+            assert optimized.op(inner) == .Shr && optimized.width(inner) == 4
+            assert optimized.op(optimized.arg(inner, 0)) == .Truncate
+            assert optimized.addresses(optimized.values[result.index].origin) == [1, 2, 3, 4, 5]
+        } else {
+            assert optimized.op(inner) == .Truncate
+            assert optimized.op(optimized.arg(inner, 0)) == .Shr && optimized.width(optimized.arg(inner, 0)) == 8
+        }
+        let world = World.new()
+        for value in [0u64, 1, 2, 0x8000_0000, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
+            let expected = Outcome.Returned(.Some((value >> 1) & mask))
+            assert f.run([value], mut world, 1) == expected
+            assert optimized.run([value], mut world, 1) == expected
+        }
+    }
+}
+
+test "truncation narrows right shifts of bounded sums and keeps a carry into the high word" {
+    let rules = Rules.new(true)?
+    for (mask, narrowed) in [(0x3333_3333u64, true), (0xf333_3333, false)] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 8)
+        let y = f.input(.Parameter(1), 8)
+        let left = narrow_shift_immediate(mut f, .And, x, mask)
+        let right = narrow_shift_immediate(mut f, .And, y, mask)
+        let sum = f.push(.Add, 8, [left, right], 0, f.one_origin(6))
+        let shifted = narrow_shift_immediate(mut f, .Shr, sum, 4)
+        let low = f.push(.Truncate, 4, [shifted], 0, f.one_origin(7))
+        f.blocks.push(.{ end: .Return { value: .Some(low) } })
+
+        let optimized = f.clone().simplify(rules)
+        let result = result_of(optimized)?
+        assert optimized.faults() == []
+        if narrowed {
+            assert optimized.op(result) == .Shr && optimized.width(result) == 4
+            assert optimized.addresses(optimized.values[result.index].origin) == [6, 7]
+        } else {
+            assert optimized.op(result) == .Truncate
+            let wide = optimized.arg(result, 0)
+            assert optimized.op(wide) == .Shr && optimized.width(wide) == 8
+        }
+        let world = World.new()
+        for (x, y) in [(0u64, 0u64), (mask, 1), (mask, mask), (0x1234_5678_ffff_ffff, 0xffff_ffff_1234_5678)] {
+            let expected = Outcome.Returned(.Some((((x & mask) + (y & mask)) >> 4) & mask_of(4)))
+            assert f.run([x, y], mut world, 1) == expected
+            assert optimized.run([x, y], mut world, 1) == expected
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum MixedSwarInput { Word, Complement, Isolated }
+
+priv fn mixed_swar_word(mut f: Function, input: ValueId, form: MixedSwarInput) -> (ValueId, ValueId, ValueId) {
+    let wide = f.push(.SignExtend, 8, [input], 0, NOWHERE)
+    if form is .Word { return (input, wide, wide) }
+    let ones = f.push(.Constant, 8, [], mask_of(8), NOWHERE)
+    let seed = if form is .Complement {
+        let complement = f.push(.Sub, 8, [ones, wide], 0, NOWHERE)
+        let previous = narrow_shift_immediate(mut f, .Add, input, mask_of(4))
+        let extended = f.push(.SignExtend, 8, [previous], 0, NOWHERE)
+        f.push(.And, 8, [complement, extended], 0, NOWHERE)
+    } else {
+        let negative = narrow_shift_immediate(mut f, .Mul, input, mask_of(4))
+        let extended = f.push(.SignExtend, 8, [negative], 0, NOWHERE)
+        let isolated = f.push(.And, 8, [wide, extended], 0, NOWHERE)
+        f.push(.Add, 8, [isolated, ones], 0, NOWHERE)
+    }
+    let low = f.push(.Truncate, 4, [seed], 0, NOWHERE)
+    let pair_input = if form is .Isolated { f.push(.SignExtend, 8, [low], 0, NOWHERE) } else { seed }
+    (low, seed, pair_input)
+}
+
+priv fn mixed_swar_count(mut f: Function, input: ValueId, form: MixedSwarInput) -> ValueId {
+    let (low, wide, pair_input) = mixed_swar_word(mut f, input, form)
+    let shifted = narrow_shift_immediate(mut f, .Shr, wide, 1)
+    let shifted_low = f.push(.Truncate, 4, [shifted], 0, NOWHERE)
+    let m1 = 0x5555_5555u64
+    let m2 = 0x3333_3333u64
+    let deduct = narrow_shift_immediate(mut f, .And, shifted_low, m1)
+    let wide_deduct = narrow_shift_immediate(mut f, .And, shifted, m1)
+    let pair = f.push(.Sub, 4, [low, deduct], 0, NOWHERE)
+    let wide_pair = f.push(.Sub, 8, [pair_input, wide_deduct], 0, NOWHERE)
+
+    let wide_right = narrow_shift_immediate(mut f, .Shr, wide_pair, 2)
+    let right = f.push(.Truncate, 4, [wide_right], 0, NOWHERE)
+    let quad_low = narrow_shift_immediate(mut f, .And, pair, m2)
+    let quad_high = narrow_shift_immediate(mut f, .And, right, m2)
+    let quad = f.push(.Add, 4, [quad_low, quad_high], 0, NOWHERE)
+    let wide_quad_low = narrow_shift_immediate(mut f, .And, wide_pair, m2)
+    let wide_quad_high = narrow_shift_immediate(mut f, .And, wide_right, m2)
+    let wide_quad = f.push(.Add, 8, [wide_quad_low, wide_quad_high], 0, NOWHERE)
+
+    let wide_upper_nibble = narrow_shift_immediate(mut f, .Shr, wide_quad, 4)
+    let upper_nibble = f.push(.Truncate, 4, [wide_upper_nibble], 0, NOWHERE)
+    let nibbles = f.push(.Add, 4, [quad, upper_nibble], 0, NOWHERE)
+    let bytes = narrow_shift_immediate(mut f, .And, nibbles, 0x0f0f_0f0f)
+    let product = narrow_shift_immediate(mut f, .Mul, bytes, 0x0101_0101)
+    narrow_shift_immediate(mut f, .Shr, product, 24)
+}
+
+test "RV64 mixed width SWAR reduces to a single word for all three count operands" {
+    let rules = Rules.new(true)?
+    for form in [MixedSwarInput.Word, .Complement, .Isolated] {
+        let f = Function.new(0)
+        let input = f.input(.Parameter(0), 4)
+        let count = mixed_swar_count(mut f, input, form)
+        f.blocks.push(.{ end: .Return { value: .Some(count) } })
+
+        let optimized = f.clone().simplify(rules)
+        assert f.faults() == [] && optimized.faults() == []
+        assert optimized.values.all({ value => value.width == 4 })
+        let world = World.new()
+        for x in [0u64, 1, 2, 3, 0x7fff_ffff, 0x8000_0000, 0x8000_0001, 0xffff_ffff, 0xaaaa_aaaa, 0x5555_5555] {
+            let expected = if form is .Word { x.popcount() } else if x == 0 { 32 } else { x.trailing_zeros() }
+            assert f.run([x], mut world, 1) == .Returned(.Some(expected))
+            assert optimized.run([x], mut world, 1) == .Returned(.Some(expected))
+        }
+        for bit in 0u64..32 {
+            let x = 1u64 << bit
+            let expected = if form is .Word { 1 } else { bit }
+            assert f.run([x], mut world, 1) == .Returned(.Some(expected))
+            assert optimized.run([x], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}
