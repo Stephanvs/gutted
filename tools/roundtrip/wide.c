@@ -33,3 +33,42 @@ unsigned __int128 wide_from_halves(unsigned long long high, unsigned long long l
 }
 
 unsigned long long wide_high_half(unsigned __int128 value) { return (unsigned long long)(value >> 64); }
+
+unsigned __int128 wide_stack_five(unsigned long long first, unsigned long long second, unsigned long long third,
+                                 unsigned long long fourth, unsigned long long fifth,
+                                 unsigned __int128 value, unsigned long long tail)
+{
+    return value ^ tail;
+}
+
+unsigned __int128 wide_stack_seven(unsigned long long first, unsigned long long second, unsigned long long third,
+                                  unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                  unsigned long long seventh, unsigned __int128 value, unsigned long long tail)
+{
+    return value ^ tail;
+}
+
+unsigned __int128 wide_stack_nine(unsigned long long first, unsigned long long second, unsigned long long third,
+                                 unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                 unsigned long long seventh, unsigned long long eighth, unsigned long long ninth,
+                                 unsigned __int128 value, unsigned long long tail)
+{
+    return value ^ tail;
+}
+
+unsigned __int128 wide_stack_many(unsigned __int128 first, unsigned __int128 second, unsigned __int128 third,
+                                 unsigned __int128 fourth, unsigned __int128 fifth, unsigned __int128 sixth)
+{
+    return fifth + sixth;
+}
+
+unsigned __int128 wide_rotate_left(unsigned __int128 value) { return (value << 17) | (value >> 111); }
+unsigned __int128 wide_rotate_right(unsigned __int128 value) { return (value >> 29) | (value << 99); }
+unsigned __int128 wide_swap_halves(unsigned __int128 value) { return (value << 64) | (value >> 64); }
+
+unsigned __int128 wide_swap_bytes(unsigned __int128 value)
+{
+    unsigned long long low = __builtin_bswap64((unsigned long long)(value >> 64));
+    unsigned long long high = __builtin_bswap64((unsigned long long)value);
+    return ((unsigned __int128)high << 64) | low;
+}

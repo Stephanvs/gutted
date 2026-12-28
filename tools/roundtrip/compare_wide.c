@@ -22,6 +22,14 @@
 #define wide_mix recovered_wide_mix
 #define wide_from_halves recovered_wide_from_halves
 #define wide_high_half recovered_wide_high_half
+#define wide_stack_five recovered_wide_stack_five
+#define wide_stack_seven recovered_wide_stack_seven
+#define wide_stack_nine recovered_wide_stack_nine
+#define wide_stack_many recovered_wide_stack_many
+#define wide_rotate_left recovered_wide_rotate_left
+#define wide_rotate_right recovered_wide_rotate_right
+#define wide_swap_halves recovered_wide_swap_halves
+#define wide_swap_bytes recovered_wide_swap_bytes
 #include <recovered.h>
 #undef wide_identity
 #undef wide_xor
@@ -42,6 +50,14 @@
 #undef wide_mix
 #undef wide_from_halves
 #undef wide_high_half
+#undef wide_stack_five
+#undef wide_stack_seven
+#undef wide_stack_nine
+#undef wide_stack_many
+#undef wide_rotate_left
+#undef wide_rotate_right
+#undef wide_swap_halves
+#undef wide_swap_bytes
 
 #define MATCHES_SIGNATURE(name, type) __builtin_types_compatible_p(__typeof__(&recovered_##name), type)
 #define CHECK_SIGNATURE(name) _Static_assert(MATCHES_SIGNATURE(name, __typeof__(&name)), #name " signature")
@@ -68,6 +84,18 @@ CHECK_SIGNATURE(wide_signed_shift_right);
 CHECK_SCALAR_SIGNATURE(wide_mix, unsigned __int128 (*)(uint64_t, unsigned __int128, uint64_t));
 CHECK_SCALAR_SIGNATURE(wide_from_halves, unsigned __int128 (*)(uint64_t, uint64_t));
 CHECK_SCALAR_SIGNATURE(wide_high_half, uint64_t (*)(unsigned __int128));
+CHECK_SCALAR_SIGNATURE(wide_stack_five, unsigned __int128 (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                            unsigned __int128, uint64_t));
+CHECK_SCALAR_SIGNATURE(wide_stack_seven, unsigned __int128 (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                             uint64_t, uint64_t, unsigned __int128, uint64_t));
+CHECK_SCALAR_SIGNATURE(wide_stack_nine, unsigned __int128 (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                            uint64_t, uint64_t, uint64_t, uint64_t,
+                                                            unsigned __int128, uint64_t));
+CHECK_SIGNATURE(wide_stack_many);
+CHECK_SIGNATURE(wide_rotate_left);
+CHECK_SIGNATURE(wide_rotate_right);
+CHECK_SIGNATURE(wide_swap_halves);
+CHECK_SIGNATURE(wide_swap_bytes);
 
 struct Halves {
     uint64_t high;
@@ -171,6 +199,23 @@ int main(void)
         CHECK(wide_mix, right.low, a, right.high);
         CHECK(wide_from_halves, left.high, right.low);
         CHECK(wide_high_half, a);
+
+        uint64_t slots[9];
+        uint64_t slot_value = right.high;
+        for (unsigned slot = 0; slot < sizeof slots / sizeof *slots; ++slot) {
+            slot_value += UINT64_C(0x9e3779b97f4a7c15);
+            slots[slot] = slot_value;
+        }
+        CHECK(wide_stack_five, slots[0], slots[1], slots[2], slots[3], slots[4], a, right.low);
+        CHECK(wide_stack_seven, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], a, right.low);
+        CHECK(wide_stack_nine, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7], slots[8],
+              a, right.low);
+        CHECK(wide_stack_many, pack((struct Halves){slots[0], slots[1]}), pack((struct Halves){slots[2], slots[3]}),
+              pack((struct Halves){slots[4], slots[5]}), pack((struct Halves){slots[6], slots[7]}), a, b);
+        CHECK(wide_rotate_left, a);
+        CHECK(wide_rotate_right, a);
+        CHECK(wide_swap_halves, a);
+        CHECK(wide_swap_bytes, a);
     }
     puts("65536 wide vectors passed");
     return 0;
