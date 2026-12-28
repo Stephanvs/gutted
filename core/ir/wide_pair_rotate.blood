@@ -1,0 +1,230 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv struct PairRotateChoice { branch: BlockId, join: BlockId, flag: ValueId, yes: u32, no: u32 }
+
+priv struct PairRotatePath {
+    flag: ValueId, zero: u32, active: u32, raw: ValueId, six: ValueId,
+    choices: Vec<PairRotateChoice>,
+}
+
+priv fn pair_rotate_zero_test(f: Function, flag: ValueId) -> Option<(ValueId, bool)> {
+    if !(f.op(flag) is .Eq | .Ne) { return .None }
+    let (a, c) = (pair_shift_arg(f, flag, 0), pair_shift_arg(f, flag, 1))
+    let (word, zero) = if f.constant(a) == .Some(0) { (c, a) } else { (a, c) }
+    if f.constant(zero) != .Some(0) { return .None }
+    .Some((word, f.op(flag) is .Eq))
+}
+
+priv fn pair_rotate_triangle(f: Function, branch: BlockId) -> Option<PairRotateChoice> {
+    let .Branch { yes, no, .. } = f.blocks[branch.index].end else { return .None }
+    for (join, passage) in [(yes, no), (no, yes)] {
+        let before = f.blocks[join.index].before
+        if before.len() != 2 || !before.contains(branch) || !before.contains(passage) { continue }
+        if pair_shift_edges(f, join, branch, passage) is .Some((flag, a, c)) {
+            return .Some(PairRotateChoice { branch, join, flag, yes: a, no: c })
+        }
+    }
+    .None
+}
+
+/// The zero path enters the return directly. The other path is a short
+/// chain of triangles with no exceptional exits or effects.
+priv fn pair_rotate_path(f: Function, join: BlockId, branch: BlockId, finish: BlockId) -> Option<PairRotatePath> {
+    let .Branch { condition, yes, no } = f.blocks[branch.index].end else { return .None }
+    let flag = f.settled(condition)
+    let (six, zero_is_yes) = pair_rotate_zero_test(f, flag)?
+    let width = f.width(six)
+    if !(width is 1 | 4) { return .None }
+    let raw = pair_shift_mask(f, six, width, 63)?
+    let (zero, step) = if zero_is_yes { (yes, no) } else { (no, yes) }
+    if zero != join || step == join || step == branch || !f.blocks[step.index].phis.is_empty() ||
+        f.blocks[step.index].before.len() != 1 || f.blocks[step.index].before[0] != branch { return .None }
+    let inactive = if f.blocks[join.index].before[0] == branch { 0u32 } else { 1u32 }
+    let choices: Vec<PairRotateChoice> = []
+    for _ in 0..5 {
+        if !f.blocks[step.index].effects.is_empty() { return .None }
+        if step == finish {
+            if f.blocks[step.index].end != .Jump(join) || choices.len() < 2 { return .None }
+            return .Some(PairRotatePath { flag, zero: inactive, active: 1 - inactive, raw, six, choices: move choices })
+        }
+        let choice = pair_rotate_triangle(f, step)?
+        if choice.join == join || choice.join == branch || choices.any({ old => old.branch == choice.join }) { return .None }
+        choices.push(choice)
+        step = choice.join
+    }
+    .None
+}
+
+priv fn pair_rotate_phi(f: Function, path: PairRotatePath, id: ValueId) -> Option<(ValueId, ValueId, ValueId)> {
+    if f.op(id) != .Phi || f.width(id) != 4 || f.args(id).len() != 2 { return .None }
+    for choice in path.choices {
+        if f.blocks[choice.join.index].phis.contains(id) {
+            return .Some((choice.flag, pair_shift_arg(f, id, choice.yes), pair_shift_arg(f, id, choice.no)))
+        }
+    }
+    .None
+}
+
+priv fn pair_rotate_byte(f: Function, id: ValueId, raw: ValueId) -> bool {
+    let byte = pair_shift_mask(f, id, 1, 63) ?? id
+    f.width(byte) == 1 && (byte == raw || f.op(byte) is .Truncate && pair_shift_arg(f, byte, 0) == raw)
+}
+
+priv fn pair_rotate_x86_count(f: Function, id: ValueId, raw: ValueId, reverse: bool) -> bool {
+    if !reverse { return id == raw || pair_rotate_byte(f, id, raw) }
+    f.op(id) is .Sub && f.width(id) == 1 && f.constant(pair_shift_arg(f, id, 0)) == .Some(64) &&
+        pair_rotate_byte(f, pair_shift_arg(f, id, 1), raw)
+}
+
+priv fn pair_rotate_rv_count(f: Function, path: PairRotatePath, id: ValueId) -> bool {
+    f.width(id) == 4 && (id == path.six || pair_shift_extended(f, id, 4, 1) == .Some(path.six))
+}
+
+/// A small forward shift uses c < 32. For c != 0, the small complementary
+/// shift uses c > 32, including the distinction at c == 32.
+priv fn pair_rotate_small(f: Function, path: PairRotatePath, flag: ValueId, riscv: bool, reverse: bool) -> Option<bool> {
+    if riscv {
+        if !(f.op(flag) is .Less | .SignedLess) { return .None }
+        let (a, c) = (pair_shift_arg(f, flag, 0), pair_shift_arg(f, flag, 1))
+        let (count, limit) = if reverse { (c, a) } else { (a, c) }
+        return if count == path.six && f.constant(limit) == .Some(32) { .Some(true) } else { .None }
+    }
+    let (word, zero_is_true) = pair_rotate_zero_test(f, flag)?
+    let count = pair_shift_mask(f, word, f.width(word), 32)?
+    if pair_rotate_x86_count(f, count, path.raw, reverse) { .Some(zero_is_true) } else { .None }
+}
+
+priv fn pair_rotate_remainder(f: Function, path: PairRotatePath, distance: ValueId, riscv: bool, reverse: bool) -> Option<ValueId> {
+    if !riscv {
+        let n = pair_shift_extended(f, distance, 4, 1)?
+        let count = pair_shift_mask(f, n, 1, 31)?
+        return if pair_rotate_x86_count(f, count, path.raw, reverse) { .Some(n) } else { .None }
+    }
+    if reverse {
+        let negate = pair_shift_mask(f, distance, 4, 31)?
+        let count = pair_constant_operand(f, negate, .Mul, 0xffff_ffff)?
+        return if pair_rotate_rv_count(f, path, count) { .Some(distance) } else { .None }
+    }
+    let n = pair_shift_extended(f, distance, 4, 1) ?? distance
+    if pair_shift_mask(f, n, f.width(n), 31) == .Some(path.raw) { .Some(n) } else { .None }
+}
+
+priv fn pair_rotate_gated(f: Function, path: PairRotatePath, gate: ValueId, main: ValueId, riscv: bool, reverse: bool) -> bool {
+    if f.width(gate) != 4 { return false }
+    if riscv {
+        if f.op(gate) != .And { return false }
+        let (a, c) = (pair_shift_arg(f, gate, 0), pair_shift_arg(f, gate, 1))
+        let sign = if a == main { c } else if c == main { a } else { return false }
+        if f.op(sign) != .Sar || f.constant(pair_shift_arg(f, sign, 1)) != .Some(31) { return false }
+        let biased = pair_shift_arg(f, sign, 0)
+        if reverse {
+            return f.op(biased) == .Sub && f.constant(pair_shift_arg(f, biased, 0)) == .Some(32) &&
+                pair_rotate_rv_count(f, path, pair_shift_arg(f, biased, 1))
+        }
+        let .Some(count) = pair_constant_operand(f, biased, .Add, 0xffff_ffe0) else { return false }
+        return pair_rotate_rv_count(f, path, count)
+    }
+    let (flag, yes, no) = if f.op(gate) is .Select {
+        (pair_shift_arg(f, gate, 0), pair_shift_arg(f, gate, 1), pair_shift_arg(f, gate, 2))
+    } else { pair_rotate_phi(f, path, gate) ?? return false }
+    let .Some(small_is_yes) = pair_rotate_small(f, path, flag, false, reverse) else { return false }
+    let (kept, zero) = if small_is_yes { (yes, no) } else { (no, yes) }
+    kept == main && f.constant(zero) == .Some(0)
+}
+
+priv fn pair_rotate_spill(f: Function, path: PairRotatePath, spill: ValueId, from: ValueId, n: ValueId,
+    kind: Op, riscv: bool, reverse: bool) -> bool {
+    if f.op(spill) != kind || f.width(spill) != 4 { return false }
+    if !riscv { return pair_shift_arg(f, spill, 0) == from && pair_shift_spill(f, spill, kind, from, n, path.raw) }
+    let (input, distance) = (pair_shift_arg(f, spill, 0), pair_shift_arg(f, spill, 1))
+    let .Some(step) = split_shift_step(f, input, 4) else { return false }
+    if step.op != kind || step.input != from || step.count != 1 { return false }
+    let .Some(delta) = pair_shift_mask(f, distance, 4, 31) else { return false }
+    if reverse {
+        let .Some(count) = pair_constant_operand(f, delta, .Add, 0xffff_ffbf) else { return false }
+        return pair_rotate_rv_count(f, path, count)
+    }
+    f.op(delta) == .Sub && f.constant(pair_shift_arg(f, delta, 0)) == .Some(0xffff_ffff) &&
+        pair_rotate_rv_count(f, path, pair_shift_arg(f, delta, 1))
+}
+
+priv fn pair_rotate_half(f: Function, path: PairRotatePath, crossed: ValueId, gate: ValueId, kind: Op,
+    from: ValueId, other: ValueId, riscv: bool, reverse: bool) -> bool {
+    let (flag, yes, no) = pair_rotate_phi(f, path, crossed) ?? return false
+    let small_is_yes = pair_rotate_small(f, path, flag, riscv, reverse) ?? return false
+    let (small, main) = if small_is_yes { (yes, no) } else { (no, yes) }
+    if f.op(main) != kind || pair_shift_arg(f, main, 0) != from || f.op(small) != .Or ||
+        !pair_rotate_gated(f, path, gate, main, riscv, reverse) { return false }
+    let distance = pair_shift_arg(f, main, 1)
+    let n = pair_rotate_remainder(f, path, distance, riscv, reverse) ?? return false
+    let (a, c) = (pair_shift_arg(f, small, 0), pair_shift_arg(f, small, 1))
+    for (near, spill) in [(a, c), (c, a)] {
+        if f.op(near) != kind || pair_shift_arg(f, near, 0) != other || pair_shift_arg(f, near, 1) != distance { continue }
+        let opposite = if kind is .Shl { Op.Shr } else { Op.Shl }
+        if pair_rotate_spill(f, path, spill, from, n, opposite, riscv, reverse) { return true }
+    }
+    false
+}
+
+priv fn pair_rotate_return(f: Function, path: PairRotatePath, join: BlockId, a: ValueId, c: ValueId) -> Option<(Op, ValueId)> {
+    let low = pair_shift_extended(f, a, 8, 4)?
+    let high = pair_shift_extended(f, pair_shift_high_placement(f, c)?, 8, 4)?
+    for phi in [low, high] {
+        if f.op(phi) != .Phi || f.args(phi).len() != 2 || !f.blocks[join.index].phis.contains(phi) { return .None }
+    }
+    let (lo, hi) = (pair_shift_arg(f, low, path.zero), pair_shift_arg(f, high, path.zero))
+    let source = split_shift_low(f, lo, 8)?
+    let (_, upper) = split_shift_high(f, hi, 8)?
+    if f.settled(upper.input) != f.settled(source) { return .None }
+    let (l, h) = (pair_shift_arg(f, low, path.active), pair_shift_arg(f, high, path.active))
+    if f.op(l) != .Or || f.op(h) != .Or { return .None }
+    let (a0, a1) = (pair_shift_arg(f, l, 0), pair_shift_arg(f, l, 1))
+    let (c0, c1) = (pair_shift_arg(f, h, 0), pair_shift_arg(f, h, 1))
+    for (a_gate, a_cross) in [(a0, a1), (a1, a0)] {
+        for (c_gate, c_cross) in [(c0, c1), (c1, c0)] {
+            for riscv in [true, false] {
+                if riscv && path.choices.len() != 2 || !path.choices.all({ choice =>
+                    pair_rotate_small(f, path, choice.flag, riscv, false).is_some() ||
+                    pair_rotate_small(f, path, choice.flag, riscv, true).is_some()
+                }) { continue }
+                if pair_rotate_half(f, path, c_cross, a_gate, .Shl, lo, hi, riscv, false) &&
+                    pair_rotate_half(f, path, a_cross, c_gate, .Shr, hi, lo, riscv, true) { return .Some((.Shl, f.settled(source))) }
+                if pair_rotate_half(f, path, a_cross, c_gate, .Shr, hi, lo, riscv, false) &&
+                    pair_rotate_half(f, path, c_cross, a_gate, .Shl, lo, hi, riscv, true) { return .Some((.Shr, f.settled(source))) }
+            }
+        }
+    }
+    .None
+}
+
+/// Replace the packed return. The machine returns its input on count zero,
+/// and both remaining pieces are logical shifts of that same input.
+priv fn fold_pair_rotate_returns(mut f: Function, order: [BlockId]) {
+    for join in order {
+        let .Return { value: .Some(old) } = f.blocks[join.index].end else { continue }
+        let result = f.settled(old)
+        if f.width(result) != 8 || f.op(result) != .Or || f.blocks[join.index].before.len() != 2 { continue }
+        let (p, q) = (f.blocks[join.index].before[0], f.blocks[join.index].before[1])
+        let path = pair_rotate_path(f, join, p, q) ?? pair_rotate_path(f, join, q, p) ?? continue
+        let (a, c) = (pair_shift_arg(f, result, 0), pair_shift_arg(f, result, 1))
+        let found = pair_rotate_return(f, path, join, a, c) ?? pair_rotate_return(f, path, join, c, a) ?? continue
+        let (kind, source) = found
+        let branch_origin = f.join_origins(f.blocks[p.index].end_origin, f.blocks[q.index].end_origin)
+        let whole = pair_shift_origin(mut f, result, source, path.raw, branch_origin)
+        whole = pair_shift_origin(mut f, path.flag, source, path.raw, whole)
+        for choice in path.choices {
+            for pred in f.blocks[choice.join.index].before {
+                whole = f.join_origins(whole, f.blocks[pred.index].end_origin)
+            }
+            whole = pair_shift_origin(mut f, choice.flag, source, path.raw, whole)
+        }
+        let count = f.push(.ZeroExtend, 8, [path.six], 0, NOWHERE)
+        let width = f.push(.Constant, 8, [], 64, NOWHERE)
+        let rest = f.push(.Sub, 8, [width, count], 0, NOWHERE)
+        let direct = f.push(kind, 8, [source, count], 0, NOWHERE)
+        let opposite = f.push(if kind is .Shl { .Shr } else { .Shl }, 8, [source, rest], 0, NOWHERE)
+        let rotation = f.push(.Or, 8, [direct, opposite], 0, whole)
+        f.blocks[join.index].end = .Return { value: .Some(rotation) }
+    }
+}

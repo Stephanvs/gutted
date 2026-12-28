@@ -1,0 +1,96 @@
+namespace gutted.ir
+
+/// A logical right shift can implement an arithmetic one by complementing
+/// the input and result on the negative path. Each path still shifts a pair
+/// of words, with a separate decision for counts of 32 or more.
+@derive(Copy)
+priv struct ShrPath {
+    branch: BlockId
+    passage: BlockId
+    flag: ValueId
+    small: u32
+    large: u32
+    count: ValueId
+}
+
+priv fn shr_path(f: Function, join: BlockId, a: BlockId, b: BlockId) -> Option<ShrPath> {
+    let (branch, passage) = if f.blocks[a.index].end is .Branch { .. } { (a, b) } else { (b, a) }
+    let head = f.blocks[branch.index]
+    if head.before.len() != 1 || !head.phis.is_empty() || !head.effects.is_empty() { return .None }
+    let (flag, yes, no) = pair_shift_edges(f, join, branch, passage)?
+    let (count, on_yes) = pair_shift_condition(f, flag)?
+    let (small, large) = if on_yes { (yes, no) } else { (no, yes) }
+    .Some(ShrPath { branch, passage, flag, small, large, count })
+}
+
+/// Only the bottom five bits are used within a word. The i386 byte and
+/// its enclosing word must still name the same count as the branch.
+priv fn shr_path_words(f: Function, path: ShrPath, low: ValueId, gate: ValueId) -> Option<(ValueId, ValueId)> {
+    let main = pair_shift_arg(f, low, path.large)
+    if f.op(main) != .Shr || f.width(main) != 4 || pair_shift_gated_lane(f, gate, path.count) != .Some(main) { return .None }
+    let (upper, distance) = (pair_shift_arg(f, main, 0), pair_shift_arg(f, main, 1))
+    let remainder = pair_shift_extended(f, distance, 4, 1) ?? distance
+    let count = pair_shift_mask(f, remainder, f.width(remainder), 31)?
+    if count != path.count && !(f.op(count) is .Truncate && f.width(count) == 1 && pair_shift_arg(f, count, 0) == path.count) {
+        return .None
+    }
+    let crossed = pair_shift_arg(f, low, path.small)
+    if f.op(crossed) != .Or || f.width(crossed) != 4 { return .None }
+    let (a, c) = (pair_shift_arg(f, crossed, 0), pair_shift_arg(f, crossed, 1))
+    for (near, spill) in [(a, c), (c, a)] {
+        if f.op(near) != .Shr || pair_shift_arg(f, near, 1) != distance { continue }
+        if pair_shift_spill(f, spill, .Shl, upper, remainder, path.count) {
+            return .Some((pair_shift_arg(f, near, 0), upper))
+        }
+    }
+    .None
+}
+
+priv fn complement_sar_sign(f: Function, sign: ValueId, source: ValueId, high: ValueId, negative: bool) -> bool {
+    let op = if negative { Op.SignedLess } else { Op.SignedLessEqual }
+    if f.op(sign) != op { return false }
+    let at = if negative { 0u32 } else { 1u32 }
+    let value = pair_shift_arg(f, sign, at)
+    (value == source || value == high) && f.constant(pair_shift_arg(f, sign, 1 - at)) == .Some(0)
+}
+
+/// The positive path contributes two edges to the return. The negative
+/// path joins its low words first, then complements both result words.
+priv fn complement_sar_return(mut f: Function, join: BlockId, result: ValueId) -> Option<ValueId> {
+    let (low, placed) = pair_shift_words(f, result)?
+    let high = pair_shift_extended(f, placed, 8, 4)?
+    let end = f.blocks[join.index]
+    if !end.phis.contains(low) || !end.phis.contains(high) || !end.effects.is_empty() { return .None }
+    let at = end.before.find_index({ id => f.blocks[id.index].before.len() == 2 && f.blocks[id.index].end == .Jump(join) })?
+    let mid = end.before[at]
+    let middle = f.blocks[mid.index]
+    if !middle.effects.is_empty() { return .None }
+    let neg = shr_path(f, mid, middle.before[0], middle.before[1])?
+    let pos = shr_path(f, join, end.before[(at + 1) % 3], end.before[(at + 2) % 3])?
+    if pos.count != neg.count { return .None }
+    let parent = f.blocks[pos.branch.index].before[0]
+    if f.blocks[neg.branch.index].before[0] != parent { return .None }
+    let .Branch { condition, yes, no } = f.blocks[parent.index].end else { return .None }
+    if !((yes == neg.branch && no == pos.branch) || (yes == pos.branch && no == neg.branch)) { return .None }
+
+    let gate = pair_shift_arg(f, high, pos.small)
+    if gate != pair_shift_arg(f, high, pos.large) { return .None }
+    let (l, h) = shr_path_words(f, pos, low, gate)?
+    let source = pair_shift_source(f, l, h)?
+    let sign = f.settled(condition)
+    if !complement_sar_sign(f, sign, source, h, yes == neg.branch) { return .None }
+    let inverted = wide_unary_operand(f, pair_shift_arg(f, low, at.to_u32()), true)?
+    let inverted_gate = wide_unary_operand(f, pair_shift_arg(f, high, at.to_u32()), true)?
+    if !middle.phis.contains(inverted) { return .None }
+    let (nl, nh) = shr_path_words(f, neg, inverted, inverted_gate)?
+    if wide_unary_operand(f, nl, true) != .Some(l) || wide_unary_operand(f, nh, true) != .Some(h) { return .None }
+
+    let whole = NOWHERE
+    for block in [parent, pos.branch, pos.passage, neg.branch, neg.passage, mid] {
+        whole = f.join_origins(whole, f.blocks[block.index].end_origin)
+    }
+    for id in [sign, pos.flag, neg.flag, result] {
+        whole = pair_shift_origin(mut f, id, source, pos.count, whole)
+    }
+    .Some(pair_shift_value(mut f, .Sar, source, pos.count, whole))
+}

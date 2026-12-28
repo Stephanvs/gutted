@@ -1,0 +1,102 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv enum PairSarCase { Exact, WrongCarry, WrongSign, WrongLargeShift, WrongCount, WrongArm, Effect }
+
+priv fn pair_sar_test_pack(mut f: Function, low: ValueId, high: ValueId, origin: OriginId) -> ValueId {
+    let a = f.push(.ZeroExtend, 8, [low], 0, origin)
+    let b = if f.width(high) == 4 { f.push(.ZeroExtend, 8, [high], 0, origin) } else { high }
+    let scale = f.push(.Constant, 8, [], 0x1_0000_0000, NOWHERE)
+    let upper = f.push(.Mul, 8, [b, scale], 0, origin)
+    f.push(.Or, 8, [upper, a], 0, origin)
+}
+
+priv fn pair_sar_returns(bytes: u8, limb_sign: bool, case: PairSarCase) -> Function {
+    let f = Function.new(0)
+    let source = f.input(.Parameter(0), 8)
+    let raw = f.input(.Parameter(1), bytes)
+    f.values[source.index].origin = f.one_origin(0x10)
+    f.values[raw.index].origin = f.one_origin(0x14)
+    let mask = f.push(.Constant, bytes, [], 63, NOWHERE)
+    let count = f.push(.And, bytes, [raw, mask], 0, f.one_origin(0x18))
+    let bias = f.push(.Constant, bytes, [], 32, NOWHERE)
+    let flag_origin = f.one_origin(0x1c)
+    let small = if limb_sign {
+        let bit = f.push(.And, bytes, [raw, bias], 0, flag_origin)
+        f.push(.Ne, 1, [bit, f.push(.Constant, bytes, [], 0, NOWHERE)], 0, flag_origin)
+    } else { f.push(if bytes == 4 { .SignedLess } else { .Less }, 1, [count, bias], 0, flag_origin) }
+    let mask5 = f.push(.Constant, bytes, [], if case is .WrongCount { 15 } else { 31 }, NOWHERE)
+    let remainder = f.push(.And, bytes, [raw, mask5], 0, NOWHERE)
+    let distance = if bytes == 4 { remainder } else { f.push(.ZeroExtend, 4, [remainder], 0, NOWHERE) }
+    let low = f.push(.Truncate, 4, [source], 0, f.one_origin(0x20))
+    let high_bits = f.push(.Shr, 8, [source, f.push(.Constant, 8, [], 32, NOWHERE)], 0, f.one_origin(0x24))
+    let high = f.push(.Truncate, 4, [high_bits], 0, NOWHERE)
+    let shifted_high = f.push(.Sar, 4, [high, distance], 0, f.one_origin(0x28))
+    let shifted_low = f.push(.Shr, 4, [low, distance], 0, f.one_origin(0x2c))
+
+    let full = if bytes == 4 { count } else { f.push(.ZeroExtend, 4, [count], 0, NOWHERE) }
+    let all = f.push(.Constant, 4, [], 0xffff_ffff, NOWHERE)
+    let inverse = f.push(.Sub, 4, [all, full], 0, NOWHERE)
+    let complement = f.push(.And, 4, [inverse, f.push(.Constant, 4, [], 31, NOWHERE)], 0, NOWHERE)
+    let twice = f.push(.Mul, 4, [high, f.push(.Constant, 4, [], if case is .WrongCarry { 1 } else { 2 }, NOWHERE)], 0, NOWHERE)
+    let spill = f.push(.Shl, 4, [twice, complement], 0, f.one_origin(0x30))
+    let crossed = f.push(.Or, 4, [spill, shifted_low], 0, NOWHERE)
+    let small_return = pair_sar_test_pack(mut f, crossed, shifted_high, f.one_origin(0x34))
+    let sign_width: u8 = if limb_sign { 4 } else { 8 }
+    let sign = f.push(.Constant, sign_width, [], sign_width.to_u64() * 8 - if case is .WrongSign { 2u64 } else { 1 }, NOWHERE)
+    let fill = f.push(.Sar, sign_width, [if limb_sign { high } else { source }, sign], 0, f.one_origin(0x38))
+    let large_low = if case is .WrongLargeShift { f.push(.Shr, 4, [high, distance], 0, NOWHERE) } else { shifted_high }
+    let large_return = pair_sar_test_pack(mut f, large_low, fill, f.one_origin(0x3c))
+
+    let little = BlockId { index: 1 }
+    let big = BlockId { index: 2 }
+    let (yes, no) = if limb_sign || case is .WrongArm { (big, little) } else { (little, big) }
+    f.blocks.push(.{ end: .Branch { condition: small, yes, no }, end_origin: flag_origin })
+    f.blocks.push(.{ before: [ENTRY], end: .Return { value: .Some(small_return) }, end_origin: f.one_origin(0x40) })
+    f.blocks.push(.{ before: [ENTRY], end: .Return { value: .Some(large_return) }, end_origin: f.one_origin(0x44) })
+    if case is .Effect {
+        let address = f.push(.Constant, 4, [], 128, NOWHERE)
+        let store = f.push(.Store, 0, [address, shifted_low], 0, f.one_origin(0x48))
+        f.blocks[little.index].effects.push(store)
+    }
+    move f
+}
+
+test "wide IR recovers RV32 variable arithmetic right shifts with separate returns" {
+    let rules = Rules.new(true)?
+    for (width, limb_sign) in [(1u8, false), (4u8, false), (1u8, true)] {
+        let f = pair_sar_returns(width, limb_sign, .Exact)
+        let reduced = f.clone().simplify(rules)
+        let result = result_of(reduced)?
+        assert f.faults().is_empty() && reduced.faults().is_empty()
+        assert reduced.blocks.len() == 1 && reduced.op(result) == .Sar && reduced.width(result) == 8
+        let origins = reduced.addresses(reduced.values[result.index].origin)
+        assert [0x1cu64, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40, 0x44].all({ at => origins.contains(at) })
+        assert !origins.contains(0x10) && !origins.contains(0x14)
+        let world = World.new()
+        for value in [0u64, 1, 0x1234_5678_89ab_cdef, 0x8123_4567_89ab_cdef, 0x8000_0000_0000_0000, std.u64.MAX] {
+            for i in 0u64..256 {
+                let raw = if width == 4 { i | 0xffff_0000 } else { i }
+                let expected = Outcome.Returned(.Some((signed(value, 8) >> (i & 63).to_i64()).to_u64()))
+                assert f.run([value, raw], mut world, 4) == expected
+                assert reduced.run([value, raw], mut world, 1) == expected
+            }
+        }
+    }
+}
+
+test "wide IR preserves arithmetic shift near misses and arms with effects" {
+    let rules = Rules.new(true)?
+    for case in [PairSarCase.WrongCarry, .WrongSign, .WrongLargeShift, .WrongCount, .WrongArm, .Effect] {
+        let f = pair_sar_returns(1, false, case)
+        let reduced = f.clone().simplify(rules)
+        assert f.faults().is_empty() && reduced.faults().is_empty() && reduced.blocks[0].end is .Branch { .. }
+        for count in [0u64, 1, 16, 31, 32, 63, 64, 255] {
+            let before = World.new()
+            let after = World.new()
+            let input = [0x8123_4567_89ab_cdefu64, count]
+            assert f.run(input, mut before, 4) == reduced.run(input, mut after, 4)
+            assert before.load(128, 4) == after.load(128, 4)
+        }
+    }
+}

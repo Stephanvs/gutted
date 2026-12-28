@@ -2,10 +2,15 @@ namespace gutted.ir
 
 priv fn pair_shift_arg(f: Function, id: ValueId, at: u32) -> ValueId { f.settled(f.arg(id, at)) }
 
-priv fn pair_shift_mask(f: Function, id: ValueId, width: u8, mask: u64) -> Option<ValueId> {
-    if f.op(id) != .And || f.width(id) != width { return .None }
+priv fn pair_constant_operand(f: Function, id: ValueId, op: Op, constant: u64) -> Option<ValueId> {
+    if f.op(id) != op { return .None }
     let (a, c) = (pair_shift_arg(f, id, 0), pair_shift_arg(f, id, 1))
-    if f.constant(c) == .Some(mask) { .Some(a) } else if f.constant(a) == .Some(mask) { .Some(c) } else { .None }
+    if f.constant(c) == .Some(constant) { .Some(a) } else if f.constant(a) == .Some(constant) { .Some(c) } else { .None }
+}
+
+priv fn pair_shift_mask(f: Function, id: ValueId, width: u8, mask: u64) -> Option<ValueId> {
+    if f.width(id) != width { return .None }
+    pair_constant_operand(f, id, .And, mask)
 }
 
 priv fn pair_shift_extended(f: Function, id: ValueId, width: u8, from: u8) -> Option<ValueId> {
@@ -16,15 +21,17 @@ priv fn pair_shift_extended(f: Function, id: ValueId, width: u8, from: u8) -> Op
 
 /// Recover a test of bit 5, with its truth value for the small-count arm.
 priv fn pair_shift_condition(f: Function, flag: ValueId) -> Option<(ValueId, bool)> {
-    if f.width(flag) != 1 || !(f.op(flag) is .Less | .Eq | .Ne) { return .None }
+    if f.width(flag) != 1 || !(f.op(flag) is .Less | .SignedLess | .Eq | .Ne) { return .None }
     let (a, c) = (pair_shift_arg(f, flag, 0), pair_shift_arg(f, flag, 1))
-    if f.op(flag) is .Less {
-        if f.constant(c) != .Some(32) { return .None }
-        return .Some((pair_shift_mask(f, a, 1, 63)?, true))
+    if f.op(flag) is .Less | .SignedLess {
+        let width = f.width(a)
+        // The masked count is nonnegative, so signed and unsigned comparisons agree.
+        if !(width is 1 | 4) || f.constant(c) != .Some(32) { return .None }
+        return .Some((pair_shift_mask(f, a, width, 63)?, true))
     }
     let (word, literal) = if f.constant(a) == .Some(0) { (c, a) } else { (a, c) }
-    if f.constant(literal) != .Some(0) { return .None }
-    .Some((pair_shift_mask(f, word, 1, 32)?, f.op(flag) is .Eq))
+    if f.constant(literal) != .Some(0) || !(f.width(word) is 1 | 4) { return .None }
+    .Some((pair_shift_mask(f, word, f.width(word), 32)?, f.op(flag) is .Eq))
 }
 
 priv fn pair_shift_biased_count(f: Function, id: ValueId) -> Option<ValueId> {
@@ -32,17 +39,23 @@ priv fn pair_shift_biased_count(f: Function, id: ValueId) -> Option<ValueId> {
     let (a, c) = (pair_shift_arg(f, id, 0), pair_shift_arg(f, id, 1))
     let (word, bias) = if f.op(a) is .Constant { (c, a) } else { (a, c) }
     if f.constant(bias) != .Some(0xffff_ffe0) { return .None }
-    pair_shift_mask(f, pair_shift_extended(f, word, 4, 1)?, 1, 63)
+    let masked = pair_shift_extended(f, word, 4, 1) ?? word
+    pair_shift_mask(f, masked, f.width(masked), 63)
+}
+
+priv fn pair_shift_select_arms(f: Function, lane: ValueId, count: ValueId) -> Option<(ValueId, ValueId)> {
+    if f.op(lane) != .Select || !(f.width(lane) is 4 | 8) { return .None }
+    let (raw, on_yes) = pair_shift_condition(f, pair_shift_arg(f, lane, 0))?
+    if raw != count { return .None }
+    let (yes, no) = (pair_shift_arg(f, lane, 1), pair_shift_arg(f, lane, 2))
+    .Some(if on_yes { (yes, no) } else { (no, yes) })
 }
 
 /// The uncrossed lane is present for counts below 32 and is zero otherwise.
 priv fn pair_shift_gated_lane(f: Function, id: ValueId, count: ValueId) -> Option<ValueId> {
     let lane = pair_shift_extended(f, id, 8, 4) ?? id
-    if f.op(lane) is .Select && f.width(lane) is 4 | 8 {
-        let (raw, on_yes) = pair_shift_condition(f, pair_shift_arg(f, lane, 0))?
-        if raw != count { return .None }
-        let (value, zero) = if on_yes { (pair_shift_arg(f, lane, 1), pair_shift_arg(f, lane, 2)) }
-            else { (pair_shift_arg(f, lane, 2), pair_shift_arg(f, lane, 1)) }
+    if f.op(lane) is .Select {
+        let (value, zero) = pair_shift_select_arms(f, lane, count)?
         if f.constant(zero) != .Some(0) { return .None }
         return if f.width(lane) == 8 { pair_shift_extended(f, value, 8, 4) } else { .Some(value) }
     }
@@ -55,12 +68,39 @@ priv fn pair_shift_gated_lane(f: Function, id: ValueId, count: ValueId) -> Optio
     .None
 }
 
+/// A large arithmetic right shift fills the high limb from the original sign.
+priv fn pair_shift_signed_lane(f: Function, id: ValueId, count: ValueId, main: ValueId, upper: ValueId, source: ValueId) -> bool {
+    let lane = pair_shift_extended(f, id, 8, 4) ?? id
+    let (small, large) = pair_shift_select_arms(f, lane, count) ?? return false
+    let kept = if f.width(lane) == 8 { pair_shift_extended(f, small, 8, 4) ?? return false } else { small }
+    let fill = if f.width(lane) == 8 { pair_shift_extended(f, large, 8, 4) ?? return false } else { large }
+    if kept != main { return false }
+    let (sign, input, width) = if f.op(fill) is .Truncate {
+        (pair_shift_arg(f, fill, 0), source, 8u8)
+    } else { (fill, upper, 4u8) }
+    let step = split_shift_step(f, sign, width) ?? return false
+    step.op == .Sar && f.settled(step.input) == input && step.count == 8 * width.to_u64() - 1
+}
+
 priv fn pair_shift_high_placement(f: Function, id: ValueId) -> Option<ValueId> {
     if f.width(id) != 8 || !(f.op(id) is .Mul | .Shl) { return .None }
     let (a, c) = (pair_shift_arg(f, id, 0), pair_shift_arg(f, id, 1))
     let (lane, distance) = if f.op(id) is .Mul && f.op(a) is .Constant { (c, a) } else { (a, c) }
     let expected = if f.op(id) is .Mul { 0x1_0000_0000u64 } else { 32 }
     if f.constant(distance) == .Some(expected) { .Some(lane) } else { .None }
+}
+
+/// Recover a count operand that is either a whole word or a zero-extended byte.
+priv fn pair_shift_count_word(f: Function, id: ValueId, raw: ValueId) -> Option<ValueId> {
+    if f.width(id) != 4 { return .None }
+    if f.width(raw) == 4 { .Some(id) } else { pair_shift_extended(f, id, 4, 1) }
+}
+
+/// After distributing a multiply, twice the complement of x is -2*x - 2.
+priv fn doubled_complement(f: Function, word: ValueId, source: ValueId) -> bool {
+    let high = wide_unary_operand(f, source, true) ?? return false
+    let product = pair_constant_operand(f, word, .Add, 0xffff_fffe) ?? return false
+    pair_constant_operand(f, product, .Mul, 0xffff_fffe) == .Some(high)
 }
 
 /// Match 32 minus the remainder. The RV32 sequence splits the distance so
@@ -75,16 +115,18 @@ priv fn pair_shift_spill(f: Function, id: ValueId, op: Op, source: ValueId, rema
     }
     if f.width(word) != 4 { return false }
     let step = f.op(word)
-    if !(step == op || op is .Shl && step is .Mul) { return false }
-    let (a, c) = (pair_shift_arg(f, word, 0), pair_shift_arg(f, word, 1))
-    let (input, literal) = if step is .Mul && f.op(a) is .Constant { (c, a) } else { (a, c) }
-    if input != source || f.constant(literal) != .Some(if step is .Mul { 2 } else { 1 }) { return false }
+    if op is .Shl && step is .Add {
+        if !doubled_complement(f, word, source) { return false }
+    } else {
+        let .Some(first) = split_shift_step(f, word, 4) else { return false }
+        if first.op != op || first.count != 1 || f.settled(first.input) != source { return false }
+    }
 
     let .Some(inverted) = pair_shift_mask(f, distance, 4, 31) else { return false }
     if f.op(inverted) != .Sub || f.constant(pair_shift_arg(f, inverted, 0)) != .Some(0xffff_ffff) { return false }
     let full = pair_shift_arg(f, inverted, 1)
-    let .Some(byte) = pair_shift_extended(f, full, 4, 1) else { return false }
-    pair_shift_mask(f, byte, 1, 63) == .Some(raw)
+    let .Some(count) = pair_shift_count_word(f, full, raw) else { return false }
+    pair_shift_mask(f, count, f.width(raw), 63) == .Some(raw)
 }
 
 /// Return the phi operand indices for the true and false edges of a triangle.
@@ -95,9 +137,10 @@ priv fn pair_shift_edges(f: Function, join: BlockId, branch: BlockId, passage: B
     if pass.before.len() != 1 || pass.before[0] != branch || !pass.phis.is_empty() || !pass.effects.is_empty() ||
         pass.end != .Jump(join) { return .None }
     let before = f.blocks[join.index].before.view_of()
-    let direct = if before[0] == branch { 0u32 } else { 1u32 }
-    if yes == join && no == passage { .Some((f.settled(condition), direct, 1 - direct)) }
-    else if yes == passage && no == join { .Some((f.settled(condition), 1 - direct, direct)) }
+    let direct = before.find_index({ from => from == branch })?.to_u32()
+    let via = before.find_index({ from => from == passage })?.to_u32()
+    if yes == join && no == passage { .Some((f.settled(condition), direct, via)) }
+    else if yes == passage && no == join { .Some((f.settled(condition), via, direct)) }
     else { .None }
 }
 
@@ -111,6 +154,23 @@ priv fn pair_shift_origin(mut f: Function, id: ValueId, source: ValueId, count: 
     whole
 }
 
+priv fn pair_shift_source(f: Function, lower: ValueId, upper: ValueId) -> Option<ValueId> {
+    if f.op(lower) != .Truncate || f.op(upper) != .Truncate || f.width(lower) != 4 || f.width(upper) != 4 { return .None }
+    let (source, shifted) = (pair_shift_arg(f, lower, 0), pair_shift_arg(f, upper, 0))
+    if f.width(source) != 8 || f.op(shifted) != .Shr || f.width(shifted) != 8 ||
+        pair_shift_arg(f, shifted, 0) != source || f.constant(pair_shift_arg(f, shifted, 1)) != .Some(32) { return .None }
+    .Some(source)
+}
+
+/// The IR accepts counts wider than an instruction's count field.
+priv fn pair_shift_value(mut f: Function, op: Op, source: ValueId, raw: ValueId, origin: OriginId) -> ValueId {
+    let width = f.width(raw)
+    let mask = f.push(.Constant, width, [], 63, NOWHERE)
+    let masked = f.push(.And, width, [raw, mask], 0, NOWHERE)
+    let count = f.push(.ZeroExtend, 8, [masked], 0, NOWHERE)
+    f.push(op, 8, [source, count], 0, origin)
+}
+
 priv fn match_pair_shift_return(f: Function, low: ValueId, high: ValueId, join: BlockId,
     flag: ValueId, on_yes: u32, on_no: u32) -> Option<(Op, ValueId, ValueId)> {
     let top = pair_shift_high_placement(f, high)?
@@ -120,9 +180,12 @@ priv fn match_pair_shift_return(f: Function, low: ValueId, high: ValueId, join: 
     } else { (Op.Shl, Op.Shr, pair_shift_extended(f, top, 8, 4)?, low) }
     if f.op(phi) != .Phi || !f.blocks[join.index].phis.contains(phi) || f.args(phi).len() != 2 { return .None }
     let (count, small_is_yes) = pair_shift_condition(f, flag)?
+    if f.width(count) != 1 { return .None }
     let (small, large) = if small_is_yes { (on_yes, on_no) } else { (on_no, on_yes) }
     let main = pair_shift_arg(f, phi, large)
-    if f.op(main) != kind || f.width(main) != 4 || pair_shift_gated_lane(f, gate, count) != .Some(main) { return .None }
+    let op = f.op(main)
+    if f.width(main) != 4 || !(op == kind || kind is .Shr && op is .Sar) { return .None }
+    if op != .Sar && pair_shift_gated_lane(f, gate, count) != .Some(main) { return .None }
     let (from, distance) = (pair_shift_arg(f, main, 0), pair_shift_arg(f, main, 1))
     let remainder = pair_shift_extended(f, distance, 4, 1)?
     if pair_shift_mask(f, remainder, 1, 31) != .Some(count) { return .None }
@@ -134,38 +197,108 @@ priv fn match_pair_shift_return(f: Function, low: ValueId, high: ValueId, join: 
         if f.op(near) != kind || f.width(near) != 4 || pair_shift_arg(f, near, 1) != distance { continue }
         let other = pair_shift_arg(f, near, 0)
         let (lower, upper) = if kind is .Shl { (from, other) } else { (other, from) }
-        if f.op(lower) != .Truncate || f.op(upper) != .Truncate || f.width(lower) != 4 || f.width(upper) != 4 { continue }
-        let (source, shifted) = (pair_shift_arg(f, lower, 0), pair_shift_arg(f, upper, 0))
-        if f.width(source) != 8 || f.op(shifted) != .Shr || f.width(shifted) != 8 ||
-            pair_shift_arg(f, shifted, 0) != source || f.constant(pair_shift_arg(f, shifted, 1)) != .Some(32) { continue }
-        if pair_shift_spill(f, spill, spill_kind, from, remainder, count) { return .Some((kind, source, count)) }
+        let source = pair_shift_source(f, lower, upper) ?? continue
+        if !pair_shift_spill(f, spill, spill_kind, from, remainder, count) { continue }
+        if op is .Sar && !pair_shift_signed_lane(f, gate, count, main, upper, source) { continue }
+        return .Some((op, source, count))
     }
     .None
 }
 
+/// Recover the low word and the value placed in the high word of a packed return.
+priv fn pair_shift_words(f: Function, id: ValueId) -> Option<(ValueId, ValueId)> {
+    if f.width(id) != 8 || f.op(id) != .Or { return .None }
+    let (a, c) = (pair_shift_arg(f, id, 0), pair_shift_arg(f, id, 1))
+    for (low, high) in [(a, c), (c, a)] {
+        if pair_shift_extended(f, low, 8, 4) is .Some(word) && pair_shift_high_placement(f, high) is .Some(lane) {
+            return .Some((word, lane))
+        }
+    }
+    .None
+}
+
+/// For a small count the high word shifts with sign extension. For a large
+/// count that same word moves down, and the original sign fills the high word.
+priv fn pair_sar_source(f: Function, small: ValueId, large: ValueId, raw: ValueId) -> Option<ValueId> {
+    let (crossed, top) = pair_shift_words(f, small)?
+    let (lower, fill) = pair_shift_words(f, large)?
+    if pair_shift_extended(f, top, 8, 4) != .Some(lower) || f.op(lower) != .Sar || f.width(lower) != 4 { return .None }
+    let (upper, distance) = (pair_shift_arg(f, lower, 0), pair_shift_arg(f, lower, 1))
+    let remainder = pair_shift_count_word(f, distance, raw)?
+    if pair_shift_mask(f, remainder, f.width(raw), 31) != .Some(raw) || f.op(crossed) != .Or || f.width(crossed) != 4 { return .None }
+    let (a, c) = (pair_shift_arg(f, crossed, 0), pair_shift_arg(f, crossed, 1))
+    for (near, spill) in [(a, c), (c, a)] {
+        if f.op(near) != .Shr || f.width(near) != 4 || pair_shift_arg(f, near, 1) != distance { continue }
+        let source = pair_shift_source(f, pair_shift_arg(f, near, 0), upper) ?? continue
+        if !pair_shift_spill(f, spill, .Shl, upper, remainder, raw) { continue }
+        let sign = pair_shift_extended(f, fill, 8, 4) ?? fill
+        let (word, bits) = if sign == fill { (source, 63u64) } else { (upper, 31u64) }
+        if f.op(sign) == .Sar && pair_shift_arg(f, sign, 0) == word && f.constant(pair_shift_arg(f, sign, 1)) == .Some(bits) {
+            return .Some(source)
+        }
+    }
+    .None
+}
+
+priv fn fold_pair_sar_branch(mut f: Function, branch: BlockId) -> bool {
+    let .Branch { condition, yes, no } = f.blocks[branch.index].end else { return false }
+    if yes == no { return false }
+    for arm in [yes, no] {
+        let b = f.blocks[arm.index]
+        if b.before.len() != 1 || b.before[0] != branch || !b.phis.is_empty() || !b.effects.is_empty() { return false }
+    }
+    let .Return { value: .Some(first) } = f.blocks[yes.index].end else { return false }
+    let .Return { value: .Some(second) } = f.blocks[no.index].end else { return false }
+    let flag = f.settled(condition)
+    let (raw, on_yes) = pair_shift_condition(f, flag) ?? return false
+    let (first, second) = (f.settled(first), f.settled(second))
+    let (small, large) = if on_yes { (first, second) } else { (second, first) }
+    let source = pair_sar_source(f, small, large, raw) ?? return false
+    let ends = f.join_origins(f.blocks[yes.index].end_origin, f.blocks[no.index].end_origin)
+    let origin = f.join_origins(f.blocks[branch.index].end_origin, ends)
+    let origin = pair_shift_origin(mut f, flag, source, raw, origin)
+    let origin = pair_shift_origin(mut f, small, source, raw, origin)
+    let origin = pair_shift_origin(mut f, large, source, raw, origin)
+    let wide = pair_shift_value(mut f, .Sar, source, raw, origin)
+    f.drop_edge(branch, yes)
+    f.drop_edge(branch, no)
+    f.blocks[branch.index].end = .Return { value: .Some(wide) }
+    f.blocks[branch.index].end_origin = ends
+    true
+}
+
 /// Replace only the packed return. The shared source/count already feed the
 /// uncrossed lane at this return, and normal CFG cleanup can discard dead phis.
-priv fn fold_pair_shift_returns(mut f: Function, order: [BlockId]) {
+priv fn fold_pair_shift_returns(mut f: Function, order: [BlockId]) -> bool {
+    let shortened = false
     for join in order {
+        if fold_pair_sar_branch(mut f, join) { shortened = true; continue }
         let .Return { value: .Some(old) } = f.blocks[join.index].end else { continue }
         let result = f.settled(old)
-        if f.width(result) != 8 || f.op(result) != .Or || f.blocks[join.index].before.len() != 2 { continue }
+        if f.width(result) == 4 && narrow_sign_return(mut f, result) is .Some(sign) {
+            f.blocks[join.index].end = .Return { value: .Some(sign) }
+            continue
+        }
+        if f.width(result) != 8 || f.op(result) != .Or { continue }
+        if f.blocks[join.index].before.len() == 3 && complement_sar_return(mut f, join, result) is .Some(wide) {
+            f.blocks[join.index].end = .Return { value: .Some(wide) }
+            continue
+        }
+        if f.blocks[join.index].before.len() != 2 { continue }
         let (a, c) = (pair_shift_arg(f, result, 0), pair_shift_arg(f, result, 1))
         let (p, q) = (f.blocks[join.index].before[0], f.blocks[join.index].before[1])
         for (branch, passage) in [(p, q), (q, p)] {
             let .Some((flag, yes, no)) = pair_shift_edges(f, join, branch, passage) else { continue }
             for (low, high) in [(a, c), (c, a)] {
                 let .Some((op, source, raw)) = match_pair_shift_return(f, low, high, join, flag, yes, no) else { continue }
-                let branch_origin = f.blocks[branch.index].end_origin
+                let branch_origin = f.join_origins(f.blocks[branch.index].end_origin, f.blocks[passage.index].end_origin)
                 let origin = pair_shift_origin(mut f, result, source, raw, branch_origin)
                 let whole = pair_shift_origin(mut f, flag, source, raw, origin)
-                let mask = f.push(.Constant, 1, [], 63, NOWHERE)
-                let masked = f.push(.And, 1, [raw, mask], 0, NOWHERE)
-                let count = f.push(.ZeroExtend, 8, [masked], 0, NOWHERE)
-                let wide = f.push(op, 8, [source, count], 0, whole)
+                let wide = pair_shift_value(mut f, op, source, raw, whole)
                 f.blocks[join.index].end = .Return { value: .Some(wide) }
                 break
             }
         }
     }
+    shortened
 }
