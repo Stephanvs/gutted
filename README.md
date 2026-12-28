@@ -161,6 +161,21 @@ blood run gutted.tools.index.main
 blood run gutted.tools.samples.main -- --check
 ```
 
+The [Blood scan workflow](.github/workflows/blood-scan.yml) reports the full checkout and fails on high or critical findings. It also requires a score of at least **80/100** for the source snapshot. Blood Scanner caps the full-checkout score at 69 when native code and compiled files are both present. The source snapshot excludes only files the scanner identifies as compiled binaries under `samples/bin/` and the debug-info, ELF, and Mach-O test fixture directories.
+
+To reproduce both scans from a clean checkout, install [Blood Scanner v0.12.2](https://github.com/hashgraph-online/blood-scanner/tree/v0.12.2#install), Blood 0.0.25, and Clang 16 or newer on Linux, WSL, or macOS. Run these commands in Bash:
+
+```bash
+scan_dir=$(mktemp -d)
+blood-scanner scan . --format json --output "$scan_dir/full.json" --fail-on-severity high
+blood run tools/blood_scan_fixtures.blood -- "$scan_dir/full.json" > "$scan_dir/fixtures"
+fixtures=()
+while IFS= read -r -d '' fixture; do fixtures+=("$fixture"); done < "$scan_dir/fixtures"
+mkdir "$scan_dir/source"
+git archive HEAD -- . "${fixtures[@]}" | tar -xf - -C "$scan_dir/source"
+blood-scanner scan "$scan_dir/source" --min-score 80
+```
+
 Run `python -B tools/check_cli.py PATH_TO_GUT` after building the CLI. The checks use separate temporary projects and caches. Add `--browser PATH_TO_CHROMIUM` to exercise offline reports too. The runner starts up to six workflows at once, capped by the available CPU count. Use `--only reading dump` for a focused run or `--jobs 1` to run serially. CI runs native tests and CLI workflows on separate runners for each operating system.
 
 To check a CLI feature and its report view together, select each suite separately. Repeating either selector combines groups and removes duplicates.
