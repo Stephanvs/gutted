@@ -1,0 +1,136 @@
+namespace gutted.ir
+
+priv fn test_word_slice_pair(mut f: Function, x: ValueId, left: Op, reverse: bool, k: u64, right: Op, count: u64) -> ValueId {
+    let width = f.width(x)
+    let scale = f.push(.Constant, width, [], if left is .Mul { 1u64 << k } else { k }, f.one_origin(10))
+    let top = f.push(left, width, if reverse { [scale, x] } else { [x, scale] }, 0, f.one_origin(11))
+    let distance = f.push(.Constant, width, [], count, f.one_origin(12))
+    f.push(right, width, [top, distance], 0, f.one_origin(13))
+}
+
+test "word slice recovers low bytes, halfwords and words from opposing shifts" {
+    let rules = Rules.new(true)?
+    for (width, small) in [(2u8, 1u8), (4, 1), (4, 2), (8, 1), (8, 2), (8, 4)] {
+        let k = 8 * (width - small).to_u64()
+        let sign = sign_of(small)
+        let mask = mask_of(small)
+        for (left, reverse) in [(Op.Shl, false), (.Mul, false), (.Mul, true)] {
+            for (right, extension, scale) in [(Op.Shr, Op.ZeroExtend, 0u64), (.Sar, .SignExtend, 0),
+                (.Shr, .ZeroExtend, 1), (.Shr, .ZeroExtend, 2), (.Shr, .ZeroExtend, k - 1)] {
+                let f = Function.new(0)
+                let x = f.input(.Parameter(0), width)
+                let raw = test_word_slice_pair(mut f, x, left, reverse, k, right, k - scale)
+                f.blocks.push(.{ end: .Return { value: .Some(raw) } })
+
+                let b = Builder.adopt(f.clone(), rules)
+                let direct = b.make(right, width, f.args(raw), 0, f.values[raw.index].origin)
+                assert b.f.addresses(b.f.values[direct.index].origin) == [10, 11, 12, 13]
+
+                let optimized = f.clone().simplify(rules)
+                let result = result_of(optimized)?
+                assert optimized.width(result) == width
+                let widened = if scale == 0 { result } else {
+                    let shifted = split_shift_step(optimized, result, width) ?? fail NotFound {}
+                    assert shifted.op == .Shl && shifted.count == scale
+                    shifted.input
+                }
+                assert optimized.op(widened) == extension && optimized.width(widened) == width
+                let narrowed = optimized.arg(widened, 0)
+                assert optimized.op(narrowed) == .Truncate && optimized.width(narrowed) == small
+                let source = optimized.arg(narrowed, 0)
+                assert optimized.op(source) == .Input && optimized.width(source) == width
+                if left is .Mul { assert optimized.addresses(optimized.values[result.index].origin) == [10, 11, 12, 13] }
+
+                assert f.faults() == [] && optimized.faults() == []
+                let world = World.new()
+                for input in [0u64, 1, sign - 1, sign, sign | 1, mask, mask + 1, mask_of(width), ~mask & mask_of(width) | sign] {
+                    let low = input & mask
+                    let expected = if right is .Sar { signed(low, small).to_u64() & mask_of(width) } else { low << scale }
+                    assert f.run([input], mut world, 1) == .Returned(.Some(expected))
+                    assert optimized.run([input], mut world, 1) == .Returned(.Some(expected))
+                }
+            }
+        }
+    }
+}
+
+test "word slice keeps a volatile wide read and exposes scaled low bits" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let loaded = f.push(.Load, 8, [address], 0, f.one_origin(1))
+    f.mark_volatile(loaded)
+    let raw = test_word_slice_pair(mut f, loaded, .Mul, true, 32, .Shr, 30)
+    f.blocks.push(.{ effects: [loaded], end: .Return { value: .Some(raw) } })
+    let optimized = f.simplify(Rules.new(true)?)
+    let result = result_of(optimized)?
+    assert optimized.addresses(optimized.values[result.index].origin) == [10, 11, 12, 13]
+    assert optimized.faults() == [] && optimized.blocks[0].effects.len() == 1
+    let read = optimized.blocks[0].effects[0]
+    assert optimized.op(read) == .Load && optimized.is_volatile(read)
+
+    let world = World.new()
+    let input = 0x0123_4567_C000_0001u64
+    world.store(16, 8, input)
+    world.trace_limit = 1
+    assert optimized.run([16], mut world, 1) == .Returned(.Some(0x3_0000_0004))
+    assert world.trace == [MemoryEvent { op: .Load, address: 16, width: 8, value: Word { low: input }, instruction: .Some(1), access: .Volatile }]
+    assert !world.trace_overflow
+}
+
+test "word slice uses the unextended input for fields that fit in its storage" {
+    let rules = Rules.new(true)?
+    for extension in [Op.SignExtend, .ZeroExtend] {
+        for (left, right) in [(51u64, 61u64), (61, 51), (59, 49), (59, 59)] {
+            let f = Function.new(0)
+            let x = f.input(.Parameter(0), 4)
+            let promoted = f.push(extension, 8, [x], 0, f.one_origin(9))
+            let raw = test_word_slice_pair(mut f, promoted, .Mul, false, left, .Shr, right)
+            f.blocks.push(.{ end: .Return { value: .Some(raw) } })
+            let result = f.clone().simplify(rules)
+            let id = result_of(result)?
+            assert result.op(id) == .ZeroExtend && result.width(result.arg(id, 0)) == 4
+            assert result.addresses(result.values[id.index].origin) == [9, 10, 11, 12, 13]
+            assert f.faults() == [] && result.faults() == []
+            let world = World.new()
+            for input in [0u64, 0x400, 0x7c00, 0x8000_0000, 0xffff_ffff, 0xa5a5_5a5a] {
+                let expected = (input << left) >> right
+                assert f.run([input], mut world, 1) == .Returned(.Some(expected))
+                assert result.run([input], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+test "word slice requires whole subwords and a matching right shift" {
+    let rules = Rules.new(true)?
+    for (left, factor, right, count, dynamic) in [
+        (Op.Mul, 0x1_0000_0001u64, Op.Shr, 32u64, false),
+        (.Shl, 31, .Shr, 31, false),
+        (.Shl, 32, .Shr, 33, false),
+        (.Shl, 32, .Sar, 30, false),
+        (.Shl, 32, .Sar, 33, false),
+        (.Shl, 64, .Shr, 32, false),
+        (.Shr, 32, .Shr, 32, false),
+        (.Shl, 32, .Shr, 30, true),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 8)
+        let varying = f.input(.Parameter(1), 8)
+        let literal = f.push(.Constant, 8, [], factor, NOWHERE)
+        let shifted = f.push(left, 8, [x, literal], 0, NOWHERE)
+        let distance = if dynamic { varying } else { f.push(.Constant, 8, [], count, NOWHERE) }
+        let result = f.push(right, 8, [shifted, distance], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(result) } })
+
+        let b = Builder.adopt(f.clone(), rules)
+        assert word_slice(mut b, right, 8, [shifted, distance], NOWHERE).is_none()
+        let optimized = f.clone().simplify(rules)
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        for input in [0x8000_0000u64, 0x0123_4567_C000_0001, std.u64.MAX] {
+            let expected = f.run([input, 30], mut world, 1)
+            assert expected is .Returned(.Some(_))
+            assert optimized.run([input, 30], mut world, 1) == expected
+        }
+    }
+}
