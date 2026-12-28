@@ -1,0 +1,104 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum WideDiamondArms { Matched, Swapped, Mismatched }
+
+priv fn wide_diamond_halves(mut f: gutted.ir.Function, input: gutted.ir.ValueId, count: gutted.ir.ValueId, at: u64) -> (gutted.ir.ValueId, gutted.ir.ValueId) {
+    let low = f.push(.Truncate, 8, [input], 0, f.one_origin(at))
+    let shifted = f.push(.Shr, 16, [input, count], 0, f.one_origin(at + 1))
+    let high = f.push(.Truncate, 8, [shifted], 0, f.one_origin(at + 2))
+    (low, high)
+}
+
+priv fn wide_choice_diamond(arms: WideDiamondArms, high_first: bool, no_first: bool, write: bool) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(64)
+    let condition = f.input(.Parameter(0), 1)
+    let x = f.input(.Parameter(1), 16)
+    let y = f.input(.Parameter(2), 16)
+    let z = f.input(.Parameter(3), 16)
+    let count = f.push(.Constant, 16, [], 64, f.one_origin(9))
+    let (x_low, x_high) = wide_diamond_halves(mut f, x, count, 10)
+    let (y_low, y_high) = wide_diamond_halves(mut f, y, count, 20)
+    let (_, z_high) = wide_diamond_halves(mut f, z, count, 30)
+    let (high_yes, high_no) = match arms {
+        .Matched => (x_high, y_high),
+        .Swapped => (y_high, x_high),
+        .Mismatched => (z_high, y_high),
+    }
+    let low = f.push(.Phi, 8, if no_first { [y_low, x_low] } else { [x_low, y_low] }, 0, f.one_origin(40))
+    let high = f.push(.Phi, 8, if no_first { [high_no, high_yes] } else { [high_yes, high_no] }, 0, f.one_origin(41))
+    let bottom = f.push(.ZeroExtend, 16, [low], 0, f.one_origin(42))
+    let upper = f.push(.ZeroExtend, 16, [high], 0, f.one_origin(43))
+    let top = f.push(.Shl, 16, [upper, count], 0, f.one_origin(44))
+    let result = f.push(.Or, 16, [top, bottom], 0, f.one_origin(45))
+
+    let yes = gutted.ir.BlockId { index: 1 }
+    let no = gutted.ir.BlockId { index: 2 }
+    let join = gutted.ir.BlockId { index: 3 }
+    f.blocks.push(.{ end: .Branch { condition, yes, no } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+    if write {
+        let address = f.push(.Constant, 8, [], 128, gutted.ir.NOWHERE)
+        let byte = f.push(.Constant, 1, [], 0xcd, gutted.ir.NOWHERE)
+        let store = f.push(.Store, 0, [address, byte], 0, f.one_origin(50))
+        f.blocks[yes.index].effects.push(store)
+    }
+    f.blocks.push(.{
+        before: if no_first { [no, yes] } else { [yes, no] },
+        phis: if high_first { [high, low] } else { [low, high] },
+        end: .Return { value: .Some(result) },
+    })
+    f
+}
+
+test "wide diamond joins complementary phis and preserves choices with mismatched halves or effects" {
+    let rules = gutted.ir.Rules.new(true)?
+    let x = gutted.ir.Word { low: std.u64.MAX, high: 0x8000_0000_0000_0042 }
+    let y = gutted.ir.Word { low: 0x8000_0000_0000_0001, high: 0x26 }
+    let z = gutted.ir.Word { low: 0x18, high: 0xfedc_ba98_7654_3210 }
+    for (arms, write) in [(WideDiamondArms.Matched, false), (.Swapped, false), (.Mismatched, false), (.Matched, true)] {
+        for high_first in [false, true] {
+            for no_first in [false, true] {
+                let original = wide_choice_diamond(arms, high_first, no_first, write)
+                assert original.faults() == []
+                let yes = gutted.ir.BlockId { index: 1 }
+                let no = gutted.ir.BlockId { index: 2 }
+                let join = gutted.ir.BlockId { index: 3 }
+                let paired = arms == .Matched
+                assert is_simple_choice(original, join, yes, no) == paired
+
+                let f = choose_values(original.clone(), rules)
+                assert f.faults() == []
+                let collapsed = paired && !write
+                if collapsed {
+                    assert f.blocks.len() == 1
+                    let .Return { value: .Some(id) } = f.blocks[0].end else { fail NotFound {} }
+                    assert f.op(id) == .Select && f.width(id) == 16
+                    let origins = f.addresses(f.values[id.index].origin)
+                    for at in [9u64, 10, 11, 12, 20, 21, 22, 40, 41, 42, 43, 44, 45] {
+                        assert origins.contains(at)
+                    }
+                } else {
+                    assert f.blocks[0].end is .Branch { .. }
+                }
+
+                for flag in [0u64, 1, 0x80, 0xff] {
+                    let inputs = [gutted.ir.Word { low: flag }, x, y, z]
+                    let expected = match arms {
+                        .Matched => if flag == 0 { y } else { x },
+                        .Swapped => if flag == 0 { gutted.ir.Word { low: y.low, high: x.high } } else { gutted.ir.Word { low: x.low, high: y.high } },
+                        .Mismatched => if flag == 0 { y } else { gutted.ir.Word { low: x.low, high: z.high } },
+                    }
+                    let before = gutted.ir.World.new()
+                    let after = gutted.ir.World.new()
+                    assert original.run_wide(inputs, mut before, 3) == .Returned(.Some(expected))
+                    assert f.run_wide(inputs, mut after, if collapsed { 1 } else { 3 }) == .Returned(.Some(expected))
+                    let stored = if write && flag != 0 { 0xcdu8 } else { 0 }
+                    assert before.read(128) == stored
+                    assert after.read(128) == stored
+                }
+            }
+        }
+    }
+}
