@@ -1,7 +1,7 @@
 namespace gutted.decompile
 
 @derive(Copy, Eq)
-priv enum FloatClass { Nan(bool), Infinite(bool), Finite(bool), Normal(bool) }
+priv enum FloatClass { Nan(bool), Infinite(bool), Finite(bool), Normal(bool), Sign(bool) }
 
 priv struct Classification {
     input: gutted.ir.ValueId
@@ -98,15 +98,67 @@ priv fn normal_class(f: gutted.ir.Function, delta: gutted.ir.ValueId, limit: u64
     .Some(Classification { input, kind, parts: [bits, delta] })
 }
 
+/// Extracts a single bit with a logical shift, possibly read through a narrower lane.
+priv fn shifted_sign_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Classification> {
+    let narrowed = f.op(id) == .Truncate
+    let shift = if narrowed { f.arg(id, 0) } else { id }
+    let width = f.width(shift)
+    if f.op(shift) != .Shr || !(width is 4 | 8) || narrowed && f.width(id) >= width { return .None }
+    let input = f.arg(shift, 0)
+    let count = f.arg(shift, 1)
+    if f.op(input) != .Input || f.width(input) != width || f.width(count) != width ||
+        f.constant(count) != .Some(8 * width.to_u64() - 1) { return .None }
+    .Some(Classification { input, kind: .Sign(false), parts: if narrowed { [shift] } else { [] } })
+}
+
+/// A signed test can read the original word or just the bit occupying its signed place.
+priv fn word_sign_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, inverted: bool) -> Option<Classification> {
+    let width = f.width(bits)
+    if !(width is 4 | 8) { return .None }
+    if f.op(bits) == .Input { return .Some(Classification { input: bits, kind: .Sign(inverted), parts: [] }) }
+    if f.op(bits) != .And { return .None }
+    let input = sign_mask_word(f, f.arg(bits, 0), f.arg(bits, 1), width, gutted.ir.sign_of(width))?
+    if f.op(input) != .Input { return .None }
+    .Some(Classification { input, kind: .Sign(inverted), parts: [bits] })
+}
+
+priv fn unsigned_sign_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, exact: bool, inverted: bool) -> Option<Classification> {
+    let sign = gutted.ir.sign_of(f.width(bits))
+    if f.op(bits) == .Input {
+        if exact || limit != sign { return .None }
+        return word_sign_class(f, bits, !inverted)
+    }
+    let mask = f.op(bits) == .And
+    let set = if mask { sign } else { 1u64 }
+    let negate = if exact {
+        if !(limit == 0 || limit == set) { return .None }
+        inverted != (limit == 0)
+    } else {
+        if limit == 0 || limit > set { return .None }
+        !inverted
+    }
+    if mask { return word_sign_class(f, bits, negate) }
+    let found = shifted_sign_class(f, bits)?
+    found.kind = .Sign(negate)
+    found.parts.push(bits)
+    .Some(move found)
+}
+
 priv fn float_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Classification> {
     let op = f.op(id)
-    if !(op is .Eq | .Ne | .Less | .LessEqual) || f.width(id) != 1 { return .None }
+    if op is .Shr | .Truncate { return shifted_sign_class(f, id) }
+    if !(op is .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual) || f.width(id) != 1 { return .None }
     let left = f.arg(id, 0)
     let right = f.arg(id, 1)
     if f.width(left) != f.width(right) { return .None }
     let reverse = f.constant(left).is_some()
     let bits = if reverse { right } else { left }
     let limit = f.constant(if reverse { left } else { right })?
+    if op is .SignedLess | .SignedLessEqual {
+        // A signed upper bound of -1 includes every negative word, as does a strict bound of zero.
+        let last = if (op == .SignedLessEqual) != reverse { gutted.ir.mask_of(f.width(bits)) } else { 0 }
+        return if limit == last { word_sign_class(f, bits, reverse) } else { .None }
+    }
     let exact = op is .Eq | .Ne
     let inverted = if exact { op == .Ne } else { reverse }
     // Express each ordered test as `bits < limit` or its complement.
@@ -114,6 +166,7 @@ priv fn float_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Clas
         if limit == std.u64.MAX { return .None }
         limit += 1
     }
+    if unsigned_sign_class(f, bits, limit, exact, inverted) is .Some(sign) { return .Some(move sign) }
     let found = if !exact && f.op(bits) is .Add | .Sub {
         normal_class(f, bits, limit, inverted)?
     } else if !exact && limit is 0xff | 0x7ff {
@@ -126,10 +179,10 @@ priv fn float_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Clas
 /// Only dedicated uses of an incoming floating-point register are evidence
 /// for an inferred signature. A raw escape of any intermediate cancels it.
 priv fn class_uses(f: gutted.ir.Function, abi: Convention, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], live: [bool]) -> Set<gutted.ir.ValueId> {
-    let found: Vec<Classification> = []
+    let found: Vec<(gutted.ir.ValueId, Classification)> = []
     for id in values {
         if float_class(f, id) is .Some(check) && f.inputs[f.values[check.input.index].number] is .Register(offset) &&
-            abi.float_arguments.contains(offset) { found.push(move check) }
+            abi.float_arguments.contains(offset) { found.push((id, move check)) }
     }
     let uses: Set<gutted.ir.ValueId> = Set.new()
     if found.is_empty() { return uses }
@@ -140,8 +193,9 @@ priv fn class_uses(f: gutted.ir.Function, abi: Convention, order: [gutted.ir.Blo
         if body.end.reads() is .Some(id) { reads[id.index] += 1 }
         for phi in body.phis { if live[phi.index] { for arg in f.args(phi) { reads[arg.index] += 1 } } }
     }
-    for check in found {
+    for (id, check) in found {
         if check.parts.all({ id => reads[id.index] == 1 }) {
+            let _ = uses.insert(id)
             for id in check.parts { let _ = uses.insert(id) }
         }
     }
@@ -172,6 +226,7 @@ priv fn class_expression(mut e: Expresser, input: gutted.ir.ValueId, kind: Float
         .Infinite(negate) => ("isinf", negate),
         .Finite(negate) => ("isfinite", negate),
         .Normal(negate) => ("isnormal", negate),
+        .Sign(negate) => ("signbit", negate),
     }
     // A math.h predicate may return any nonzero value. The comparison produces exactly one.
     let integer = CType.integer(4, true)
