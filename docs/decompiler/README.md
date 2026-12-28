@@ -26,6 +26,8 @@ Gutted recognizes GCC cdecl in 32-bit x86 ELF files. Each pointer, `float` or in
 
 A fixed declaration can name a `float`, `double` or ten-byte floating-point result in ST0. For example, the [x87 fixtures](../../tools/roundtrip/i386_x87.c) return sums and products through ST0. When a function widens an already rounded `float` sum for return, Gutted can print `return x + y;`. If a value may carry extra precision, check the [x87 operands and result widths](#distinguish-x87-precision-from-storage) before relying on the C expression.
 
+The same check applies to functions with several return paths. If each path widens an already rounded value of the declared type, the C view can show the original choices and stores. If even one path could return extra precision, the output keeps the ST0 conversions and a warning. The executable IR always retains the machine result.
+
 Run `gut decompile main` on the same sample to see calls such as `printf("classify: %d\n", 1)`. The compiler uses a call followed by a pop to obtain the instruction address. Gutted follows that address to the format string. For a known `printf` or `scanf` family declaration, a literal format can identify additional arguments on the stack. Each pointer, `long`, `size_t` or `ptrdiff_t` takes four bytes. A `long long` or promoted `double` takes eight bytes at four-byte alignment. A dynamic format leaves the argument list incomplete.
 
 The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the decompiler recovers lengths and end pointers from loops that read one byte at a time. Both the counter and the address use 32-bit arithmetic. A bounded scan checks its limit before reading the first byte.
@@ -49,6 +51,8 @@ The ELF flags select the calling convention. A floating-point instruction alone 
 On ILP32D, both precisions share the eight floating-point registers. When those registers fill up, later floating-point arguments use integer words. A double passed this way follows the same pair and stack rules as a 64-bit integer. The [split-double example](../../tools/roundtrip/rv32_fp_a7_split.c) shows how the same double after seven integers occupies `a7:sp+0` under ILP32 and ILP32F and `fa0` under ILP32D.
 
 The [RV32 examples](../../tools/roundtrip/rv32.c) include a sum over an array, a pointer return and a ten-argument function. Run `blood run gutted.tools.roundtrip.main -- rv32` to compare the recovered C with the originals. The decompiler can recognize a return after the function saves and reloads `ra`. It can also follow that save across a direct call to a small local function when the callee restores the stack and saved registers and keeps its writes below the caller's frame. If a write may have changed the saved address, the jump can remain indirect.
+
+For a declared `const char *`, Gutted can replace a byte-at-a-time loop with `__builtin_strlen(start)` or `gutted_strnlen(start, bound)` and recover the corresponding end pointer. The bounded end-pointer form returns `start` immediately for a zero bound. Volatile reads and stores inside the loop stay visible. Run `blood run gutted.tools.roundtrip.main -- i386_scans` to check the [shared 32-bit examples](../../tools/roundtrip/i386_scans.c) on i386, RV32IM and RV32IMAC.
 
 Variadic signatures, quad-precision calling conventions and reduced-register RV32E are outside this model. Missing ELF flags also prevent selecting this convention.
 
