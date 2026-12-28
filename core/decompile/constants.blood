@@ -37,6 +37,135 @@ priv fn scalar_array_element(
     elements == .Some(object_size / size)
 }
 
+priv const MOST_CONSTANT_FIELDS: u64 = 128
+priv const MOST_CONSTANT_FIELD_PARTS: u64 = 512
+
+@derive(Copy)
+priv enum ConstantFieldBase {
+    Named(gutted.model.TypeId)
+    Integer(u8)
+    Float(u8)
+    Storage(u8)
+}
+
+@derive(Copy)
+priv struct ConstantFieldType {
+    count: Option<u64> = .None
+    parts: u64 = 0
+    is_volatile: bool = false
+}
+
+/// Keep only a shallow descriptor while reading other declarations through the lens.
+priv fn constant_field_base(of: gutted.model.Type, mut shape: ConstantFieldType, mut left: u64) -> Option<ConstantFieldBase> {
+    if shape.parts >= MOST_TYPE_PARTS || left == 0 { return .None }
+    shape.parts += 1
+    left -= 1
+    match of {
+        .Const(inner) => constant_field_base(inner, mut shape, mut left),
+        .Volatile(inner) => {
+            shape.is_volatile = true
+            constant_field_base(inner, mut shape, mut left)
+        },
+        .Array { of: inner, count } if shape.count.is_none() && count != 0 => {
+            shape.count = .Some(count)
+            constant_field_base(inner, mut shape, mut left)
+        },
+        .Named(tag) => .Some(.Named(tag)),
+        .Integer { size, .. } if size is 1 | 2 | 4 | 8 | 16 => .Some(.Integer(size)),
+        .Float { size } if size is 4 | 8 => .Some(.Float(size)),
+        .Character { size } if size is 1 | 2 | 4 | 8 => .Some(.Storage(size)),
+        .Bool => .Some(.Storage(1)),
+        .Pointer(_) => .Some(.Storage(8)),
+        _ => .None,
+    }
+}
+
+priv fn constant_declaration(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<view gutted.model.Declaration> {
+    if lens.is_exhausted() || !authoritative_declaration(lens.declaration_strength(tag)?) || lens.is_exhausted() { return .None }
+    lens.declaration_view(tag)
+}
+
+priv fn constant_record_fields(
+    mut lens: gutted.model.Lens, of: gutted.model.Type, size: u64, mut left: u64,
+) -> Option<Vec<(u64, ConstantFieldBase, ConstantFieldType)>> {
+    let shape = ConstantFieldType {}
+    let base = constant_field_base(of, mut shape, mut left)?
+    let seen: Vec<gutted.model.TypeId> = []
+    while base is .Named(tag) && !shape.is_volatile && shape.count.is_none() {
+        if seen.contains(tag) { return .None }
+        seen.push(tag)
+        let declaration = constant_declaration(mut lens, tag)?
+        if declaration.shape is .Alias(inner) {
+            base = constant_field_base(inner, mut shape, mut left)?
+            continue
+        }
+        let .Struct { size: declared, fields } = declaration.shape else { return .None }
+        if size != declared || fields.is_empty() || fields.len() > MOST_CONSTANT_FIELDS { return .None }
+        let pending: Vec<(u64, ConstantFieldBase, ConstantFieldType)> = []
+        for field in fields {
+            if field.bits.is_some() { return .None }
+            let member = ConstantFieldType {}
+            let base = constant_field_base(field.of, mut member, mut left)?
+            pending.push((field.offset, base, member))
+        }
+        return .Some(move pending)
+    }
+    .None
+}
+
+priv fn resolve_constant_field(
+    mut lens: gutted.model.Lens, base: ConstantFieldBase, mut shape: ConstantFieldType, mut left: u64,
+) -> Option<ConstantFieldBase> {
+    let seen: Vec<gutted.model.TypeId> = []
+    let current = base
+    while current is .Named(tag) {
+        if seen.contains(tag) { return .None }
+        seen.push(tag)
+        let declaration = constant_declaration(mut lens, tag)?
+        match declaration.shape {
+            .Alias(inner) => current = constant_field_base(inner, mut shape, mut left)?,
+            .Enum { size, .. } if size is 1 | 2 | 4 | 8 => return .Some(if shape.count.is_some() { .Storage(size) } else { .Integer(size) }),
+            _ => return .None,
+        }
+    }
+    .Some(current)
+}
+
+priv fn scalar_record_field(
+    mut lens: gutted.model.Lens, area: gutted.model.Extent, known: gutted.model.Seen<gutted.model.Cover>,
+    width: u8, float_only: bool,
+) -> bool {
+    if !authoritative_declaration(known.strength) { return false }
+    let .Data { size, of } = known.value else { return false }
+    let start = known.extent.start
+    if gutted.model.Extent.new(start, size) != .Some(known.extent) || !known.extent.contains(area.last()) { return false }
+    let at = area.start.since(start) ?? return false
+    let left = MOST_CONSTANT_FIELD_PARTS
+    let fields = constant_record_fields(mut lens, of, size, mut left) ?? return false
+    let end: u64 = 0
+    let found = false
+    for (offset, base, field_type) in fields {
+        if offset < end || offset >= size { return false }
+        let shape = field_type
+        let leaf = resolve_constant_field(mut lens, base, mut shape, mut left) ?? return false
+        let (bytes, matches) = match leaf {
+            .Integer(bytes) => (bytes, !float_only && bytes == width),
+            .Float(bytes) => (bytes, bytes == width),
+            .Storage(bytes) => (bytes, false),
+            .Named(_) => return false,
+        }
+        let stride = bytes.to_u64()
+        let count = shape.count ?? 1
+        if count > (size - offset) / stride { return false }
+        end = offset + count * stride
+        if at >= offset && at < end {
+            if !matches || shape.is_volatile || (at - offset) % stride != 0 { return false }
+            found = true
+        }
+    }
+    found
+}
+
 /// Reading the last byte through the file mapping rules out the zero-filled
 /// tail of a region. A stronger layer can still cover any interior byte.
 priv fn immutable_scalar(mut lens: gutted.model.Lens, address: u64, width: u8, big: bool, float_only: bool = false) -> Option<u64> {
@@ -48,12 +177,12 @@ priv fn immutable_scalar(mut lens: gutted.model.Lens, address: u64, width: u8, b
     if !mapping.value.access.read || mapping.value.access.write || !mapping.extent.contains(area.last()) ||
         lens.file_address(area.last()).is_none() || !lens.fixups_in(area).is_empty() { return .None }
     let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
-    let in_array = false
+    let in_object = false
     for i in 0..size {
         let place = at.space.at(address + i)
         if i != 0 && lens.region_at(place)?.extent != mapping.extent { return .None }
         if lens.import_at(place).is_some() { return .None }
-        if in_array { continue }
+        if in_object { continue }
         if lens.cover_at(place) is .Some(known) {
             let .Data { of, .. } = known.value else { return .None }
             if known.extent == area {
@@ -61,8 +190,9 @@ priv fn immutable_scalar(mut lens: gutted.model.Lens, address: u64, width: u8, b
                 if known.strength is .Loaded && of is .Unknown { size: bytes } && bytes == width.to_u32() { continue }
                 if scalar_definition(mut lens, mut aliases, of, width, float_only, 0) { continue }
             }
-            if i != 0 || !scalar_array_element(mut lens, area, known, width, float_only) { return .None }
-            in_array = true
+            if i != 0 || !scalar_array_element(mut lens, area, known, width, float_only) &&
+                !scalar_record_field(mut lens, area, known, width, float_only) { return .None }
+            in_object = true
         }
     }
     let bytes: [u8; 8] = [0; 8]
