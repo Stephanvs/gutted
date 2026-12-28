@@ -1361,6 +1361,8 @@ class Gutted(CliClient):
         self,
         place: str,
         *,
+        entry: bool = False,
+        size: int | None = None,
         keep_unused_reads: bool = False,
         keep_unused_divisions: bool = False,
         argument_names: bool = False,
@@ -1391,7 +1393,11 @@ class Gutted(CliClient):
             'Parameters\n'
             '----------\n'
             'place\n'
-            '    A function name or an address in the function\n'
+            '    A function name or an address\n'
+            'entry\n'
+            '    Start exactly here, even outside a known function (up to 65536 bytes)\n'
+            'size\n'
+            '    Decode only this many bytes starting here (1 to 65536, implies --entry)\n'
             'keep_unused_reads\n'
             '    Preserve memory reads whose results are unused\n'
             'keep_unused_divisions\n'
@@ -1445,6 +1451,8 @@ class Gutted(CliClient):
                 ('place', 'str', place),
             ),
             options=(
+                ('entry', 'bool', entry),
+                ('size', 'Option<u64>', size),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
