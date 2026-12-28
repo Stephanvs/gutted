@@ -1,0 +1,97 @@
+namespace gutted.decompile
+
+pub const X87_RETURN_PRECISION: str = "the C return rounds to its declared type. ST0 may retain excess precision"
+
+@derive(Copy, Eq)
+priv enum X87Byte { Zero, Source(u64), Unknown }
+
+/// Trace one byte through the bit operations that split and rejoin the
+/// significand and exponent. The source must supply each of the ten bytes.
+priv fn x87_byte(f: gutted.ir.Function, id: gutted.ir.ValueId, source: gutted.ir.ValueId, byte: u64, mut budget: u64) -> X87Byte {
+    if budget == 0 { return .Unknown }
+    budget -= 1
+    let id = f.settled(id)
+    if byte >= f.width(id).to_u64() { return .Zero }
+    if id == source { return .Source(byte) }
+    match f.op(id) {
+        .Constant => if byte >= 8 || ((f.constant(id) ?? 0) >> (byte * 8)).to_u8() == 0 { .Zero } else { .Unknown },
+        .Truncate | .ZeroExtend => x87_byte(f, f.arg(id, 0), source, byte, mut budget),
+        .Shl | .Shr => {
+            let shift = f.constant(f.settled(f.arg(id, 1))) ?? return .Unknown
+            if shift % 8 != 0 { return .Unknown }
+            if shift >= 128 { return .Zero }
+            let count = shift / 8
+            if f.op(id) == .Shl && byte < count { return .Zero }
+            let from = if f.op(id) == .Shl { byte - count } else { byte + count }
+            x87_byte(f, f.arg(id, 0), source, from, mut budget)
+        },
+        .And => {
+            let a = f.settled(f.arg(id, 0))
+            let b = f.settled(f.arg(id, 1))
+            let (value, mask) = if f.constant(a) is .Some(mask) { (b, mask) } else { (a, f.constant(b) ?? return .Unknown) }
+            if byte >= 8 { return .Zero }
+            match (mask >> (byte * 8)).to_u8() {
+                0 => .Zero,
+                0xFF => x87_byte(f, value, source, byte, mut budget),
+                _ => .Unknown,
+            }
+        },
+        .Or => {
+            let a = x87_byte(f, f.arg(id, 0), source, byte, mut budget)
+            let b = x87_byte(f, f.arg(id, 1), source, byte, mut budget)
+            if a == .Zero { b } else if b == .Zero || a == b { a } else { .Unknown }
+        },
+        _ => .Unknown,
+    }
+}
+
+priv fn x87_exact_storage(f: gutted.ir.Function, value: gutted.ir.ValueId, source: gutted.ir.ValueId) -> bool {
+    if f.width(value) != 16 || f.width(source) != 16 { return false }
+    let budget: u64 = 160
+    for byte in 0..10u64 {
+        if x87_byte(f, value, source, byte, mut budget) != .Source(byte) { return false }
+    }
+    true
+}
+
+/// When the last operation is an exact widening, the value already has
+/// its declared precision. Emit the nominal expression in the C view while
+/// keeping the actual ST0 bits in every executable stage.
+priv fn x87_return_view(f: gutted.ir.Function, size: u8, rules: gutted.ir.Rules) -> Option<gutted.ir.Function> {
+    if f.float_result != .Some(10) || !(size is 4 | 8) || !f.calls.is_empty() || f.blocks.len() != 1 { return .None }
+    let block = f.blocks[0]
+    let .Return { value: .Some(returned) } = block.end else { return .None }
+    if block.effects.is_empty() || !block.before.is_empty() { return .None }
+    let last = block.effects[block.effects.len() - 1]
+    if !x87_exact_storage(f, returned, last) { return .None }
+    let operation = f.extended_float(last)?
+    let sign = operation is .FloatNegate | .FloatAbs
+    let wide = if sign {
+        if block.effects.len() < 2 ||
+            f.float_widths.lookup(f.values[last.index].number) != .Some(.{ inputs: [10], output: 10 }) { return .None }
+        let previous = block.effects[block.effects.len() - 2]
+        if !x87_exact_storage(f, f.arg(last, 0), previous) { return .None }
+        previous
+    } else { last }
+    if f.extended_float(wide) != .Some(.FloatFromFloat) ||
+        f.float_widths.lookup(f.values[wide.index].number) != .Some(.{ inputs: [size.to_u32()], output: 10 }) { return .None }
+    let input = f.settled(f.arg(wide, 0))
+    if f.width(input) != size { return .None }
+    let view = f.clone()
+    let origin = view.join_origins(f.values[returned.index].origin, f.values[last.index].origin)
+    origin = view.join_origins(origin, f.values[wide.index].origin)
+    view.blocks[0].effects.retain { id => id != last && id != wide }
+    let value = if sign {
+        let id = ordered_effect(mut view, gutted.ir.ENTRY, operation, size, [input], 0, origin)
+        view.values[id.index].effect_origin = f.values[last.index].effect_origin
+        id
+    } else {
+        view.values[input.index].origin = view.join_origins(f.values[input.index].origin, origin)
+        input
+    }
+    view.blocks[0].end = .Return { value: .Some(value) }
+    view.float_result = .Some(size)
+    view = view.simplify(rules)
+    if !view.faults().is_empty() { return .None }
+    .Some(move view)
+}

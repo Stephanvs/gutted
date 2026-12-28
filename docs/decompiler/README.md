@@ -24,6 +24,8 @@ Open `samples/bin/linux-x86/control_flow-O2` and run `gut decompile 0x118f0`. Th
 
 Gutted recognizes GCC cdecl in 32-bit x86 ELF files. Each pointer, `float` or integer argument up to 32 bits occupies one four-byte stack slot. A declared `double` or 64-bit integer takes two slots, even when it starts four bytes past an eight-byte boundary. Integer results use AL, AX, EAX or the EDX:EAX pair. A returned pointer uses EAX, and a void declaration ignores writes to EAX. With a declaration such as `const unsigned *at(const unsigned *p, unsigned index)`, the decompiler can show `return p + index;` for an address calculation scaled by four. A `volatile` pointee keeps the individual reads and writes visible. For a local call without a declaration, Gutted can show the first stack word when the callee reads it and the caller supplies a value on every path. The call still carries a warning because the signature is incomplete. This check leaves the program's declarations unchanged and skips requests with `--size`. In the sample, one such call displays `function_11a70("cut ")` because its callee passes the word to `snprintf` as a string.
 
+A fixed declaration can name a `float`, `double` or ten-byte floating-point result in ST0. For example, the [x87 fixtures](../../tools/roundtrip/i386_x87.c) return sums and products through ST0. When a function widens an already rounded `float` sum for return, Gutted can print `return x + y;`. If a value may carry extra precision, check the [x87 operands and result widths](#distinguish-x87-precision-from-storage) before relying on the C expression.
+
 Run `gut decompile main` on the same sample to see calls such as `printf("classify: %d\n", 1)`. The compiler uses a call followed by a pop to obtain the instruction address. Gutted follows that address to the format string. For a known `printf` or `scanf` family declaration, a literal format can identify additional arguments on the stack. Each pointer, `long`, `size_t` or `ptrdiff_t` takes four bytes. A `long long` or promoted `double` takes eight bytes at four-byte alignment. A dynamic format leaves the argument list incomplete.
 
 The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the decompiler recovers lengths and end pointers from loops that read one byte at a time. Both the counter and the address use 32-bit arithmetic. A bounded scan checks its limit before reading the first byte.
@@ -143,7 +145,7 @@ A BSD or Darwin prototype for `printf_l`, `fprintf_l`, `sprintf_l` or `snprintf_
 
 With a numbered format such as `%3$*1$s %2$d`, the first argument supplies the width, the second the number and the third the string. Repeated positions refer to the same argument. Mixed numbering, gaps, conflicting types, `long double` conversions such as `%Lf`, missing register values and runtime formats can leave the call incomplete.
 
-The decompiler refuses known signatures with unsupported values, including extended floating-point values, variadic signatures with floating-point parameters or results outside the supported RV64 ABIs, and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+The decompiler refuses known signatures with unsupported values, including extended floating-point arguments, extended results outside the supported i386 ST0 case, variadic signatures with floating-point parameters or results outside the supported RV64 ABIs, and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
 ## Read floating-point arithmetic
 
@@ -287,11 +289,13 @@ For example, the optimized `gcd` has four blocks and seven operations. The remai
 
 Omit function names to export the project in address order. Pass `more` back as `--after` until it is `null`. On the unoptimized sample the first two functions are `_start` and `classify`, so the next page starts with `days_in_month`. Each page holds up to 1,000 functions, 8 MiB of JSON and 500,000 graph items. An explicit selection, including any callees, must fit on one page.
 
-A function's `float_result_bytes` is 4 for a recovered single-precision return or 8 for double precision. It is `null` when no floating-point result was recovered. In `average_temperature` above, the field is 8 and both return paths supply eight-byte values.
+A function's `float_result_bytes` gives the precision of the recovered register value. It is 4 for single precision, 8 for double precision and 10 for an i386 x87 return through ST0. It is `null` when no floating-point result was recovered. In `average_temperature` above, the field is 8 and both return paths supply eight-byte values.
 
 Check each function's `warnings` and `refusal` before using its graph. A function that fails recovery has a refusal and empty block and operation lists. Other functions remain available.
 
 ### Distinguish x87 precision from storage
+
+For an i386 call, `[ST0, declared 4 bytes]` means the callee declares a `float` result. In JSON, `value.x87_result_bytes` records the declared size of 4, 8 or 10 bytes and is `null` for other operations. The live result occupies a 16-byte IR slot. Only the low ten bytes come from ST0. An unused result can have width zero while the call still executes. The decompiler warns when ordinary C would round away possible extra precision in a live call result or a function return.
 
 On the Windows x86-64 `data_types-O0.exe` sample, run `gut ir 0x140006900 --stage optimized`. Find `FLOAT_ABS` at `0x140006936`. Its result uses a 16-byte IR slot, but the suffix `[p-code bytes 10 -> 10]` shows the original input and result sizes. The nearby comparison `FLOAT_LESS` has two ten-byte inputs and a one-byte result.
 
