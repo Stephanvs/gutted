@@ -33,6 +33,7 @@ priv struct Dispatch {
     other: Option<gutted.ir.BlockId> = .None
     misses: Vec<gutted.ir.BlockId> = []
     splits: Vec<(CaseTest, bool)> = []
+    table_origins: Vec<gutted.ir.OriginId> = []
 }
 
 priv fn Dispatch.add_label(mut d: Dispatch, f: gutted.ir.Function, from: gutted.ir.BlockId, number: u64, to: gutted.ir.BlockId) -> bool {
@@ -63,6 +64,7 @@ priv enum TableTransform {
     Offset(u64), Reverse(u64), Xor(u64),
     Scale { factor: u64, inverse: u64 },
     Rotate { amount: u64, parts: [gutted.ir.ValueId; 4] },
+    Swap,
     Extend { signed: bool, from: u8 },
 }
 
@@ -104,7 +106,10 @@ priv fn table_rotation(f: gutted.ir.Function, a: gutted.ir.ValueId, b: gutted.ir
 
 /// Walk back to the selector through at most two transforms and one extension.
 /// The outermost operation comes first, which is the order for undoing them.
-priv fn table_steps(f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId) -> Option<[Option<TableStep>; 3]> {
+priv fn table_steps(
+    f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId,
+    mut origins: Vec<gutted.ir.OriginId>,
+) -> Option<[Option<TableStep>; 3]> {
     let value = index
     let steps: [Option<TableStep>; 3] = [.None; 3]
     let operations = 0u8
@@ -126,8 +131,23 @@ priv fn table_steps(f: gutted.ir.Function, index: gutted.ir.ValueId, selector: g
         let left = f.arg(value, 0)
         let right = f.arg(value, 1)
         if f.width(left) != width || f.width(right) != width { return .None }
-        if (op is .Or | .Xor) && width == f.width(selector) &&
-            table_rotation(f, left, right, width) is .Some((next, transform)) {
+        let rotation: Option<(gutted.ir.ValueId, TableTransform)> = if (op is .Or | .Xor) && width == f.width(selector) {
+            table_rotation(f, left, right, width)
+        } else { .None }
+        // A staged swap can end with a rotation of an intermediate value.
+        if op is .Or && width == f.width(selector) && !(rotation is .Some((word, _)) && word == selector) {
+            let first = origins.len()
+            if swapped_word(f, value, { part =>
+                if part != value { origins.push(f.values[part.index].origin) }
+            }, .Some(selector)) is .Some(next) {
+                steps[i] = .Some(TableStep { value, width, transform: .Swap })
+                operations += 1
+                value = next
+                continue
+            }
+            origins.truncate(first)
+        }
+        if rotation is .Some((next, transform)) {
             steps[i] = .Some(TableStep { value, width, transform })
             operations += 1
             value = next
@@ -176,6 +196,11 @@ priv fn TableStep.undo(step: TableStep, key: u64) -> Option<u64> {
             let rotated = ((original << amount) | (original >> complement)) & mask
             if rotated == key { .Some(original) } else { .None }
         },
+        .Swap => {
+            let shift = 64 - 8 * step.width.to_u64()
+            let original = key.swap_bytes() >> shift
+            if (original.swap_bytes() >> shift) == key { .Some(original) } else { .None }
+        },
         .Extend { signed, from } => {
             // A key outside the image of the extension could never select this arm.
             let narrow = key & gutted.ir.mask_of(from)
@@ -198,7 +223,11 @@ priv fn Dispatch.collect(mut d: Dispatch, f: gutted.ir.Function, guarded: Set<u6
             return d.miss(f, from, at)
         }
         if block.end is .Switch { index, table, other } {
-            let .Some(steps) = table_steps(f, index, d.index) else { return d.miss(f, from, at) }
+            let first_origin = d.table_origins.len()
+            let .Some(steps) = table_steps(f, index, d.index, mut d.table_origins) else {
+                d.table_origins.truncate(first_origin)
+                return d.miss(f, from, at)
+            }
             let mask = gutted.ir.mask_of(f.width(index))
             let choices = f.tables[table]
             let keys: Set<u64> = Set.new()
@@ -215,6 +244,21 @@ priv fn Dispatch.collect(mut d: Dispatch, f: gutted.ir.Function, guarded: Set<u6
                 if choices.targets[i] == other { continue }
                 if !d.add_label(f, at, label, choices.targets[i]) { return false }
             }
+            let include_selector = false
+            for item in steps {
+                let .Some(step) = item else { break }
+                d.table_origins.push(f.values[step.value.index].origin)
+                if step.literal is .Some(literal) { d.table_origins.push(f.values[literal.index].origin) }
+                match step.transform {
+                    .Reverse(_) | .Xor(_) | .Swap => include_selector = true,
+                    .Rotate { parts, .. } => {
+                        for part in parts { d.table_origins.push(f.values[part.index].origin) }
+                        include_selector = true
+                    },
+                    _ => {},
+                }
+            }
+            if include_selector { d.table_origins.push(f.values[d.index.index].origin) }
             return d.miss(f, at, other)
         }
         let .Branch { condition, yes, no } = block.end else { return d.miss(f, from, at) }
@@ -293,25 +337,9 @@ priv fn comparison_switches(mut f: gutted.ir.Function) {
             let block = f.blocks[from.index]
             origin = f.join_origins(origin, block.end_origin)
             if block.end is .Branch { condition: check, .. } { origin = f.join_origins(origin, f.values[check.index].origin) }
-            if block.end is .Switch { index, .. } && index != d.index && table_steps(f, index, d.index) is .Some(steps) {
-                let include_selector = false
-                for item in steps {
-                    let .Some(step) = item else { break }
-                    origin = f.join_origins(origin, f.values[step.value.index].origin)
-                    if step.literal is .Some(literal) { origin = f.join_origins(origin, f.values[literal.index].origin) }
-                    match step.transform {
-                        .Reverse(_) | .Xor(_) => include_selector = true,
-                        .Rotate { parts, .. } => {
-                            for part in parts { origin = f.join_origins(origin, f.values[part.index].origin) }
-                            include_selector = true
-                        },
-                        _ => {},
-                    }
-                }
-                if include_selector { origin = f.join_origins(origin, f.values[d.index.index].origin) }
-            }
             if from != head { f.blocks[from.index] = gutted.ir.Block {} }
         }
+        for at in d.table_origins { origin = f.join_origins(origin, at) }
         let table = f.tables.len().to_u32()
         f.tables.push(move choices)
         f.blocks[head.index].end = .Switch { index: first.index, table, other }
