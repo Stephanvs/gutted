@@ -1,0 +1,153 @@
+namespace gutted.mcp
+
+const BATCH: u64 = 4
+
+@derive(Copy)
+enum Operation { Programs, Overview, List, References, Bytes, Disassemble, Decompile }
+
+struct Tool {
+    name: str
+    description: str
+    operation: Operation
+    fields: Vec<Field>
+}
+
+struct Field { name: str, kind: Kind, required: bool = false }
+
+enum Kind { Text, Choice { values: Vec<str> }, Flag, Count { maximum: u64 } }
+
+fn tools() -> Vec<Tool> {
+    let program = Field { name: "program", kind: .Text, required: true }
+    let place = Field { name: "place", kind: .Text, required: true }
+    let kind = Field { name: "kind", kind: .Choice(["functions", "strings", "imports"]), required: true }
+    let limit = Field { name: "limit", kind: .Count(50) }
+    let after = Field { name: "after", kind: .Text }
+    [
+        Tool { name: "gutted_programs", operation: .Programs, fields: [],
+            description: "Start here. Get the program handles and file names available on this connection." },
+        Tool { name: "gutted_overview", operation: .Overview, fields: [program.clone()],
+            description: "Read the format, processor, entry point, memory range and analysis counts." },
+        Tool { name: "gutted_list", operation: .List,
+            fields: [program.clone(), kind, Field { name: "matching", kind: .Text }, limit.clone(), after.clone()],
+            description: "List functions, strings or imports. Filter by substring with matching. Default 10 rows. Pass table.more as after with unchanged filters." },
+        Tool { name: "gutted_references", operation: .References,
+            fields: [program.clone(), place.clone(), Field { name: "uses", kind: .Flag }, limit, after],
+            description: "Find references to a name or address. Set uses to true for outgoing references. Default 10 rows. Continue with table.more as after." },
+        Tool { name: "gutted_bytes", operation: .Bytes,
+            fields: [program.clone(), place.clone(), Field { name: "count", kind: .Count(256) }],
+            description: "Read a hex dump at a name, address or file:offset. Default 32 bytes." },
+        Tool { name: "gutted_disassemble", operation: .Disassemble,
+            fields: [program.clone(), place.clone(), Field { name: "count", kind: .Count(64) }],
+            description: "Read instructions and encodings from a name or address. Default 12 lines. The listing can cross function boundaries." },
+        Tool { name: "gutted_decompile", operation: .Decompile, fields: [program, place],
+            description: "Read C-like pseudocode for a name or address inside a function. Check warnings and verify uncertain spans with gutted_disassemble." },
+    ]
+}
+
+fn field_schema(kind: Kind) -> str {
+    match kind {
+        .Text => r#"{"type":"string","minLength":1}"#,
+        .Choice(values) => "{\"type\":\"string\",\"enum\":${std.json.encode(values)}}",
+        .Flag => r#"{"type":"boolean"}"#,
+        .Count(maximum) => "{\"type\":\"integer\",\"minimum\":1,\"maximum\":$maximum}",
+    }
+}
+
+fn input_schema(tool: Tool) -> str {
+    if tool.operation is .Programs { return r#"{"type":"object","properties":{},"additionalProperties":false}"# }
+    let required = [field.name.clone() for field in tool.fields if field.required]
+    let properties = ["${std.json.encode(field.name)}:${field_schema(field.kind)}" for field in tool.fields]
+    let item = "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":${std.json.encode(required)},\"additionalProperties\":false}"
+    let queries = "{\"type\":\"array\",\"items\":$item,\"minItems\":1,\"maxItems\":$BATCH}"
+    "{\"type\":\"object\",\"properties\":{\"queries\":$queries},\"required\":[\"queries\"],\"additionalProperties\":false}"
+}
+
+const ERROR_SCHEMA: str = r#"{"type":"object","required":["reason","message","hint"],"properties":{"reason":{"type":"string"},"message":{"type":"string"},"hint":{"type":"string"}}}"#
+
+/// A malformed batch has a call-level refusal. Valid batches have a result per query.
+fn output_array(key: str, item: str) -> str {
+    let rows = "{\"type\":\"array\",\"items\":$item}"
+    let properties = "{\"$key\":$rows,\"error\":$ERROR_SCHEMA}"
+    let choices = "[{\"required\":[\"$key\"]},{\"required\":[\"error\"]}]"
+    "{\"type\":\"object\",\"properties\":$properties,\"oneOf\":$choices}"
+}
+
+/// The core owns the payload inside each answer tag.
+fn output_schema(operation: Operation) -> str {
+    let tag = match operation {
+        .Programs => {
+            let fields = r#"{"program":{"type":"string"},"name":{"type":"string"},"blake3":{"type":"string"}}"#
+            return output_array("programs", "{\"type\":\"object\",\"required\":[\"program\",\"name\",\"blake3\"],\"properties\":$fields}")
+        },
+        .Overview | .List | .References | .Bytes => "Table",
+        .Disassemble => "Page",
+        .Decompile => "Pseudocode",
+    }
+    let answer = "{\"type\":\"object\",\"required\":[\"$tag\"]}"
+    let fields = "{\"index\":{\"type\":\"integer\"},\"program\":{\"type\":\"string\"},\"answer\":$answer,\"error\":$ERROR_SCHEMA}"
+    let choices = r#"[{"required":["answer"]},{"required":["error"]}]"#
+    output_array("results", "{\"type\":\"object\",\"required\":[\"index\",\"program\"],\"properties\":$fields,\"oneOf\":$choices}")
+}
+
+fn catalog() -> str {
+    let annotations = r#"{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}"#
+    let entries: Vec<str> = []
+    for tool in tools() {
+        let name = std.json.encode(tool.name)
+        let description = std.json.encode(tool.description)
+        let output = output_schema(tool.operation)
+        entries.push("{\"name\":$name,\"description\":$description,\"inputSchema\":${input_schema(tool)},\"outputSchema\":$output,\"annotations\":$annotations}")
+    }
+    "{\"tools\":[${std.text.join(entries, ",")}]}"
+}
+
+fn accepts(kind: Kind, value: std.json.Value) -> bool {
+    match kind {
+        .Text => value.as_str_view() is .Some(text) && !text.is_empty(),
+        .Choice(values) => value.as_str_view() is .Some(text) && values.contains(text),
+        .Flag => value.is_bool(),
+        .Count(maximum) => value.as_u64() is .Some(n) && n > 0 && n <= maximum,
+    }
+}
+
+fn validate(tool: Tool, query: std.json.Value) -> Option<str> {
+    if !query.is_object() { return .Some("Expected a query object.") }
+    let seen: u64 = 0
+    for field in tool.fields {
+        if query.get_view(field.name) is .Some(value) {
+            if !accepts(field.kind, value) { return .Some("Invalid '${field.name}'. Expected ${field_schema(field.kind)}.") }
+            seen += 1
+        } else if field.required { return .Some("Missing '${field.name}'.") }
+    }
+    if seen != query.len() { return .Some("Unknown or duplicate query field.") }
+    .None
+}
+
+fn string_field(value: std.json.Value, key: str) -> Option<str> { value.get_view(key)?.as_str() }
+fn number_field(value: std.json.Value, key: str) -> Option<u64> { value.get_view(key)?.as_u64() }
+
+/// Only these constructors can reach the session. Never decode a wire object as an arbitrary Request.
+fn request(operation: Operation, query: std.json.Value) -> gutted.Request fails { gutted.Refusal } {
+    let place = string_field(query, "place") ?? ""
+    let limit = number_field(query, "limit") ?? 10
+    let after = string_field(query, "after")
+    let count = number_field(query, "count")
+    match operation {
+        .Overview => .Overview,
+        .List => {
+            let kind: gutted.Listed = match string_field(query, "kind") ?? "" {
+                "functions" => .Functions, "strings" => .Strings, "imports" => .Imports,
+                _ => fail gutted.Refusal.bad_input("Unknown list kind.", ""),
+            }
+            .List { kind, matching: string_field(query, "matching") ?? "", limit, after }
+        },
+        .References => {
+            let uses = query.get_view("uses") is .Some(value) && value.as_bool() == .Some(true)
+            .References { place, uses, limit, after }
+        },
+        .Bytes => .Dump { place, count: count ?? 32 },
+        .Disassemble => .Disassemble { place, count: .Some(count ?? 12), bytes: true },
+        .Decompile => .Decompile { place },
+        .Programs => fail gutted.Refusal.bad_input("Programs has no core request.", ""),
+    }
+}
