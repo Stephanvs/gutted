@@ -26,6 +26,8 @@ Gutted recognizes GCC cdecl in 32-bit x86 ELF files. Each fixed pointer or integ
 
 Run `gut decompile main` on the same sample to see calls such as `printf("classify: %d\n", 1)`. The compiler uses a call followed by a pop to obtain the instruction address. Gutted follows that address to the format string. For a known `printf` or `scanf` family declaration, a literal format can identify additional arguments on the stack. Each pointer, `long`, `size_t` or `ptrdiff_t` takes four bytes. A `long long` or promoted `double` takes eight bytes at four-byte alignment. A dynamic format leaves the argument list incomplete.
 
+The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the decompiler recovers lengths and end pointers from loops that read one byte at a time. Both the counter and the address use 32-bit arithmetic. A bounded scan checks its limit before reading the first byte.
+
 Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
 ### Linux RV64

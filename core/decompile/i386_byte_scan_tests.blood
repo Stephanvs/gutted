@@ -1,0 +1,105 @@
+namespace gutted.decompile
+
+test "i386 strlen cancels the 32-bit minus one and preserves the original byte reads" {
+    let rules = gutted.ir.Rules.none()
+    let (f, base) = inline_strlen_fixture(.{}, 4)
+    let counter = f.blocks[1].phis[0]
+    let step = f.arg(counter, 1)
+    let load = f.blocks[1].effects[0]
+    let minus_one = f.push(.Constant, 4, [], 0xffff_ffff, gutted.ir.NOWHERE)
+    let one = f.arg(step, 1)
+    let adjusted = f.push(.Add, 4, [base, one], 0, gutted.ir.NOWHERE)
+    let address = f.push(.Add, 4, [adjusted, counter], 0, gutted.ir.NOWHERE)
+    f.set_args(counter, [minus_one, step])
+    f.set_args(load, [address])
+    f.blocks[2].end = .Return { value: .Some(step) }
+    let bases = inline_strlen_bases(base)
+
+    assert f.faults() == []
+    assert strlen_view(f, rules, bases).is_none()
+    let view = strlen_view(f, rules, bases, 4) ?? fail NotFound {}
+    assert view.faults() == [] && simple_loops(view).is_empty()
+    let at = view.blocks[0].effects.find_index({ id => view.op(id) == .Named }) ?? fail NotFound {}
+    let call = view.blocks[0].effects[at]
+    assert view.width(call) == 4 && view.width(view.arg(call, 0)) == 4
+    assert view.names[view.values[call.index].number] == "__builtin_strlen"
+
+    let src: u64 = 0x8000_0200
+    for len in [0u64, 3] {
+        let world = gutted.ir.World.new()
+        for at in 0..len { world.write(src + at, 0x81) }
+        world.trace_limit = 16
+        assert f.run([src], mut world, 32) == .Returned(.Some(len))
+        assert world.load(0x300, 4) == (len.wrapping_sub(1) & 0xffff_ffff)
+        assert [event.address for event in world.trace if event.op == .Load] == [src + at for at in 0..(len + 1)]
+    }
+
+    f.set_args(address, [base, counter])
+    assert f.faults() == [] && strlen_view(f, rules, bases, 4).is_none()
+    f.set_args(address, [adjusted, counter])
+    let widened = f.push(.ZeroExtend, 8, [address], 0, gutted.ir.NOWHERE)
+    f.set_args(load, [widened])
+    assert f.faults() == [] && strlen_view(f, rules, bases, 4).is_none()
+    f.set_args(load, [address])
+    f.mark_volatile(load)
+    assert f.faults() == [] && strlen_view(f, rules, bases, 4).is_none()
+}
+
+test "i386 strnlen returns four-byte end pointers and bypasses a zero bound" {
+    let rules = gutted.ir.Rules.none()
+    for (relation, posttested, comparison) in [
+        (BoundedAddressTest.Index, false, gutted.ir.Op.Less), (.Distance, false, .Less), (.Absolute, false, .Ne),
+        (.Index, true, .Less), (.Distance, true, .Less), (.Absolute, true, .Ne),
+    ] {
+        let (f, base) = bounded_address_fixture(relation, posttested, comparison, 1, 4)
+        let bases = bounded_string_bases(base)
+        assert strnlen_view(f, rules, bases).is_none()
+        let view = strnlen_view(f, rules, bases, 4) ?? fail NotFound {}
+        assert view.faults() == [] && simple_loops(view).is_empty()
+        let effects: Vec<gutted.ir.ValueId> = []
+        for block in view.order() { effects.append_copy(view.blocks[block.index].effects) }
+        assert effects.len() == 1 && view.op(effects[0]) == .Named
+        let call = effects[0]
+        let name = view.values[call.index].number
+        assert view.names[name] == "gutted_strnlen" && view.width(call) == 4
+        assert [view.width(arg) for arg in view.args(call)] == [4u8, 4]
+
+        let src: u64 = 0x8000_0200
+        for (limit, nul, offset, reads) in [(0u64, 2u64, 0u64, 0u64), (5, 2, 2, 3), (2, 3, 2, 2)] {
+            let world = gutted.ir.World.new()
+            for at in 0u64..5 { world.write(src + at, if at == nul { 0 } else { 0x81 }) }
+            world.trace_limit = 16
+            assert f.run([src, limit], mut world, 32) == .Returned(.Some(src + offset))
+            assert [event.address for event in world.trace if event.op == .Load] == [src + at for at in 0u64..reads]
+        }
+        for source in [0u64, 0xffff_ffff] {
+            let empty = gutted.ir.World.new()
+            assert view.run([source, 0], mut empty, 24) == .Returned(.Some(source))
+            assert empty.calls.is_empty()
+        }
+        let rendered = gutted.ir.World.new()
+        rendered.counted.insert(name, [4, 4])
+        let outcome = view.run([src, 3], mut rendered, 24)
+        assert rendered.calls.len() == 1 && rendered.calls[0].arguments == [src, 3]
+        assert outcome == .Returned(.Some((src + (rendered.calls[0].answer & 0xffff_ffff)) & 0xffff_ffff))
+    }
+}
+
+test "i386 strnlen refuses absolute address ordering and signed bounds" {
+    let rules = gutted.ir.Rules.none()
+    let (wrapped, base) = bounded_address_fixture(.Absolute, false, .Less, 1, 4)
+    let world = gutted.ir.World.new()
+    world.write(0xffff_fffe, 0x81)
+    world.trace_limit = 8
+    assert wrapped.run([0xffff_fffe, 3], mut world, 16) == .Returned(.Some(1)) && world.trace.is_empty()
+    assert strnlen_view(wrapped, rules, bounded_string_bases(base), 4).is_none()
+
+    let (signed, base) = bounded_address_fixture(.Distance, false, .SignedLess, 1, 4)
+    let world = gutted.ir.World.new()
+    world.trace_limit = 8
+    assert signed.run([0x200, 0x8000_0000], mut world, 16) == .Returned(.Some(0x8000_0200)) && world.trace.is_empty()
+    assert strnlen_view(signed, rules, bounded_string_bases(base), 4).is_none()
+
+    let (strided, base) = bounded_address_fixture(.Index, true, .Less, 2, 4)
+    assert strnlen_view(strided, rules, bounded_string_bases(base), 4).is_none()
+}
