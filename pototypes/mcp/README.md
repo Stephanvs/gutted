@@ -12,7 +12,7 @@ Use the repository's [Blood and Clang prerequisites](../../README.md#try-it). Ru
 blood run pototypes/mcp/build.blood
 ```
 
-The [Blood build script](build.blood) stages the sources and lockfile in a temporary workspace. It leaves the repository's workspace membership and dependency pins alone. The server is built at `build/gutted-mcp` and uses the repository's `library/` folder.
+The [Blood build script](build.blood) stages the sources and a copy of the lockfile in a temporary workspace. Blood narrows that copy to the staged packages, so the server needs no workbench UI dependencies or native callbacks. The repository's workspace and lockfile stay unchanged. The server is built at `build/gutted-mcp` and uses the repository's `library/` folder.
 
 Add a stdio entry to a trusted MCP client. Here is an example for clients that use `mcpServers`. Replace the absolute paths for your checkout and use `gutted-mcp.exe` on Windows.
 
