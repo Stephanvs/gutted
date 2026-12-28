@@ -13,3 +13,12 @@ Small widen_small(const union Choice *p) { return p->small; }
 char read_letter(const union Choice *p) { return p->letter; }
 double choose_measure(const union Choice *items, unsigned long long i) { return items[i].measure; }
 unsigned short copy_small(union Choice *to, const union Choice *from) { return to->small = from->small; }
+unsigned volatile_reads(const volatile unsigned *p) { return *p + *p; }
+void volatile_stores(volatile unsigned *p, unsigned a, unsigned b)
+{
+    p[0] = a;
+    p[1] = b;
+    p[0] = a ^ b;
+}
+float scalar_float(const union ScalarBits *p) { return p->sample + 1.0f; }
+unsigned scalar_integer(const union ScalarBits *p) { return p->bits + 3u; }

@@ -17,6 +17,11 @@ union Choice {
     double measure;
 };
 
+union ScalarBits {
+    float sample;
+    unsigned bits;
+};
+
 float update_sample(struct Frame *frame);
 double update_pair(struct Frame *frame);
 float from_table(const struct Frame *table, unsigned long long i);
@@ -26,5 +31,9 @@ Small widen_small(const union Choice *p);
 char read_letter(const union Choice *p);
 double choose_measure(const union Choice *items, unsigned long long i);
 unsigned short copy_small(union Choice *to, const union Choice *from);
+unsigned volatile_reads(const volatile unsigned *p);
+void volatile_stores(volatile unsigned *p, unsigned a, unsigned b);
+float scalar_float(const union ScalarBits *p);
+unsigned scalar_integer(const union ScalarBits *p);
 
 #endif

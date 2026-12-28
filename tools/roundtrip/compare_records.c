@@ -12,6 +12,10 @@
 #define read_letter recovered_read_letter
 #define choose_measure recovered_choose_measure
 #define copy_small recovered_copy_small
+#define volatile_reads recovered_volatile_reads
+#define volatile_stores recovered_volatile_stores
+#define scalar_float recovered_scalar_float
+#define scalar_integer recovered_scalar_integer
 #include <recovered.h>
 #undef update_sample
 #undef update_pair
@@ -22,6 +26,10 @@
 #undef read_letter
 #undef choose_measure
 #undef copy_small
+#undef volatile_reads
+#undef volatile_stores
+#undef scalar_float
+#undef scalar_integer
 
 _Static_assert(sizeof(struct Frame) == sizeof(struct struct_Frame), "Frame size");
 _Static_assert(_Alignof(struct Frame) == _Alignof(struct struct_Frame), "Frame alignment");
@@ -34,6 +42,11 @@ _Static_assert(_Alignof(union Choice) == _Alignof(union union_Choice), "Choice a
 _Static_assert(offsetof(union Choice, small) == offsetof(union union_Choice, small), "Choice small");
 _Static_assert(offsetof(union Choice, letter) == offsetof(union union_Choice, letter), "Choice letter");
 _Static_assert(offsetof(union Choice, measure) == offsetof(union union_Choice, measure), "Choice measure");
+_Static_assert(sizeof(unsigned) == sizeof(float), "ScalarBits requires equal-width members");
+_Static_assert(sizeof(union ScalarBits) == sizeof(union union_ScalarBits), "ScalarBits size");
+_Static_assert(_Alignof(union ScalarBits) == _Alignof(union union_ScalarBits), "ScalarBits alignment");
+_Static_assert(offsetof(union ScalarBits, sample) == offsetof(union union_ScalarBits, sample), "ScalarBits sample");
+_Static_assert(offsetof(union ScalarBits, bits) == offsetof(union union_ScalarBits, bits), "ScalarBits bits");
 
 static int failed(const char *name, unsigned vector)
 {
@@ -54,6 +67,9 @@ int main(void)
     struct struct_Frame recovered_frame[3];
     union Choice choice[3];
     union union_Choice recovered_choice[3];
+    union ScalarBits scalar;
+    union union_ScalarBits recovered_scalar;
+    struct { unsigned before; volatile unsigned words[2]; unsigned after; } volatile_data, recovered_volatile_data;
     memset(frame, 0x55, sizeof frame);
     memset(choice, 0x55, sizeof choice);
     for (unsigned i = 0; i < 65536; i++) {
@@ -95,6 +111,28 @@ int main(void)
         if (double_bits(raise_measure(&choice[index])) != double_bits(recovered_raise_measure(&recovered_choice[index])) ||
             memcmp(choice, recovered_choice, sizeof choice))
             return failed("raise_measure", i);
+
+        memcpy(&scalar, &b, sizeof b);
+        memcpy(&recovered_scalar, &scalar, sizeof scalar);
+        if (float_bits(scalar_float(&scalar)) != float_bits(recovered_scalar_float(&recovered_scalar)))
+            return failed("scalar_float", i);
+        if (scalar_integer(&scalar) != recovered_scalar_integer(&recovered_scalar))
+            return failed("scalar_integer", i);
+        if (memcmp(&scalar, &recovered_scalar, sizeof scalar))
+            return failed("scalar reads wrote memory", i);
+
+        memset(&volatile_data, 0x55, sizeof volatile_data);
+        memset(&recovered_volatile_data, 0x55, sizeof recovered_volatile_data);
+        volatile_data.words[0] = b;
+        recovered_volatile_data.words[0] = b;
+        if (volatile_reads(volatile_data.words) != recovered_volatile_reads(recovered_volatile_data.words))
+            return failed("volatile_reads", i);
+        if (memcmp(&volatile_data, &recovered_volatile_data, sizeof volatile_data))
+            return failed("volatile reads wrote memory", i);
+        volatile_stores(volatile_data.words, b, (unsigned)(a >> 32));
+        recovered_volatile_stores(recovered_volatile_data.words, b, (unsigned)(a >> 32));
+        if (memcmp(&volatile_data, &recovered_volatile_data, sizeof volatile_data))
+            return failed("volatile_stores", i);
     }
     puts("65536 record vectors passed");
     return 0;
