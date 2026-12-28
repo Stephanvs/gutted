@@ -1,0 +1,219 @@
+namespace gutted.decompile
+
+// Preserve enum identity before resolving named types to their ABI representation.
+priv const MOST_ENUM_CALLS: u64 = 128
+priv const MOST_ENUM_LOOKUPS: u64 = 512
+
+priv struct EnumSignature {
+    result: Option<EnumType>
+    arguments: Vec<Option<EnumType>> = []
+    variadic: bool
+}
+
+priv struct EnumHints {
+    signature: Option<EnumSignature> = .None
+    calls: Map<u64, EnumSignature> = Map.new()
+}
+
+priv fn enum_signature(mut lens: gutted.model.Lens, raw: gutted.model.Prototype, strength: gutted.model.Strength) -> Option<EnumSignature> {
+    if !authoritative_declaration(strength) || raw.parameters.len() > MOST_PARAMETERS { return .None }
+    let signature = EnumSignature { result: enum_type(mut lens, raw.result), variadic: raw.variadic }
+    for parameter in raw.parameters { signature.arguments.push(enum_type(mut lens, parameter.of)) }
+    if signature.result.is_none() && !signature.arguments.any({ item => item.is_some() }) { return .None }
+    .Some(move signature)
+}
+
+priv fn EnumSignature.accepts(signature: EnumSignature, count: u64) -> bool {
+    count == signature.arguments.len() || signature.variadic && count > signature.arguments.len()
+}
+
+@derive(Copy)
+priv struct EnumProjection { target: EnumType, observed: CType }
+
+priv fn enum_scalar(target: EnumType) -> CType { CType.integer(target.width, target.signed) }
+
+priv fn enum_integer(of: CType) -> bool { of.stars == 0 && of.base is .Integer { size: 1 | 2 | 4 | 8, .. } }
+
+/// A cast can discard bits. A later widening does not make them known again.
+priv fn enum_projection(tree: Tree, hints: EnumHints, id: ExpressionId, depth: u32 = 0) -> Option<EnumProjection> {
+    let of = tree.type_of(id)
+    if depth >= 8 || !enum_integer(of) { return .None }
+    let target = match tree.expressions[id.index].form {
+        .Variable(variable) => {
+            let .Some(signature) = hints.signature else { return .None }
+            if !signature.accepts(tree.parameters.len()) { return .None }
+            let position = tree.parameters.find_index({ parameter => parameter == variable })?
+            if position >= signature.arguments.len() { return .None }
+            let declared = signature.arguments[position]?
+            if tree.variables[variable.index].of != enum_scalar(declared) { return .None }
+            declared
+        },
+        .Call { at: .Some(address), arguments, .. } => {
+            let signature = hints.calls.get_view(address)?
+            if !signature.accepts(arguments.len()) { return .None }
+            signature.result?
+        },
+        .Cast(inner) => {
+            let projection = enum_projection(tree, hints, inner, depth + 1)?
+            if of.size() <= projection.observed.size() { projection.observed = of }
+            else if projection.observed.is_signed() && !of.is_signed() { return .None }
+            return .Some(projection)
+        },
+        .Binary { operator: .BitAnd, left, right } => {
+            let (base, mask) = if tree.expressions[right.index].form is .Number(bits) { (left, bits) }
+                else if tree.expressions[left.index].form is .Number(bits) { (right, bits) } else { return .None }
+            let width = match mask { 0xFF => 1u8, 0xFFFF => 2u8, 0xFFFF_FFFF => 4u8, _ => return .None }
+            let projection = enum_projection(tree, hints, base, depth + 1)?
+            if width > projection.observed.size() || width >= of.size() { return .None }
+            projection.observed = CType.integer(width, false)
+            return .Some(projection)
+        },
+        _ => return .None,
+    }
+    if of != enum_scalar(target) { return .None }
+    .Some(EnumProjection { target, observed: of })
+}
+
+@derive(Copy)
+priv enum EnumSite { Literal(u32), Label(u32, u64) }
+
+priv struct EnumMatch {
+    member: EnumSymbol
+    site: EnumSite
+    cast: Option<CType>
+    origin: gutted.ir.OriginId
+}
+
+priv struct EnumMatches {
+    taken: Set<str> = Set.new()
+    owners: Map<str, gutted.model.TypeId> = Map.new()
+    found: Vec<EnumMatch> = []
+    remaining: u64 = MOST_ENUM_LOOKUPS
+}
+
+priv fn EnumMatches.consider(
+    mut matches: EnumMatches, mut lens: gutted.model.Lens, projection: EnumProjection, raw: u64, of: CType,
+    site: EnumSite, origin: gutted.ir.OriginId,
+) {
+    if matches.remaining == 0 || !enum_integer(of) { return }
+    let observed = projection.observed
+    let bits = raw & gutted.ir.mask_of(observed.size())
+    let value = if observed.is_signed() { gutted.ir.signed(bits, observed.size()).to_u64() } else { bits }
+    // A comparison with e.g. 257 after a byte mask is not a comparison with 1.
+    let literal = if of.is_signed() { gutted.ir.signed(raw, of.size()).to_u64() } else { raw }
+    if value != literal { return }
+    matches.remaining -= 1
+    let .Some(member) = enum_member(mut lens, projection.target, observed.size(), bits) else { return }
+    if matches.taken.contains(member.name) { return }
+    if matches.owners.lookup(member.name) is .Some(owner) && owner != member.tag {
+        let _ = matches.taken.insert(member.name.clone())
+        return
+    }
+    matches.owners.insert(member.name.clone(), member.tag)
+    let cast: Option<CType> = if observed.size() < projection.target.width || member.value.to_u64() != literal { .Some(observed) } else { .None }
+    matches.found.push(.{ member: move member, site, cast, origin })
+}
+
+priv fn EnumMatches.literal(
+    mut matches: EnumMatches, mut lens: gutted.model.Lens, tree: Tree, references: [u8], projection: EnumProjection,
+    id: ExpressionId, fallback: gutted.ir.OriginId,
+) {
+    let expression = tree.expressions[id.index]
+    if references[id.index] != 1 { return }
+    let .Number(bits) = expression.form else { return }
+    let origin = if expression.origin == gutted.ir.NOWHERE { fallback } else { expression.origin }
+    matches.consider(mut lens, projection, bits, expression.of, .Literal(id.index), origin)
+}
+
+/// Delay insertion until all spellings have been checked, including calls and later declarations.
+priv fn EnumMatches.apply(matches: EnumMatches, mut tree: Tree) {
+    let indices: Map<str, u32> = Map.new()
+    for item in matches.found {
+        let name = item.member.name
+        if matches.taken.contains(name) { continue }
+        let symbol = indices.lookup(name) ?? {
+            let index = tree.enum_symbols.len().to_u32()
+            indices.insert(name.clone(), index)
+            tree.enum_symbols.push(item.member.clone())
+            index
+        }
+        let reference = EnumUse { symbol, cast: item.cast, origin: item.origin }
+        match item.site {
+            .Literal(index) => {
+                tree.enum_symbols[symbol].literal = true
+                tree.enum_literals.insert(index, reference)
+            },
+            .Label(owner, bits) => {
+                tree.enum_symbols[symbol].label = true
+                tree.enum_labels.insert((owner, bits), reference)
+            },
+        }
+    }
+}
+
+priv fn recover_enum_symbols(mut lens: gutted.model.Lens, mut tree: Tree, hints: EnumHints) {
+    if hints.signature.is_none() && hints.calls.is_empty() || tree.expressions.len() > SYNTAX_ROWS || tree.statements.len() > SYNTAX_ROWS { return }
+    let matches = EnumMatches {}
+    let _ = matches.taken.insert(tree.name.clone())
+    for variable in tree.variables { let _ = matches.taken.insert(variable.name.clone()) }
+    let references: Vec<u8> = Vec.filled(tree.expressions.len(), 0)
+    let statements = tree.body.clone()
+    let open: Vec<ExpressionId> = []
+    let steps = SYNTAX_ROWS
+    while statements.try_pop() is .Some(id) {
+        if steps == 0 { return }
+        steps -= 1
+        statement_parts(tree, id, mut open, mut statements)
+        if tree.statements[id.index] is .Switch { on, cases } && enum_projection(tree, hints, on) is .Some(projection) {
+            for arm in cases {
+                for bits in arm.values {
+                    if steps == 0 { return }
+                    steps -= 1
+                    matches.consider(mut lens, projection, bits, tree.type_of(on), .Label(id.index, bits), tree.expressions[on.index].origin)
+                }
+            }
+        }
+    }
+    let live: Vec<ExpressionId> = []
+    while open.try_pop() is .Some(id) {
+        if steps == 0 { return }
+        steps -= 1
+        if references[id.index] > 0 { references[id.index] = 2; continue }
+        references[id.index] = 1
+        live.push(id)
+        expression_parts(tree, id, mut open)
+    }
+    for id in live {
+        let expression = tree.expressions[id.index]
+        match expression.form {
+            .Binary { operator: .Equal | .NotEqual, left, right } => {
+                for (operand, literal) in [(left, right), (right, left)] {
+                    if tree.expressions[literal.index].form is .Number(_) && enum_projection(tree, hints, operand) is .Some(projection) {
+                        matches.literal(mut lens, tree, references, projection, literal, expression.origin)
+                    }
+                }
+            },
+            .Call { name, at, arguments } => {
+                let _ = matches.taken.insert(name.clone())
+                let .Some(address) = at else { continue }
+                let signature = hints.calls.get_view(address) ?? continue
+                if !signature.accepts(arguments.len()) { continue }
+                for i in 0..signature.arguments.len() {
+                    let .Some(target) = signature.arguments[i] else { continue }
+                    let projection = EnumProjection { target, observed: enum_scalar(target) }
+                    matches.literal(mut lens, tree, references, projection, arguments[i], expression.origin)
+                }
+            },
+            _ => {},
+        }
+    }
+    if hints.signature is .Some(signature) && signature.result is .Some(target) && tree.result == enum_scalar(target) {
+        let projection = EnumProjection { target, observed: tree.result }
+        for statement in tree.statements {
+            if statement is .Return(.Some(value)) {
+                matches.literal(mut lens, tree, references, projection, value, gutted.ir.NOWHERE)
+            }
+        }
+    }
+    matches.apply(mut tree)
+}
