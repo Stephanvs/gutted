@@ -24,6 +24,38 @@ static void check(const char *name, uint64_t actual, uint64_t expected)
 } while (0)
 
 #if defined(__SIZEOF_INT128__)
+static unsigned __int128 reference_rotl_u128(unsigned __int128 value, unsigned int count)
+{
+    unsigned __int128 result = 0;
+    count %= 128;
+    for (unsigned bit = 0; bit < 128; bit++) {
+        if ((value >> bit) & 1)
+            result |= (unsigned __int128)1 << ((bit + count) % 128);
+    }
+    return result;
+}
+
+static unsigned __int128 reference_rotr_u128(unsigned __int128 value, unsigned int count)
+{
+    unsigned __int128 result = 0;
+    count %= 128;
+    for (unsigned bit = 0; bit < 128; bit++) {
+        if ((value >> bit) & 1)
+            result |= (unsigned __int128)1 << ((bit + 128 - count) % 128);
+    }
+    return result;
+}
+
+static unsigned __int128 reference_bswap_u128(unsigned __int128 value)
+{
+    unsigned __int128 result = 0;
+    for (unsigned byte = 0; byte < 16; byte++) {
+        unsigned shift = 8 * byte;
+        result |= ((value >> shift) & 0xff) << (120 - shift);
+    }
+    return result;
+}
+
 static void check_wide_bits(unsigned __int128 bits)
 {
     const unsigned __int128 sign = (unsigned __int128)1 << 127;
@@ -47,6 +79,20 @@ static void check_wide_bits(unsigned __int128 bits)
     check("wide parity", parity_u128(bits), count % 2);
     check("wide clz", clz_u128(bits), leading_zero);
     check("wide ctz", ctz_u128(bits), trailing_zero);
+    static const unsigned int rotations[] = { 0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 255 };
+    for (unsigned i = 0; i < sizeof rotations / sizeof rotations[0]; i++) {
+        check("wide rotl", (uint64_t)rotl_u128(bits, rotations[i]),
+              (uint64_t)reference_rotl_u128(bits, rotations[i]));
+        check("wide rotl high", (uint64_t)(rotl_u128(bits, rotations[i]) >> 64),
+              (uint64_t)(reference_rotl_u128(bits, rotations[i]) >> 64));
+        check("wide rotr", (uint64_t)rotr_u128(bits, rotations[i]),
+              (uint64_t)reference_rotr_u128(bits, rotations[i]));
+        check("wide rotr high", (uint64_t)(rotr_u128(bits, rotations[i]) >> 64),
+              (uint64_t)(reference_rotr_u128(bits, rotations[i]) >> 64));
+    }
+    check("wide bswap", (uint64_t)bswap_u128(bits), (uint64_t)reference_bswap_u128(bits));
+    check("wide bswap high", (uint64_t)(bswap_u128(bits) >> 64),
+          (uint64_t)(reference_bswap_u128(bits) >> 64));
     check("wide ffs", ffs_i128(signed_value), first);
     check("wide clrsb", clrsb_i128(signed_value), leading);
 }

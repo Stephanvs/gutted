@@ -1,0 +1,139 @@
+namespace gutted.decompile
+
+test "wide bit idiom recovers both fixed rotation directions and the half exchange" {
+    for (left, right, join, name, distance) in [
+        (3u64, 125u64, gutted.ir.Op.Or, "rotl_u128", 3u64),
+        (125, 3, .Xor, "rotr_u128", 3),
+        (64, 64, .Or, "rotl_u128", 64),
+    ] {
+        let f = gutted.ir.Function.new(64)
+        let word = f.input(.Register(0), 16)
+        let result = xor_shift_pair(mut f, word, word, left, right, .Shl, .Shr, join is .Xor)
+        f.values[result.index].op = join
+        f.blocks.push(.{ end: .Return { value: .Some(result) } })
+        assert f.faults() == []
+        let program = gutted.model.Program.new([], [])
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), return_abi(), false, [], move f)
+        let rendered = tree.write_c(source)
+        assert rendered.text.contains("return $name(") && rendered.text.contains(", $distance);")
+        assert rendered.spans_for(at(68)).any({ span => rendered.text[span.from..span.to] == name })
+        assert tree.expressions.any({ exp => exp.form is .Call { name: called, .. } && called == name &&
+            exp.of == CType.integer(16, false) && source.addresses(exp.origin) == [68, 72, 76, 80, 84] })
+    }
+}
+
+test "wide bit idiom rejects incomplete fixed rotations" {
+    for (left, right, right_op, mixed) in [
+        (3u64, 124u64, gutted.ir.Op.Shr, false), (3, 126, .Shr, false),
+        (0, 128, .Shr, false), (3, 125, .Sar, false), (3, 125, .Shr, true),
+    ] {
+        let f = gutted.ir.Function.new(64)
+        let word = f.input(.Register(0), 16)
+        let other = if mixed { f.input(.Register(1), 16) } else { word }
+        let result = xor_shift_pair(mut f, word, other, left, right, .Shl, right_op)
+        assert bit_idiom(mut f, result).is_none()
+    }
+}
+
+test "wide bit idiom accepts only bounded complementary variable counts" {
+    for (mask, base, left) in [(127u64, 128u64, true), (127, 128, false), (255, 128, true), (127, 127, false)] {
+        let f = gutted.ir.Function.new(64)
+        let word = f.input(.Register(0), 16)
+        let amount = f.input(.Register(1), 1)
+        let limit = f.push(.Constant, 1, [], mask, f.one_origin(68))
+        let span = f.push(.Constant, 1, [], base, f.one_origin(69))
+        let count = f.push(.And, 1, [amount, limit], 0, f.one_origin(70))
+        let room = f.push(.Sub, 1, [span, count], 0, f.one_origin(71))
+        let direct = f.push(.ZeroExtend, 16, [count], 0, f.one_origin(72))
+        let opposite = f.push(.ZeroExtend, 16, [room], 0, f.one_origin(73))
+        let high = f.push(.Shl, 16, [word, if left { direct } else { opposite }], 0, f.one_origin(74))
+        let low = f.push(.Shr, 16, [word, if left { opposite } else { direct }], 0, f.one_origin(75))
+        let result = f.push(.Or, 16, [high, low], 0, f.one_origin(76))
+        f.blocks.push(.{ end: .Return { value: .Some(result) } })
+        assert f.faults() == []
+        let found = bit_idiom(mut f, result)
+        if mask == 127 && base == 128 {
+            let .Some(idiom) = found else { fail NotFound {} }
+            assert idiom.word == word && idiom.left == left && idiom.count is .Variable(raw) && raw == amount
+            assert f.addresses(f.values[result.index].origin) == [68, 69, 70, 71, 72, 73, 74, 75, 76]
+            let world = gutted.ir.World.new()
+            let input = gutted.ir.Word { low: 0x1234, high: 0xabcd }
+            assert f.run_wide([input, .{ low: 128 }], mut world, 1) == .Returned(.Some(input))
+        } else {
+            assert found.is_none()
+            assert f.addresses(f.values[result.index].origin) == [76]
+        }
+    }
+}
+
+priv fn wide_idiom_reverse_limb(mut f: gutted.ir.Function, input: gutted.ir.ValueId, site: u64, partial: bool)
+    -> gutted.ir.ValueId {
+    let word = input
+    for (distance, mask) in [(8u64, 0x00ff00ff00ff00ffu64), (16, 0x0000ffff0000ffff), (32, 0x00000000ffffffff)] {
+        let origin = f.one_origin(site + distance / 8)
+        let left = word
+        let right = word
+        if distance != 32 {
+            let below = f.push(.Constant, 8, [], if partial && distance == 8 { mask - 1 } else { mask }, origin)
+            let above = f.push(.Constant, 8, [], ~mask, origin)
+            left = f.push(.And, 8, [word, below], 0, origin)
+            right = f.push(.And, 8, [word, above], 0, origin)
+        }
+        let count = f.push(.Constant, 8, [], distance, origin)
+        let high = f.push(.Shl, 8, [left, count], 0, origin)
+        let low = f.push(.Shr, 8, [right, count], 0, origin)
+        word = f.push(.Or, 8, [high, low], 0, origin)
+    }
+    word
+}
+
+@derive(Copy)
+priv enum WideSwapForm { Reversed, ArithmeticExtract, NaturalOrder, MixedSource, PartialLimb, WrongExtract, WrongPlacement, SignedBottom }
+
+priv fn wide_swap_fixture(form: WideSwapForm) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let word = f.input(.Register(0), 16)
+    let upper_source = if form is .MixedSource { f.input(.Register(1), 16) } else { word }
+    let origin = f.one_origin(68)
+    let extraction = f.push(.Constant, 16, [], if form is .WrongExtract { 63 } else { 64 }, origin)
+    let shifted = f.push(if form is .ArithmeticExtract { .Sar } else { .Shr }, 16, [upper_source, extraction], 0, origin)
+    let high = f.push(.Truncate, 8, [shifted], 0, f.one_origin(69))
+    let low = f.push(.Truncate, 8, [word], 0, f.one_origin(70))
+    let reversed_high = wide_idiom_reverse_limb(mut f, high, 72, form is .PartialLimb)
+    let reversed_low = wide_idiom_reverse_limb(mut f, low, 80, false)
+    let (a, b) = if form is .NaturalOrder { (reversed_low, reversed_high) } else { (reversed_high, reversed_low) }
+    let below = f.push(if form is .SignedBottom { .SignExtend } else { .ZeroExtend }, 16, [a], 0, f.one_origin(88))
+    let above = f.push(.SignExtend, 16, [b], 0, f.one_origin(89))
+    let distance = f.push(.Constant, 16, [], if form is .WrongPlacement { 63 } else { 64 }, f.one_origin(90))
+    let placed = f.push(.Shl, 16, [above, distance], 0, f.one_origin(91))
+    let result = f.push(if form is .ArithmeticExtract { .Xor } else { .Or }, 16, [placed, below], 0, f.one_origin(92))
+    f.blocks.push(.{ end: .Return { value: .Some(result) } })
+    assert f.faults() == []
+    (move f, result)
+}
+
+test "wide bit idiom combines reversed limbs from the same source and preserves their origins" {
+    for form in [WideSwapForm.Reversed, .ArithmeticExtract] {
+        let (f, _) = wide_swap_fixture(form)
+        let input = gutted.ir.Word { low: 0x0102_0304_0506_0780, high: 0x89ab_cdef_0123_45f0 }
+        let expected = gutted.ir.Word { low: input.high.swap_bytes(), high: input.low.swap_bytes() }
+        let world = gutted.ir.World.new()
+        assert f.run_wide([input], mut world, 1) == .Returned(.Some(expected))
+        let program = gutted.model.Program.new([], [])
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), return_abi(), false, [], move f)
+        let rendered = tree.write_c(source)
+        assert rendered.text.contains("return bswap_u128(")
+        assert rendered.spans_for(at(68)).any({ span => rendered.text[span.from..span.to] == "bswap_u128" })
+        assert tree.expressions.any({ exp => exp.form is .Call { name: "bswap_u128", arguments, .. } &&
+            arguments.len() == 1 && exp.of == CType.integer(16, false) &&
+            source.addresses(exp.origin) == [68, 69, 70, 73, 74, 76, 81, 82, 84, 88, 89, 90, 91, 92] })
+    }
+}
+
+test "wide bit idiom rejects unswapped, partial or mismatched limbs" {
+    for form in [WideSwapForm.NaturalOrder, .MixedSource, .PartialLimb, .WrongExtract, .WrongPlacement, .SignedBottom] {
+        let (f, result) = wide_swap_fixture(form)
+        assert bit_idiom(mut f, result).is_none()
+        assert f.addresses(f.values[result.index].origin) == [92]
+    }
+}

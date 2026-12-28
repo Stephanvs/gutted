@@ -79,6 +79,30 @@ static inline int32_t ctz_u128(unsigned __int128 value)
     return count;
 }
 
+static inline unsigned __int128 rotl_u128(unsigned __int128 value, unsigned int count)
+{
+    count &= 127;
+    if (!count) return value;
+    return (value << count) | (value >> (128 - count));
+}
+
+static inline unsigned __int128 rotr_u128(unsigned __int128 value, unsigned int count)
+{
+    count &= 127;
+    if (!count) return value;
+    return (value >> count) | (value << (128 - count));
+}
+
+static inline unsigned __int128 bswap_u128(unsigned __int128 value)
+{
+    unsigned __int128 result = 0;
+    for (unsigned i = 0; i < 16; i++) {
+        result = (result << 8) | (value & 0xff);
+        value >>= 8;
+    }
+    return result;
+}
+
 static inline int32_t ffs_i128(__int128 value)
 {
     unsigned __int128 bits = (unsigned __int128)value;
