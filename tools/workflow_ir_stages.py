@@ -62,6 +62,73 @@ def verify_export(gut, listing, graph):
         check.assertCountEqual(uses["users"], users[number])
 
 
+def verify_preserved_reads(gut):
+    option = "--keep-unused-reads"
+    original = gut("decompile", "gcd")["Pseudocode"]
+    kept = gut("decompile", "gcd", option)["Pseudocode"]
+    check.assertEqual(kept["warnings"], [])
+    check.assertNotEqual(kept["text"], original["text"])
+    check.assertNotIn("volatile", kept["text"]["text"])
+    check.assertNotIn("local_8", kept["text"]["text"])
+    source, = gut("export", "c", "gcd", option)["Source"]["functions"]
+    check.assertEqual(source["body"]["Recovered"]["text"], kept["text"])
+    page = gut("export", "html", "gcd", option)["Report"]["report"]
+    check.assertEqual(page["functions"][0]["source"]["Recovered"]["text"], kept["text"])
+    first = gut("export", "html", "--limit", "1", option)["Report"]["report"]
+    check.assertIsNotNone(first["more"])
+    check.assertIn(option, first["source_options"].split())
+    following = gut("export", "html", "--limit", "1", "--after", first["more"], *first["source_options"].split())
+    check.assertNotEqual(first["functions"][0]["listing"]["at"], following["Report"]["report"]["functions"][0]["listing"]["at"])
+
+    # Each source operand in the unoptimized function is read once. The
+    # register restore and the return address belong to the epilogue.
+    graph, = gut("export", "ir", "gcd", option)["IrExport"]["page"]["functions"]
+    reads = [op["value"] for op in graph["operations"] if op["value"]["op"] == "load"]
+    start = int(graph["at"], 16)
+    check.assertCountEqual([int(op["at"], 16) - start for op in reads], [10, 16, 21, 27, 33, 41])
+    check.assertTrue(all(op["width"] == 4 and not op["is_volatile"] for op in reads))
+    stage = ("--stage", "optimized", option)
+    listing = gut("ir", "gcd", *stage)["Ir"]
+    check.assertEqual(listing["text"].count(" = load "), len(reads))
+    read = reads[0]
+    block = gut("ir-block", "gcd", str(read["block"]), *stage)["IrBlock"]["page"]
+    check.assertIn(read, [op["definition"] for op in block["operations"] if op["live"]])
+    uses = gut("ir-uses", "gcd", str(read["id"]), *stage)["IrUses"]
+    check.assertEqual(uses["definition"], read)
+    error = json.loads(gut("export", "listing", "gcd", option, status=1))
+    check.assertEqual(error["reason"], "BadInput")
+    check.assertIn(option, error["message"])
+    check.assertEqual(gut("decompile", "gcd")["Pseudocode"], original)
+
+
+def verify_preserved_divisions(gut):
+    option = "--keep-unused-divisions"
+    # One DIV produces both results. Only the remainder is used by this loop.
+    for flags in [(option,), (option, "--keep-unused-reads")]:
+        graph, = gut("export", "ir", "gcd", *flags)["IrExport"]["page"]["functions"]
+        divisions = [op for op in graph["operations"] if op["value"]["op"] in ("rem", "div")]
+        division, = divisions
+        value = division["value"]
+        check.assertTrue(value["ordered_division"])
+        check.assertEqual((value["op"], value["width"]), ("rem", 4))
+        check.assertEqual(int(value["at"], 16) - int(graph["at"], 16), 21)
+        check.assertEqual(division["guarded_by"], value["block"])
+        stage = ("--stage", "optimized", *flags)
+        listing = gut("ir", "gcd", *stage)["Ir"]["text"]
+        check.assertEqual(listing.count(" = rem ordered "), 1)
+        check.assertNotIn(" = div ", listing)
+        block = gut("ir-block", "gcd", str(value["block"]), *stage)["IrBlock"]["page"]
+        check.assertIn(value, [op["definition"] for op in block["operations"] if op["live"]])
+        uses = gut("ir-uses", "gcd", str(value["id"]), *stage)["IrUses"]
+        check.assertEqual(uses["definition"], value)
+        text = gut("decompile", "gcd", *flags)["Pseudocode"]["text"]["text"]
+        check.assertEqual(text.count(" % "), 1)
+        check.assertNotIn(" / ", text)
+        check.assertNotIn("uint64_t", text)
+    original, = gut("export", "ir", "gcd")["IrExport"]["page"]["functions"]
+    check.assertFalse(any(op["value"]["ordered_division"] for op in original["operations"]))
+
+
 def verify_stages(gut):
     for args in (("ir", "gcd"), ("ir-uses", "gcd", "v14"), ("ir-block", "gcd", "b4")):
         check.assertEqual(gut(*args), gut(*args, "--stage", "lift"))
@@ -95,6 +162,8 @@ def verify_stages(gut):
     check.assertIn(" = load ", listings["lift"]["text"])
     check.assertNotIn(" = load ", listings["stack"]["text"])
     verify_export(gut, listings["optimized"], graph)
+    verify_preserved_reads(gut)
+    verify_preserved_divisions(gut)
 
 
 def verify_diagnostics(gut):
@@ -108,7 +177,7 @@ def verify_diagnostics(gut):
     exported = {op["value"]["id"]: op for op in function["operations"]}
     warnings = function["warnings"]
     for op, (at, _, _) in expected.items():
-        check.assertIn(int(at, 16), [w["at"] for w in warnings if op in w["what"]])
+        check.assertNotIn(int(at, 16), [w["at"] for w in warnings if op in w["what"]])
     check.assertCountEqual(gut("ir", name)["Ir"]["warnings"], warnings)
     for stage in STAGES:
         ir = gut("ir", name, "--stage", stage)["Ir"]

@@ -28,50 +28,26 @@ priv fn string_definition(of: gutted.model.Type, depth: u32) -> bool {
 }
 
 @derive(Copy)
-priv enum PoolArrayPart { Name(gutted.model.TypeId), Character }
+priv struct PoolArray { limit: u64, whole_start: bool }
 
-/// Walk the array and const layers of this type without copying an alias body.
-priv fn pool_array_part(of: gutted.model.Type, mut count: Option<u64>, mut parts: u64) -> Option<PoolArrayPart> {
-    if parts >= MOST_TYPE_PARTS { return .None }
-    parts += 1
-    match of {
-        .Const { of: inner } => pool_array_part(inner, mut count, mut parts),
-        .Array { of: inner, count: elements } if count.is_none() => {
-            count = .Some(elements)
-            pool_array_part(inner, mut count, mut parts)
-        },
-        .Named(id) => .Some(.Name(id)),
-        .Character { size: 1 } => .Some(.Character),
-        _ => .None,
-    }
-}
-
-priv fn narrow_array_count(mut lens: gutted.model.Lens, of: gutted.model.Type) -> Option<u64> {
-    let count: Option<u64> = .None
-    let parts: u64 = 0
-    let part = pool_array_part(of, mut count, mut parts)?
-    let seen: Vec<gutted.model.TypeId> = []
-    while part is .Name(id) {
-        if parts >= MOST_TYPE_PARTS || seen.contains(id) || lens.is_exhausted() { return .None }
-        seen.push(id)
-        let declaration = lens.declaration_view(id)?
-        let .Alias(inner) = declaration.shape else { return .None }
-        part = pool_array_part(inner, mut count, mut parts)?
-    }
-    count
-}
-
-priv fn pool_cover_bound(mut lens: gutted.model.Lens, at: gutted.model.Address, known: gutted.model.Seen<gutted.model.Cover>) -> Option<u64> {
+priv fn pool_array(mut lens: gutted.model.Lens, at: gutted.model.Address, known: gutted.model.Seen<gutted.model.Cover>) -> Option<PoolArray> {
     if known.strength is .Guess | .Derived { return .None }
     let .Data { size, of } = known.value else { return .None }
-    // A clipped cover can have a visible start inside the original array.
-    if gutted.model.Extent.new(at, size) != .Some(known.extent) { return .None }
-    .Some(std.num.min(size, narrow_array_count(mut lens, of)?))
+    let elements = declared_array_count(mut lens, of, { element => element is .Character(1) })?
+    let whole = gutted.model.Extent.new(known.extent.start, size) == .Some(known.extent)
+    let visible = (known.extent.last().since(at)?).saturating_add(1)
+    let limit = if elements >= size { visible } else if whole {
+        std.num.min(visible, elements.saturating_sub(at.since(known.extent.start)?))
+    } else {
+        // A clipped cover with a smaller type count hides the origin of the element bound.
+        0
+    }
+    .Some(PoolArray { limit, whole_start: whole && known.extent.start == at })
 }
 
-priv fn declared_pool_bound(mut lens: gutted.model.Lens, at: gutted.model.Address) -> Option<u64> {
+priv fn pool_array_at(mut lens: gutted.model.Lens, at: gutted.model.Address) -> Option<PoolArray> {
     let known = lens.cover_at(at)?
-    pool_cover_bound(mut lens, at, known)
+    pool_array(mut lens, at, known)
 }
 
 priv fn text_mapping(mut lens: gutted.model.Lens, at: gutted.model.Address) -> Option<gutted.model.Extent> {
@@ -80,18 +56,32 @@ priv fn text_mapping(mut lens: gutted.model.Lens, at: gutted.model.Address) -> O
     .Some(mapping.extent)
 }
 
-/// A vector fragment and a whole string require the same evidence for each byte.
-priv fn immutable_text_range(mut lens: gutted.model.Lens, at: gutted.model.Address, mapping: gutted.model.Extent, size: u64) -> bool {
+@derive(Copy)
+priv enum TextEvidence { Vector, Undeclared, Declared }
+
+/// A vector fragment and a whole string require the same immutable byte evidence.
+priv fn immutable_text_range(
+    mut lens: gutted.model.Lens, at: gutted.model.Address, mapping: gutted.model.Extent,
+    size: u64, evidence: TextEvidence = .Vector,
+) -> bool {
     let .Some(area) = gutted.model.Extent.new(at, size) else { return false }
     if !mapping.contains(area.last()) { return false }
     let checked: Option<gutted.model.Extent> = .None
     for i in 0..size {
         let place = at.space.at(at.offset() + i)
         if i != 0 && text_mapping(mut lens, place) != .Some(mapping) || lens.file_address(place).is_none() || lens.import_at(place).is_some() { return false }
+        // The declared scan already stayed within a single visible character array.
+        if evidence is .Declared { continue }
         if checked is .Some(cover) && cover.contains(place) { continue }
         if lens.cover_at(place) is .Some(known) {
             let .Data { of, .. } = known.value else { return false }
-            if !string_definition(of, 0) && (pool_cover_bound(mut lens, at, known) ?? 0) < size { return false }
+            let byte_data = string_definition(of, 0)
+            if evidence is .Undeclared {
+                if !byte_data || i != 0 && pool_array(mut lens, place, known).is_some() { return false }
+            } else if !byte_data {
+                let array = pool_array(mut lens, place, known) ?? return false
+                if i != 0 || !array.whole_start || array.limit < size { return false }
+            }
             checked = .Some(known.extent)
         }
     }
@@ -103,31 +93,31 @@ priv fn text_at(mut lens: gutted.model.Lens, address: u64) -> Option<str> {
     let at = gutted.model.Address.new(address)
     let mapping = text_mapping(mut lens, at)?
     let available = (mapping.last().since(at)?).saturating_add(1)
+    let declared = pool_array_at(mut lens, at)
+    let limit = if declared is .Some(array) { std.num.min(available, array.limit) } else { available }
     let bytes: [u8; 256] = [0; 256]
     let ordinary_limit = bytes.len()
-    let count = lens.read(at, mut bytes[..std.num.min(ordinary_limit, available)])
+    let count = lens.read(at, mut bytes[..std.num.min(ordinary_limit, limit)])
     if bytes[..count].find_index({ byte => byte == 0 }) is .Some(end) {
-        // A zero in the next object cannot terminate a declared array, even on a short scan.
-        let declared = declared_pool_bound(mut lens, at)
-        if declared is .Some(limit) && end >= limit { return .None }
-        if end < 2 && declared.is_none() { return .None }
+        if end < 2 && !(declared is .Some(array) && array.whole_start) { return .None }
         if end == 1 && (bytes[0] < 32 || bytes[0] >= 127) { return .None }
-        return checked_pool_text(mut lens, at, mapping, bytes[..end])
+        let evidence = if declared.is_some() { TextEvidence.Declared } else { TextEvidence.Undeclared }
+        return checked_pool_text(mut lens, at, mapping, bytes[..end], evidence)
     }
     if count < ordinary_limit { return .None }
 
-    let declared = declared_pool_bound(mut lens, at)?
-    let limit = std.num.min(available, std.num.min(declared, DECLARED_POOL_SCAN))
-    if limit <= ordinary_limit { return .None }
-    let extended: Vec<u8> = Vec.filled(limit, 0)
+    if !(declared is .Some(array) && array.whole_start) || limit <= ordinary_limit { return .None }
+    let extended: Vec<u8> = Vec.filled(std.num.min(limit, DECLARED_POOL_SCAN), 0)
     let extended_count = lens.read(at, mut extended)
     let end = extended[..extended_count].find_index({ byte => byte == 0 })?
-    checked_pool_text(mut lens, at, mapping, extended[..end])
+    checked_pool_text(mut lens, at, mapping, extended[..end], .Declared)
 }
 
-priv fn checked_pool_text(mut lens: gutted.model.Lens, at: gutted.model.Address, mapping: gutted.model.Extent, bytes: [u8]) -> Option<str> {
+priv fn checked_pool_text(
+    mut lens: gutted.model.Lens, at: gutted.model.Address, mapping: gutted.model.Extent, bytes: [u8], evidence: TextEvidence,
+) -> Option<str> {
     let text = std.text.from_utf8_slice(bytes) ?? return .None
     for c in text.chars() { if !pool_text_scalar(c) { return .None } }
-    if !immutable_text_range(mut lens, at, mapping, bytes.len() + 1) { return .None }
+    if !immutable_text_range(mut lens, at, mapping, bytes.len() + 1, evidence) { return .None }
     .Some(move text)
 }

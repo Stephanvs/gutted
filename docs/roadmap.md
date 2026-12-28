@@ -47,13 +47,13 @@ Add processor and format support alongside these tasks when a sample exposes a g
 
 ### Prioritize by sample results
 
-Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). Across 858 functions in 16 builds, scalar floating-point recovery reduced warnings from 700 in 172 functions to 320 in 52. Of those remaining, 296 concern floating-point operations and conversions. These counts reflect the mix of code in the samples.
+Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). The 858 functions in 16 sample builds produce 24 warnings in 20 functions. Nine warnings concern `UndefinedInstructionException` and eight concern `LOCK` or `UNLOCK`. These counts reflect the mix of code in the samples.
 
 With Clang or GCC installed, the last check compiles six recovered copies of `average_temperature` at two optimization levels. It compares each result bit for bit with the original C for 79 lists, including the empty list. It also checks the types and layout in `push` without executing its absolute-address write.
 
-Run the `float_recovery` and `extended_float_source` checks to distinguish source recovery from numerical execution. All 858 functions produce C without generic floating-point calls. The optimized graphs retain 2,788 symbolic x87 operations in 32 functions. Of these, 1,496 have two ten-byte inputs and a ten-byte result. Repeated operations can share one warning, so the 296 numerical evaluation notices count fewer entries.
+Run the `float_recovery` and `extended_float_source` checks to distinguish source recovery from numerical execution. All 858 functions produce C without generic floating-point calls. The optimized graphs retain 2,788 tagged x87 operations in 32 functions. Of these, 1,496 have two ten-byte inputs and a ten-byte result. The interpreter evaluates the tagged operations with the software floating-point implementation. None of these graphs reports a missing numerical evaluator.
 
-Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Follow each stack register through the surrounding loads, operations and pops. Compare the resulting values with extended-precision arithmetic before enabling numerical execution.
+Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Verify stack order across merges and calls. The [machine-code tests](../tools/decompile_x87_run_tests.blood) already exercise arithmetic, repeated pops and exact ten-byte stores on straight-line paths.
 
 ## Work in parallel
 

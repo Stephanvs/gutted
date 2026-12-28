@@ -11,10 +11,27 @@ pub struct World {
     pub seed: u64 = 0
     /// The widths of the arguments of each function. Without an entry, no argument counts.
     pub counted: Map<u64, Vec<u8>>
+    /// Maximum number of recorded accesses. Zero disables tracing.
+    pub trace_limit: u64 = 0
+    /// Interpreter loads and stores in execution order, accumulated across runs.
+    pub trace: Vec<MemoryEvent> = []
+    /// True once an access was omitted because the trace was full.
+    pub trace_overflow: bool = false
 }
 
 @derive(Eq, Show)
 pub struct Called { pub target: u64, pub arguments: Vec<u64>, pub answer: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct MemoryEvent {
+    pub op: Op
+    pub address: u64
+    pub width: u8
+    pub value: Word
+    /// The lowest instruction address in the operation's origin, if recorded.
+    pub instruction: Option<u64>
+    pub access: MemoryAccess
+}
 
 @derive(Copy, Eq, Show)
 pub enum Outcome {
@@ -22,6 +39,14 @@ pub enum Outcome {
     /// The run took more steps than it may.
     TooLong
     /// The interpreter cannot execute the operation at these widths.
+    Unsupported(Op)
+    Stopped
+}
+
+@derive(Copy, Eq, Show)
+pub enum WideOutcome {
+    Returned(Option<Word>)
+    TooLong
     Unsupported(Op)
     Stopped
 }
@@ -60,6 +85,17 @@ pub fn World.store(mut world: World, address: u64, width: u8, value: u64) {
     }
 }
 
+priv fn World.record_memory(mut world: World, f: Function, effect: Value, address: u64, width: u8, value: Word) {
+    if world.trace.len() >= world.trace_limit {
+        world.trace_overflow = true
+        return
+    }
+    world.trace.push(MemoryEvent {
+        op: effect.op, address, width, value: clipped_word(value, width),
+        instruction: f.first_address(effect.effect_origin), access: effect.access,
+    })
+}
+
 /// What an unknown function returns. It depends on everything that the caller can see, so a wrong argument
 /// or a wrong order changes the result.
 @overflow(wrap)
@@ -75,9 +111,39 @@ pub fn World.call(mut world: World, target: u64, arguments: [u64]) -> u64 {
     answer
 }
 
+/// A tagged operation has a numeric result, never a synthetic call result.
+/// Keep both limbs until the emulator has rounded to the declared format.
+priv fn extended_result(f: Function, id: ValueId, known: [Word]) -> Option<Word> {
+    let opcode = f.extended_float(id)?.float_opcode()?
+    let widths = f.float_widths.get_view(f.values[id.index].number)?
+    let bits = [(0u64, 0u64); 2]
+    for i in 0..widths.inputs.len() {
+        let word = known[f.arg(id, i.to_u32()).index]
+        bits[i] = (word.low, word.high)
+    }
+    let (low, high) = gutted.emulate.wide_float(opcode, widths.output, widths.inputs, bits[..widths.inputs.len()])?
+    .Some(Word { low, high })
+}
+
 /// Runs a checked function. Inputs, addresses, calls and return values use up to 8 bytes.
 /// Loads, stores and intermediate values can use 16.
 pub fn Function.run(f: Function, inputs: [u64], mut world: World, limit: u64) -> Outcome {
+    match run_values(f, inputs, [], false, mut world, limit) {
+        .Returned(.Some(value)) => .Returned(.Some(value.low)),
+        .Returned(.None) => .Returned(.None),
+        .TooLong => .TooLong,
+        .Unsupported(op) => .Unsupported(op),
+        .Stopped => .Stopped,
+    }
+}
+
+/// Runs a checked function with both limbs available for 16-byte inputs and results.
+/// Narrow values use only their declared low bytes. Addresses and synthetic calls still use up to 8 bytes.
+pub fn Function.run_wide(f: Function, inputs: [Word], mut world: World, limit: u64) -> WideOutcome {
+    run_values(f, [], inputs, true, mut world, limit)
+}
+
+priv fn run_values(f: Function, inputs: [u64], wide_inputs: [Word], wide: bool, mut world: World, limit: u64) -> WideOutcome {
     let known = Vec.filled(f.values.len(), Word {})
     let order = f.pure_order()
     let at = ENTRY
@@ -92,9 +158,15 @@ pub fn Function.run(f: Function, inputs: [u64], mut world: World, limit: u64) ->
             let arriving = [known[f.arg(phi, edge.to_u32()).index] for phi in block.phis]
             for i in 0..arriving.len() { known[block.phis[i].index] = arriving[i] }
         }
-        if compute(f, order, inputs, mut known) is .Some(op) { return .Unsupported(op) }
+        if compute(f, order, inputs, mut known, wide_inputs, wide) is .Some(op) { return .Unsupported(op) }
         for effect in block.effects {
             let v = f.values[effect.index]
+            if v.ordered_division || v.op == .Named && f.float_widths.contains(v.number) {
+                let result = if v.ordered_division { integer_result(f, effect, v, known) } else { extended_result(f, effect, known) }
+                known[effect.index] = result ?? return .Unsupported(v.op)
+                if compute(f, order, inputs, mut known, wide_inputs, wide) is .Some(op) { return .Unsupported(op) }
+                continue
+            }
             if v.width > 8 && !(v.op is .Load) { return .Unsupported(v.op) }
             let args: Vec<u64> = []
             for arg in f.args(effect) {
@@ -102,18 +174,24 @@ pub fn Function.run(f: Function, inputs: [u64], mut world: World, limit: u64) ->
                 args.push(known[arg.index].low)
             }
             known[effect.index] = match v.op {
-                .Load => if v.width == 16 {
-                    let first = world.load(args[0], 8)
-                    let second = world.load(args[0].wrapping_add(8), 8)
-                    if world.big_endian { Word { high: first, low: second } } else { Word { high: second, low: first } }
-                } else { Word { low: world.load(args[0], v.width) } },
+                .Load => {
+                    let value = if v.width == 16 {
+                        let first = world.load(args[0], 8)
+                        let second = world.load(args[0].wrapping_add(8), 8)
+                        if world.big_endian { Word { high: first, low: second } } else { Word { high: second, low: first } }
+                    } else { Word { low: world.load(args[0], v.width) } }
+                    if world.trace_limit != 0 { world.record_memory(f, v, args[0], v.width, value) }
+                    value
+                },
                 .Store => {
                     let value = f.arg(effect, 1)
-                    if f.width(value) == 16 {
+                    let width = f.width(value)
+                    if width == 16 {
                         let high = known[value.index].high
                         world.store(args[0], 8, if world.big_endian { high } else { args[1] })
                         world.store(args[0].wrapping_add(8), 8, if world.big_endian { args[1] } else { high })
-                    } else { world.store(args[0], f.width(value), args[1]) }
+                    } else { world.store(args[0], width, args[1]) }
+                    if world.trace_limit != 0 { world.record_memory(f, v, args[0], width, known[value.index]) }
                     Word {}
                 },
                 .Call => Word { low: match f.calls[v.number].target {
@@ -128,7 +206,7 @@ pub fn Function.run(f: Function, inputs: [u64], mut world: World, limit: u64) ->
                     Word { low: bits }
                 },
             }
-            if compute(f, order, inputs, mut known) is .Some(op) { return .Unsupported(op) }
+            if compute(f, order, inputs, mut known, wide_inputs, wide) is .Some(op) { return .Unsupported(op) }
         }
         from = at
         match block.end {
@@ -140,8 +218,10 @@ pub fn Function.run(f: Function, inputs: [u64], mut world: World, limit: u64) ->
             },
             .Return { value } => {
                 let .Some(id) = value else { return .Returned(.None) }
-                if f.width(id) > 8 { return .Unsupported(f.op(id)) }
-                return .Returned(.Some(known[id.index].low))
+                let width = f.width(id)
+                if width > 8 && (!wide || width != 16) { return .Unsupported(f.op(id)) }
+                let result = known[id.index]
+                return .Returned(.Some(if wide { clipped_word(result, width) } else { result }))
             },
             .Stop => return .Stopped,
         }
@@ -151,27 +231,36 @@ pub fn Function.run(f: Function, inputs: [u64], mut world: World, limit: u64) ->
 /// The pure values in use, each behind its arguments.
 priv fn Function.pure_order(f: Function) -> Vec<ValueId> {
     let (values, _) = f.live_values(f.order())
-    [id for id in values if !f.op(id).has_effect()]
+    [id for id in values if !f.has_effect(id)]
 }
 
-priv fn compute(f: Function, order: [ValueId], inputs: [u64], mut known: Vec<Word>) -> Option<Op> {
+priv fn integer_result(f: Function, id: ValueId, v: Value, known: [Word]) -> Option<Word> {
+    let numbers: [Word; 3] = [Word {}; 3]
+    for at in 0..std.num.min(v.count, 3) { numbers[at] = known[f.arg(id, at).index] }
+    let from = if v.count == 0 { 0u8 } else { f.width(f.arg(id, 0)) }
+    if v.width == 16 || from == 16 { return wide_op(v.op, v.width, from, numbers[0], numbers[1], numbers[2]) }
+    let result = fold(v.op, v.width, from, numbers[0].low, numbers[1].low, numbers[2].low)?
+    .Some(Word { low: result })
+}
+
+priv fn compute(f: Function, order: [ValueId], inputs: [u64], mut known: Vec<Word>, wide_inputs: [Word] = [], wide: bool = false) -> Option<Op> {
     for id in order {
         let v = f.values[id.index]
-        let numbers: [Word; 3] = [Word {}; 3]
-        for at in 0..std.num.min(v.count, 3) { numbers[at] = known[f.arg(id, at).index] }
         known[id.index] = match v.op {
             .Constant => Word { low: v.number },
-            .Input => if v.width > 8 || v.number >= inputs.len() { return .Some(v.op) } else { Word { low: inputs[v.number] & mask_of(v.width) } },
-            .Unknown => Word {},
-            _ => {
-                let from = if v.count == 0 { 0u8 } else { f.width(f.arg(id, 0)) }
-                if v.width == 16 || from == 16 {
-                    wide_op(v.op, v.width, from, numbers[0], numbers[1], numbers[2]) ?? return .Some(v.op)
+            .Input => {
+                if v.width > 8 && (!wide || v.width != 16) { return .Some(v.op) }
+                let value = if wide {
+                    if v.number >= wide_inputs.len() { return .Some(v.op) }
+                    wide_inputs[v.number]
                 } else {
-                    let .Some(result) = fold(v.op, v.width, from, numbers[0].low, numbers[1].low, numbers[2].low) else { return .Some(v.op) }
-                    Word { low: result }
+                    if v.number >= inputs.len() { return .Some(v.op) }
+                    Word { low: inputs[v.number] }
                 }
+                clipped_word(value, v.width)
             },
+            .Unknown => Word {},
+            _ => integer_result(f, id, v, known) ?? return .Some(v.op),
         }
     }
     .None

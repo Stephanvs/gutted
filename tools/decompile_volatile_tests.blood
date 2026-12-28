@@ -1,0 +1,132 @@
+namespace gutted.tools.decompile
+
+priv const VOLATILE_ENTRY: u64 = 0x1000
+priv const VOLATILE_GLOBAL: u64 = 0x2000
+
+priv fn volatile_word(address: u64, qualified: bool) -> gutted.model.Fact {
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    .Cover { at: gutted.model.Address.new(address), cover: .Data { size: 4, of: if qualified { .Volatile(move word) } else { move word } } }
+}
+
+priv fn volatile_program(move code: Vec<u8>, writable: bool, qualified: bool = true) -> gutted.model.Program fails { NotFound } {
+    let size = code.len()
+    code.append_copy([42, 0, 0, 0, 17, 0, 0, 0])
+    let program = gutted.model.Program.new(move code, [("file", .Loaded), ("person", .Stated)])
+    let file = program.layer_of("file") ?? fail NotFound {}
+    let entry = gutted.model.Address.new(VOLATILE_ENTRY)
+    let draft = gutted.model.Draft.new()
+    draft.say(.Region { at: entry, mapped: .{
+        name: ".text", size, access: .{ execute: true }, file_offset: 0, file_size: size
+    } })
+    draft.say(.Region { at: gutted.model.Address.new(VOLATILE_GLOBAL), mapped: .{
+        name: ".data", size: 8, access: .{ write: writable }, file_offset: size, file_size: 8
+    } })
+    draft.say(.Prototype { at: entry, prototype: .{ result: .Integer { size: 4, signed: false }, parameters: [] } })
+    draft.say(volatile_word(VOLATILE_GLOBAL, qualified))
+    draft.say(volatile_word(VOLATILE_GLOBAL + 4, false))
+    let _ = program.absorb(file, .Whole, move draft)
+    move program
+}
+
+test "volatile globals preserve discarded reads and repeated accesses in x86-64 IR and C" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let program = volatile_program([
+            0x8B, 0x04, 0x25, 0, 0x20, 0, 0 // 0x1000 mov eax, [0x2000]
+            0x8B, 0x04, 0x25, 4, 0x20, 0, 0 // 0x1007 mov eax, [0x2004]
+            0x8B, 0x05, 0xEC, 0x0F, 0, 0    // 0x100e mov eax, [rip + 0xfec]
+            0x8B, 0x0D, 0xE6, 0x0F, 0, 0    // 0x1014 mov ecx, [rip + 0xfe6]
+            0x89, 0x04, 0x25, 0, 0x20, 0, 0 // 0x101a mov [0x2000], eax
+            0x89, 0x0D, 0xD9, 0x0F, 0, 0    // 0x1021 mov [rip + 0xfd9], ecx
+            0x01, 0xC8                      // add eax, ecx
+            0xC3                            // ret
+        ], true)?
+        let sites = [0x1000u64, 0x100E, 0x1014, 0x101A, 0x1021]
+        for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), VOLATILE_ENTRY, mut troubles, stage) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == []
+            let order = f.order()
+            let (_, live) = f.live_values(order)
+            let addresses: Vec<u64> = []
+            let operations: Vec<gutted.ir.Op> = []
+            for block in order {
+                for effect in f.blocks[block.index].effects {
+                    let at = f.first_address(f.values[effect.index].origin) ?? 0
+                    if at == 0x1007 && f.op(effect) is .Load {
+                        assert !f.is_volatile(effect)
+                        assert stage == .Lift
+                    }
+                    if !f.is_volatile(effect) { continue }
+                    assert live[effect.index]
+                    let op = f.op(effect)
+                    assert op is .Load | .Store
+                    assert (if op is .Load { f.width(effect) } else { f.width(f.arg(effect, 1)) }) == 4
+                    if stage == .Optimized { assert f.constant(f.arg(effect, 0)) == .Some(VOLATILE_GLOBAL) }
+                    addresses.push(at)
+                    operations.push(op)
+                }
+            }
+            assert addresses == sites
+            assert operations == [gutted.ir.Op.Load, .Load, .Load, .Store, .Store]
+        }
+
+        let result = d.pseudocode(mut gutted.model.Lens.new(program), VOLATILE_ENTRY)
+        assert result.troubles.is_empty()
+        let text = result.text.text
+        assert text.count("*(volatile ") == sites.len() && !text.contains("0x2004")
+        assert text.lines().any({ line => line.contains("*(volatile ") && line.ends_with("0x2000;") && !line.contains("=") && !line.contains("return ") })
+        let dereferences = [span.at for span in result.text.spans
+            if span.ink == .Punctuation && text[span.from..span.to] == "*" && span.at.is_some()]
+        assert dereferences == [.Some(gutted.model.Address.new(at)) for at in sites]
+    }
+}
+
+test "volatile globals invalidate an earlier lift when the authored declaration changes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        // mov eax, [rip + 0xffa]; xor eax, eax; ret
+        let program = volatile_program([0x8B, 0x05, 0xFA, 0x0F, 0, 0, 0x31, 0xC0, 0xC3], true, false)?
+        let person = program.layer_of("person") ?? fail NotFound {}
+        let asked: Vec<gutted.model.Area> = []
+        let revision = program.revision()
+        {
+            let lens = gutted.model.Lens.new(program)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut lens, VOLATILE_ENTRY, mut troubles, .Lift) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == []
+            assert f.blocks.any({ block => block.effects.any({ id => f.op(id) is .Load && !f.is_volatile(id) &&
+                f.first_address(f.values[id.index].origin) == .Some(VOLATILE_ENTRY) }) })
+            asked = lens.asked()
+        }
+        let before = d.pseudocode(mut gutted.model.Lens.new(program), VOLATILE_ENTRY)
+        assert before.troubles.is_empty() && !before.text.text.contains("0x2000")
+        let updated = gutted.model.Draft.new()
+        updated.say(volatile_word(VOLATILE_GLOBAL, true))
+        let _ = program.absorb(person, .Whole, move updated)
+        assert program.changed_since(asked, revision)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), VOLATILE_ENTRY, mut troubles, .Lift) ?? fail NotFound {}
+        let (live, _) = f.live_values(f.order())
+        assert troubles.is_empty() && live.any({ id => f.op(id) is .Load && f.is_volatile(id) &&
+            f.first_address(f.values[id.index].origin) == .Some(VOLATILE_ENTRY) })
+    }
+}
+
+test "volatile globals cannot be folded from a read-only mapping" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for qualified in [false, true] {
+            // mov eax, [rip + 0xffa]; ret
+            let program = volatile_program([0x8B, 0x05, 0xFA, 0x0F, 0, 0, 0xC3], false, qualified)?
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), VOLATILE_ENTRY)
+            assert result.troubles.is_empty()
+            let text = result.text.text
+            assert text.contains("return 42;") == !qualified
+            assert text.contains("*(volatile ") == qualified && text.contains("0x2000") == qualified
+        }
+    }
+}

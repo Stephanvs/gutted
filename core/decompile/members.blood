@@ -35,29 +35,67 @@ priv fn member_element(of: gutted.model.Type, mut record: Record, offset: u64, d
     scalar_member(of)
 }
 
-/// Bound the work and the amount of an unfamiliar declaration copied into a single function.
-/// Copy only field names and shallow type references before following any declaration.
-priv fn member_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<(Record, Vec<(u64, gutted.model.Type, bool)>)> {
+/// A typedef may supply the array bound, name its record element, or both.
+/// Follow one array layer and preserve const anywhere along the alias chain.
+priv fn array_alias_element(
+    mut lens: gutted.model.Lens, tag: gutted.model.TypeId, mut record: Record, offset: u64, qualified: bool,
+) -> Option<gutted.model.Type> {
+    let seen: Set<gutted.model.TypeId> = Set.new()
+    let name = tag
+    let read_only = qualified
+    while seen.len() < MOST_TYPE_PARTS && seen.insert(name) && !lens.is_exhausted() {
+        let declaration = lens.declaration_view(name)?
+        let in_array = record.arrays.contains(offset)
+        if in_array && (declaration.shape is .Struct { .. } | .Union { .. } | .Enum { .. }) { return .Some(.Named(name)) }
+        let .Alias(of) = declaration.shape else { return .None }
+        let element = if in_array { scalar_member(of)? } else { member_element(of, mut record, offset)? }
+        read_only = read_only || of is .Const(_)
+        if record.arrays.lookup(offset) is .Some(array) {
+            if read_only { record.arrays.insert(offset, MemberArray { count: array.count, read_only: true }) }
+            if !(element is .Named(_)) { return .Some(move element) }
+        }
+        let .Named(next) = element else { return .None }
+        name = next
+    }
+    .None
+}
+
+priv struct PendingMember { name: str, offset: u64, of: gutted.model.Type, qualified: bool }
+
+priv fn member_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<(Record, bool, Vec<PendingMember>)> {
     let declaration = lens.declaration_view(tag)?
-    let .Struct { size, fields } = declaration.shape else { return .None }
-    if fields.is_empty() || fields.len() > 256 || size > std.i64.MAX.to_u64() || declaration.name.is_empty() || declaration.name.len() > 256 { return .None }
-    let record = Record { name: identifier(declaration.name), size, fields: [], declaration: .Some(tag) }
+    match declaration.shape {
+        .Struct { size, fields } => pending_members(tag, declaration.name, size, fields, false),
+        .Union { size, fields } => pending_members(tag, declaration.name, size, fields, true),
+        _ => .None,
+    }
+}
+
+/// Bound the work and copy only field names and shallow type references
+/// before following any declaration.
+priv fn pending_members(
+    tag: gutted.model.TypeId, label: str, size: u64, fields: [gutted.model.Field], is_union: bool,
+) -> Option<(Record, bool, Vec<PendingMember>)> {
+    if fields.is_empty() || fields.len() > 256 || size > std.i64.MAX.to_u64() || label.is_empty() || label.len() > 256 { return .None }
+    let record = Record { name: identifier(label), size, fields: [], declaration: .Some(tag) }
     let names: Set<str> = Set.new()
-    let types: Vec<(u64, gutted.model.Type, bool)> = []
+    let types: Vec<PendingMember> = []
     for field in fields {
-        if field.bits.is_some() || field.name.is_empty() || field.name.len() > 256 || record.names.contains(field.offset) { return .None }
+        if field.bits.is_some() || field.name.is_empty() || field.name.len() > 256 || is_union && field.offset != 0 { return .None }
+        if !is_union && !types.is_empty() && field.offset <= types[types.len() - 1].offset { return .None }
         let name = identifier(field.name)
         if !names.insert(name.clone()) { return .None }
-        types.push((field.offset, member_element(field.of, mut record, field.offset)?, field.of is .Named(_)))
-        record.names.insert(field.offset, move name)
+        let of = if is_union { scalar_member(field.of)? } else { member_element(field.of, mut record, field.offset)? }
+        types.push(.{ name: move name, offset: field.offset, of: move of, qualified: field.of is .Const(_) })
     }
-    .Some((move record, move types))
+    .Some((move record, is_union, move types))
 }
 
 priv struct PendingLayouts {
     definitions: Map<gutted.model.TypeId, (u32, u64)> = Map.new()
     active: Vec<gutted.model.TypeId> = []
     remaining: u64 = 256
+    needs_evidence: bool = false
 }
 
 /// Only accept layouts C will reproduce with natural alignment, including tail padding.
@@ -69,33 +107,52 @@ priv fn named_record(
     if defined.lookup(tag) is .Some(layout) { return .Some(layout) }
     if pending.definitions.lookup(tag) is .Some(layout) { return .Some(layout) }
     if pending.active.len() == 8 || pending.active.contains(tag) || pending.remaining == 0 { return .None }
-    let (record, types) = member_layout(mut lens, tag)?
+    let (record, is_union, types) = member_layout(mut lens, tag)?
     if types.len() > pending.remaining { return .None }
     pending.remaining -= types.len()
     pending.active.push(tag)
     let next: u64 = 0
     let alignment: u64 = 1
-    for (offset, field, direct_name) in types {
-        let resolved = representation(mut lens, mut aliases, field) ?? field.clone()
-        let (of, width, align) = if direct_name && resolved is .Named(child) {
+    for field in types {
+        let offset = field.offset
+        let resolved = representation(mut lens, mut aliases, field.of) ?? field.of.clone()
+        if is_union {
+            let of = model_type(scalar_member(resolved)?, 0).ok()?
+            let width = of.size()
+            let key = (width, of.is_float())
+            if width == 0 || width > 8 || record.union_members.contains(key) { return .None }
+            if record.union_members.contains((width, !of.is_float())) { pending.needs_evidence = true }
+            record.union_members.insert(key, UnionMember { name: field.name.clone(), of, read_only: field.qualified || resolved is .Const(_) })
+            record.fields.push((0, of))
+            alignment = std.num.max(alignment, width.to_u64())
+            next = alignment
+            continue
+        }
+        if resolved is .Named(name) {
+            if array_alias_element(mut lens, name, mut record, offset, field.qualified) is .Some(element) {
+                resolved = representation(mut lens, mut aliases, element) ?? element
+            }
+        }
+        let (of, stride, align) = if resolved is .Named(child) {
+            if field.qualified && !record.arrays.contains(offset) { return .None }
             let (index, align) = named_record(mut lens, mut aliases, child, mut records, defined, mut pending)?
             (CType { base: .Record(index) }, records[index].size, align)
         } else {
             let scalar = model_type(scalar_member(resolved)?, 0).ok()?
             let width = scalar.size().to_u64()
             if width == 0 || width > 8 { return .None }
-            if record.arrays.lookup(offset) is .Some(array) {
-                if scalar.is_float() || array.count > record.size / width { return .None }
-                if resolved is .Const(_) { record.arrays.insert(offset, MemberArray { count: array.count, read_only: true }) }
-                (scalar, width * array.count, width)
-            } else {
-                (scalar, width, width)
-            }
+            (scalar, width, width)
         }
         next = (next + align - 1) / align * align
-        if offset != next || next > record.size || width > record.size - next { return .None }
+        if offset != next || next > record.size || stride == 0 { return .None }
+        let count = if record.arrays.lookup(offset) is .Some(array) {
+            if resolved is .Const(_) { record.arrays.insert(offset, MemberArray { count: array.count, read_only: true }) }
+            array.count
+        } else { 1 }
+        if count > (record.size - next) / stride { return .None }
+        record.names.insert(offset, field.name.clone())
         record.fields.push((offset, of))
-        next += width
+        next += stride * count
         alignment = std.num.max(alignment, align)
     }
     if (next + alignment - 1) / alignment * alignment != record.size { return .None }
@@ -106,22 +163,55 @@ priv fn named_record(
     .Some((index, alignment))
 }
 
+/// Whether arithmetic uses floating point for both operands and result.
+/// A conversion, raw copy or inferred integer type does not establish a union member.
+priv fn union_arithmetic_is_float(op: gutted.ir.Op) -> Option<bool> {
+    match op {
+        .FloatAdd | .FloatSub | .FloatMult | .FloatDiv | .FloatAbs | .FloatNegate | .FloatSqrt => .Some(true),
+        .Add | .Sub | .Mul | .Div | .SignedDiv | .Rem | .SignedRem | .And | .Or | .Xor => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Check the actual SSA load before any class-wide type propagation can supply
+/// evidence from another load. An unknown or conflicting use vetoes the choice.
+priv fn union_load_uses(f: gutted.ir.Function, values: [gutted.ir.ValueId]) -> Map<gutted.ir.ValueId, Option<bool>> {
+    let uses: Map<gutted.ir.ValueId, Option<bool>> = Map.new()
+    for id in values {
+        for arg in f.args(id) {
+            if f.op(arg) != .Load || !(f.width(arg) is 4 | 8) { continue }
+            let kind: Option<bool> = if f.width(id) == f.width(arg) && !f.is_volatile(arg) { union_arithmetic_is_float(f.op(id)) } else { .None }
+            if uses.lookup(arg) is .Some(previous) && previous != kind { uses.insert(arg, .None) }
+            else { uses.insert(arg, kind) }
+        }
+    }
+    for block in f.blocks {
+        if block.end.reads() is .Some(id) { let _ = uses.remove(id) }
+        for phi in block.phis { for arg in f.args(phi) { let _ = uses.remove(arg) } }
+    }
+    move uses
+}
+
 /// Collect the evidence before changing any types. A single conflicting use disqualifies this base.
-priv fn Typing.member_types(t: Typing, f: gutted.ir.Function, record: u32, accesses: [MemoryUse]) -> Option<Map<u32, CType>> {
-    let loads: Map<u32, CType> = Map.new()
+priv fn Typing.member_types(
+    t: Typing, f: gutted.ir.Function, record: u32, accesses: [MemoryUse], uses: Map<gutted.ir.ValueId, Option<bool>>,
+) -> Option<Map<u32, CType>> {
+    let declarations: Map<u32, CType> = Map.new()
     for access in accesses {
-        let path = field_path(t.records, record, access.indexing, access.offset, access.size)?
+        let floating = if access.is_load { uses.lookup(access.value) ?? .None } else { union_arithmetic_is_float(f.op(access.value)) }
+        let path = field_path(t.records, record, access.indexing, access.offset, access.size, floating)?
         let leaf = path[path.len() - 1]
         if !access.is_load && leaf.read_only { return .None }
         let of = leaf.of
         if f.op(access.value) is .Constant { continue }
         let class = t.find(access.value)
         let facts = t.facts[class]
-        if facts.is_pointer || (facts.declared ?? of) != of || (loads.lookup(class) ?? of) != of { return .None }
+        if facts.is_pointer || (facts.declared ?? of) != of || (declarations.lookup(class) ?? of) != of { return .None }
         if of.is_signed() && facts.unsigned > 0 || !of.is_signed() && facts.signed > 0 { return .None }
-        if access.is_load { loads.insert(class, of) }
+        // Emission must select the same member for an arithmetic result being stored.
+        if access.is_load || leaf.needs_evidence { declarations.insert(class, of) }
     }
-    .Some(move loads)
+    .Some(move declarations)
 }
 
 priv fn name_records(
@@ -136,6 +226,8 @@ priv fn name_records(
     }
     let defined: Map<gutted.model.TypeId, (u32, u64)> = Map.new()
     let rejected: Set<gutted.model.TypeId> = Set.new()
+    let uses: Map<gutted.ir.ValueId, Option<bool>> = Map.new()
+    let checked_uses = false
     for id in values {
         let .Some(tag) = candidates.lookup(id.index) else { continue }
         if f.width(id) != 8 || t.facts[id.index].accesses.is_empty() || t.facts[id.index].declared.is_some() || rejected.contains(tag) { continue }
@@ -143,16 +235,20 @@ priv fn name_records(
         let pending = PendingLayouts {}
         let found: Option<(u32, Map<u32, CType>)> = .None
         if named_record(mut lens, mut aliases, tag, mut t.records, defined, mut pending) is .Some((index, _)) {
-            if t.member_types(f, index, t.facts[id.index].accesses) is .Some(loads) { found = .Some((index, move loads)) }
+            if pending.needs_evidence && !checked_uses {
+                uses = union_load_uses(f, values)
+                checked_uses = true
+            }
+            if t.member_types(f, index, t.facts[id.index].accesses, uses) is .Some(declarations) { found = .Some((index, move declarations)) }
         } else {
             let _ = rejected.insert(tag)
         }
-        let .Some((index, loads)) = found else {
+        let .Some((index, declarations)) = found else {
             while t.records.len() > start { let _ = t.records.try_pop() }
             continue
         }
         pending.definitions.for_each { id, layout => defined.insert(id, layout) }
         t.facts[id.index].record = .Some(index)
-        loads.for_each { class, of => t.facts[class].declared = .Some(of) }
+        declarations.for_each { class, of => t.facts[class].declared = .Some(of) }
     }
 }

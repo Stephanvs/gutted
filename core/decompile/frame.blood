@@ -9,10 +9,12 @@ priv const ALL_STACK_SLOTS: (i64, i64) = (std.i64.MIN, std.i64.MAX - 1)
 /// else can reach. Such an object starts at the address and ends before the next one of its kind, or before
 /// the registers that the function saved. Everything inside stays in memory.
 priv fn promote_stack(mut f: gutted.ir.Function, convention: Convention, saved: [i64], keep_lanes: bool = false) -> bool {
-    drop_padding(mut f, convention, keep_lanes)
     let order = f.order()
+    let retained = retained_stack_ranges(f, order)
+    if retained == [ALL_STACK_SLOTS] { return false }
+    drop_padding(mut f, convention, order, retained, keep_lanes)
     let (values, _) = f.live_values(order)
-    let objects = shared_objects(f, order, values, saved)
+    let objects = frame_objects(f, order, values, saved, retained)
     let accesses: Vec<(u32, i64, u32)> = []
     for block in order {
         for effect in f.blocks[block.index].effects {
@@ -52,11 +54,8 @@ priv fn is_stack_pointer(f: gutted.ir.Function, id: gutted.ir.ValueId) -> bool {
 
 /// The slot that a load or a store uses, if it is not part of a shared object.
 priv fn slot_of(f: gutted.ir.Function, effect: gutted.ir.ValueId, objects: [(i64, i64)]) -> Option<(i64, u32)> {
-    let size = match f.op(effect) {
-        .Load => f.width(effect),
-        .Store => f.width(f.arg(effect, 1)),
-        _ => return .None,
-    }
+    if retains_memory_access(f, effect) { return .None }
+    let size = memory_access_width(f, effect)?
     let offset = frame_offset(f, f.arg(effect, 0))?
     // Every promoted place must fit in a complete aligned word, including its exclusive end.
     if offset > std.i64.MAX - size.to_i64() - (WORD - 1) { return .None }
@@ -64,6 +63,76 @@ priv fn slot_of(f: gutted.ir.Function, effect: gutted.ir.ValueId, objects: [(i64
     let first = objects.partition_point { object => object.1 <= offset }
     if first < objects.len() && objects[first].0 < end { return .None }
     .Some((offset, size.to_u32()))
+}
+
+priv fn memory_access_width(f: gutted.ir.Function, effect: gutted.ir.ValueId) -> Option<u8> {
+    match f.op(effect) {
+        .Load => .Some(f.width(effect)),
+        .Store => .Some(f.width(f.arg(effect, 1))),
+        _ => .None,
+    }
+}
+
+priv fn retains_memory_access(f: gutted.ir.Function, id: gutted.ir.ValueId) -> bool {
+    let value = f.values[id.index]
+    value.op == .Load && value.access is .PreserveRead | .Volatile || value.op == .Store && value.access == .Volatile
+}
+
+/// Keep every byte that an observable stack access can reach, including any
+/// direct accesses that overlap it or one another.
+priv fn retained_stack_ranges(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> Vec<(i64, i64)> {
+    let bounds: Vec<(i64, i64)> = []
+    let indexed: Vec<(i64, gutted.ir.ValueId, u32, u8)> = []
+    let other: Vec<gutted.ir.ValueId> = []
+    for block in order {
+        for id in f.blocks[block.index].effects {
+            if !retains_memory_access(f, id) { continue }
+            let .Some(width) = memory_access_width(f, id) else { continue }
+            let address = f.arg(id, 0)
+            if frame_offset(f, address) is .Some(offset) {
+                if offset >= std.i64.MAX - width.to_i64() { return [ALL_STACK_SLOTS] }
+                bounds.push((offset, offset + width.to_i64()))
+                continue
+            }
+            if f.op(address) != .Add || f.width(address) != 8 {
+                other.push(address)
+                continue
+            }
+            let left = f.arg(address, 0)
+            let right = f.arg(address, 1)
+            let (base, offset) = if frame_offset(f, left) is .Some(base) { (base, right) }
+                else if frame_offset(f, right) is .Some(base) { (base, left) }
+                else {
+                    other.push(address)
+                    continue
+                }
+            let (index, distance) = index_and_distance(f, offset)
+            let start = base.wrapping_add(distance)
+            if (distance > 0 && start < base) || (distance < 0 && start > base) { return [ALL_STACK_SLOTS] }
+            indexed.push((start, index, block.index, width))
+        }
+    }
+
+    let seen: Set<gutted.ir.ValueId> = Set.new()
+    while other.try_pop() is .Some(id) {
+        if !seen.insert(id) { continue }
+        if is_stack_pointer(f, id) { return [ALL_STACK_SLOTS] }
+        // A reloaded pointer need not point into the slot that held it.
+        // Escaping stack addresses are handled by the frame object walk.
+        if f.op(id) == .Load { continue }
+        for arg in f.args(id) { other.push(arg) }
+    }
+    if !indexed.is_empty() {
+        let counters = rising_counters(f)
+        let parents = f.dominators(order)
+        let positions = places_of(f, order)
+        for (start, index, block, width) in indexed {
+            let .Some(size) = reach_with_index(f, parents, positions, counters, index, [(block, width)]) else { return [ALL_STACK_SLOTS] }
+            if start >= std.i64.MAX - size { return [ALL_STACK_SLOTS] }
+            bounds.push((start, start + size))
+        }
+    }
+    cover_indexed_accesses(f, order, [], bounds)
 }
 
 /// Objects are sorted, disjoint, and can have gaps between them.
@@ -74,6 +143,11 @@ priv fn object_containing(objects: [(i64, i64)], offset: i64) -> Option<u64> {
 
 /// The start and the end of each object in the frame whose address goes somewhere.
 priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], saved: [i64]) -> Vec<(i64, i64)> {
+    frame_objects(f, order, values, saved, retained_stack_ranges(f, order))
+}
+
+priv fn frame_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], saved: [i64], retained: [(i64, i64)]) -> Vec<(i64, i64)> {
+    if retained.len() == 1 && retained[0] == ALL_STACK_SLOTS { return [ALL_STACK_SLOTS] }
     let starts: Vec<i64> = []
     for id in values {
         let op = f.op(id)
@@ -125,6 +199,7 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
     }
     let bounded_starts = [bound.0 for bound in bounds]
     let objects = join_pieces(f, order, move objects, bounded_starts)
+    for range in retained { bounds.push(range) }
     cover_indexed_accesses(f, order, move objects, bounds)
 }
 
@@ -163,7 +238,7 @@ priv fn join_pieces(f: gutted.ir.Function, order: [gutted.ir.BlockId], move obje
     // An address that goes into anything else can be read there.
     let (values, _) = f.live_values(order)
     for id in values {
-        if f.op(id).has_effect() || frame_offset(f, id).is_some() { continue }
+        if f.has_effect(id) || frame_offset(f, id).is_some() { continue }
         for at in 0..f.args(id).len() {
             let .Some(start) = frame_offset(f, f.args(id)[at]) else { continue }
             if f.op(id) is .Add { continue }
@@ -195,11 +270,7 @@ priv fn cover_indexed_accesses(f: gutted.ir.Function, order: [gutted.ir.BlockId]
     for (start, end) in objects { parts.push((start, end, true)) }
     for block in order {
         for effect in f.blocks[block.index].effects {
-            let width = match f.op(effect) {
-                .Load => f.width(effect),
-                .Store => f.width(f.arg(effect, 1)),
-                _ => continue,
-            }
+            let .Some(width) = memory_access_width(f, effect) else { continue }
             let .Some(offset) = frame_offset(f, f.arg(effect, 0)) else { continue }
             if offset >= std.i64.MAX - width.to_i64() { return [ALL_STACK_SLOTS] }
             parts.push((offset, offset + width.to_i64(), false))
@@ -255,6 +326,8 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
     let extents: Vec<FrameExtent> = Vec.filled(starts.len(), FrameExtent {})
     let counters = rising_counters(f)
     let parents = f.dominators(order)
+    let positions = Vec.filled(f.blocks.len(), std.u32.MAX)
+    for at in 0..order.len() { positions[order[at].index] = at.to_u32() }
     // The blocks that read or write through each address.
     let users: Map<gutted.ir.ValueId, Vec<(u32, u8)>> = Map.new()
     for block in order {
@@ -279,7 +352,7 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
             if object == starts.len() || starts[object] != start { continue }
             let size: Option<i64> = if f.op(id) is .Add && !others.contains(id) && users.lookup(id) is .Some(uses) {
                 let (index, _) = index_and_distance(f, f.arg(id, 1 - at.to_u32()))
-                reach_with_index(f, parents, counters, index, uses)
+                reach_with_index(f, parents, positions, counters, index, uses)
             } else { .None }
             if distance != 0 { extents[object].displaced = true }
             if size is .Some(size) {
@@ -308,7 +381,7 @@ priv fn index_extents(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
 
 /// The bytes from the start of an object that accesses with this index can touch, if the index has a limit in all
 /// blocks that use it.
-priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gutted.ir.ValueId>, index: gutted.ir.ValueId, users: [(u32, u8)]) -> Option<i64> {
+priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], positions: [u32], counters: Set<gutted.ir.ValueId>, index: gutted.ir.ValueId, users: [(u32, u8)]) -> Option<i64> {
     let (wide_number, scale) = match f.op(index) {
         .Mul => (f.arg(index, 0), f.constant(f.arg(index, 1))?),
         .Shl => {
@@ -318,16 +391,16 @@ priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gu
         },
         _ => (index, 1u64),
     }
-    let number = wide_number
-    let signed = f.op(number) is .SignExtend
-    if f.op(number) is .SignExtend | .ZeroExtend { number = f.arg(number, 0) }
-    let bits = f.bits(number)
-    let sign_clear = bits < 8 * f.width(number).to_u32()
-    let bit_limit = if bits <= 16 && (!signed || sign_clear) { (1u64 << bits) - 1 } else { 0x1_0000 }
-    let nonnegative = sign_clear || counters.contains(number)
+    let index_values = frame_index_values(f, wide_number)
+    let bounds = frame_index_bounds(f, counters, index_values)
+    let addition = frame_index_addition(f, counters, index_values)
     let most: i64 = 0
     for user in users {
-        let highest = if bit_limit == 0 { 0 } else { std.num.min(bit_limit, limit_of(f, parents, user.0, number, wide_number, nonnegative)) }
+        let highest = limit_of(f, parents, positions, user.0, index_values, bounds)
+        if addition is .Some(added) && added.amount < highest {
+            let inner = limit_of(f, parents, positions, user.0, added.values, added.bounds)
+            if inner <= added.maximum_input { highest = std.num.min(highest, inner + added.amount) }
+        }
         if highest > 0xFFFF || scale > 0xFFFF { return .None }
         let limit = highest * scale
         if limit > (gutted.ir.mask_of(f.width(index)) >> 1) { return .None }
@@ -336,48 +409,154 @@ priv fn reach_with_index(f: gutted.ir.Function, parents: [u32], counters: Set<gu
     .Some(most)
 }
 
-/// Collect the bounds that hold on the path to this access. Sign extension preserves signed comparisons.
-priv fn limit_of(f: gutted.ir.Function, parents: [u32], block: u32, number: gutted.ir.ValueId, extended: gutted.ir.ValueId, known_nonnegative: bool) -> u64 {
-    let sign_extended = f.op(extended) is .SignExtend
-    let cap = if sign_extended { std.num.min(0xFFFFu64, gutted.ir.sign_of(f.width(number)) - 1) } else { 0xFFFF }
+priv const UNKNOWN_FRAME_INDEX: u64 = 0x1_0000
+
+@derive(Copy)
+priv struct FrameIndexValues { narrow: gutted.ir.ValueId, wide: gutted.ir.ValueId, sign_extended: bool }
+
+@derive(Copy)
+priv struct FrameIndexBounds { upper: u64 = UNKNOWN_FRAME_INDEX, signed_upper: u64 = UNKNOWN_FRAME_INDEX, nonnegative: bool }
+
+priv fn frame_index_values(f: gutted.ir.Function, wide: gutted.ir.ValueId) -> FrameIndexValues {
+    let op = f.op(wide)
+    let narrow = if op is .SignExtend | .ZeroExtend { f.arg(wide, 0) } else { wide }
+    FrameIndexValues { narrow, wide, sign_extended: op is .SignExtend }
+}
+
+priv fn frame_index_bounds(f: gutted.ir.Function, counters: Set<gutted.ir.ValueId>, values: FrameIndexValues) -> FrameIndexBounds {
+    let known = FrameIndexBounds { nonnegative: counters.contains(values.narrow) }
+    let bounds = known.with_bits(f, values)
+    if f.integer_limits(values.narrow) is .Some((_, high, least, _)) {
+        bounds.nonnegative = bounds.nonnegative || least >= 0
+        if !values.sign_extended || bounds.nonnegative { bounds.upper = std.num.min(bounds.upper, high) }
+    }
+    bounds
+}
+
+@derive(Copy)
+priv struct FrameIndexAddition { values: FrameIndexValues, bounds: FrameIndexBounds, amount: u64, maximum_input: u64 }
+
+/// A guard on the operand can limit the sum if the addition fits in the index's original width.
+priv fn frame_index_addition(f: gutted.ir.Function, counters: Set<gutted.ir.ValueId>, index: FrameIndexValues) -> Option<FrameIndexAddition> {
+    let number = index.narrow
+    let width = f.width(number)
+    if !(f.op(number) is .Add) || !(width is 1 | 2 | 4 | 8) { return .None }
+    let (a, b) = (f.arg(number, 0), f.arg(number, 1))
+    let (inner, constant) = if f.constant(a).is_some() { (b, a) } else { (a, b) }
+    let amount = f.constant(constant)?
+    let maximum_sum = if index.sign_extended { gutted.ir.sign_of(width) - 1 } else { gutted.ir.mask_of(width) }
+    let maximum_sum = std.num.min(maximum_sum, UNKNOWN_FRAME_INDEX - 1)
+    if amount > maximum_sum { return .None }
+    let values = if index.narrow == index.wide { frame_index_values(f, inner) }
+        else { FrameIndexValues { narrow: inner, wide: inner, sign_extended: index.sign_extended } }
+    let bounds = frame_index_bounds(f, counters, values)
+    .Some(FrameIndexAddition { values, bounds, amount, maximum_input: maximum_sum - amount })
+}
+
+priv fn FrameIndexBounds.limit(bounds: FrameIndexBounds) -> u64 {
+    if bounds.nonnegative { std.num.min(bounds.upper, bounds.signed_upper) } else { bounds.upper }
+}
+
+priv fn FrameIndexBounds.with_bits(bounds: FrameIndexBounds, f: gutted.ir.Function, values: FrameIndexValues) -> FrameIndexBounds {
+    let bits = f.bits(values.narrow)
+    let sign_clear = bits < 8 * f.width(values.narrow).to_u32()
+    let more = bounds
+    more.nonnegative = more.nonnegative || sign_clear
+    if bits <= 16 && (!values.sign_extended || sign_clear) { more.upper = std.num.min(more.upper, (1u64 << bits) - 1) }
+    more
+}
+
+/// A conditional edge can bound either SSA value. Sign extension preserves signed comparisons.
+priv fn FrameIndexBounds.on_edge(bounds: FrameIndexBounds, f: gutted.ir.Function, values: FrameIndexValues, from: u32, to: u32) -> FrameIndexBounds {
+    let .Branch { condition, yes, no } = f.blocks[from].end else { return bounds }
+    if yes == no || (yes.index != to && no.index != to) { return bounds }
+    let .Some(bound) = range_test(f, condition, yes.index == to) else { return bounds }
+    if bound.id != values.narrow && bound.id != values.wide { return bounds }
+    let .Ordered { signed, upper, inclusive } = bound.relation else { return bounds }
+    let wide = bound.id != values.narrow
+    let shares_sign = !wide || values.sign_extended
+    let width = f.width(bound.id)
+    let more = bounds
+    if !upper {
+        if signed && shares_sign && gutted.ir.signed(bound.number, width) >= (if inclusive { 0 } else { -1 }) { more.nonnegative = true }
+        return more
+    }
+    if (signed && bound.number >= gutted.ir.sign_of(width)) || (!inclusive && bound.number == 0) { return bounds }
+    let limit = if inclusive { bound.number } else { bound.number - 1 }
+    let cap = if !wide && values.sign_extended { std.num.min(0xFFFFu64, gutted.ir.sign_of(width) - 1) } else { 0xFFFF }
+    if limit > cap { return bounds }
+    // A zero-extended value is already nonnegative in its wider type.
+    if signed && shares_sign { more.signed_upper = std.num.min(more.signed_upper, limit) }
+    else { more.upper = std.num.min(more.upper, limit) }
+    more
+}
+
+priv fn limit_of(f: gutted.ir.Function, parents: [u32], positions: [u32], block: u32, values: FrameIndexValues, initial: FrameIndexBounds) -> u64 {
+    if initial.limit() == 0 { return 0 }
     let at = block
-    let highest = 0x1_0000u64
-    let signed_highest = 0x1_0000u64
-    let nonnegative = known_nonnegative
+    let bounds = initial
+    let merge: Option<u32> = .None
     for _ in 0u32..64 {
         let below = at
         at = parents[below]
         if at == below { break }
-        let .Branch { condition, yes, no } = f.blocks[at].end else { continue }
-        if yes == no || (yes.index != below && no.index != below) ||
-            f.blocks[below].before.len() != 1 || f.blocks[below].before[0].index != at { continue }
-        let .Some(bound) = range_test(f, condition, yes.index == below) else { continue }
-        if bound.id != number && bound.id != extended { continue }
-        let .Ordered { signed, upper, inclusive } = bound.relation else { continue }
-        let wide = bound.id != number
-        let shares_sign = !wide || sign_extended
-        let width = f.width(bound.id)
-        if !upper {
-            if signed && shares_sign && gutted.ir.signed(bound.number, width) >= (if inclusive { 0 } else { -1 }) { nonnegative = true }
+        let before = f.blocks[below].before
+        if before.len() == 1 && before[0].index == at {
+            bounds = bounds.on_edge(f, values, at, below)
+            if bounds.limit() == 0 { return 0 }
+        } else if before.len() > 1 && merge.is_none() {
+            merge = .Some(below)
+        }
+    }
+    let .Some(join) = merge else { return bounds.limit() }
+    incoming_index_limit(f, positions, join, values, bounds)
+}
+
+/// Each route to the merge must prove its own limit. A backward edge may carry a new value through a phi.
+priv fn incoming_index_limit(f: gutted.ir.Function, positions: [u32], join: u32, initial: FrameIndexValues, bounds: FrameIndexBounds) -> u64 {
+    let fallback = bounds.limit()
+    let open: Vec<(u32, FrameIndexValues, FrameIndexBounds)> = [(join, initial, bounds)]
+    let largest: u64 = 0
+    let remaining: u32 = 64
+    while open.try_pop() is .Some((to, values, along)) {
+        let limit = along.limit()
+        if limit < fallback {
+            largest = std.num.max(largest, limit)
             continue
         }
-        if (signed && bound.number >= gutted.ir.sign_of(width)) || (!inclusive && bound.number == 0) { continue }
-        let limit = if inclusive { bound.number } else { bound.number - 1 }
-        if limit > (if wide { 0xFFFF } else { cap }) { continue }
-        // A zero-extended value is already nonnegative in its wider type.
-        if signed && shares_sign { signed_highest = std.num.min(signed_highest, limit) }
-        else { highest = std.num.min(highest, limit) }
-        if highest == 0 || (nonnegative && signed_highest == 0) { break }
+        let before = f.blocks[to].before
+        if before.is_empty() { return fallback }
+        let phi = f.op(values.narrow) is .Phi && f.blocks[to].phis.contains(values.narrow)
+        for edge in 0..before.len() {
+            if remaining == 0 { return fallback }
+            remaining -= 1
+            let from = before[edge]
+            if positions[from.index] == std.u32.MAX { continue }
+            if positions[from.index] >= positions[to] { return fallback }
+            let incoming = values
+            let facts = along
+            if phi {
+                let source = f.arg(values.narrow, edge.to_u32())
+                if f.width(source) != f.width(values.narrow) { return fallback }
+                // The input replaces the phi at the same width. An extension of the phi has no incoming SSA id.
+                incoming.narrow = source
+                incoming.wide = source
+                facts = facts.with_bits(f, incoming)
+            }
+            open.push((from.index, incoming, facts.on_edge(f, incoming, from.index, to)))
+        }
     }
-    if nonnegative { std.num.min(highest, signed_highest) } else { highest }
+    largest
 }
 
 /// Removes stores of registers that hold nothing to the frame. Compilers push any register to make room.
-priv fn drop_padding(mut f: gutted.ir.Function, convention: Convention, keep_lanes: bool) {
-    for block in f.order() {
+priv fn drop_padding(mut f: gutted.ir.Function, convention: Convention, order: [gutted.ir.BlockId], retained: [(i64, i64)], keep_lanes: bool) {
+    for block in order {
         let effects = std.mem.take(mut f.blocks[block.index].effects)
         for effect in effects {
-            let is_padding = f.op(effect) is .Store && frame_offset(f, f.arg(effect, 0)).is_some() && is_nothing(f, convention, f.arg(effect, 1), keep_lanes)
+            let is_padding = f.op(effect) is .Store && !retains_memory_access(f, effect) &&
+                frame_offset(f, f.arg(effect, 0)).is_some() && (retained.is_empty() || slot_of(f, effect, retained).is_some()) &&
+                is_nothing(f, convention, f.arg(effect, 1), keep_lanes)
             if !is_padding { f.blocks[block.index].effects.push(effect) }
         }
     }

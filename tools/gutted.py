@@ -1357,6 +1357,7 @@ class Gutted(CliClient):
         self,
         place: str,
         *,
+        keep_unused_reads: bool = False,
         argument_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
@@ -1383,6 +1384,8 @@ class Gutted(CliClient):
             '----------\n'
             'place\n'
             '    A function name or an address in the function\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused\n'
             'argument_names\n'
             '    Label arguments at direct calls using the declared parameter names\n'
             'indent\n'
@@ -1426,6 +1429,7 @@ class Gutted(CliClient):
                 ('place', 'str', place),
             ),
             options=(
+                ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('argument_names', 'bool', argument_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),
@@ -1453,6 +1457,7 @@ class Gutted(CliClient):
         *,
         constant_origins: bool = False,
         stage: str | None = None,
+        keep_unused_reads: bool = False,
     ) -> JsonValue:
         (
             'Show the intermediate representation at a chosen decompiler stage\n'
@@ -1464,7 +1469,9 @@ class Gutted(CliClient):
             'constant_origins\n'
             '    Mark each constant with its introducing instruction or ? when unknown\n'
             'stage\n'
-            '    IR stage: lift (default), simplify, stack, cases, calls, narrow, choices, loops, counters, signs or optimized'
+            '    IR stage: lift (default), simplify, stack, cases, calls, narrow, choices, loops, counters, signs or optimized\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused'
         )
         return self._invoke(
             'ir',
@@ -1474,10 +1481,18 @@ class Gutted(CliClient):
             options=(
                 ('constant_origins', 'bool', constant_origins),
                 ('stage', 'gutted.decompile.IrStage', stage),
+                ('keep_unused_reads', 'bool', keep_unused_reads),
             ),
         )
 
-    def ir_uses(self, place: str, value: str, *, stage: str | None = None) -> JsonValue:
+    def ir_uses(
+        self,
+        place: str,
+        value: str,
+        *,
+        stage: str | None = None,
+        keep_unused_reads: bool = False,
+    ) -> JsonValue:
         (
             'Show a live IR value, its inputs and each direct use\n'
             '\n'
@@ -1488,7 +1503,9 @@ class Gutted(CliClient):
             'value\n'
             '    Value ID from gut ir (v12 or 12)\n'
             'stage\n'
-            '    Use the same stage as gut ir (default lift, optimized for export ir)'
+            '    Use the same stage as gut ir (default lift, optimized for export ir)\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused'
         )
         return self._invoke(
             'ir-uses',
@@ -1498,10 +1515,18 @@ class Gutted(CliClient):
             ),
             options=(
                 ('stage', 'gutted.decompile.IrStage', stage),
+                ('keep_unused_reads', 'bool', keep_unused_reads),
             ),
         )
 
-    def ir_block(self, place: str, block: str, *, stage: str | None = None) -> JsonValue:
+    def ir_block(
+        self,
+        place: str,
+        block: str,
+        *,
+        stage: str | None = None,
+        keep_unused_reads: bool = False,
+    ) -> JsonValue:
         (
             'Inspect an IR block, its incoming edges, operations and exit\n'
             '\n'
@@ -1512,7 +1537,9 @@ class Gutted(CliClient):
             'block\n'
             '    Block number from gut ir (4 or b4)\n'
             'stage\n'
-            '    Use the same stage as gut ir (default lift, optimized for export ir)'
+            '    Use the same stage as gut ir (default lift, optimized for export ir)\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused'
         )
         return self._invoke(
             'ir-block',
@@ -1522,6 +1549,7 @@ class Gutted(CliClient):
             ),
             options=(
                 ('stage', 'gutted.decompile.IrStage', stage),
+                ('keep_unused_reads', 'bool', keep_unused_reads),
             ),
         )
 
@@ -1682,6 +1710,7 @@ class Gutted(CliClient):
         coverage: bool = False,
         types: bool = False,
         syntax: bool = False,
+        keep_unused_reads: bool = False,
         argument_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
@@ -1726,6 +1755,8 @@ class Gutted(CliClient):
             '    Include a browser for local type definitions in the HTML report\n'
             'syntax\n'
             '    Include linked syntax trees in the HTML report\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused in C, HTML or IR output\n'
             'argument_names\n'
             '    Label arguments at direct calls in C or HTML using the declared parameter names\n'
             'indent\n'
@@ -1787,6 +1818,7 @@ class Gutted(CliClient):
                 ('coverage', 'bool', coverage),
                 ('types', 'bool', types),
                 ('syntax', 'bool', syntax),
+                ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('argument_names', 'bool', argument_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),

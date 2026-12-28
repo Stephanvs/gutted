@@ -25,6 +25,15 @@ static void check(const char *name, uint64_t actual, uint64_t expected)
 
 int main(void)
 {
+    static const int64_t signed_order[] = { INT64_MIN, -1, 0, 1, INT64_MAX };
+    static const uint64_t unsigned_order[] = { 0, 1, INT64_MAX, UINT64_C(1) << 63, UINT64_MAX };
+    for (unsigned i = 0; i < 5; i++) {
+        for (unsigned j = 0; j < 5; j++) {
+            unsigned rank = (i >= j) + (i > j);
+            check("signed compare", compare_i64(signed_order[i], signed_order[j]), rank);
+            check("unsigned compare", compare_u64(unsigned_order[i], unsigned_order[j]), rank);
+        }
+    }
     static const uint32_t singles[] = {
         0, 0x80000000u, 1, 0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc12345u
     };

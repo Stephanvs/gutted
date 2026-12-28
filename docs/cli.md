@@ -93,7 +93,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `dump PLACE` | Show bytes as numbers and text | [program and file bytes](#inspect-program-and-file-bytes) |
 | `disassemble PLACE` | Print instructions and data with optional [address and byte formats](disassembly/README.md#format-a-listing) | [disassembly](disassembly/README.md) |
-| `decompile FUNCTION [--argument-names]` | Print pseudocode with optional argument labels and layout options | [decompiler](decompiler/README.md#format-pseudocode) |
+| `decompile FUNCTION [--argument-names] [--keep-unused-reads] [--keep-unused-divisions]` | Print pseudocode with optional argument labels and layout options | [decompiler](decompiler/README.md#format-pseudocode) |
 | `tree FUNCTION` | Read typed statements and expressions with variable IDs and instruction origins | [syntax trees](decompiler/README.md#inspect-a-syntax-tree) |
 | `calls FUNCTION [--argument-names]` | List direct calls with their recovered arguments | [call expressions](decompiler/README.md#inspect-calls-and-recovery-quality) |
 | `diagnose [FUNCTION] [--problems]` | Compare instruction counts with source size and inspect warnings | [diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) |
@@ -266,6 +266,8 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `combine-enums TAG NAME NAME ...` | [Create a new enum](types/README.md#combine-enums) from the constants of two or more existing enums |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
 | `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
+| `--keep-unused-reads` | [Keep discarded data reads](decompiler/README.md#keep-memory-reads-visible) in decompiled C, IR inspection and C, HTML or IR exports. |
+| `--keep-unused-divisions` | [Keep discarded x86 divisions that could divide by zero](decompiler/README.md#keep-divisions-that-could-fault) in the same source and IR views. |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
 | `ir-uses FUNCTION VALUE` | [Follow a live value](decompiler/README.md#follow-an-ir-value) to its definition, ordered inputs and direct users |
 | `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Use the same `--stage` on all three commands. |

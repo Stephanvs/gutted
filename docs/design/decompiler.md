@@ -49,7 +49,7 @@ int function_1001b30(int *a, int b, int c) {
 
 **Pure values float.** `Builder.make` returns the existing value when the same operation on the same operands is there already, folds constants, and applies the rules. Dead code needs no pass, because nothing copies a value that nobody reads.
 
-**Division is the exception.** It can fault, so it remembers its block in `Value.number`, and nobody may compute it before that block has run. A division by a constant other than 0 is free.
+**Integer division** records its home block index plus one in `Value.number`. A zero value means there is no guard. When requested on x86, [division preservation](../../core/ir/ordered_division.blood) schedules potentially faulting divisions alongside the other effects before simplification. The lifter uses the bits read from the result registers to choose a single representative for the quotient and remainder of one instruction. A proven nonzero divisor releases the effect. The original effect site stays separate from the origins contributed by later rewrites.
 
 **An edit is an append and a redirect.** Both cost a constant amount. `Function.normalize` then copies what is still in use into a new function, follows the redirects, and joins blocks. Nobody maintains lists of uses, and the old function is still there to compare with. A copy costs about 5 to 10 microseconds for each value.
 
@@ -138,7 +138,7 @@ The pass preserves blocks with multiple predecessors, phis, effects or a divisio
 
 **Globals** are loads and stores at constant addresses. The [constant reader](../../core/decompile/constants.blood) can show a scalar load as a literal in C while retaining its address, origin and position in SSA. Every byte must belong to one readable, immutable region with file backing. The reader checks the target byte order, data definitions, imports and overlapping fixups. Reading through the program lens makes a byte edit invalidate the result. General global naming and propagation through the graph remain open.
 
-**Volatile memory** needs one more kind of effect, which counts as used even when nobody reads its result. The region says which addresses these are.
+**Volatile memory** keeps the load or store at its original position. The [access pass](../../core/decompile/volatile.blood) checks overlapping data declarations and qualified parameters, including [private stack spills](../../core/decompile/volatile_spills.blood). The memory trace records the value, width, address and exact transfer instruction. Ordinary unused reads can also remain observable on request.
 
 ## 5. Calls
 
@@ -164,7 +164,7 @@ Functions that call each other are one unit. The analysis starts with no paramet
 
 Values that must agree share a class, in a union-find. Each use adds evidence to the class, and the answer is worked out at the end. A declared type wins. After that comes use as a pointer, and then the votes for a sign. One use that needs a sign outweighs all others, because compilers drop signs and do not invent them.
 
-**Structures and arrays.** `reach_of` splits an address into a pointer, a constant and indexes with factors. Every load and store adds its offset, size and index to the class of the pointer. Accesses of one size, or with an index, make an array. Accesses of different sizes make a structure, and overlapping ones will make a union. A structure that holds a pointer to its own class prints as a list.
+**Structures and arrays.** `reach_of` splits an address into a pointer, a constant and indexes with factors. Every load and store adds its offset, size and index to the class of the pointer. A declaration can establish array stride, nested record layout and overlapping scalar union members. The [member pass](../../core/decompile/members.blood) requires direct evidence from arithmetic to choose between equal-width integer and floating members. A structure that holds a pointer to its own class prints as a list.
 
 **What the slice lacks.** The class of a pointer should hold one class for each offset, so that joining two pointers joins their fields. Then types travel through structures. Between functions, they travel as `Prototype` and `Type` facts: a function reads the prototypes of its callees through the lens, so a better type for a callee runs the caller again. Recovered structures from several functions are joined by an analysis over summaries, like prototypes.
 
@@ -229,6 +229,8 @@ Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang 
 3. Clang builds the [Linux comparison program](../../tools/roundtrip/compare.c) and the [Windows comparison program](../../tools/roundtrip/compare_windows.c) with the original and recovered C on the host. The programs compare return values and caller buffers for 1,000 iterations per function. Floating-point checks cover signed zeros, subnormals, sign copies that preserve NaN payloads, changes of precision, guarded arrays and integer tests of the stored bits. All runners include the [public C header](../../include/gutted.h). A [separate check](../../tools/roundtrip/compare_helpers.c) exercises bit conversions, rounding ties, NaN handling and integer limits at both optimization levels. String copies and fills use varying destination offsets and check every byte around the written range. Both versions call the host's `snprintf` to check dynamic width and precision, promotion of `float` and overflow of both register banks. The UTF-8 case checks the bytes after `snprintf` truncation, including multibyte characters followed by digits. Running the same 348,000 cases at both native optimization levels gives 696,000 comparisons.
 
 4. The [floating-point cases](../../tools/roundtrip/float_comparisons.c) run with explicit NaN guards and with `--hide-nan-checks`. The [runner](../../tools/roundtrip/compare_float_comparisons.c) pairs eight inputs on each side for all six relations, an unordered test and a conditional store. Six more functions use inferred signatures to classify both signs of nine magnitudes, including subnormal boundaries and quiet and signaling NaNs. Across both Linux targets and both target and host optimization levels this adds 9,920 comparisons, for 705,920 in total.
+
+5. The [record cases](../../tools/roundtrip/records.c) exercise 17 functions on optimized x86-64 and AArch64 code. The driver imports the authored header and checks the C export for one definition per record, element paths through arrays of padded structures and unions, exact volatile access counts and store order. The [runner](../../tools/roundtrip/compare_records.c) checks field layout, return bits, memory writes and guard bytes over 65,536 inputs per target and host optimization level. This adds 262,144 record vectors.
 
 The comparison only covers the branches those inputs reach. [Separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 

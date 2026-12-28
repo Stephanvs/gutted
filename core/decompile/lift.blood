@@ -118,6 +118,7 @@ priv struct Lifter {
 priv fn lift(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
     jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, mode: LiftMode, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
+    keep_unused_reads: bool, keep_unused_divisions: bool,
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
     let listing = list_code(mut lens, p, address, jumps, mode)
     let l = Lifter {
@@ -163,13 +164,55 @@ priv fn lift(
     for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) } }
     close_places(mut l.places, mut l.f)
     if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(register, exits) }
+    mark_volatile_parameters(mut lens, mut l.f, convention)
     if mode is .Decompile {
+        mark_volatile_accesses(mut lens, mut l.f)
+        if keep_unused_reads {
+            l.preserve_data_reads()
+            release_register_restores(mut l)
+        }
+        if keep_unused_divisions && p.id.starts_with("x86:LE:") && l.f.values.any({ v => v.op.is_division() }) {
+            // A write to EAX still carries the old upper bits of RAX before
+            // the next zero extension. Those bits do not consume the quotient.
+            let reachable = l.f.order()
+            let (values, _) = l.f.live_values(reachable)
+            let used = seen_bits(l.f, reachable, values)
+            l.f.preserve_divisions(used)
+        }
         for item in l.listing.instructions { if item.decoded { l.f.instructions.push(item.address) } }
         l.f.instructions.sort()
     }
     troubles.append_cloned(l.listing.troubles)
     let alternatives = float_return_candidates(mut l, mut lens, p, order)
     .Some((move l.f, move alternatives))
+}
+
+/// A return instruction can pop its destination from the stack. The return
+/// statement already represents that read. Keep other loads, including spills.
+priv fn Lifter.preserve_data_reads(mut l: Lifter) {
+    l.f.preserve_reads()
+    for block in 0..l.f.blocks.len() {
+        if !(l.f.blocks[block].end is .Return { .. }) { continue }
+        let count = l.f.blocks[block].effects.len()
+        if count == 0 { continue }
+        let id = l.f.blocks[block].effects[count - 1]
+        if l.f.values[id.index].access != .PreserveRead { continue }
+        let address = l.f.first_address(l.f.values[id.index].origin) ?? continue
+        let entry = l.listing.by_address.lookup(address) ?? continue
+        let decoded = l.listing.instructions[entry]
+        if decoded.first >= decoded.end { continue }
+        let last = l.listing.code.ops[decoded.end - 1]
+        if last.opcode != .Return { continue }
+        let args = l.listing.code.inputs(last)
+        if args.len() != 1 { continue }
+        for i in decoded.first..decoded.end {
+            let op = l.listing.code.ops[i]
+            if op.opcode == .Load && op.output == .Some(args[0]) {
+                l.f.values[id.index].access = .Ordinary
+                break
+            }
+        }
+    }
 }
 
 priv fn Lifter.is_value(l: Lifter, v: gutted.pcode.Varnode) -> bool { l.spaces[v.space.index].kind is .Register | .Unique }
@@ -341,17 +384,24 @@ priv struct IndirectExit {
 
 /// AArch64 MOV can reach the lifter as OR with zero and an unshifted source.
 /// Find the copies and phis reachable from each branch target before checking their sources.
-priv fn incoming_links(f: gutted.ir.Function, register: u64, exits: [IndirectExit]) -> Set<gutted.ir.ValueId> {
-    let open: Vec<gutted.ir.ValueId> = [exit.target for exit in exits]
+priv fn incoming_links(
+    f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], reloaded: Set<gutted.ir.ValueId>,
+) -> (Set<gutted.ir.ValueId>, Vec<gutted.ir.ValueId>) {
+    let open = roots.to_vec()
     let seen: Set<gutted.ir.ValueId> = Set.new()
     let users: Map<gutted.ir.ValueId, Vec<gutted.ir.ValueId>> = Map.new()
     let links: Vec<gutted.ir.ValueId> = []
+    let loads: Vec<gutted.ir.ValueId> = []
     while open.try_pop() is .Some(id) {
         if !seen.insert(id) || f.width(id) != 8 { continue }
         let value = f.values[id.index]
         let args = f.args(id)
         let sources = match value.op {
             .Input if f.inputs[value.number] == .Register(register) => { links.push(id); continue },
+            .Load => {
+                if reloaded.contains(id) { links.push(id) } else { loads.push(id) }
+                continue
+            },
             .Phi => args,
             .Or if f.constant(args[0]) == .Some(0) => args[1..],
             .Or | .Shl | .Shr if f.constant(args[1]) == .Some(0) => args[..1],
@@ -378,16 +428,167 @@ priv fn incoming_links(f: gutted.ir.Function, register: u64, exits: [IndirectExi
         let _ = proven.remove(id)
         if users.get_view(id) is .Some(readers) { open.append_copy(readers) }
     }
-    move proven
+    (move proven, move loads)
+}
+
+@derive(Copy, Eq)
+priv enum StackAddress { Pending, At(i64), Other }
+
+/// A pre-simplification stack address can have several constant adjustments.
+priv fn stack_adjustment(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<(gutted.ir.ValueId, i64)> {
+    let op = f.op(id)
+    if !(op is .Add | .Sub) { return .None }
+    let a = f.arg(id, 0)
+    let b = f.arg(id, 1)
+    if f.constant(b) is .Some(displacement) {
+        return .Some((a, if op is .Sub { 0u64.wrapping_sub(displacement).to_i64() } else { displacement.to_i64() }))
+    }
+    if op is .Add { return .Some((b, f.constant(a)?.to_i64())) }
+    .None
+}
+
+priv fn propagate_stack_addresses(
+    mut offsets: Vec<StackAddress>, mut work: Vec<gutted.ir.ValueId>, users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>>,
+) {
+    while work.try_pop() is .Some(id) {
+        let .Some(readers) = users.get_view(id) else { continue }
+        for (user, adjustment) in readers.view_of() {
+            let next: StackAddress = if offsets[id.index] is .At(offset) { .At(offset.wrapping_add(adjustment)) } else { .Other }
+            let old = offsets[user.index]
+            if old == next || old is .Other { continue }
+            offsets[user.index] = if old is .Pending { next } else { .Other }
+            work.push(user)
+        }
+    }
+}
+
+/// Trace the entry SP through constant adjustments and joins that agree on their offset.
+priv fn lift_stack_addresses(f: gutted.ir.Function) -> Vec<StackAddress> {
+    let offsets: Vec<StackAddress> = Vec.filled(f.values.len(), .Pending)
+    let users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>> = Map.new()
+    let work: Vec<gutted.ir.ValueId> = []
+    for index in 0..f.values.len().to_u32() {
+        let id = gutted.ir.ValueId { index }
+        if f.width(id) != 8 { continue }
+        if is_stack_pointer(f, id) {
+            offsets[index] = .At(0)
+            work.push(id)
+        } else if f.op(id) is .Phi {
+            for arg in f.args(id) { users.push_entry(arg, (id, 0i64)) }
+        } else if stack_adjustment(f, id) is .Some((base, adjustment)) {
+            users.push_entry(base, (id, adjustment))
+        }
+    }
+    propagate_stack_addresses(mut offsets, mut work, users)
+    // A disconnected cycle supplies no stack address to a join.
+    for id in users.keys_view() {
+        if offsets[id.index] is .Pending { offsets[id.index] = .Other; work.push(id) }
+    }
+    propagate_stack_addresses(mut offsets, mut work, users)
+    move offsets
+}
+
+/// A stack address used as data lets an alias reach the saved link.
+priv fn private_link_slot(f: gutted.ir.Function, offsets: [StackAddress], roots: [gutted.ir.ValueId]) -> bool {
+    // P-code can compute unused flags from an SP adjustment. Only a value
+    // reaching an effect or a block exit can expose the address.
+    let (_, live) = f.live_values(f.order())
+    for index in 0..f.values.len().to_u32() {
+        if !live[index] || offsets[index] is .At(_) { continue }
+        let id = gutted.ir.ValueId { index }
+        let args = f.args(id)
+        let from = if f.op(id) is .Load | .Store { 1u64 } else { 0 }
+        for arg in args[from..] { if offsets[arg.index] is .At(_) { return false } }
+    }
+    for block in f.blocks {
+        if block.end.reads() is .Some(read) && offsets[read.index] is .At(_) { return false }
+    }
+    !roots.any({ id => offsets[id.index] is .At(_) })
+}
+
+/// Each path back from the load must encounter the same exact save first.
+priv fn reaching_link_save(
+    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, mut budget: u64,
+) -> Option<gutted.ir.ValueId> {
+    let open: Vec<(gutted.ir.BlockId, u64)> = [(block, before)]
+    let seen: Set<gutted.ir.BlockId> = Set.new()
+    let save: Option<gutted.ir.ValueId> = .None
+    while open.try_pop() is .Some((at, limit)) {
+        if budget == 0 { return .None }
+        budget -= 1
+        let body = f.blocks[at.index]
+        // The first visit is only the prefix up to the load. A backedge can reach the whole block.
+        if limit == body.effects.len() && !seen.insert(at) { continue }
+        let next = limit
+        let found = false
+        while next > 0 {
+            if budget == 0 { return .None }
+            budget -= 1
+            next -= 1
+            let effect = body.effects[next]
+            if f.op(effect) is .Call | .Named { return .None }
+            if f.op(effect) != .Store { continue }
+            let .At(start) = offsets[f.arg(effect, 0).index] else { return .None }
+            let size = f.width(f.arg(effect, 1)).to_i64()
+            if start > std.i64.MAX - size { return .None }
+            if start >= slot + 8 || start + size <= slot { continue }
+            if start != slot || size != 8 || (save.is_some() && save != .Some(effect)) { return .None }
+            save = .Some(effect)
+            found = true
+            break
+        }
+        if found { continue }
+        if body.before.is_empty() { return .None }
+        for predecessor in body.before { open.push((predecessor, f.blocks[predecessor.index].effects.len())) }
+    }
+    save
+}
+
+priv fn reloaded_links(
+    f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], loads: [gutted.ir.ValueId],
+) -> Set<gutted.ir.ValueId> {
+    let reloaded: Set<gutted.ir.ValueId> = Set.new()
+    let offsets = lift_stack_addresses(f)
+    let wanted: Set<gutted.ir.ValueId> = Set.new()
+    for load in loads { if offsets[f.arg(load, 0).index] is .At(slot) && slot <= -8 { let _ = wanted.insert(load) } }
+    if wanted.is_empty() || !private_link_slot(f, offsets, roots) { return move reloaded }
+    let pairs: Vec<(gutted.ir.ValueId, gutted.ir.ValueId)> = []
+    let budget = 4 * (f.values.len() + f.blocks.len())
+    for index in 0..f.blocks.len().to_u32() {
+        let block = gutted.ir.BlockId { index }
+        let effects = f.blocks[index].effects
+        for at in 0..effects.len() {
+            let load = effects[at]
+            if !wanted.contains(load) { continue }
+            let .At(slot) = offsets[f.arg(load, 0).index] else { continue }
+            if reaching_link_save(f, offsets, block, at, slot, mut budget) is .Some(save) { pairs.push((load, f.arg(save, 1))) }
+        }
+    }
+    if pairs.is_empty() { return move reloaded }
+    // The store must get the incoming link through registers alone.
+    let sources = [pair.1 for pair in pairs]
+    let (saved, _) = incoming_links(f, register, sources, Set.new())
+    for (load, source) in pairs { if saved.contains(source) { let _ = reloaded.insert(load) } }
+    move reloaded
 }
 
 /// Leaving blocks have no successors, so a deferred tail call cannot clobber any other block's registers.
 priv fn Lifter.finish_indirect_exits(mut l: Lifter, register: u64, exits: [IndirectExit]) {
-    let proven = incoming_links(l.f, register, exits)
+    let roots = [exit.target for exit in exits]
+    let (proven, loads) = incoming_links(l.f, register, roots, Set.new())
+    if l.f.calls.is_empty() && !loads.is_empty() {
+        let reloaded = reloaded_links(l.f, register, roots, loads)
+        if !reloaded.is_empty() {
+            let (checked, _) = incoming_links(l.f, register, roots, reloaded)
+            if roots.all({ id => checked.contains(id) }) { proven = move checked }
+        }
+    }
     for exit in exits {
         if proven.contains(exit.target) { l.f.blocks[exit.block.index].end_origin = exit.origin }
-        else { l.call(exit.block, .None, .Some(exit.target), exit.instruction, true, exit.origin) }
-        l.read_return(exit.block)
+        else {
+            l.call(exit.block, .None, .Some(exit.target), exit.instruction, true, exit.origin)
+            l.read_return(exit.block)
+        }
     }
     close_places(mut l.places, mut l.f)
 }
@@ -427,6 +628,7 @@ priv fn Lifter.fill(
             let has_targets = l.listing.jumps.get_view(op.address.offset) is .Some(targets) && !targets.is_empty()
             if returns && check_link && op.opcode is .BranchIndirect && !has_targets {
                 exits.push(IndirectExit { block, target: pointer, instruction: op.address.offset, origin })
+                l.read_return(block)
                 return
             }
             l.call(block, .None, .Some(pointer), op.address.offset, true, origin)
@@ -452,7 +654,7 @@ priv fn Lifter.read(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Var
     if v.space == gutted.pcode.CONSTANT { return l.f.literal(width, v.offset & gutted.ir.mask_of(std.num.min(v.size, 8).to_u8()), origin) }
     if l.is_value(v) { return read_place(mut l.places, mut l.f, block, v.space.index, v.offset.to_i64(), std.num.min(v.size, 16), origin) }
     let address = l.f.literal(8, v.offset, origin)
-    l.effect(block, .Load, width, [address], 0, origin)
+    load_exact(mut l.f, l.places.big_endian, block, address, v.size, origin)
 }
 
 priv fn Lifter.write(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Varnode, value: gutted.ir.ValueId, origin: gutted.ir.OriginId) {
@@ -461,13 +663,48 @@ priv fn Lifter.write(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Va
         return
     }
     let address = l.f.literal(8, v.offset, origin)
-    let _ = l.effect(block, .Store, 0, [address, value], 0, origin)
+    store_exact(mut l.f, l.places.big_endian, block, address, value, v.size, origin)
 }
 
-priv fn Lifter.effect(mut l: Lifter, block: gutted.ir.BlockId, op: gutted.ir.Op, width: u8, args: [gutted.ir.ValueId], number: u64, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
-    let id = l.f.push(op, width, args, number, origin)
-    l.f.blocks[block.index].effects.push(id)
+priv fn ordered_effect(mut f: gutted.ir.Function, block: gutted.ir.BlockId, op: gutted.ir.Op, width: u8, args: [gutted.ir.ValueId], number: u64, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
+    let id = f.push(op, width, args, number, origin)
+    f.blocks[block.index].effects.push(id)
     id
+}
+
+/// x86 arithmetic expands the same memory operand once per flag and again
+/// for the result. Those references read a single operand. After a memory
+/// destination is written, its flags describe the word that was just stored.
+priv fn Lifter.repeated_operand(
+    l: Lifter, block: gutted.ir.BlockId, op: gutted.pcode.Op, address: gutted.ir.ValueId,
+) -> Option<gutted.ir.ValueId> {
+    let output = op.output?
+    if !(output.size is 1 | 2 | 4 | 8) || !(l.spaces[output.space.index].kind is .Unique) { return .None }
+    let effects = l.f.blocks[block.index].effects
+    if effects.is_empty() || op.index == 0 { return .None }
+    let prior = effects[effects.len() - 1]
+    let value = l.f.values[prior.index]
+    if !(value.op is .Load | .Store) || l.f.first_address(value.origin) != .Some(op.address.offset) ||
+        l.f.arg(prior, 0) != address { return .None }
+    let source = if value.op == .Store { l.f.arg(prior, 1) } else { prior }
+    if l.f.width(source).to_u32() != output.size { return .None }
+    let input = l.listing.code.inputs(op)
+    if input.len() != 2 { return .None }
+    let instruction = l.listing.instructions[l.listing.by_address.lookup(op.address.offset)?]
+    let i = instruction.first + op.index
+    if i >= instruction.end || l.listing.code.ops[i] != op { return .None }
+    let limit = i - std.num.min(op.index, 32u32)
+    while i > limit {
+        i -= 1
+        let earlier = l.listing.code.ops[i]
+        if !(earlier.opcode is .Load | .Store) { continue }
+        let args = l.listing.code.inputs(earlier)
+        if args.len() < 2 || args[0] != input[0] || args[1] != input[1] { return .None }
+        let same = if earlier.opcode == .Load { earlier.output == .Some(output) }
+            else { args.len() == 3 && args[2] == output }
+        return if same { .Some(source) } else { .None }
+    }
+    .None
 }
 
 /// Operations that mean the same in p-code and here.
@@ -497,7 +734,7 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         return
     }
     if op.opcode is .Store {
-        let _ = l.effect(block, .Store, 0, args, 0, origin)
+        store_exact(mut l.f, l.places.big_endian, block, args[0], args[1], inputs[2].size, origin)
         return
     }
     let size = if op.output is .Some(output) { std.num.min(output.size, 16) } else { 0 }
@@ -507,7 +744,7 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
     let float_op = gutted.ir.Op.from_float_opcode(op.opcode)
     if widest <= 8 && op.output is .Some(output) && float_op is .Some(scalar) &&
         scalar.valid_float(size.to_u8(), [input.size.to_u8() for input in inputs]) {
-        let value = l.effect(block, scalar, width, args, 0, origin)
+        let value = ordered_effect(mut l.f, block, scalar, width, args, 0, origin)
         l.write(block, output, value, origin)
         return
     }
@@ -520,7 +757,14 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         .Copy => args[0],
         // This is how code clears a vector register, and what was in it before does not matter.
         .IntXor if inputs[0] == inputs[1] => l.f.push(.Constant, width, [], 0, origin),
-        .Load => l.effect(block, .Load, width, args, 0, origin),
+        .Load if size > 0 => {
+            if p.id.starts_with("x86:LE:") && l.repeated_operand(block, op, args[0]) is .Some(previous) {
+                previous
+            } else {
+                load_exact(mut l.f, l.places.big_endian, block, args[0], size, origin)
+            }
+        },
+        .Load => ordered_effect(mut l.f, block, .Load, width, args, 0, origin),
         .BoolNot => l.f.push(.Eq, 1, [args[0], l.f.push(.Constant, 1, [], 0, origin)], 0, origin),
         .IntNegate => l.f.push(.Sub, width, [l.f.push(.Constant, width, [], 0, origin), args[0]], 0, origin),
         .IntNot => l.f.push(.Xor, width, [args[0], l.f.all_ones(width, origin)], 0, origin),
@@ -562,12 +806,13 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
                 l.f.float_widths.insert(index, .{ inputs: [input.size for input in inputs], output: result })
             }
             l.f.names.push(move name)
-            let value = l.effect(block, .Named, width, args, index, origin)
+            let value = ordered_effect(mut l.f, block, .Named, width, args, index, origin)
             let name = l.f.names[index]
-            let what = if l.f.extended_float(value).is_some() { "Extended $name is symbolic. Numeric evaluation is unavailable." }
-                else { "C has nothing for $name, so it is a call here" }
-            if !l.listing.troubles.any({ warning => warning.what == what }) {
-                l.listing.troubles.push(Trouble { at: op.address.offset, what: move what })
+            if l.f.extended_float(value).is_none() {
+                let what = "C has nothing for $name, so it is a call here"
+                if !l.listing.troubles.any({ warning => warning.what == what }) {
+                    l.listing.troubles.push(Trouble { at: op.address.offset, what: move what })
+                }
             }
             value
         },
@@ -639,7 +884,7 @@ priv fn Lifter.read_arguments(
         } else if input is .Stack(offset) {
             // Both jumps and calls see the callee's entry stack pointer here.
             let address = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], offset.to_u64(), origin)], 0, origin)
-            args.push(l.effect(block, .Load, size, [address], 0, origin))
+            args.push(ordered_effect(mut l.f, block, .Load, size, [address], 0, origin))
         }
     }
 }
@@ -677,7 +922,7 @@ priv fn Lifter.call(
         }
     }
     l.f.calls.push(gutted.ir.CallSite { target, instruction, is_jump: is_last, double_arguments })
-    let call = l.effect(block, .Call, result, args, l.f.calls.len() - 1, origin)
+    let call = ordered_effect(mut l.f, block, .Call, result, args, l.f.calls.len() - 1, origin)
     l.places.called[block.index] = true
     for index in 0..l.places.ranges.len().to_u32() { if l.places.ranges[index].lost { let _ = l.places.ends.remove((block.index, index)) } }
     if result > 0 {
