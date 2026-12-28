@@ -148,7 +148,7 @@ pub struct Machine {
 
 priv fn in_memory(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: p.code_space(), size, offset } }
 
-priv fn in_register(c: gutted.decompile.Convention, offset: u64) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: c.registers, size: 8, offset } }
+priv fn in_register(c: gutted.decompile.Convention, offset: u64) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: c.registers, size: c.word_size.to_u32(), offset } }
 
 /// The bytes of the program, as the start and the content of each region.
 pub fn image_of(program: gutted.model.Program) -> Vec<(u64, Vec<u8>)> fails { gutted.emulate.MemoryFull } {
@@ -177,7 +177,7 @@ pub fn Machine.new(p: gutted.processors.Processor, move convention: gutted.decom
     while offset < 0x8000 {
         let register = in_register(convention, offset)
         if p.register_name(register).is_some() { e.state.set(register, leftover(offset))? }
-        offset += 8
+        offset += convention.word_size.to_u64()
     }
     e.finish_at(RETURN_TO)
     let link = gutted.emulate.find_register(p, if convention.rv64 { "ra" } else { "x30" })
@@ -192,7 +192,13 @@ pub fn Machine.run(mut m: Machine, p: gutted.processors.Processor, address: u64,
     m.is_outside = false
     for at in 0..m.convention.arguments.len() { m.e.state.set(in_register(m.convention, m.convention.arguments[at]), arguments[at])? }
     m.e.state.set(in_register(m.convention, m.convention.stack_pointer), STACK)?
-    if m.convention.popped > 0 { m.e.state.set(in_memory(p, STACK, 8), RETURN_TO)? } else if m.link is .Some(link) { m.e.state.set(link, RETURN_TO)? }
+    if m.convention.popped > 0 { m.e.state.set(in_memory(p, STACK, m.convention.word_size.to_u32()), RETURN_TO)? } else if m.link is .Some(link) { m.e.state.set(link, RETURN_TO)? }
+    if m.convention.word_size == 4 {
+        // i386 cdecl: every supported scalar argument occupies one four-byte slot.
+        for at in 0..arguments.len() {
+            m.e.state.set(in_memory(p, STACK + m.convention.stack_arguments + at * 4, 4), arguments[at])?
+        }
+    }
     for buffer in 0..BUFFER_COUNT {
         for at in 0..64u64 {
             let place = BUFFERS + buffer * BUFFER + 4 * at
@@ -212,6 +218,8 @@ pub fn Machine.run(mut m: Machine, p: gutted.processors.Processor, address: u64,
                 return m.e.state.get(in_register(m.convention, m.convention.result))
             },
             .ReplacedCall { address: target, return_to } => {
+                // The checker does not yet know the outgoing i386 argument types.
+                if m.convention.word_size == 4 { return .None }
                 let given = [m.e.state.get(in_register(m.convention, register)) ?? 0 for register in m.convention.arguments]
                 let answer = world.call(target, given)
                 for register in 0..0x840u64 {
@@ -229,6 +237,7 @@ pub fn Machine.run(mut m: Machine, p: gutted.processors.Processor, address: u64,
             },
             // A jump to another function is its last call, and only a breakpoint sees it.
             .Breakpoint { address: target } => {
+                if m.convention.word_size == 4 { return .None }
                 let given = [m.e.state.get(in_register(m.convention, register)) ?? 0 for register in m.convention.arguments]
                 let answer = world.call(target, given)
                 m.e.state.set(in_register(m.convention, m.convention.result), answer)?
@@ -252,14 +261,17 @@ pub fn Machine.run(mut m: Machine, p: gutted.processors.Processor, address: u64,
 
 /// What a stage of the decompiler returns for the same inputs.
 pub fn run_stage(f: gutted.ir.Function, c: gutted.decompile.Convention, arguments: [u64], mut world: gutted.ir.World) -> gutted.ir.Outcome {
-    world.store(STACK, 8, if c.popped > 0 { RETURN_TO } else { 0 })
+    world.store(STACK, c.word_size, if c.popped > 0 { RETURN_TO } else { 0 })
+    if c.word_size == 4 {
+        for at in 0..arguments.len() { world.store(STACK + c.stack_arguments + at * 4, 4, arguments[at]) }
+    }
     let inputs: Vec<u64> = []
     for input in f.inputs {
         inputs.push(match input {
             .Parameter(number) => arguments[number],
             .StackPointer => STACK,
             .Register(offset) => if c.arguments.find_index({ a => a == offset }) is .Some(at) { arguments[at] } else { leftover(offset) },
-            .Stack(offset) => world.load(STACK.wrapping_add(offset.to_u64()), 8),
+            .Stack(offset) => world.load(STACK.wrapping_add(offset.to_u64()), c.word_size),
         })
     }
     f.run(inputs, mut world, MOST_STEPS)
@@ -296,6 +308,12 @@ priv fn world_for(blank: gutted.ir.World, subject: Subject, tree: gutted.decompi
     (move world, move changes)
 }
 
+/// The i386 checker currently models only ordinary integer scalar slots and results.
+priv fn i386_integer(of: gutted.decompile.CType) -> bool {
+    of.stars == 0 && (of.base is .Integer { .. } | .Character | .Bool) &&
+        (of.size() == 1 || of.size() == 2 || of.size() == 4)
+}
+
 /// Runs a function as machine code and after each stage. With `writes_c`, the printed C gets the same inputs.
 pub fn check_function(
     p: gutted.processors.Processor, mut decompiler: gutted.decompile.Decompiler, program: gutted.model.Program, image: [(u64, Vec<u8>)], address: u64,
@@ -310,6 +328,12 @@ pub fn check_function(
     })
     subject.parameters = [result.tree.variables[parameter.index].of for parameter in result.tree.parameters]
     checked.troubles = result.troubles.clone()
+    if decompiler.convention.word_size == 4 &&
+        (writes_c || subject.parameters.len() > 8 || !i386_integer(result.tree.result) ||
+            subject.parameters.any({ of => !i386_integer(of) })) {
+        checked.troubles.push(.{ at: address, what: "the i386 checker supports only up to eight 1, 2, or 4 byte integer arguments and an integer result; C output is unsupported" })
+        return checked
+    }
     let blank = gutted.ir.World.new()
     for part in image { for at in 0..part.1.len() { if part.1[at] != 0 { blank.write(part.0 + at, part.1[at]) } } }
     let targets: Vec<u64> = []
