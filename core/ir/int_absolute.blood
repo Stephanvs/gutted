@@ -1,0 +1,101 @@
+namespace gutted.ir
+
+/// Whether the condition is true for negatives or for positives. Its value
+/// at zero can be ignored when the two alternatives coincide there.
+priv fn signed_zero_direction(f: Function, flag: ValueId, x: ValueId) -> Option<bool> {
+    let args = f.args(flag)
+    if !(f.op(flag) is .SignedLess | .SignedLessEqual) || f.width(flag) != 1 ||
+        args.len() != 2 || !args.all({ id => f.width(id) == f.width(x) }) { return .None }
+    if args[0] == x && f.constant(args[1]) == .Some(0) { return .Some(true) }
+    if args[1] == x && f.constant(args[0]) == .Some(0) { return .Some(false) }
+    .None
+}
+
+priv fn signed_abs_arms(f: Function, when: ValueId, yes: ValueId, no: ValueId) -> Option<(ValueId, ValueId)> {
+    if !(f.op(when) is .SignedLess | .SignedLessEqual) { return .None }
+    let (x, neg) = negated_pair(f, yes, no)?
+    if signed_zero_direction(f, when, x) == .Some(yes == neg) ||
+        signed_zero_direction(f, when, neg) == .Some(yes == x) {
+        // The direction of -x is opposite except at zero and the signed
+        // minimum. In both exceptional cases the arms give identical bits.
+        return .Some((x, neg))
+    }
+    .None
+}
+
+/// The operand and its wrapping negation in a signed absolute-value select.
+pub fn Function.wrapping_abs_choice(f: Function, id: ValueId) -> Option<(ValueId, ValueId)> {
+    let args = f.args(id)
+    if f.op(id) != .Select || args.len() != 3 || f.width(args[1]) != f.width(id) { return .None }
+    signed_abs_arms(f, args[0], args[1], args[2])
+}
+
+/// For a sign mask of zero or all ones, both (x ^ mask) - mask and
+/// (x + mask) ^ mask choose x or its wrapping negation.
+priv fn masked_absolute(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if !(width is 1 | 2 | 4 | 8) || !args.all({ id => b.f.width(id) == width }) { return .None }
+    let operation = if op == .Sub { Op.Xor } else { Op.Add }
+    for (inner, mask) in [(args[0], args[1]), (args[1], args[0])] {
+        if op == .Sub && inner != args[0] || b.f.op(inner) != operation || b.f.args(inner).len() != 2 { continue }
+        let (left, right) = (b.f.arg(inner, 0), b.f.arg(inner, 1))
+        let x = if left == mask { right } else if right == mask { left } else { continue }
+        if x == mask || b.f.width(x) != width { continue }
+        let sign = if b.f.op(mask) is .Truncate {
+            truncated_absolute_sign(mut b.f, mask, width)
+        } else {
+            masked_choice_flag(mut b.f, mask, width)
+        }
+        let .Some((predicate, mask_origin, reversed)) = sign else { continue }
+        let when = match predicate {
+            .Negative(source) if source == x => signed_zero(mut b, x, false, mask_origin),
+            .Flag(value) if signed_zero_direction(b.f, value, x) == .Some(!reversed) => value,
+            _ => continue,
+        }
+        let whole = b.f.join_origins(origin, mask_origin)
+        whole = b.f.join_origins(whole, b.f.values[inner.index].origin)
+        let neg = b.make(.Sub, width, [b.constant(width, 0, NOWHERE), x], 0, NOWHERE)
+        return .Some(b.make(.Select, width, if reversed { [when, x, neg] } else { [when, neg, x] }, 0, whole))
+    }
+    .None
+}
+
+/// A wide logical shift of a sign-extended word still leaves a full mask in
+/// the low word when the zero-filled bits are entirely above that word.
+priv fn truncated_absolute_sign(mut f: Function, mask: ValueId, width: u8) -> Option<(MaskedChoiceTest, OriginId, bool)> {
+    let narrowed = f.values[mask.index]
+    if narrowed.op != .Truncate || narrowed.width != width || narrowed.count != 1 { return .None }
+    let shift = f.arg(mask, 0)
+    let shifted = f.values[shift.index]
+    let wide = shifted.width
+    if shifted.op != .Shr || shifted.count != 2 || !(wide is 2 | 4 | 8) || wide < 2 * width { return .None }
+    let (extended, amount) = (f.arg(shift, 0), f.arg(shift, 1))
+    let extension = f.values[extended.index]
+    if extension.op != .SignExtend || extension.width != wide || extension.count != 1 ||
+        f.width(amount) != wide || f.constant(amount) != .Some(8 * width.to_u64() - 1) { return .None }
+    let x = f.arg(extended, 0)
+    if f.width(x) != width { return .None }
+    let whole = f.join_origins(narrowed.origin, shifted.origin)
+    whole = f.join_origins(whole, extension.origin)
+    .Some((.Negative(x), f.join_origins(whole, f.values[amount.index].origin), false))
+}
+
+/// The top bit is zero or one, so (x ^ -bit) + bit is x or ~x + 1.
+priv fn shifted_absolute(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if !(width is 1 | 2 | 4 | 8) || !args.all({ id => b.f.width(id) == width }) { return .None }
+    for (inner, bit) in [(args[0], args[1]), (args[1], args[0])] {
+        if b.f.op(inner) != .Xor || b.f.args(inner).len() != 2 || b.f.op(bit) != .Shr || b.f.args(bit).len() != 2 { continue }
+        let .Some((x, _)) = sign_bit_values(b.f, bit) else { continue }
+        let (left, right) = (b.f.arg(inner, 0), b.f.arg(inner, 1))
+        let mask = if left == x { right } else if right == x { left } else { continue }
+        let .Some((source, _)) = negated_pair(b.f, bit, mask) else { continue }
+        if source != bit { continue }
+        let literal = if b.f.arg(mask, 0) == bit { b.f.arg(mask, 1) } else { b.f.arg(mask, 0) }
+        let proof = NOWHERE
+        for id in [bit, b.f.arg(bit, 1), mask, literal] { proof = b.f.join_origins(proof, b.f.values[id.index].origin) }
+        let when = signed_zero(mut b, x, false, proof)
+        let neg = b.make(.Sub, width, [b.constant(width, 0, NOWHERE), x], 0, NOWHERE)
+        let whole = b.f.join_origins(origin, b.f.join_origins(proof, b.f.values[inner.index].origin))
+        return .Some(b.make(.Select, width, [when, neg, x], 0, whole))
+    }
+    .None
+}
