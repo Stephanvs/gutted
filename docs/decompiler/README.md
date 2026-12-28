@@ -18,6 +18,12 @@ Use `gut comment gcd "Greatest common divisor" --position header` to annotate th
 
 The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64, little-endian AArch64 and Linux RV64 with the LP64, LP64F or LP64D ABI. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
+### Linux i386
+
+Open `samples/bin/linux-x86/control_flow-O2` and run `gut decompile 0x118f0`. The two unsigned arguments come from `ESP + 4` and `ESP + 8` on entry. The loop computes the remainder with `a % b` and returns the greatest common divisor.
+
+Gutted recognizes GCC cdecl in 32-bit x86 ELF files. A fixed integer argument occupies one four-byte stack slot even when its declared type is narrower. A declared integer result uses AL, AX or EAX, and a void declaration ignores writes to EAX. Calls without a declaration carry a warning because the arguments on the outgoing stack are unknown. This support does not yet cover Windows x86 or variadic signatures.
+
 ### Linux RV64
 
 Open `samples/bin/linux-riscv64/control_flow-O2` and try `gut decompile gcd` or `gut decompile digits`. The decompiler follows ordinary and compressed instructions. It recognizes returns through `ra`, including a saved link restored from a private stack slot. The first eight integer arguments use `a0` through `a7`. Stack arguments start at the incoming `sp`, even when the function adjusts it before the first load.

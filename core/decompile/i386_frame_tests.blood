@@ -1,0 +1,93 @@
+namespace gutted.decompile
+
+priv fn i386_frame_abi() -> Convention {
+    Convention { registers: .{ index: 0 }, arguments: [], result: 0, stack_pointer: 16,
+        kept: [12], popped: 4, stack_arguments: 4, word_size: 4 }
+}
+
+priv fn i386_frame_address(mut f: gutted.ir.Function, sp: gutted.ir.ValueId, offset: i64) -> gutted.ir.ValueId {
+    let distance = f.push(.Constant, 4, [], offset.to_u64() & gutted.ir.mask_of(4), gutted.ir.NOWHERE)
+    f.push(.Add, 4, [sp, distance], 0, gutted.ir.NOWHERE)
+}
+
+test "i386 stack promotion maps partial reads and consecutive words to cdecl parameters" {
+    let abi = i386_frame_abi()
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let low = f.push(.Load, 1, [i386_frame_address(mut f, sp, 4)], 0, f.one_origin(0x20))
+    let high = f.push(.Load, 2, [i386_frame_address(mut f, sp, 6)], 0, f.one_origin(0x24))
+    let next = f.push(.Load, 4, [i386_frame_address(mut f, sp, 8)], 0, f.one_origin(0x28))
+    let last = f.push(.Load, 1, [i386_frame_address(mut f, sp, 12)], 0, f.one_origin(0x2c))
+    let local = i386_frame_address(mut f, sp, -4)
+    let store = f.push(.Store, 0, [local, next], 0, f.one_origin(0x30))
+    let reload = f.push(.Load, 4, [local], 0, f.one_origin(0x34))
+    let result = reload
+    for (part, at) in [(low, 0x38u64), (high, 0x3c), (last, 0x40)] {
+        let origin = f.one_origin(at)
+        let value = f.push(.ZeroExtend, 4, [part], 0, origin)
+        result = f.push(.Xor, 4, [result, value], 0, origin)
+    }
+    f.blocks.push(.{ effects: [low, high, next, last, store, reload], end: .Return { value: .Some(result) } })
+    assert f.faults() == [] && frame_offset(f, local) == .Some(-4)
+    let original = f.clone()
+    assert promote_stack(mut f, abi, [0])
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults() == [] && f.blocks[0].effects.is_empty()
+
+    let parameters = find_parameters(f, abi, .None, InputLayout {})
+    assert parameters.len() == 3
+    assert [f.inputs[f.values[id.index].number] for (id, _) in parameters] == [gutted.ir.Input.Stack(4), .Stack(8), .Stack(12)]
+    assert [f.width(id) for (id, _) in parameters] == [4u8, 4, 1]
+    let inputs = [0x1000u64, 0xabcd_1234, 0x56ab_9876, 0x32]
+    let before = gutted.ir.World.new()
+    let after = gutted.ir.World.new()
+    for i in 1..inputs.len() { before.store(inputs[0] + 4 * i, 4, inputs[i]) }
+    let supplied = [if input is .Stack(offset) { inputs[offset.to_u64() / 4] } else { inputs[0] } for input in f.inputs]
+    let expected = gutted.ir.Outcome.Returned(.Some(inputs[2] ^ 0x34 ^ 0xabcd ^ 0x32))
+    assert original.run([inputs[0]], mut before, 1) == expected
+    assert f.run(supplied, mut after, 1) == expected
+}
+
+test "i386 frame promotion preserves observable loads, overlapping saves and instruction origins" {
+    let abi = i386_frame_abi()
+    for access in [gutted.ir.MemoryAccess.PreserveRead, .Volatile] {
+        let f = gutted.ir.Function.new(0x40)
+        let sp = f.input(.StackPointer, 4)
+        let saved = f.input(.Register(12), 4)
+        let save_at = i386_frame_address(mut f, sp, -12)
+        let read_at = i386_frame_address(mut f, sp, -10)
+        let local = i386_frame_address(mut f, sp, -4)
+        let save = f.push(.Store, 0, [save_at, saved], 0, f.one_origin(0x40))
+        let read = f.push(.Load, 2, [read_at], 0, f.one_origin(0x44))
+        f.values[read.index].access = access
+        let number = f.push(.Constant, 4, [], 52, gutted.ir.NOWHERE)
+        let spill = f.push(.Store, 0, [local, number], 0, f.one_origin(0x48))
+        let reload = f.push(.Load, 4, [local], 0, f.one_origin(0x4c))
+        f.blocks.push(.{ effects: [save, read, spill, reload], end: .Return { value: .Some(reload) } })
+        let boundaries: Vec<i64> = [0]
+        record_saves(f, abi, mut boundaries)
+        assert boundaries == [-12, 0]
+        assert promote_stack(mut f, abi, boundaries)
+        f = f.simplify(gutted.ir.Rules.new(false)?)
+        assert f.faults() == []
+        assert [f.op(id) for id in f.blocks[0].effects] == [gutted.ir.Op.Store, .Load]
+        let preserved = f.blocks[0].effects[1]
+        assert f.values[preserved.index].access == access
+        assert f.addresses(f.values[preserved.index].source_origin()) == [0x44]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 2
+        assert f.run([0x1000, 0xcafe_babe], mut world, 1) == .Returned(.Some(52))
+        assert world.trace.len() == 2 && world.trace[1].address == 0xff6 && world.trace[1].value.low == 0xcafe
+    }
+}
+
+test "i386 parameter recovery keeps a four-byte placeholder for an unused stack argument" {
+    let f = gutted.ir.Function.new(0x20)
+    let second = f.input(.Stack(8), 4)
+    f.blocks.push(.{ end: .Return { value: .Some(second) } })
+    let program = gutted.model.Program.new([], [])
+    let (tree, _) = make_tree(mut gutted.model.Lens.new(program), i386_frame_abi(), false, [], move f)
+    assert tree.parameters.len() == 2
+    assert tree.variables[tree.parameters[0].index].of == CType.integer(4, true)
+    assert tree.variables[tree.parameters[1].index].of.size() == 4
+}

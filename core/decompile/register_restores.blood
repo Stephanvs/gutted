@@ -3,7 +3,9 @@ namespace gutted.decompile
 /// A stack pop consumes the loaded word in the same instruction. A plain load remains a data read.
 priv fn stack_restore_target(l: Lifter, instruction: Decoded) -> Option<gutted.pcode.Varnode> {
     if !instruction.decoded || instruction.end - instruction.first > 16 { return .None }
-    let stack = gutted.pcode.Varnode { space: l.convention.registers, offset: l.convention.stack_pointer, size: 8 }
+    let word = l.convention.word_size
+    if word != 4 && word != 8 { return .None }
+    let stack = gutted.pcode.Varnode { space: l.convention.registers, offset: l.convention.stack_pointer, size: word.to_u32() }
     let loaded: Option<gutted.pcode.Varnode> = .None
     let cleared: Option<gutted.pcode.Varnode> = .None
     let target: Option<gutted.pcode.Varnode> = .None
@@ -12,24 +14,24 @@ priv fn stack_restore_target(l: Lifter, instruction: Decoded) -> Option<gutted.p
     for at in instruction.first..instruction.end {
         let op = l.listing.code.ops[at]
         let output = op.output?
-        if output.size != 8 { return .None }
+        if output.size != word.to_u32() { return .None }
         let args = l.listing.code.inputs(op)
         match op.opcode {
             .Load if loaded.is_none() && args.len() == 2 && args[1] == stack && output != stack => {
                 if cleared.is_some() && cleared != .Some(output) { return .None }
                 if args[0].space != gutted.pcode.CONSTANT || !l.spaces.any({ space =>
-                    space.code == args[0].offset && space.kind is .Memory && space.pointer_size == 8 && space.word_size == 1 }) { return .None }
+                    space.code == args[0].offset && space.kind is .Memory && space.pointer_size == word.to_u32() && space.word_size == 1 }) { return .None }
                 loaded = .Some(output)
                 if output.space == stack.space { target = .Some(output) }
                 else if !(l.spaces[output.space.index].kind is .Unique) { return .None }
             },
             .IntAdd if loaded.is_some() && !advanced && output == stack && args.len() == 2 && args[0] == stack &&
-                args[1].space == gutted.pcode.CONSTANT && args[1].offset == 8 => { advanced = true },
+                args[1].space == gutted.pcode.CONSTANT && args[1].offset == word.to_u64() => { advanced = true },
             // Some x86 descriptions initialize the pop temporary before loading it.
             .Copy if loaded.is_none() && cleared.is_none() && l.spaces[output.space.index].kind is .Unique &&
                 args.len() == 1 && args[0].space == gutted.pcode.CONSTANT && args[0].offset == 0 => { cleared = .Some(output) },
             .Copy if loaded.is_none() && !set_stack && output == stack && args.len() == 1 &&
-                args[0].space == stack.space && args[0].size == 8 => { set_stack = true },
+                args[0].space == stack.space && args[0].size == word.to_u32() => { set_stack = true },
             .Copy if target.is_none() && args.len() == 1 && loaded == .Some(args[0]) && output.space == stack.space && output != stack => { target = .Some(output) },
             _ => return .None,
         }
@@ -62,7 +64,7 @@ priv fn register_restore_volatile_ranges(f: gutted.ir.Function, order: [gutted.i
             if width == 0 { return .None }
             let address = f.arg(id, 0)
             if offsets[address.index] is .At(start) {
-                if start > std.i64.MAX - width { return .None }
+                if start > std.i64.MAX - width || f.width(address) == 4 && start + width > I386_FRAME_LIMIT { return .None }
                 ranges.push((start, start + width))
             } else {
                 let parts = MOST_ADDRESS_PARTS
@@ -83,6 +85,8 @@ priv fn register_restore_volatile_ranges(f: gutted.ir.Function, order: [gutted.i
 
 /// Let ordinary lifting discard a proven restore while retaining loads used by the function itself.
 priv fn release_register_restores(mut l: Lifter) {
+    let word = l.convention.word_size
+    if word != 4 && word != 8 { return }
     let order = l.f.order()
     let candidates: Vec<(gutted.ir.BlockId, u64, u64)> = []
     for block in order {
@@ -94,19 +98,19 @@ priv fn release_register_restores(mut l: Lifter) {
             let load = body.effects[at]
             let value = l.f.values[load.index]
             if value.op is .Call | .Named { break }
-            if value.op != .Load || value.access != .PreserveRead || value.width != 8 { continue }
+            if value.op != .Load || value.access != .PreserveRead || value.width != word { continue }
             let address = l.f.first_address(value.origin) ?? continue
             let instruction = l.listing.by_address.lookup(address) ?? continue
             let register = stack_restore_target(l, l.listing.instructions[instruction]) ?? continue
             let index = find_place(l.places, register.space.index, register.offset.to_i64())
             let place = l.places.ranges[index]
-            if place.space != register.space.index || place.offset != register.offset.to_i64() || place.size != 8 ||
+            if place.space != register.space.index || place.offset != register.offset.to_i64() || place.size != word.to_u32() ||
                 l.places.ends.lookup((block.index, index)) != .Some(load) { continue }
             candidates.push((block, at, register.offset))
         }
     }
     if candidates.is_empty() { return }
-    let offsets = lift_stack_addresses(l.f)
+    let offsets = lift_stack_addresses(l.f, word)
     if !private_link_slot(l.f, offsets, []) { return }
     let volatile_ranges = register_restore_volatile_ranges(l.f, order, offsets) ?? return
     let used = register_restore_data_uses(l.f, order)
@@ -115,10 +119,10 @@ priv fn release_register_restores(mut l: Lifter) {
         let load = l.f.blocks[block.index].effects[at]
         if used[load.index] { continue }
         let .At(slot) = offsets[l.f.arg(load, 0).index] else { continue }
-        if slot > -8 { continue }
+        if slot > -word.to_i64() || word == 4 && slot % 4 != 0 { continue }
         let first = volatile_ranges.view_of().partition_point { range => range.1 <= slot }
-        if first < volatile_ranges.len() && volatile_ranges[first].0 < slot + 8 { continue }
-        let save = reaching_link_save(l.f, offsets, block, at, slot, mut budget) ?? continue
+        if first < volatile_ranges.len() && volatile_ranges[first].0 < slot + word.to_i64() { continue }
+        let save = reaching_link_save(l.f, offsets, block, at, slot, word, mut budget) ?? continue
         let source = l.f.arg(save, 1)
         let value = l.f.values[source.index]
         if l.f.values[save.index].access == .Ordinary && value.op is .Input && l.f.inputs[value.number] == .Register(register) {

@@ -151,6 +151,8 @@ priv struct Lifter {
     result_high: Option<u64> = .None
     /// A declared float can use the integer bank on RISC-V.
     float_result_register: Option<u64> = .None
+    /// A declared i386 result uses only its bytes at the low end of EAX.
+    integer_result_width: Option<u8> = .None
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
     spaces: Vec<gutted.pcode.Space>
@@ -177,7 +179,8 @@ priv fn lift(
     let first = l.block_at(Point { instruction: l.listing.by_address.lookup(address) ?? 0, operation: 0 })
     l.f.blocks[0].end = .Jump(first)
     l.find_blocks(mut lens)
-    let stack_pointer = l.f.input(.StackPointer, 8)
+    let stack_width = convention.word_size
+    let stack_pointer = l.f.input(.StackPointer, stack_width)
     let origin = l.f.one_origin(address)
     l.find_ends(mut lens)
     let order = l.f.order()
@@ -189,6 +192,8 @@ priv fn lift(
         if signature.floating_result {
             l.f.float_result = .Some(signature.width)
             l.float_result_register = .Some(signature.result)
+        } else if convention.word_size == 4 {
+            l.integer_result_width = .Some(signature.width)
         }
     }
     for op in l.listing.code.ops {
@@ -199,10 +204,10 @@ priv fn lift(
     // A function can pass an argument on without looking at it.
     for offset in l.convention.arguments { accesses.push((registers, offset.to_i64(), 1)) }
     accesses.push((registers, l.convention.result.to_i64(), 1))
-    accesses.push((registers, l.convention.stack_pointer.to_i64(), 8))
+    accesses.push((registers, l.convention.stack_pointer.to_i64(), stack_width.to_u32()))
     l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
     mark_call_clobbers(l.convention, mut l.places)
-    write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), 8, stack_pointer, origin)
+    write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), stack_width.to_u32(), stack_pointer, origin)
     if entry is .Some(signature) && !signature.extensions.is_empty() {
         for i in 0..signature.arguments.len() {
             let extension = signature.extensions.lookup(i) ?? continue
@@ -515,20 +520,22 @@ priv fn stack_adjustment(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option
     if !(op is .Add | .Sub) { return .None }
     let a = f.arg(id, 0)
     let b = f.arg(id, 1)
+    let width = f.width(id)
     if f.constant(b) is .Some(displacement) {
-        return .Some((a, if op is .Sub { 0u64.wrapping_sub(displacement).to_i64() } else { displacement.to_i64() }))
+        let bits = if op is .Sub { 0u64.wrapping_sub(displacement) } else { displacement }
+        return .Some((a, gutted.ir.signed(bits, width)))
     }
-    if op is .Add { return .Some((b, f.constant(a)?.to_i64())) }
+    if op is .Add { return .Some((b, gutted.ir.signed(f.constant(a)?, width))) }
     .None
 }
 
 priv fn propagate_stack_addresses(
-    mut offsets: Vec<StackAddress>, mut work: Vec<gutted.ir.ValueId>, users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>>,
+    mut offsets: Vec<StackAddress>, mut work: Vec<gutted.ir.ValueId>, users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>>, width: u8,
 ) {
     while work.try_pop() is .Some(id) {
         let .Some(readers) = users.get_view(id) else { continue }
         for (user, adjustment) in readers.view_of() {
-            let next: StackAddress = if offsets[id.index] is .At(offset) { .At(offset.wrapping_add(adjustment)) } else { .Other }
+            let next: StackAddress = if offsets[id.index] is .At(offset) { .At(gutted.ir.signed(offset.wrapping_add(adjustment).to_u64(), width)) } else { .Other }
             let old = offsets[user.index]
             if old == next || old is .Other { continue }
             offsets[user.index] = if old is .Pending { next } else { .Other }
@@ -538,13 +545,13 @@ priv fn propagate_stack_addresses(
 }
 
 /// Trace the entry SP through constant adjustments and joins that agree on their offset.
-priv fn lift_stack_addresses(f: gutted.ir.Function) -> Vec<StackAddress> {
+priv fn lift_stack_addresses(f: gutted.ir.Function, width: u8 = 8) -> Vec<StackAddress> {
     let offsets: Vec<StackAddress> = Vec.filled(f.values.len(), .Pending)
     let users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>> = Map.new()
     let work: Vec<gutted.ir.ValueId> = []
     for index in 0..f.values.len().to_u32() {
         let id = gutted.ir.ValueId { index }
-        if f.width(id) != 8 { continue }
+        if f.width(id) != width { continue }
         if is_stack_pointer(f, id) {
             offsets[index] = .At(0)
             work.push(id)
@@ -554,12 +561,12 @@ priv fn lift_stack_addresses(f: gutted.ir.Function) -> Vec<StackAddress> {
             users.push_entry(base, (id, adjustment))
         }
     }
-    propagate_stack_addresses(mut offsets, mut work, users)
+    propagate_stack_addresses(mut offsets, mut work, users, width)
     // A disconnected cycle supplies no stack address to a join.
     for id in users.keys_view() {
         if offsets[id.index] is .Pending { offsets[id.index] = .Other; work.push(id) }
     }
-    propagate_stack_addresses(mut offsets, mut work, users)
+    propagate_stack_addresses(mut offsets, mut work, users, width)
     move offsets
 }
 
@@ -583,7 +590,7 @@ priv fn private_link_slot(f: gutted.ir.Function, offsets: [StackAddress], roots:
 
 /// Each path back from the load must encounter the same exact save first.
 priv fn reaching_link_save(
-    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, mut budget: u64,
+    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, width: u8, mut budget: u64,
 ) -> Option<gutted.ir.ValueId> {
     let open: Vec<(gutted.ir.BlockId, u64)> = [(block, before)]
     let seen: Set<gutted.ir.BlockId> = Set.new()
@@ -605,9 +612,9 @@ priv fn reaching_link_save(
             if f.op(effect) != .Store { continue }
             let .At(start) = offsets[f.arg(effect, 0).index] else { return .None }
             let size = f.width(f.arg(effect, 1)).to_i64()
-            if start > std.i64.MAX - size { return .None }
-            if start >= slot + 8 || start + size <= slot { continue }
-            if start != slot || size != 8 || (save.is_some() && save != .Some(effect)) { return .None }
+            if start > std.i64.MAX - size || width == 4 && start + size > I386_FRAME_LIMIT { return .None }
+            if start >= slot + width.to_i64() || start + size <= slot { continue }
+            if start != slot || size != width.to_i64() || (save.is_some() && save != .Some(effect)) { return .None }
             save = .Some(effect)
             found = true
             break
@@ -637,7 +644,7 @@ priv fn reloaded_links(
             let load = effects[at]
             if !wanted.contains(load) { continue }
             let .At(slot) = offsets[f.arg(load, 0).index] else { continue }
-            if reaching_link_save(f, offsets, block, at, slot, mut budget) is .Some(save) { pairs.push((load, f.arg(save, 1))) }
+            if reaching_link_save(f, offsets, block, at, slot, 8, mut budget) is .Some(save) { pairs.push((load, f.arg(save, 1))) }
         }
     }
     if pairs.is_empty() { return move reloaded }
@@ -748,6 +755,7 @@ priv fn Lifter.lift_fusion(mut l: Lifter, block: gutted.ir.BlockId, fused: Scala
 }
 
 priv fn Lifter.read_return(mut l: Lifter, block: gutted.ir.BlockId) {
+    if l.integer_result_width == .Some(0) { return }
     if l.result_high is .Some(high) {
         let value = l.read_pair(block, l.convention.result, high, gutted.ir.NOWHERE)
         l.f.blocks[block.index].end = .Return { value: .Some(value) }
@@ -758,7 +766,10 @@ priv fn Lifter.read_return(mut l: Lifter, block: gutted.ir.BlockId) {
         ((l.float_result_register ?? l.convention.result).to_i64(), size.to_u32())
     } else {
         let at = l.convention.result.to_i64()
-        (at, l.places.ranges[find_place(l.places, registers, at)].size)
+        let place = l.places.ranges[find_place(l.places, registers, at)]
+        let width = if l.integer_result_width is .Some(size) { size.to_u32() }
+            else { std.num.min(place.size, l.convention.word_size.to_u32()) }
+        (at, width)
     }
     let value = read_place(mut l.places, mut l.f, block, registers, offset, width, gutted.ir.NOWHERE)
     l.f.blocks[block.index].end = .Return { value: .Some(value) }
@@ -798,7 +809,7 @@ priv fn Lifter.read(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Var
     let width = std.num.min(rounded(v.size), 16).to_u8()
     if v.space == gutted.pcode.CONSTANT { return l.f.literal(width, v.offset & gutted.ir.mask_of(std.num.min(v.size, 8).to_u8()), origin) }
     if l.is_value(v) { return read_place(mut l.places, mut l.f, block, v.space.index, v.offset.to_i64(), std.num.min(v.size, 16), origin) }
-    let address = l.f.literal(8, v.offset, origin)
+    let address = l.f.literal(l.convention.word_size, v.offset, origin)
     load_exact(mut l.f, l.places.big_endian, block, address, v.size, origin)
 }
 
@@ -807,7 +818,7 @@ priv fn Lifter.write(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Va
         write_place(mut l.places, mut l.f, block, v.space.index, v.offset.to_i64(), std.num.min(v.size, 16), value, origin)
         return
     }
-    let address = l.f.literal(8, v.offset, origin)
+    let address = l.f.literal(l.convention.word_size, v.offset, origin)
     store_exact(mut l.f, l.places.big_endian, block, address, value, v.size, origin)
 }
 
@@ -1058,12 +1069,14 @@ priv fn Lifter.call_sizes(
             }
             signature_accesses(registers, bound, mut accesses)
             if bound.variadic {
-                for at in bound.integer_slots..l.convention.arguments.len() { accesses.push((registers, l.convention.arguments[at].to_i64(), 8)) }
+                for at in bound.integer_slots..l.convention.arguments.len() {
+                    accesses.push((registers, l.convention.arguments[at].to_i64(), l.convention.word_size.to_u32()))
+                }
             }
             l.callees.insert(target.offset(), move bound)
         }
     }
-    if untyped { accesses.push((registers, l.convention.result.to_i64(), 8)) }
+    if untyped { accesses.push((registers, l.convention.result.to_i64(), l.convention.word_size.to_u32())) }
     .Some(())
 }
 
@@ -1071,7 +1084,9 @@ priv fn Lifter.call_sizes(
 priv fn Lifter.stack_argument(
     mut l: Lifter, block: gutted.ir.BlockId, stack: gutted.ir.ValueId, offset: i64, size: u8, origin: gutted.ir.OriginId,
 ) -> gutted.ir.ValueId {
-    let address = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], offset.to_u64(), origin)], 0, origin)
+    let width = l.f.width(stack)
+    let displacement = l.f.push(.Constant, width, [], offset.to_u64() & gutted.ir.mask_of(width), origin)
+    let address = l.f.push(.Add, width, [stack, displacement], 0, origin)
     ordered_effect(mut l.f, block, .Load, size, [address], 0, origin)
 }
 
@@ -1104,10 +1119,11 @@ priv fn Lifter.call(
     mut l: Lifter, block: gutted.ir.BlockId, target: Option<u64>, pointer: Option<gutted.ir.ValueId>, instruction: u64, is_last: bool, origin: gutted.ir.OriginId,
 ) {
     let registers = l.convention.registers.index
+    let word_size = l.convention.word_size
     let args: Vec<gutted.ir.ValueId> = []
     if pointer is .Some(value) { args.push(value) }
-    let stack = read_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), 8, origin)
-    let result: u8 = 8
+    let stack = read_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), word_size.to_u32(), origin)
+    let result = word_size
     let result_register = l.convention.result
     let result_high: Option<u64> = .None
     let extension: Option<RegisterExtension> = .None
@@ -1152,7 +1168,8 @@ priv fn Lifter.call(
         write_place(mut l.places, mut l.f, block, registers, register, size, value, origin)
     }
     if l.convention.popped > 0 && !is_last {
-        let after = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], l.convention.popped, origin)], 0, origin)
-        write_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), 8, after, origin)
+        let popped = l.f.push(.Constant, word_size, [], l.convention.popped, origin)
+        let after = l.f.push(.Add, word_size, [stack, popped], 0, origin)
+        write_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), word_size.to_u32(), after, origin)
     }
 }

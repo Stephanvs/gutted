@@ -1,0 +1,122 @@
+namespace gutted.tools.decompile
+
+priv fn i386_result_program(move bytes: Vec<u8>, move result: gutted.model.Type) -> gutted.model.Program {
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("file", .Loaded)])
+    let draft = gutted.model.Draft.new()
+    draft.say(.Region { at: gutted.model.Address.new(0x1000), mapped: .{
+        name: "code", size, access: .{ read: true, write: true, execute: true }, file_offset: 0, file_size: size
+    } })
+    draft.say(.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: move result, parameters: [] } })
+    if program.layer_of("file") is .Some(by) { let _ = program.absorb(by, .Whole, move draft) }
+    move program
+}
+
+priv fn i386_result_constant(tree: gutted.decompile.Tree, id: gutted.decompile.ExpressionId) -> Option<u64> {
+    let expression = tree.expressions[id.index]
+    let value = match expression.form {
+        .Number(bits) => bits,
+        .Cast(inner) => i386_result_constant(tree, inner)?,
+        _ => return .None,
+    }
+    .Some(value & gutted.ir.mask_of(expression.of.size()))
+}
+
+priv fn i386_returned_constant(tree: gutted.decompile.Tree) -> Option<u64> {
+    for statement in tree.body {
+        if tree.statements[statement.index] is .Return(.Some(value)) { return i386_result_constant(tree, value) }
+    }
+    .None
+}
+
+priv fn i386_defined_result(d: gutted.decompile.Decompiler, move bytes: Vec<u8>, width: u8, expected: u64) fails { NotFound } {
+    let prototype = gutted.model.Prototype { result: .Integer { size: width, signed: false }, parameters: [] }
+    let program = i386_result_program(move bytes, prototype.result.clone())
+    let answer = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+    assert answer.troubles.is_empty()
+    assert answer.tree.recovered_prototype().ok() == .Some(prototype.clone())
+    assert i386_returned_constant(answer.tree) == .Some(expected)
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+    assert troubles.is_empty() && f.faults().is_empty()
+    let block = f.blocks.find_index({ block => block.end is .Return { .. } }) ?? fail NotFound {}
+    let value = f.blocks[block].end.reads() ?? fail NotFound {}
+    assert f.width(value) == width
+    let (live, _) = f.live_values(f.order())
+    assert !live.any({ id => f.op(id) == .Unknown || f.op(id) == .Input })
+    let world = gutted.ir.World.new()
+    assert f.run([0u64 for _ in f.inputs], mut world, 100) == .Returned(.Some(expected))
+}
+
+test "i386 cdecl returns the declared low AL AX and EAX widths" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let library = gutted.library.open_convention(p, "gcc") ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, library)?
+        // mov al, 0x80; ret. Upper EAX bytes are not part of this byte result.
+        i386_defined_result(d, [0xb0, 0x80, 0xc3], 1, 0x80)?
+        // mov ax, 0x1234; ret. Upper EAX bytes are not part of this word result.
+        i386_defined_result(d, [0x66, 0xb8, 0x34, 0x12, 0xc3], 2, 0x1234)?
+        // mov eax, 0x12345678; ret.
+        i386_defined_result(d, [0xb8, 0x78, 0x56, 0x34, 0x12, 0xc3], 4, 0x1234_5678)?
+    } }
+}
+
+test "i386 cdecl accepts a defined zero extension into EAX" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let library = gutted.library.open_convention(p, "gcc") ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, library)?
+        // mov al, 0x80; movzx eax, al; ret. All four result bytes are defined.
+        i386_defined_result(d, [0xb0, 0x80, 0x0f, 0xb6, 0xc0, 0xc3], 4, 0x80)?
+    } }
+}
+
+test "i386 cdecl does not invent the unwritten high bytes of an EAX result" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let library = gutted.library.open_convention(p, "gcc") ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, library)?
+        let eax = p.register_named("EAX") ?? fail NotFound {}
+        let cases: Vec<Vec<u8>> = [
+            [0xb0, 0x80, 0xc3],             // mov al, 0x80; ret
+            [0x66, 0xb8, 0x34, 0x12, 0xc3], // mov ax, 0x1234; ret
+        ]
+        for bytes in cases {
+            let program = i386_result_program(bytes.clone(), .Integer { size: 4, signed: false })
+            let answer = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            // A diagnostic, or an explicit unknown in the emitted result, is safe.
+            // In particular, silently claiming 0x80 or 0x1234 is not acceptable.
+            assert !answer.troubles.is_empty() || answer.text.text.contains("unknown(")
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            if d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) is .Some(f) && troubles.is_empty() {
+                assert f.faults().is_empty()
+                let (live, _) = f.live_values(f.order())
+                assert live.any({ id => f.op(id) == .Unknown || f.op(id) == .Input &&
+                    (f.inputs[f.values[id.index].number] is .Register(offset) && offset >= eax.offset && offset < eax.offset + 4) })
+            } else { assert !troubles.is_empty() }
+        }
+    } }
+}
+
+test "i386 cdecl preserves an explicit void result when EAX is written" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let library = gutted.library.open_convention(p, "gcc") ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, library)?
+        // mov eax, 0x12345678; ret. The declaration, not EAX activity, controls the result.
+        let program = i386_result_program([0xb8, 0x78, 0x56, 0x34, 0x12, 0xc3], .Void)
+        let answer = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert answer.troubles.is_empty()
+        let prototype = answer.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert prototype.result == .Void && prototype.parameters.is_empty()
+        assert answer.text.text.starts_with("void function_1000(void)")
+        assert !answer.tree.body.any({ id => answer.tree.statements[id.index] is .Return(.Some(_)) })
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty()
+        assert f.blocks.any({ block => block.end is .Return { value: .None } })
+        let world = gutted.ir.World.new()
+        assert f.run([0u64 for _ in f.inputs], mut world, 100) == .Returned(.None)
+    } }
+}
