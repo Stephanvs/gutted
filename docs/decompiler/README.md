@@ -22,7 +22,7 @@ The [decompiler](../design/decompiler.md) uses the program's calling convention 
 
 Open `samples/bin/linux-x86/control_flow-O2` and run `gut decompile 0x118f0`. The two unsigned arguments come from `ESP + 4` and `ESP + 8` on entry. The loop computes the remainder with `a % b` and returns the greatest common divisor.
 
-Gutted recognizes GCC cdecl in 32-bit x86 ELF files. A fixed integer argument occupies one four-byte stack slot even when its declared type is narrower. A declared integer result uses AL, AX or EAX, and a void declaration ignores writes to EAX. Calls without a declaration carry a warning because the arguments on the outgoing stack are unknown. This support does not yet cover Windows x86 or variadic signatures.
+Gutted recognizes GCC cdecl in 32-bit x86 ELF files. Each fixed pointer or integer argument up to 32 bits occupies one four-byte stack slot. A declared integer result uses AL, AX or EAX. A returned pointer uses EAX, and a void declaration ignores writes to EAX. With a declaration such as `const unsigned *at(const unsigned *p, unsigned index)`, the decompiler can show `return p + index;` for an address calculation scaled by four. A `volatile` pointee keeps the individual reads and writes visible. Calls without a declaration carry a warning because the arguments on the outgoing stack are unknown. This support does not yet cover Windows x86 or variadic signatures.
 
 ### Linux RV64
 

@@ -1,0 +1,173 @@
+namespace gutted.tools.decompile
+
+// Draft for tools/: uses code_fragment, register_call_instruction and
+// parameter_dereferences from the existing machine-level tests.
+priv fn i386_pointer_call_program() -> gutted.model.Program {
+    let bytes: Vec<u8> = [
+        0xff, 0x74, 0x24, 0x04, // 1000: push dword [esp+4]
+        0xe8, 0x37, 0, 0, 0,   // 1004: call 1040
+        0x83, 0xc4, 0x04,       // 1009: add esp,4
+        0xc7, 0x00, 7, 0, 0, 0, // 100c: mov dword [eax],7
+        0xc3,                    // 1012: ret
+    ]
+    while bytes.len() < 0x40 { bytes.push(0x90) }
+    bytes.append_copy([0x8b, 0x44, 0x24, 0x04, 0xc3]) // callee: return its pointer
+    let pointer = gutted.model.Type.Pointer(.Integer { size: 4, signed: false })
+    code_fragment(move bytes, [
+        .Function(gutted.model.Address.new(0x1000)),
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+            result: pointer.clone(), parameters: [.{ name: "base", of: pointer.clone() }],
+        } },
+        .Function(gutted.model.Address.new(0x1040)),
+        .Name { at: gutted.model.Address.new(0x1040), name: .{ text: "pass_pointer", role: .Function } },
+        .Prototype { at: gutted.model.Address.new(0x1040), prototype: .{
+            result: pointer.clone(), parameters: [.{ name: "value", of: pointer.clone() }],
+        } },
+    ])
+}
+
+test "i386 direct cdecl call retains pointer width and uses its result after the call" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let abi = gutted.library.open_convention(p, "gcc") ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        let program = i386_pointer_call_program()
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let lifted = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let original = register_call_instruction(lifted, 0x1004) ?? fail NotFound {}
+        assert troubles.is_empty() && lifted.faults() == [] && lifted.width(original) == 4
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Calls) ?? fail NotFound {}
+        let call = register_call_instruction(f, 0x1004) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults() == []
+        assert f.calls[f.values[call.index].number].target == .Some(0x1040)
+        assert f.width(call) == 4 && [f.width(arg) for arg in f.args(call)] == [4u8]
+        // Effects must preserve call-before-store and the store must use the call result.
+        let relevant: Vec<gutted.ir.ValueId> = []
+        for block in f.order() {
+            for id in f.blocks[block.index].effects {
+                if id == call || f.op(id) == .Store && f.first_address(f.values[id.index].origin) == .Some(0x100c) { relevant.push(id) }
+            }
+        }
+        assert relevant.len() == 2 && relevant[0] == call && f.op(relevant[1]) == .Store
+        assert f.settled(f.arg(relevant[1], 0)) == f.settled(call)
+        let inputs = [match input {
+            .Stack(4) | .Parameter(0) => 0xf123_4567u64,
+            .StackPointer => 0x8000u64,
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.store(0x8004, 4, 0xf123_4567)
+        world.counted.insert(0x1040, [4])
+        let outcome = f.run(inputs, mut world, 100)
+        assert world.calls.len() == 1 && world.calls[0].arguments == [0xf123_4567u64]
+        assert outcome == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+        assert world.load(world.calls[0].answer & 0xffff_ffff, 4) == 7
+        let result = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert result.troubles.is_empty() && result.tree.result.is_pointer() && result.tree.result.size() == 4
+        assert result.text.text.contains("pass_pointer(base)") && result.text.text.contains("return ")
+    } }
+}
+
+priv fn i386_volatile_spill_program(qualified: bool) -> gutted.model.Program {
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let pointee = if qualified { gutted.model.Type.Volatile(move word) } else { move word }
+    code_fragment([
+        0x55,                    // 1000: push ebp
+        0x89, 0xe5,              // 1001: mov ebp,esp
+        0x83, 0xec, 0x04,        // 1003: sub esp,4
+        0x8b, 0x45, 0x08,        // 1006: mov eax,[ebp+8] (entry esp+4)
+        0x89, 0x45, 0xfc,        // 1009: mov [ebp-4],eax
+        0x8b, 0x45, 0xfc,        // 100c: mov eax,[ebp-4]
+        0x8b, 0x10,              // 100f: mov edx,[eax] (discarded)
+        0xc7, 0x00, 7, 0, 0, 0, // 1011: mov dword [eax],7
+        0xc9, 0xc3,              // 1017: leave; ret
+    ], [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Void, parameters: [.{ name: "port", of: .Pointer(move pointee) }],
+    } }])
+}
+
+test "i386 volatile stack pointer retains an unused read through a private spill" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let abi = gutted.library.open_convention(p, "gcc") ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        for qualified in [true, false] {
+            let program = i386_volatile_spill_program(qualified)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let lifted = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            assert troubles.is_empty() && lifted.faults() == []
+            let spill: Vec<(gutted.ir.Op, u64)> = []
+            let pointee: Vec<(gutted.ir.Op, bool)> = []
+            for block in lifted.order() {
+                for id in lifted.blocks[block.index].effects {
+                    let at = lifted.first_address(lifted.values[id.index].origin) ?? continue
+                    let op = lifted.op(id)
+                    if !(op is .Load | .Store) { continue }
+                    if at is 0x1009 | 0x100c {
+                        assert !lifted.is_volatile(id)
+                        spill.push((op, at))
+                    }
+                    if at is 0x100f | 0x1011 { pointee.push((op, lifted.is_volatile(id))) }
+                }
+            }
+            assert spill == [(gutted.ir.Op.Store, 0x1009u64), (.Load, 0x100c)]
+            assert pointee == [(gutted.ir.Op.Load, qualified), (.Store, qualified)]
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == []
+            let inputs = [match input {
+                .Stack(4) | .Parameter(0) => 0x4000u64,
+                .StackPointer => 0x8000u64,
+                _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.store(0x8004, 4, 0x4000)
+            world.store(0x4000, 4, 17)
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 100) == .Returned(.None)
+            assert world.load(0x4000, 4) == 7 && !world.trace_overflow
+            let accesses = [event for event in world.trace if event.address == 0x4000]
+            if qualified {
+                assert [event.op for event in accesses] == [gutted.ir.Op.Load, .Store]
+                assert accesses.all({ event => event.access == .Volatile && event.width == 4 })
+                assert accesses[0].value.low == 17 && accesses[1].value.low == 7
+            } else { assert [event.op for event in accesses] == [gutted.ir.Op.Store] }
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert result.troubles.is_empty()
+            let sites = [span.at for span in parameter_dereferences(result.text)]
+            if qualified { assert sites == [.Some(gutted.model.Address.new(0x100f)), .Some(gutted.model.Address.new(0x1011))] }
+            else { assert sites == [.Some(gutted.model.Address.new(0x1011))] }
+        }
+    } }
+}
+
+test "i386 cdecl keeps a discarded volatile read after a store and pointer reload" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let abi = gutted.library.open_convention(p, "gcc") ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        for qualified in [true, false] {
+            let word = gutted.model.Type.Integer { size: 4, signed: false }
+            let target = if qualified { gutted.model.Type.Volatile(move word) } else { move word }
+            let program = code_fragment([
+                0x8b, 0x44, 0x24, 4,       // mov eax,[esp+4]
+                0xc7, 0x00, 7, 0, 0, 0,   // mov dword [eax],7
+                0x8b, 0x44, 0x24, 4,       // mov eax,[esp+4]
+                0x8b, 0x08, 0xc3,          // mov ecx,[eax]; ret
+            ], [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+                result: .Void, parameters: [.{ name: "port", of: .Pointer(move target) }],
+            } }])
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == []
+            let world = gutted.ir.World.new()
+            world.trace_limit = 8
+            assert pointer_machine_run(f, [0x4000], mut world) == .Returned(.None)
+            assert world.load(0x4000, 4) == 7 && !world.trace_overflow
+            let observed = [event for event in world.trace if event.address == 0x4000]
+            if qualified {
+                assert [event.op for event in observed] == [gutted.ir.Op.Store, .Load]
+                assert observed.all({ event => event.access == .Volatile && event.width == 4 && event.value.low == 7 })
+            } else { assert [event.op for event in observed] == [gutted.ir.Op.Store] }
+        }
+    } }
+}

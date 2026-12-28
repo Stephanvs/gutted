@@ -107,13 +107,13 @@ priv fn mark_volatile_accesses(mut lens: gutted.model.Lens, mut f: gutted.ir.Fun
 }
 
 @derive(Copy, Eq)
-priv enum VolatileAddressKind { Pointer, Offset }
+priv enum VolatileAddressKind { Pointer(u8), Offset }
 
 /// A pointer can survive full-width addition or subtraction of an integer offset.
 /// All other operations here are useful only for constructing that offset.
 priv fn volatile_parameter_address(
     f: gutted.ir.Function, id: gutted.ir.ValueId, inputs: [Option<VolatileAddressKind>],
-    reloads: Map<gutted.ir.ValueId, VolatileAddressKind>, mut left: u64,
+    reloads: Map<gutted.ir.ValueId, VolatileAddressKind>, mut left: u64, possible: [VolatileSpill] = [],
 ) -> Option<VolatileAddressKind> {
     if left == 0 { return .None }
     left -= 1
@@ -121,23 +121,29 @@ priv fn volatile_parameter_address(
     let v = f.values[value.index]
     if !(v.width is 1 | 2 | 4 | 8) { return .None }
     if v.op is .Constant { return .Some(.Offset) }
-    if v.op is .Load { return reloads.lookup(value) }
+    if v.op is .Load {
+        if reloads.lookup(value) is .Some(kind) { return .Some(kind) }
+        if possible.is_empty() || v.count != 1 { return .None }
+        let range = volatile_spill_range(f, value, f.width(f.arg(value, 0)))?
+        for slot in possible { if slot.range == range { return .Some(slot.kind) } }
+        return .None
+    }
     if v.op is .Input {
         if v.number >= inputs.len() { return .None }
         let .Some(kind) = inputs[v.number] else { return .None }
-        if kind is .Pointer && v.width != 8 { return .None }
+        if kind is .Pointer(width) && v.width != width { return .None }
         return .Some(kind)
     }
     let arity = address_arity(v.op)?
     let args = f.args(value)
     if args.len() != arity { return .None }
-    let a = volatile_parameter_address(f, args[0], inputs, reloads, mut left)?
+    let a = volatile_parameter_address(f, args[0], inputs, reloads, mut left, possible)?
     if arity == 1 { return if a is .Offset { .Some(.Offset) } else { .None } }
-    let b = volatile_parameter_address(f, args[1], inputs, reloads, mut left)?
+    let b = volatile_parameter_address(f, args[1], inputs, reloads, mut left, possible)?
     match (a, b) {
         (.Offset, .Offset) => .Some(.Offset),
-        (.Pointer, .Offset) if v.width == 8 && v.op is .Add | .Sub => .Some(.Pointer),
-        (.Offset, .Pointer) if v.width == 8 && v.op is .Add => .Some(.Pointer),
+        (.Pointer(width), .Offset) if v.width == width && v.op is .Add | .Sub => .Some(.Pointer(width)),
+        (.Offset, .Pointer(width)) if v.width == width && v.op is .Add => .Some(.Pointer(width)),
         _ => .None,
     }
 }
@@ -160,30 +166,38 @@ priv fn mark_volatile_parameters(mut lens: gutted.model.Lens, mut f: gutted.ir.F
     let kinds: Vec<Option<VolatileAddressKind>> = []
     for i in 0..resolved.parameters.len() {
         let of = resolved.parameters[i].of
-        let c = from_model(of)
-        if pointers[i] && bound.arguments[i].1 == 8 && c.is_pointer() {
-            kinds.push(.Some(.Pointer))
+        let c = from_model(of, convention.word_size)
+        if pointers[i] && bound.arguments[i].1 == convention.word_size && c.is_pointer() {
+            kinds.push(.Some(.Pointer(convention.word_size)))
         } else if !unspecified_scalar(of) && !c.is_pointer() && c.base is .Integer { .. } | .Character | .Bool {
             kinds.push(.Some(.Offset))
         } else {
             kinds.push(.None)
         }
     }
+    mark_bound_volatile_parameters(mut f, bound.arguments, kinds, convention.word_size)
+}
+
+priv fn mark_bound_volatile_parameters(
+    mut f: gutted.ir.Function, arguments: [(gutted.ir.Input, u8)], kinds: [Option<VolatileAddressKind>], word_size: u8,
+) {
     let inputs: Vec<Option<VolatileAddressKind>> = []
     for input in f.inputs {
         let index: Option<u64> = if input is .Parameter(position) { .Some(position.to_u64()) } else {
-            let first = bound.arguments.find_index({ binding => binding.0 == input })
-            if first is .Some(i) && bound.arguments[i + 1..].any({ binding => binding.0 == input }) { .None } else { first }
+            let first = arguments.find_index({ binding => binding.0 == input })
+            if first is .Some(i) && arguments[i + 1..].any({ binding => binding.0 == input }) { .None } else { first }
         }
-        inputs.push(if index is .Some(i) { kinds.get_cloned(i) ?? .None } else { .None })
+        inputs.push(if index is .Some(i) && i < kinds.len() { kinds[i] } else { .None })
     }
-    if !inputs.any({ kind => kind is .Some(.Pointer) }) { return }
+    let incoming = volatile_stack_arguments(arguments, kinds)
+    if !inputs.any({ kind => kind is .Some(.Pointer(_)) }) && !incoming.any({ slot => slot.kind is .Pointer(_) }) { return }
     let trace_spills = private_spill_frame(f)
     let order = if trace_spills { f.order() } else { [gutted.ir.BlockId { index } for index in 0..f.blocks.len().to_u32()] }
     let spills = VolatileSpills {}
     for block in order {
         if trace_spills {
-            spills.slots = incoming_spill_slots(spills, f.blocks[block.index].before)
+            spills.slots = if block == gutted.ir.ENTRY { incoming.view_of().to_vec() }
+                else { incoming_spill_slots(spills, f.blocks[block.index].before) }
             spills.block_reloads = 0
         }
         for i in 0..f.blocks[block.index].effects.len() {
@@ -191,9 +205,18 @@ priv fn mark_volatile_parameters(mut lens: gutted.model.Lens, mut f: gutted.ir.F
             if f.op(id) is .Load | .Store && !f.is_volatile(id) && !f.args(id).is_empty() {
                 let address = f.arg(id, 0)
                 let left = MOST_ADDRESS_PARTS
-                if volatile_parameter_address(f, address, inputs, spills.reloads, mut left) is .Some(.Pointer) { f.mark_volatile(id) }
+                if volatile_parameter_address(f, address, inputs, spills.reloads, mut left) is .Some(.Pointer(_)) {
+                    f.mark_volatile(id)
+                } else if f.op(id) == .Load && !incoming.is_empty() {
+                    // A store may have overwritten an incoming slot. Keep a possible read
+                    // until promotion can establish that the address is still a parameter.
+                    left = MOST_ADDRESS_PARTS
+                    if volatile_parameter_address(f, address, inputs, spills.reloads, mut left, incoming) is .Some(.Pointer(_)) {
+                        f.values[id.index].access = .PreserveRead
+                    }
+                }
             }
-            if trace_spills { trace_volatile_spill(f, id, inputs, mut spills) }
+            if trace_spills { trace_volatile_spill(f, id, inputs, word_size, mut spills) }
         }
         if trace_spills { finish_spill_block(mut spills, block) }
     }
