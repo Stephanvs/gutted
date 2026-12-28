@@ -1358,6 +1358,7 @@ class Gutted(CliClient):
         place: str,
         *,
         keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
         argument_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
@@ -1369,6 +1370,7 @@ class Gutted(CliClient):
         align_assignments: bool = False,
         hide_casts: bool = False,
         hide_nan_checks: bool = False,
+        string_limit: int | None = None,
         numbers: str | None = None,
         case_labels: str | None = None,
         literal: str | None = None,
@@ -1386,6 +1388,8 @@ class Gutted(CliClient):
             '    A function name or an address in the function\n'
             'keep_unused_reads\n'
             '    Preserve memory reads whose results are unused\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused\n'
             'argument_names\n'
             '    Label arguments at direct calls using the declared parameter names\n'
             'indent\n'
@@ -1408,6 +1412,8 @@ class Gutted(CliClient):
             '    Hide casts for reading only. This can change the meaning of the C code.\n'
             'hide_nan_checks\n'
             '    Simplify compiler-generated floating-point comparisons when unordered behavior is preserved\n'
+            'string_limit\n'
+            '    Limit displayed string literals to N Unicode characters (1 to 4096)\n'
             'numbers\n'
             '    Integer constant format: natural, decimal, hex, octal, binary or char\n'
             'case_labels\n'
@@ -1430,6 +1436,7 @@ class Gutted(CliClient):
             ),
             options=(
                 ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),
@@ -1441,6 +1448,7 @@ class Gutted(CliClient):
                 ('align_assignments', 'bool', align_assignments),
                 ('hide_casts', 'bool', hide_casts),
                 ('hide_nan_checks', 'bool', hide_nan_checks),
+                ('string_limit', 'Option<u64>', string_limit),
                 ('numbers', 'Option<str>', numbers),
                 ('case_labels', 'Option<str>', case_labels),
                 ('literal', 'Option<str>', literal),
@@ -1458,6 +1466,7 @@ class Gutted(CliClient):
         constant_origins: bool = False,
         stage: str | None = None,
         keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
     ) -> JsonValue:
         (
             'Show the intermediate representation at a chosen decompiler stage\n'
@@ -1471,7 +1480,9 @@ class Gutted(CliClient):
             'stage\n'
             '    IR stage: lift (default), simplify, stack, cases, calls, narrow, choices, loops, counters, signs or optimized\n'
             'keep_unused_reads\n'
-            '    Preserve memory reads whose results are unused'
+            '    Preserve memory reads whose results are unused\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused'
         )
         return self._invoke(
             'ir',
@@ -1482,6 +1493,7 @@ class Gutted(CliClient):
                 ('constant_origins', 'bool', constant_origins),
                 ('stage', 'gutted.decompile.IrStage', stage),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
             ),
         )
 
@@ -1492,6 +1504,7 @@ class Gutted(CliClient):
         *,
         stage: str | None = None,
         keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
     ) -> JsonValue:
         (
             'Show a live IR value, its inputs and each direct use\n'
@@ -1505,7 +1518,9 @@ class Gutted(CliClient):
             'stage\n'
             '    Use the same stage as gut ir (default lift, optimized for export ir)\n'
             'keep_unused_reads\n'
-            '    Preserve memory reads whose results are unused'
+            '    Preserve memory reads whose results are unused\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused'
         )
         return self._invoke(
             'ir-uses',
@@ -1516,6 +1531,7 @@ class Gutted(CliClient):
             options=(
                 ('stage', 'gutted.decompile.IrStage', stage),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
             ),
         )
 
@@ -1526,6 +1542,7 @@ class Gutted(CliClient):
         *,
         stage: str | None = None,
         keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
     ) -> JsonValue:
         (
             'Inspect an IR block, its incoming edges, operations and exit\n'
@@ -1539,7 +1556,9 @@ class Gutted(CliClient):
             'stage\n'
             '    Use the same stage as gut ir (default lift, optimized for export ir)\n'
             'keep_unused_reads\n'
-            '    Preserve memory reads whose results are unused'
+            '    Preserve memory reads whose results are unused\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused'
         )
         return self._invoke(
             'ir-block',
@@ -1550,6 +1569,7 @@ class Gutted(CliClient):
             options=(
                 ('stage', 'gutted.decompile.IrStage', stage),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
             ),
         )
 
@@ -1711,6 +1731,7 @@ class Gutted(CliClient):
         types: bool = False,
         syntax: bool = False,
         keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
         argument_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
@@ -1722,6 +1743,7 @@ class Gutted(CliClient):
         align_assignments: bool = False,
         hide_casts: bool = False,
         hide_nan_checks: bool = False,
+        string_limit: int | None = None,
         numbers: str | None = None,
         case_labels: str | None = None,
         integer_suffixes: bool = False,
@@ -1757,6 +1779,8 @@ class Gutted(CliClient):
             '    Include linked syntax trees in the HTML report\n'
             'keep_unused_reads\n'
             '    Preserve memory reads whose results are unused in C, HTML or IR output\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused in C, HTML or IR output\n'
             'argument_names\n'
             '    Label arguments at direct calls in C or HTML using the declared parameter names\n'
             'indent\n'
@@ -1779,6 +1803,8 @@ class Gutted(CliClient):
             '    Hide casts for reading only. This can change the meaning of the C code.\n'
             'hide_nan_checks\n'
             '    Simplify compiler-generated floating-point comparisons when unordered behavior is preserved\n'
+            'string_limit\n'
+            '    Limit displayed string literals in HTML to N Unicode characters (1 to 4096)\n'
             'numbers\n'
             '    Integer constant format: natural, decimal, hex, octal, binary or char\n'
             'case_labels\n'
@@ -1819,6 +1845,7 @@ class Gutted(CliClient):
                 ('types', 'bool', types),
                 ('syntax', 'bool', syntax),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),
@@ -1830,6 +1857,7 @@ class Gutted(CliClient):
                 ('align_assignments', 'bool', align_assignments),
                 ('hide_casts', 'bool', hide_casts),
                 ('hide_nan_checks', 'bool', hide_nan_checks),
+                ('string_limit', 'Option<u64>', string_limit),
                 ('numbers', 'Option<str>', numbers),
                 ('case_labels', 'Option<str>', case_labels),
                 ('integer_suffixes', 'bool', integer_suffixes),
