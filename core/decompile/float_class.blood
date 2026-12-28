@@ -1,7 +1,7 @@
 namespace gutted.decompile
 
 @derive(Copy, Eq)
-priv enum FloatClass { Nan(bool), Infinite(bool), Finite(bool) }
+priv enum FloatClass { Nan(bool), Infinite(bool), Finite(bool), Normal(bool) }
 
 priv struct Classification {
     input: gutted.ir.ValueId
@@ -10,9 +10,8 @@ priv struct Classification {
 }
 
 /// Clang strips the sign either with AND or by doubling the bit pattern
-/// modulo the lane width. The unsigned order of magnitudes then puts
-/// infinity between the largest finite value and the first NaN.
-priv fn magnitude_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, exact: bool, inverted: bool) -> Option<Classification> {
+/// modulo the lane width. The step is the distance between adjacent patterns.
+priv fn magnitude_bits(f: gutted.ir.Function, bits: gutted.ir.ValueId) -> Option<(gutted.ir.ValueId, u64)> {
     let width = f.width(bits)
     if !(width is 4 | 8) || !(f.op(bits) is .And | .Mul) { return .None }
     let input = f.arg(bits, 0)
@@ -21,7 +20,14 @@ priv fn magnitude_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u
     let step = if f.op(bits) == .And { 1u64 } else { 2u64 }
     let wanted = if step == 1 { gutted.ir.mask_of(width) >> 1 } else { step }
     if f.constant(factor) != .Some(wanted) { return .None }
-    let infinity = (if width == 4 { 0x7f80_0000u64 } else { 0x7ff0_0000_0000_0000u64 }) * step
+    .Some((input, step))
+}
+
+priv fn infinity_bits(width: u8) -> u64 { if width == 4 { 0x7f80_0000 } else { 0x7ff0_0000_0000_0000 } }
+
+priv fn magnitude_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, exact: bool, inverted: bool) -> Option<Classification> {
+    let (input, step) = magnitude_bits(f, bits)?
+    let infinity = infinity_bits(f.width(bits)) * step
     let kind = if exact {
         if limit != infinity { return .None }
         FloatClass.Infinite(inverted)
@@ -34,14 +40,13 @@ priv fn magnitude_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u
     .Some(Classification { input, kind, parts: [bits] })
 }
 
-/// A finite operand has an exponent strictly below the all-ones field.
-/// A rotate can supply the field when the mask also removes the wrapped bits.
-priv fn finite_exponent(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u64, inverted: bool) -> Option<Classification> {
-    if !(limit is 0xff | 0x7ff) { return .None }
-    let single = limit == 0xff
+/// Finds the unsigned exponent field, including rotates whose wrapped bits lie above the mask.
+priv fn exponent_class(f: gutted.ir.Function, bits: gutted.ir.ValueId, maximum: u64, kind: FloatClass) -> Option<Classification> {
+    if !(maximum is 0xff | 0x7ff) { return .None }
+    let single = maximum == 0xff
     let parts: Vec<gutted.ir.ValueId> = [bits]
     let shifted = bits
-    if f.op(bits) == .And && f.constant(f.arg(bits, 1)) == .Some(limit) {
+    if f.op(bits) == .And && f.constant(f.arg(bits, 1)) == .Some(maximum) {
         shifted = f.arg(bits, 0)
         parts.push(shifted)
     } else if !single || f.op(bits) != .Truncate || f.width(bits) != 1 { return .None }
@@ -64,7 +69,33 @@ priv fn finite_exponent(f: gutted.ir.Function, bits: gutted.ir.ValueId, limit: u
         f.constant(f.arg(shifted, 1)) != .Some(if single { 23 } else { 52 }) { return .None }
     let input = f.arg(shifted, 0)
     if f.width(input) != f.width(shifted) || wrap is .Some(word) && word != input { return .None }
-    .Some(Classification { input, kind: .Finite(inverted), parts: move parts })
+    .Some(Classification { input, kind, parts: move parts })
+}
+
+/// Subtracting the lower end turns an unsigned interval into a single comparison.
+/// Values below the lower end wrap to values above the exclusive cutoff.
+priv fn normal_class(f: gutted.ir.Function, delta: gutted.ir.ValueId, limit: u64, inverted: bool) -> Option<Classification> {
+    let op = f.op(delta)
+    let width = f.width(delta)
+    let left = f.arg(delta, 0)
+    let right = f.arg(delta, 1)
+    if f.width(left) != width || f.width(right) != width { return .None }
+    let swapped = op == .Add && f.constant(left).is_some()
+    let bits = if swapped { right } else { left }
+    let offset = f.constant(if swapped { left } else { right })?
+    let lower = if op == .Add { 0u64.wrapping_sub(offset) & gutted.ir.mask_of(width) } else { offset }
+    let kind = FloatClass.Normal(inverted)
+    if lower == 1 && limit is 0xfe | 0x7fe {
+        // Zero wraps, so the accepted exponent field runs from one to maximum minus one.
+        let check = exponent_class(f, bits, limit + 1, kind)?
+        check.parts.push(delta)
+        return .Some(move check)
+    }
+    let (input, step) = magnitude_bits(f, bits)?
+    let least_normal = (if width == 4 { 0x0080_0000u64 } else { 0x0010_0000_0000_0000u64 }) * step
+    let cutoff = infinity_bits(width) * step - least_normal
+    if lower != least_normal || limit <= cutoff - step || limit > cutoff { return .None }
+    .Some(Classification { input, kind, parts: [bits, delta] })
 }
 
 priv fn float_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Classification> {
@@ -83,8 +114,10 @@ priv fn float_class(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<Clas
         if limit == std.u64.MAX { return .None }
         limit += 1
     }
-    let found = if !exact && limit is 0xff | 0x7ff {
-        finite_exponent(f, bits, limit, inverted)?
+    let found = if !exact && f.op(bits) is .Add | .Sub {
+        normal_class(f, bits, limit, inverted)?
+    } else if !exact && limit is 0xff | 0x7ff {
+        exponent_class(f, bits, limit, .Finite(inverted))?
     } else { magnitude_class(f, bits, limit, exact, inverted)? }
     if f.op(found.input) != .Input { return .None }
     .Some(move found)
@@ -125,7 +158,7 @@ priv fn collect_classes(mut e: Expresser) {
         let .Some(variable) = e.variables.of[check.input.index] else { continue }
         let name = e.names[variable.index]
         if !e.tree.parameters.contains(name) || e.tree.variables[name.index].of != CType.floating(e.plan.f.width(check.input)) ||
-            check.parts.any({ part => e.plan.is_named[part.index] }) { continue }
+            check.parts.any({ part => e.plan.is_named[part.index] || e.plan.is_shared[part.index] }) { continue }
         let origin = e.plan.f.values[index].origin
         for part in check.parts { origin = e.plan.f.join_origins(origin, e.plan.f.values[part.index].origin) }
         e.plan.f.values[index].origin = origin
@@ -138,6 +171,7 @@ priv fn class_expression(mut e: Expresser, input: gutted.ir.ValueId, kind: Float
         .Nan(negate) => ("isnan", negate),
         .Infinite(negate) => ("isinf", negate),
         .Finite(negate) => ("isfinite", negate),
+        .Normal(negate) => ("isnormal", negate),
     }
     // A math.h predicate may return any nonzero value. The comparison produces exactly one.
     let integer = CType.integer(4, true)

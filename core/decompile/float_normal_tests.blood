@@ -1,0 +1,171 @@
+namespace gutted.decompile
+
+priv const NORMAL_LIMITS: [(u8, u64, u64, str); 2] = [
+    (4, 0x0080_0000, 0x7F80_0000, "float"),
+    (8, 0x0010_0000_0000_0000, 0x7FF0_0000_0000_0000, "double"),
+]
+
+priv struct NormalTest {
+    width: u8
+    least: u64
+    limit: u64
+    step: u64 = 1
+    relation: gutted.ir.Op = .Less
+    invert: bool = false
+    add: bool = false
+    mask: Option<u64> = .None
+}
+
+priv fn normal_test(spec: NormalTest) -> (gutted.ir.Function, [gutted.ir.ValueId; 3]) {
+    let f = gutted.ir.Function.new(64)
+    let width = spec.width
+    let word = f.input(.Register(16), width)
+    let storage = gutted.ir.mask_of(width)
+    let factor = spec.mask ?? (if spec.step == 1 { storage >> 1 } else { spec.step })
+    let mask = f.push(.Constant, width, [], factor, gutted.ir.NOWHERE)
+    let magnitude = f.push(if spec.step == 1 { .And } else { .Mul }, width, [word, mask], 0, f.one_origin(68))
+    let offset = spec.least * spec.step
+    let bias = f.push(.Constant, width, [], if spec.add { 0u64.wrapping_sub(offset) & storage } else { offset }, gutted.ir.NOWHERE)
+    let shifted = f.push(if spec.add { .Add } else { .Sub }, width, [magnitude, bias], 0, f.one_origin(72))
+    let limit = f.push(.Constant, width, [], spec.limit, gutted.ir.NOWHERE)
+    let flag = f.push(spec.relation, 1, if spec.invert { [limit, shifted] } else { [shifted, limit] }, 0, f.one_origin(76))
+    let result = f.push(.ZeroExtend, 4, [flag], 0, f.one_origin(80))
+    f.blocks.push(.{ end: .Return { value: .Some(result) } })
+    (move f, [word, magnitude, shifted])
+}
+
+test "normal floating classification matches an independent range check at both precisions" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    let program = gutted.model.Program.new([], [])
+    for (width, least, infinity, scalar) in NORMAL_LIMITS {
+        let mask = gutted.ir.mask_of(width) >> 1
+        for step in [1u64, 2] {
+            let cutoff = (infinity - least) * step
+            for add in [false, true] {
+                for (relation, offset, invert) in [
+                    (gutted.ir.Op.Less, 0u64, false), (.LessEqual, 1, false),
+                    (.Less, 1, true), (.LessEqual, 0, true),
+                    (.Less, 1, false),
+                ] {
+                    if step == 1 && relation == .Less && offset == 1 && !invert { continue }
+                    let (f, _) = normal_test(.{ width, least, limit: cutoff - offset, step, relation, invert, add })
+                    assert f.faults() == []
+                    for magnitude in [0u64, 1, least - 1, least, least + 1, infinity - 1,
+                        infinity, infinity + 1, infinity + (least >> 1) + 1, mask] {
+                        let normal = magnitude >= least && magnitude < infinity
+                        let expected = if normal != invert { 1u64 } else { 0u64 }
+                        for sign in [0u64, mask + 1] {
+                            let world = gutted.ir.World.new()
+                            assert f.run([magnitude | sign], mut world, 1) == .Returned(.Some(expected))
+                        }
+                    }
+                    let inputs = float_inputs(f, abi) ?? fail NotFound {}
+                    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, inputs)
+                    let text = tree.write_c(source).text
+                    let comparison = if invert { "==" } else { "!=" }
+                    assert text.contains("($scalar a)") && text.contains("return isnormal(a) $comparison 0;")
+                    assert tree.expressions.any({ exp => exp.form is .Call { name: "isnormal", .. } && source.addresses(exp.origin) == [68, 72, 76] })
+                }
+            }
+        }
+    }
+}
+
+test "normal floating classification rejects cutoffs and biases off by one representable magnitude" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    let program = gutted.model.Program.new([], [])
+    for (width, least, infinity, _) in NORMAL_LIMITS {
+        for step in [1u64, 2] {
+            let cutoff = (infinity - least) * step
+            let mask = gutted.ir.mask_of(width) >> 1
+            for spec in [
+                NormalTest { width, least, limit: cutoff - step, step },
+                NormalTest { width, least, limit: cutoff + 1, step },
+                NormalTest { width, least: least - 1, limit: cutoff, step },
+                NormalTest { width, least: least + 1, limit: cutoff, step, add: true },
+                NormalTest { width, least, limit: cutoff, step, relation: .SignedLess },
+                NormalTest { width, least, limit: cutoff, step, mask: .Some(if step == 1 { mask - 1 } else { 4 }) },
+            ] {
+                let (f, _) = normal_test(spec)
+                assert f.faults() == [] && float_inputs(f, abi).is_none()
+                let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+                assert !tree.write_c(source).text.contains("isnormal(")
+            }
+        }
+    }
+}
+
+test "normal floating classification recognizes the rebased exponent field" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    let program = gutted.model.Program.new([], [])
+    for (width, least, infinity, scalar) in NORMAL_LIMITS {
+        let f = gutted.ir.Function.new(64)
+        let word = f.input(.Register(16), width)
+        let max_exponent = infinity / least
+        let shift = f.push(.Constant, width, [], if width == 4 { 23 } else { 52 }, gutted.ir.NOWHERE)
+        let mask = f.push(.Constant, width, [], max_exponent, gutted.ir.NOWHERE)
+        let one = f.push(.Constant, width, [], 1, gutted.ir.NOWHERE)
+        let limit = f.push(.Constant, width, [], max_exponent - 1, gutted.ir.NOWHERE)
+        let shifted = f.push(.Shr, width, [word, shift], 0, f.one_origin(68))
+        let exponent = f.push(.And, width, [shifted, mask], 0, f.one_origin(72))
+        let biased = f.push(.Sub, width, [exponent, one], 0, f.one_origin(76))
+        let normal = f.push(.Less, 1, [biased, limit], 0, f.one_origin(80))
+        let result = f.push(.ZeroExtend, 4, [normal], 0, f.one_origin(84))
+        f.blocks.push(.{ end: .Return { value: .Some(result) } })
+        assert f.faults() == []
+        for bits in [0u64, least - 1, least, infinity - 1, infinity, infinity + 1] {
+            let expected = if least <= bits && bits < infinity { 1u64 } else { 0u64 }
+            let world = gutted.ir.World.new()
+            assert f.run([bits], mut world, 1) == .Returned(.Some(expected))
+        }
+        let inputs = float_inputs(f, abi) ?? fail NotFound {}
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, inputs)
+        let text = tree.write_c(source).text
+        assert text.contains("($scalar a)") && text.contains("return isnormal(a) != 0;")
+        assert tree.expressions.any({ exp => exp.form is .Call { name: "isnormal", .. } && source.addresses(exp.origin) == [68, 72, 76, 80] })
+    }
+}
+
+test "normal floating classification keeps integer escapes of the input and both intermediates raw" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    let program = gutted.model.Program.new([], [])
+    for (width, least, infinity, _) in NORMAL_LIMITS {
+        for escape in 0u64..3 {
+            let (f, parts) = normal_test(.{ width, least, limit: infinity - least })
+            let address = f.push(.Constant, 8, [], 128, gutted.ir.NOWHERE)
+            let store = f.push(.Store, 0, [address, parts[escape]], 0, f.one_origin(84))
+            f.blocks[0].effects.push(store)
+            assert f.faults() == [] && float_inputs(f, abi).is_none()
+            let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+            let text = tree.write_c(source).text
+            assert !text.contains("isnormal(") && text.contains(" & ") && text.contains(" < ")
+        }
+    }
+}
+
+test "normal floating classification leaves shared intermediate bits explicit with a declared float input" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    for (width, least, infinity, scalar) in NORMAL_LIMITS {
+        let program = gutted.model.Program.new([], [("person", .Stated)])
+        says(mut program, "person", 0, [.Prototype { at: at(64), prototype: .{
+            result: .Integer { signed: true, size: 4 }, parameters: [.{ name: "value", of: .Float(width) }],
+        } }])
+        for escape in 1u64..3 {
+            let (f, parts) = normal_test(.{ width, least, limit: infinity - least })
+            f.address = 64
+            let address = f.push(.Constant, 8, [], 128, gutted.ir.NOWHERE)
+            let store = f.push(.Store, 0, [address, parts[escape]], 0, f.one_origin(84))
+            f.blocks[0].effects.push(store)
+            assert f.faults() == []
+            let layout = InputLayout { places: [.Register(16)] }
+            let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, layout)
+            let text = tree.write_c(source).text
+            assert text.contains("($scalar value)") && !text.contains("isnormal(") && text.contains(" & ") && text.contains(" < ")
+        }
+    }
+}
