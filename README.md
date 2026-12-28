@@ -136,7 +136,7 @@ One library holds all of the logic. Everything that a person or a program uses i
 | [`core/`](core) | The library. It takes bytes and returns facts about them. | Started |
 | [`cli/`](cli) | The `gut` command. | Started |
 | MCP server | Lets AI agents use the library. | Planned |
-| Graphical interface | For work that needs a screen full of code. | Planned |
+| [Native workbench](docs/design/workbench.md) | Compare linked pseudocode and assembly across windows. | Read-only prototype |
 
 The library cannot open files, use the network or start programs. Its package asks for no capabilities, and the Blood compiler rejects code that needs one. That matters because people point tools like this one at files that they do not trust.
 
@@ -145,6 +145,7 @@ The library cannot open files, use the network or start programs. Its package as
 | Directory | Contents |
 |---|---|
 | [`core/`](core), [`cli/`](cli) | The library and the command |
+| [`prototypes/workbench/`](prototypes/workbench) | Three native Blood layouts for the control flow sample |
 | [`docs/`](docs) | The feature index, with a folder for each area |
 | [`samples/`](samples) | Small programs, compiled for ten systems |
 | [`tools/`](tools) | Programs that check the index, compile samples, draw graphs, decode names and compare the processor engine with Ghidra |
