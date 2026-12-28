@@ -1,0 +1,214 @@
+namespace gutted.mcp
+
+priv fn elf(root: str) -> str { std.path.join(root, "samples/bin/linux-x86_64/control_flow-O0") }
+priv fn server(root: str) -> str { std.path.join(root, "build/gutted-mcp${std.os.EXE_SUFFIX}") }
+
+/// Drive the actual server over pipes. Each test gets an empty working directory.
+priv fn with_server(
+    body: (mut std.sys.IoChild, str, str) -> () fails E,
+) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, NotFound, E } {
+    let root = std.sys.Env.var("GUTTED_MCP_ROOT") ?? fail NotFound {}
+    let work = std.r#test.TempDir.with_prefix("mcp-test")?
+    defer std.r#test.TempDir.close_quiet(move work)
+    let cmd = std.sys.command(server(root))
+    cmd.args = [elf(root), std.path.join(root, "samples/bin/windows-x86_64/control_flow-O0.exe")]
+    cmd.cwd = work.path()
+    cmd.timeout_ns = 60_000_000_000
+    let child = std.sys.spawn_io(cmd, .{ stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    defer finish(move child)
+    body(mut child, root, cmd.cwd)?
+}
+
+priv fn finish(move child: std.sys.IoChild) needs { std.sys.Process, std.r#test.Asserts } {
+    let result = try std.sys.IoChild.close(move child)
+    assert result is .Ok(output) && output.status == .Code(0) && output.stdout.is_empty() && output.stderr.is_empty()
+}
+
+/// One outstanding request at a time. Wait for a complete UTF-8 frame before parsing.
+priv fn exchange(
+    mut child: std.sys.IoChild, line: str,
+) -> std.json.Value fails { std.sys.IoError, std.json.Bad, NotFound } {
+    child.write_all("$line\n")?
+    let data = std.bytes.Bytes.new()
+    while data.is_empty() || data.byte(data.len() - 1) != '\n' {
+        if child.read_stdout_some(mut data)? == 0 { fail NotFound {} }
+    }
+    std.json.Value.parse_bytes(data.view_of())?
+}
+
+priv fn rpc(
+    mut child: std.sys.IoChild, method: str, params: str = "{}", id: str = "1",
+) -> std.json.Value needs { std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad, NotFound } {
+    let reply = exchange(mut child, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")?
+    assert reply.get("jsonrpc")?.as_str() == .Some("2.0") && reply.get("id")? == std.json.Value.parse(id)?
+    reply
+}
+
+priv fn connect(
+    mut child: std.sys.IoChild, version: str = "2025-11-25",
+) -> (str, str) needs { std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad, NotFound } {
+    let params = "{\"protocolVersion\":\"$version\",\"capabilities\":{},\"clientInfo\":{\"name\":\"check\",\"version\":\"1\"}}"
+    let hello = rpc(mut child, "initialize", params, std.json.encode("client \"α\""))?.get("result")?
+    assert hello.get("protocolVersion")?.as_str() == .Some(version.clone())
+    assert hello.get("capabilities")? == std.json.Value.parse(r#"{"tools":{}}"#)?
+    child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?
+    let result = rpc(mut child, "tools/call", r#"{"name":"gutted_programs"}"#)?.get("result")?
+    let programs = result.get("structuredContent")?.get("programs")?
+    assert programs.len() == 2
+    assert programs.at(0)?.get("name")?.as_str() == .Some("control_flow-O0")
+    assert programs.at(1)?.get("name")?.as_str() == .Some("control_flow-O0.exe")
+    let first = programs.at(0)?.get("program")?.as_str() ?? fail NotFound {}
+    let second = programs.at(1)?.get("program")?.as_str() ?? fail NotFound {}
+    assert first != second
+    (first, second)
+}
+
+priv fn query(
+    mut child: std.sys.IoChild, tool: str, items: str, error: bool = false,
+) -> std.json.Value needs { std.r#test.Asserts } fails { std.sys.IoError, std.json.Bad, NotFound } {
+    let params = "{\"name\":\"gutted_$tool\",\"arguments\":{\"queries\":[$items]}}"
+    let result = rpc(mut child, "tools/call", params)?.get("result")?
+    assert result.get("isError")?.as_bool() == .Some(error)
+    assert result.get("content")?.at(0)?.get("type")?.as_str() == .Some("text")
+    result.get("structuredContent")?
+}
+
+priv fn cli(
+    work: str, args: Vec<str>,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("gut${std.os.EXE_SUFFIX}")?)
+    cmd.cwd = work.clone()
+    cmd.args.push("--json")
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.timeout_ns = 30_000_000_000
+    std.json.Value.parse(std.sys.Process.run(cmd)?.stdout)?
+}
+
+priv fn compare(
+    mut child: std.sys.IoChild, work: str, tool: str, item: str, args: Vec<str>,
+) -> gutted.Answer needs { std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, NotFound } {
+    let rows = query(mut child, tool, "{$item}")?.get("results")?
+    assert rows.len() == 1
+    let answer = rows.at(0)?.get("answer")?
+    std.r#test.assert_eq(tool, answer, cli(work, args)?)
+    std.json.decode<gutted.Answer>(answer.encode())?
+}
+
+test "MCP follows a pseudocode span to its instruction and preserves CLI evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        with_server { mut child, root, work =>
+            let (program, _) = connect(mut child)?
+            let p = "\"program\":\"$program\""
+            let _ = cli(work, ["open", elf(root)])?
+            let _ = compare(mut child, work, "overview", p, ["overview"])?
+            let found = compare(mut child, work, "list", "$p,\"kind\":\"functions\",\"matching\":\"gcd\"",
+                                ["list", "functions", "--matching", "gcd", "--limit", "10"])?
+            let .Table(table) = found else { fail NotFound {} }
+            assert table.rows.len() == 1
+            let address = table.rows[0].cells[0].text
+            let place = "$p,\"place\":\"$address\""
+            let code = compare(mut child, work, "decompile", place, ["decompile", address.clone()])?
+            let .Pseudocode { text, .. } = code else { fail NotFound {} }
+            let span = text.span_at(text.text.find("%")?) ?? fail NotFound {}
+            let at = span.at ?? fail NotFound {}
+            let instruction = "$p,\"place\":\"$at\""
+            let listing = compare(mut child, work, "disassemble", "$instruction,\"count\":1",
+                                  ["disassemble", "$at", "--count", "1", "--bytes"])?
+            assert listing.to_text().contains("DIV")
+            let _ = compare(mut child, work, "bytes", "$instruction,\"count\":3", ["dump", "$at", "--count", "3"])?
+            let _ = compare(mut child, work, "references", place, ["references", address.clone(), "--limit", "10"])?
+            let startup = compare(mut child, work, "decompile", "$p,\"place\":\"_start\"", ["decompile", "_start"])?
+            assert startup is .Pseudocode { warnings, .. } && !warnings.is_empty()
+            for kind in ["functions", "strings", "imports"] {
+                let item = "$p,\"kind\":\"$kind\",\"limit\":1"
+                let first = compare(mut child, work, "list", item, ["list", kind.clone(), "--limit", "1"])?
+                let .Table(page) = first else { fail NotFound {} }
+                let cursor = page.more ?? fail NotFound {}
+                let _ = compare(mut child, work, "list", "$item,\"after\":${std.json.encode(cursor)}",
+                                ["list", kind.clone(), "--limit", "1", "--after", cursor])?
+            }
+        }?
+    }
+}
+
+test "MCP keeps program handles and failures independent within a batch" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        with_server { mut child, root, work =>
+            let (first, second) = connect(mut child, "2025-06-18")?
+            let items = "{\"program\":\"$second\"},{\"program\":\"$first\"}"
+            let rows = query(mut child, "overview", items)?.get("results")?
+            for (index, format) in [(0u64, "PE"), (1u64, "ELF")] {
+                let table = rows.at(index)?.get("answer")?.get("Table")?.get("table")?
+                assert table.get("rows")?.at(0)?.get("cells")?.at(1)?.get("text")?.as_str() == .Some(format.clone())
+            }
+            let p = "\"program\":\"$first\""
+            let batch = "{$p,\"place\":\"no_such_function\"},{$p,\"place\":\"gcd\"}"
+            let results = query(mut child, "decompile", batch)?.get("results")?
+            assert results.at(0)?.get("index")?.as_u64() == .Some(0) && results.at(1)?.get("index")?.as_u64() == .Some(1)
+            assert results.at(0)?.get("error")?.get("reason")?.as_str() == .Some("NotFound")
+            let source = results.at(1)?.get("answer")?.get("Pseudocode")?.get("text")?.get("text")?
+            assert source.as_str() is .Some(code) && code.contains("a % b")
+            let rejected = query(mut child, "overview", "{\"program\":${std.json.encode(elf(root))}}", true)?
+            assert rejected.get("results")?.at(0)?.get("error")?.get("reason")?.as_str() == .Some("NoProject")
+            assert std.sys.Fs.list(work)?.is_empty()
+        }?
+    }
+}
+
+test "MCP advertises read-only tools and rejects invalid argument batches" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        with_server { mut child, _, _ =>
+            assert rpc(mut child, "tools/list")?.get("error")?.get("code")?.as_i64() == .Some(-32002)
+            let (program, _) = connect(mut child)?
+            let listed = rpc(mut child, "tools/list")?.get("result")?.get("tools")?
+            let expected: Vec<str> = ["programs", "overview", "list", "references", "decompile", "disassemble", "bytes"]
+            let names = Set.new<str>()
+            for i in 0..listed.len() {
+                let tool = listed.at(i)?
+                assert names.insert(tool.get("name")?.as_str() ?? fail NotFound {})
+                assert tool.get("annotations")?.get("readOnlyHint")?.as_bool() == .Some(true)
+                assert tool.get("annotations")?.get("openWorldHint")?.as_bool() == .Some(false)
+                assert tool.get("inputSchema")?.get("additionalProperties")?.as_bool() == .Some(false)
+                assert tool.get("outputSchema")?.get("type")?.as_str() == .Some("object")
+            }
+            assert listed.len() == expected.len() && expected.all({ name => names.contains("gutted_$name") })
+            let unknown = rpc(mut child, "tools/call", r#"{"name":"gutted_rename"}"#)?
+            assert unknown.get("error")?.get("code")?.as_i64() == .Some(-32602)
+            let p = "\"program\":\"$program\""
+            let q = "$p,\"kind\":\"functions\""
+            for items in ["", "{$q},{$q},{$q},{$q},{$q}", "{}", "{$p,\"kind\":\"changes\"}",
+                          "{$q,\"limit\":true}", "{$q,\"limit\":0}", "{$q,\"limit\":51}", "{$q,\"path\":\"file\"}"] {
+                let rejected = query(mut child, "list", items, true)?
+                assert rejected.get("error")?.get("reason")?.as_str() == .Some("BadInput")
+            }
+            assert rpc(mut child, "ping")?.get("result")?.len() == 0
+        }?
+    }
+}
+
+test "MCP recovers after invalid JSON, oversized frames and duplicate ids" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        with_server { mut child, _, _ =>
+            let duplicate = r#"{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}"#
+            for (line, code) in [("{", -32700i64), ("x".repeat(70000), -32600), (duplicate, -32600)] {
+                let response = exchange(mut child, line)?
+                assert response.get("error")?.get("code")?.as_i64() == .Some(code) && response.get("id")?.is_null()
+            }
+            assert rpc(mut child, "ping", "{}", "0")?.get("result")?.len() == 0
+        }?
+    }
+}
+
+test "MCP requires distinct launch inputs and sends diagnostics to stderr" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("GUTTED_MCP_ROOT") ?? fail NotFound {}
+        let paths: Vec<Vec<str>> = [[], [elf(root), elf(root)]]
+        for args in paths {
+            let cmd = std.sys.command(server(root))
+            cmd.args = args.clone()
+            cmd.timeout_ns = 10_000_000_000
+            let result = std.sys.Process.run_status(cmd)?
+            assert result.status != .Code(0) && result.stdout.is_empty() && !result.stderr.is_empty()
+        }
+    }
+}
