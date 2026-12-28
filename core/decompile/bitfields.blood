@@ -1,0 +1,106 @@
+namespace gutted.decompile
+
+/// One source member access can account for several IR operations. Keep the
+/// original memory effect for navigation and the raw SSA values for execution.
+@derive(Copy)
+priv struct BitAccess {
+    base: gutted.ir.ValueId
+    member: u32
+    effect: gutted.ir.ValueId
+    source: Option<gutted.ir.ValueId> = .None
+    promote: bool = false
+}
+
+priv struct BitfieldRecovery {
+    records: Map<gutted.model.TypeId, u32> = Map.new()
+    users: Map<gutted.ir.ValueId, gutted.ir.ValueId> = Map.new()
+    previous: Map<gutted.ir.ValueId, gutted.ir.ValueId> = Map.new()
+    prepared: bool = false
+    remaining: u64 = 65_536
+}
+
+/// Translate from the declaration's storage unit to the bytes actually moved
+/// by the processor. A one-byte load can extract a field in a four-byte unit.
+priv fn bitfield_position(offset: u64, bits: gutted.model.Bits, access: MemoryUse, big: bool) -> Option<u8> {
+    if access.offset < 0 || !(access.size is 1 | 2 | 4 | 8) { return .None }
+    let start = access.offset.to_u64()
+    let width = access.size.to_u64()
+    if start >= offset + 4 || offset >= start + width { return .None }
+    let delta = if big { (start + width).to_i64() - (offset + 4).to_i64() } else { offset.to_i64() - access.offset }
+    let first = delta * 8 + bits.first.to_i64()
+    if first < 0 || first + bits.count.to_i64() > width.to_i64() * 8 { return .None }
+    .Some(first.to_u8())
+}
+
+/// Validate the entire base before changing its type. Stores claim their
+/// preservation loads first. A remaining read must extract one exact field.
+priv fn BitfieldRecovery.accesses(
+    mut recovery: BitfieldRecovery, plan: Plan, base: gutted.ir.ValueId, record: Record, accesses: [MemoryUse], big: bool,
+) -> Option<(Map<gutted.ir.ValueId, BitAccess>, Vec<MemoryUse>)> {
+    let found: Map<gutted.ir.ValueId, BitAccess> = Map.new()
+    let preserved: Set<gutted.ir.ValueId> = Set.new()
+    let ordinary: Vec<MemoryUse> = []
+    for reads in [false, true] {
+        for access in accesses {
+            if access.is_load != reads || preserved.contains(access.effect) { continue }
+            if access.indexing != .Direct || access.offset < 0 || plan.f.values[access.effect.index].access != .Ordinary { return .None }
+            let offset = access.offset.to_u64()
+            if offset >= record.size || access.size.to_u64() > record.size - offset { return .None }
+            if record.names.contains(offset) && access.size == 4 { ordinary.push(access); continue }
+            let extract: Option<(gutted.ir.ValueId, u8, u8)> = if reads { bitfield_read(plan, recovery.users, access.effect) } else { .None }
+            let matched = false
+            for member in record.bit_fields.keys_view() {
+                if recovery.remaining == 0 { return .None }
+                recovery.remaining -= 1
+                let bits = record.bit_fields.get_view(member)?.bits
+                let first = bitfield_position(record.fields[member].0, bits, access, big) ?? continue
+                if reads {
+                    let .Some((id, from, count)) = extract else { return .None }
+                    if from != first || count != bits.count { continue }
+                    let promote = plan.f.width(id) != 4 || recovery.users.contains(id) || plan.is_shared[id.index]
+                    found.insert(id, .{ base, member, effect: access.effect, promote })
+                } else {
+                    let (load, rhs) = bitfield_store(plan, recovery.previous, access.effect, first, bits.count) ?? continue
+                    if !preserved.insert(load) { return .None }
+                    found.insert(access.effect, .{ base, member, effect: access.effect, source: .Some(rhs) })
+                }
+                matched = true
+                break
+            }
+            if !matched { return .None }
+        }
+    }
+    if found.is_empty() { return .None }
+    .Some((move found, move ordinary))
+}
+
+priv fn try_bitfield_base(
+    mut recovery: BitfieldRecovery, mut t: Typing, mut lens: gutted.model.Lens, plan: Plan, base: gutted.ir.ValueId,
+    tag: gutted.model.TypeId, target: gutted.types.Target, values: [gutted.ir.ValueId],
+) -> bool {
+    let start = t.records.len()
+    let index = recovery.records.lookup(tag) ?? {
+        let record = bitfield_record(mut lens, tag, target) ?? return false
+        t.records.push(move record)
+        start.to_u32()
+    }
+    if !recovery.prepared {
+        for id in values {
+            for arg in plan.f.args(id) {
+                if !plan.is_shared[arg.index] { recovery.users.insert(arg, id) }
+            }
+        }
+        recovery.previous = bitfield_predecessors(plan.f)
+        recovery.prepared = true
+    }
+    let candidate = recovery.accesses(plan, base, t.records[index], t.facts[base.index].accesses, target.big_endian)
+    if candidate is .Some((fields, ordinary)) &&
+        member_types(t, plan.f, index, ordinary, Map.new()) is .Some(declarations) {
+        recovery.records.insert(tag, index)
+        t.facts[base.index].record = .Some(index)
+        declarations.for_each { class, of => t.facts[class].declared = .Some(of) }
+        fields.for_each { id, field => t.bit_accesses.insert(id, field) }
+    } else if t.records.len() > start { let _ = t.records.try_pop() }
+    // A conflicting use on this base says nothing about other pointers.
+    true
+}

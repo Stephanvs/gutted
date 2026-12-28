@@ -27,6 +27,8 @@
 #define indexed_item_write recovered_indexed_item_write
 #define indexed_union_read recovered_indexed_union_read
 #define indexed_union_write recovered_indexed_union_write
+#define read_mode recovered_read_mode
+#define write_mode recovered_write_mode
 #include <recovered.h>
 #undef update_sample
 #undef update_pair
@@ -52,6 +54,8 @@
 #undef indexed_item_write
 #undef indexed_union_read
 #undef indexed_union_write
+#undef read_mode
+#undef write_mode
 
 _Static_assert(sizeof(struct Frame) == sizeof(struct struct_Frame), "Frame size");
 _Static_assert(_Alignof(struct Frame) == _Alignof(struct struct_Frame), "Frame alignment");
@@ -87,6 +91,9 @@ _Static_assert(offsetof(struct RecordGroup, tail) == offsetof(struct struct_Reco
 _Static_assert(sizeof(((struct RecordGroup *)0)->items) == sizeof(((struct struct_RecordGroup *)0)->items), "RecordGroup item array");
 _Static_assert(sizeof(((struct RecordGroup *)0)->values) == sizeof(((struct struct_RecordGroup *)0)->values), "RecordGroup value array");
 _Static_assert(sizeof(enum RecordMode) == 4, "RecordMode ABI width");
+_Static_assert(sizeof(struct RecordFlags) == sizeof(uint32_t), "RecordFlags storage unit");
+_Static_assert(sizeof(struct RecordFlags) == sizeof(struct struct_RecordFlags), "RecordFlags size");
+_Static_assert(_Alignof(struct RecordFlags) == _Alignof(struct struct_RecordFlags), "RecordFlags alignment");
 
 static int failed(const char *name, unsigned vector)
 {
@@ -102,6 +109,14 @@ int main(void)
         UINT64_C(0x7ff8000000000111), UINT64_C(0x7ff0000000000001), UINT64_C(0x7fffffffffffffff),
         UINT64_C(0x7f800001), UINT64_C(0x80000000), UINT64_C(0x7f800000),
         UINT64_C(1), UINT64_C(0x000fffffffffffff), UINT64_C(0x7f7fffff),
+    };
+    static const struct { uint32_t bits; unsigned value; } flag_edges[] = {
+        { 0u, 7u },
+        { UINT32_MAX, 8u },
+        { 0xaaaaaaaau, UINT32_MAX },
+        { 0x55555555u, 0x80000005u },
+        { 0x1fffu, 0u },
+        { 0xffffe000u, 0x80000002u },
     };
     struct Frame frame[3];
     struct struct_Frame recovered_frame[3];
@@ -179,6 +194,30 @@ int main(void)
         recovered_volatile_stores(recovered_volatile_data.words, b, (unsigned)(a >> 32));
         if (memcmp(&volatile_data, &recovered_volatile_data, sizeof volatile_data))
             return failed("volatile_stores", i);
+
+        uint32_t flag_bits = b;
+        unsigned mode_value = (unsigned)(a >> 32);
+        if (i < sizeof flag_edges / sizeof *flag_edges) {
+            flag_bits = flag_edges[i].bits;
+            mode_value = flag_edges[i].value;
+        }
+        uint32_t flag_words[] = { 0x13579bdfu, flag_bits, 0xfdb97531u };
+        struct RecordFlags flags[3];
+        struct struct_RecordFlags recovered_flags[3];
+        memcpy(flags, flag_words, sizeof flags);
+        memcpy(recovered_flags, flag_words, sizeof recovered_flags);
+        unsigned expected_mode = (flag_bits >> 10) & 7u;
+        if (read_mode(&flags[1]) != expected_mode ||
+            recovered_read_mode(&recovered_flags[1]) != expected_mode ||
+            memcmp(flags, flag_words, sizeof flags) ||
+            memcmp(recovered_flags, flag_words, sizeof recovered_flags))
+            return failed("read_mode", i);
+        write_mode(&flags[1], mode_value);
+        recovered_write_mode(&recovered_flags[1], mode_value);
+        flag_words[1] = (flag_bits & ~UINT32_C(0x1c00)) | ((mode_value & 7u) << 10);
+        if (memcmp(flags, flag_words, sizeof flags) ||
+            memcmp(recovered_flags, flag_words, sizeof recovered_flags))
+            return failed("write_mode", i);
 
         memcpy(&groups.group[index].items[1].amount, &a, sizeof a);
         memcpy(&groups.group[index].values[1].sample, &b, sizeof b);

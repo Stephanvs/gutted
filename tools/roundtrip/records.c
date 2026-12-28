@@ -33,3 +33,5 @@ double indexed_item_read(const struct RecordGroup *p, unsigned index) { return p
 unsigned char indexed_item_write(struct RecordGroup *p, unsigned index, unsigned char value) { return p->items[index].mark = value; }
 float indexed_union_read(const struct RecordGroup *p, unsigned index) { return p->values[index].sample + 1.0f; }
 unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned value) { return p->values[index].bits = value + 3u; }
+unsigned read_mode(const struct RecordFlags *p) { return p->mode; }
+void write_mode(struct RecordFlags *p, unsigned value) { p->mode = value; }

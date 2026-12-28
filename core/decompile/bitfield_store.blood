@@ -1,0 +1,112 @@
+namespace gutted.decompile
+
+priv fn bitfield_binary(plan: Plan, id: gutted.ir.ValueId, op: gutted.ir.Op, width: u8) -> Option<(gutted.ir.ValueId, gutted.ir.ValueId)> {
+    let f = plan.f
+    let v = f.values[id.index]
+    if v.op != op || v.width != width || v.count != 2 || plan.is_named[id.index] || plan.is_shared[id.index] { return .None }
+    let (a, b) = (f.arg(id, 0), f.arg(id, 1))
+    if f.width(a) != width || f.width(b) != width { return .None }
+    .Some((a, b))
+}
+
+priv fn bitfield_literal_operand(f: gutted.ir.Function, a: gutted.ir.ValueId, b: gutted.ir.ValueId, number: u64) -> Option<gutted.ir.ValueId> {
+    if f.constant(b) == .Some(number) { return .Some(a) }
+    if f.constant(a) == .Some(number) { return .Some(b) }
+    .None
+}
+
+priv fn bitfield_masked(plan: Plan, id: gutted.ir.ValueId, width: u8, mask: u64) -> Option<gutted.ir.ValueId> {
+    let (a, b) = bitfield_binary(plan, id, .And, width)?
+    bitfield_literal_operand(plan.f, a, b, mask)
+}
+
+priv fn bitfield_unshifted(plan: Plan, id: gutted.ir.ValueId, width: u8, first: u64) -> Option<gutted.ir.ValueId> {
+    if first == 0 { return .Some(id) }
+    let f = plan.f
+    if f.op(id) == .Mul {
+        let (a, b) = bitfield_binary(plan, id, .Mul, width)?
+        return bitfield_literal_operand(f, a, b, 1u64 << first)
+    }
+    let (word, amount) = bitfield_binary(plan, id, .Shl, width)?
+    if f.constant(amount) != .Some(first) { return .None }
+    .Some(word)
+}
+
+priv fn bitfield_inserted(plan: Plan, id: gutted.ir.ValueId, width: u8, first: u64, mask: u64) -> Option<gutted.ir.ValueId> {
+    if bitfield_masked(plan, id, width, mask) is .Some(shifted) {
+        return bitfield_unshifted(plan, shifted, width, first)
+    }
+    let unshifted = bitfield_unshifted(plan, id, width, first)?
+    let low = mask >> first
+    if bitfield_masked(plan, unshifted, width, low) is .Some(source) { return .Some(source) }
+    // The mask may have been pushed into a narrower value by simplification.
+    // Only zero extension establishes that no upper bits survive the insertion.
+    let lift = plan.f.values[unshifted.index]
+    if lift.op == .ZeroExtend && lift.count == 1 && lift.width == width && !plan.is_named[unshifted.index] && !plan.is_shared[unshifted.index] {
+        let part = plan.f.arg(unshifted, 0)
+        let narrow = plan.f.width(part)
+        if narrow is 1 | 2 | 4 && narrow < width && low <= gutted.ir.mask_of(narrow) {
+            if low == gutted.ir.mask_of(narrow) { return .Some(part) }
+            if bitfield_masked(plan, part, narrow, low) is .Some(source) { return .Some(source) }
+        }
+    }
+    // At the high end of the storage, the shift alone discards all the unwanted bits.
+    if mask == ((gutted.ir.mask_of(width) << first) & gutted.ir.mask_of(width)) { return .Some(unshifted) }
+    .None
+}
+
+/// Inline effects in the address or RHS could change order relative to the storage read.
+priv fn bitfield_effect_free(plan: Plan, id: gutted.ir.ValueId) -> bool {
+    let open: Vec<gutted.ir.ValueId> = [id]
+    let left = 64u64
+    while open.try_pop() is .Some(value) {
+        if left == 0 { return false }
+        left -= 1
+        if plan.is_named[value.index] { continue }
+        if plan.f.has_effect(value) { return false }
+        for arg in plan.f.args(value) { open.push(arg) }
+    }
+    true
+}
+
+/// Index candidate pairs once. In particular, never search all effects again
+/// for each member of each record.
+priv fn bitfield_predecessors(f: gutted.ir.Function) -> Map<gutted.ir.ValueId, gutted.ir.ValueId> {
+    let pairs: Map<gutted.ir.ValueId, gutted.ir.ValueId> = Map.new()
+    for block in f.blocks {
+        for at in 1u64..block.effects.len() {
+            let (read, write) = (block.effects[at - 1], block.effects[at])
+            if f.op(read) == .Load && f.op(write) == .Store { pairs.insert(write, read) }
+        }
+    }
+    move pairs
+}
+
+/// Recognizes replacement of a declared unsigned slice in an ordinary read-modify-write.
+priv fn bitfield_store(
+    plan: Plan, previous: Map<gutted.ir.ValueId, gutted.ir.ValueId>, store: gutted.ir.ValueId, first: u8, count: u8,
+) -> Option<(gutted.ir.ValueId, gutted.ir.ValueId)> {
+    let f = plan.f
+    let v = f.values[store.index]
+    if v.op != .Store || v.access != .Ordinary || v.width != 0 || v.count != 2 { return .None }
+    let (address, value) = (f.arg(store, 0), f.arg(store, 1))
+    let width = f.width(value)
+    let bits = width.to_u64() * 8
+    let start = first.to_u64()
+    let size = count.to_u64()
+    if !(width is 1 | 2 | 4 | 8) || size == 0 || size == bits || start + size > bits { return .None }
+    let mask = ((1u64 << size) - 1) << start
+    let keep = gutted.ir.mask_of(width) ^ mask
+    let (a, b) = bitfield_binary(plan, value, .Or, width)?
+    let (load, inserted) = if bitfield_masked(plan, a, width, keep) is .Some(preserved) && f.op(preserved) == .Load {
+        (preserved, b)
+    } else {
+        (bitfield_masked(plan, b, width, keep)?, a)
+    }
+    let read = f.values[load.index]
+    if read.op != .Load || read.access != .Ordinary || read.width != width || read.count != 1 ||
+        plan.is_named[load.index] || plan.is_shared[load.index] || f.arg(load, 0) != address { return .None }
+    let rhs = bitfield_inserted(plan, inserted, width, start, mask)?
+    if previous.lookup(store) != .Some(load) || !bitfield_effect_free(plan, address) || !bitfield_effect_free(plan, rhs) { return .None }
+    .Some((load, rhs))
+}

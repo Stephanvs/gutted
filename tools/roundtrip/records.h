@@ -36,6 +36,11 @@ struct RecordGroup {
     union RecordValue values[2];
     unsigned char tail;
 };
+struct RecordFlags {
+    unsigned prefix:10;
+    unsigned mode:3;
+    unsigned tail:19;
+};
 
 enum RecordMode {
     RECORD_IDLE = 0x111,
@@ -67,5 +72,7 @@ double indexed_item_read(const struct RecordGroup *p, unsigned index);
 unsigned char indexed_item_write(struct RecordGroup *p, unsigned index, unsigned char value);
 float indexed_union_read(const struct RecordGroup *p, unsigned index);
 unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned value);
+unsigned read_mode(const struct RecordFlags *p);
+void write_mode(struct RecordFlags *p, unsigned value);
 
 #endif
