@@ -23,6 +23,29 @@ static void check(const char *name, uint64_t actual, uint64_t expected)
     check("pcode_trunc_i64", (uint64_t)pcode_trunc_i64(value), bits); \
 } while (0)
 
+#if defined(__SIZEOF_INT128__)
+static void check_wide_bits(unsigned __int128 bits)
+{
+    const unsigned __int128 sign = (unsigned __int128)1 << 127;
+    __int128 signed_value = bits & sign ? -1 - (__int128)~bits : (__int128)bits;
+    int32_t count = 0, first = 0, leading = 0;
+    unsigned sign_bit = (unsigned)(bits >> 127);
+    for (unsigned i = 0; i < 128; i++) {
+        unsigned bit = (unsigned)((bits >> i) & 1);
+        count += bit;
+        if (bit && !first) first = (int32_t)i + 1;
+    }
+    for (int i = 126; i >= 0; i--) {
+        if ((unsigned)((bits >> i) & 1) != sign_bit) break;
+        leading++;
+    }
+    check("wide popcount", popcount_u128(bits), count);
+    check("wide parity", parity_u128(bits), count % 2);
+    check("wide ffs", ffs_i128(signed_value), first);
+    check("wide clrsb", clrsb_i128(signed_value), leading);
+}
+#endif
+
 int main(void)
 {
     static const int64_t signed_order[] = { INT64_MIN, -1, 0, 1, INT64_MAX };
@@ -46,6 +69,18 @@ int main(void)
             check("wide unsigned compare", compare_u128(unsigned_wide[i], unsigned_wide[j]), rank);
         }
     }
+    check_wide_bits(0);
+    check_wide_bits(~(unsigned __int128)0);
+    for (unsigned i = 0; i < 128; i++) {
+        unsigned __int128 bit = (unsigned __int128)1 << i;
+        check_wide_bits(bit);
+        check_wide_bits(~bit);
+        check_wide_bits(bit - 1);
+        check_wide_bits(~(bit - 1));
+    }
+    check_wide_bits(((unsigned __int128)UINT64_C(0x0123456789abcdef) << 64) | UINT64_C(0xfedcba9876543210));
+    check_wide_bits(((unsigned __int128)UINT64_C(0xaaaaaaaaaaaaaaaa) << 64) | UINT64_C(0x5555555555555555));
+    check_wide_bits(((unsigned __int128)UINT64_C(0x8000000000000001) << 64) | UINT64_C(0x8000000000000001));
 #endif
     static const uint32_t singles[] = {
         0, 0x80000000u, 1, 0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc12345u

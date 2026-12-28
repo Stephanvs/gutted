@@ -36,6 +36,57 @@ static inline int32_t compare_u128(unsigned __int128 left, unsigned __int128 rig
 {
     return left < right ? 0 : left > right ? 2 : 1;
 }
+
+static inline int32_t popcount_u128(unsigned __int128 value)
+{
+    uint64_t halves[2] = { (uint64_t)value, (uint64_t)(value >> 64) };
+    int32_t count = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        while (halves[i]) {
+            halves[i] &= halves[i] - 1;
+            count++;
+        }
+    }
+    return count;
+}
+
+static inline int32_t parity_u128(unsigned __int128 value)
+{
+    return popcount_u128(value) & 1;
+}
+
+static inline int32_t ffs_i128(__int128 value)
+{
+    unsigned __int128 bits = (unsigned __int128)value;
+    uint64_t low = (uint64_t)bits;
+    uint64_t high = (uint64_t)(bits >> 64);
+    uint64_t half = low ? low : high;
+    int32_t position = low ? 1 : 65;
+    if (!half) return 0;
+    while (!(half & 1)) {
+        half >>= 1;
+        position++;
+    }
+    return position;
+}
+
+static inline int32_t clrsb_i128(__int128 value)
+{
+    unsigned __int128 bits = (unsigned __int128)value;
+    if (value < 0) bits = ~bits;
+    uint64_t high = (uint64_t)(bits >> 64);
+    uint64_t low = (uint64_t)bits;
+    int32_t count = 0;
+    for (int bit = 62; bit >= 0; bit--) {
+        if ((high >> bit) & 1) return count;
+        count++;
+    }
+    for (int bit = 63; bit >= 0; bit--) {
+        if ((low >> bit) & 1) return count;
+        count++;
+    }
+    return count;
+}
 #endif
 
 static inline uint32_t float_bits(float value)
