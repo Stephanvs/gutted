@@ -164,6 +164,7 @@ pub struct Machine {
     is_outside: bool = false
     /// A completed leaf violated a checked floating ABI preservation rule.
     abi_problem: str = ""
+    arm32_volatile_traffic: Vec<Arm32VolatileAccess> = []
 }
 
 priv fn in_memory(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: p.code_space(), size, offset } }
@@ -243,17 +244,70 @@ priv fn validated_arm32(p: gutted.processors.Processor, c: gutted.decompile.Conv
     c.result == c.arguments[0] && c.stack_arguments == 0 && c.popped == 0
 }
 
-priv fn arm32_volatile_type(of: gutted.model.Type, depth: u32 = 0) -> bool {
-    if depth >= 64 { return true }
+@derive(Copy, Eq)
+priv enum Arm32TypePosition { Value, Pointee, Other }
+
+@derive(Copy, Eq)
+priv enum Arm32Volatility { Unqualified, IntegerPointee { width: u8, read_only: bool }, Unsupported }
+
+priv fn arm32_volatile_type(
+    mut lens: gutted.model.Lens, of: gutted.model.Type, position: Arm32TypePosition = .Value,
+    qualified: bool = false, read_only: bool = false, depth: u32 = 0,
+) -> Arm32Volatility {
+    if depth >= 64 || lens.is_exhausted() { return .Unsupported }
+    let opaque: Arm32Volatility = if qualified { .Unsupported } else { .Unqualified }
     match of {
-        .Volatile(_) => true,
-        .Const(inner) | .Pointer(inner) => arm32_volatile_type(inner, depth + 1),
-        _ => false,
+        .Volatile(inner) => if position == .Pointee {
+            arm32_volatile_type(mut lens, inner, position, true, read_only, depth + 1)
+        } else { .Unsupported },
+        .Const(inner) => arm32_volatile_type(mut lens, inner, position, qualified, read_only || position == .Pointee, depth + 1),
+        .Pointer(inner) => if !qualified {
+            let next: Arm32TypePosition = if position == .Value { .Pointee } else { .Other }
+            arm32_volatile_type(mut lens, inner, next, false, false, depth + 1)
+        } else { .Unsupported },
+        .Array { of: inner, .. } => if !qualified {
+            arm32_volatile_type(mut lens, inner, .Other, false, false, depth + 1)
+        } else { .Unsupported },
+        .Named(id) => {
+            let inner = if lens.declaration_view(id) is .Some(declaration) && declaration.shape is .Alias(value) {
+                value.clone()
+            } else { return if lens.is_exhausted() { .Unsupported } else { opaque } }
+            let result = arm32_volatile_type(mut lens, inner, position, qualified, read_only, depth + 1)
+            if result is .IntegerPointee { .. } && !(lens.declaration_strength(id) is .Some(.Stated | .Debug | .Loaded)) {
+                return .Unsupported
+            }
+            result
+        },
+        .Integer { size, .. } if qualified && position == .Pointee && (size is 1 | 2 | 4) => .IntegerPointee { width: size, read_only },
+        _ => opaque,
     }
 }
 
+/// Verify that the recovered buffer annotations agree with the source declaration.
+priv fn arm32_volatile_signature(
+    mut lens: gutted.model.Lens, known: gutted.model.Prototype, parameters: [gutted.decompile.CType], result: gutted.decompile.CType,
+) -> bool {
+    if result.points_to_volatile || arm32_volatile_type(mut lens, known.result) != .Unqualified { return false }
+    for i in 0..std.num.max(known.parameters.len(), parameters.len()) {
+        let declared: Arm32Volatility = if known.parameters.get_view(i) is .Some(parameter) {
+            arm32_volatile_type(mut lens, parameter.of)
+        } else { .Unqualified }
+        let recovered: Option<gutted.decompile.CType> = if i < parameters.len() { .Some(parameters[i]) } else { .None }
+        match declared {
+            .IntegerPointee { width, read_only } => {
+                let of = recovered ?? return false
+                if !of.points_to_volatile || !arm32_pointer(of) || of.target().size() != width || of.points_to_const != read_only { return false }
+            },
+            .Unqualified => if recovered is .Some(of) && of.points_to_volatile { return false },
+            .Unsupported => return false,
+        }
+    }
+    true
+}
+
 priv fn arm32_pointer(of: gutted.decompile.CType) -> bool {
-    of.stars == 1 && of.pointer_size == 4 && !of.points_to_volatile && arm32_integer(of.target()) && of.target().size() <= 4
+    of.stars == 1 && of.pointer_size == 4 && arm32_integer(of.target()) && of.target().size() <= 4 &&
+        (!of.points_to_volatile || of.base is .Integer { .. })
 }
 priv fn arm32_integer(of: gutted.decompile.CType) -> bool { rv32_integer(of) }
 priv fn arm32_parameter(of: gutted.decompile.CType) -> bool { arm32_integer(of) || arm32_pointer(of) }
@@ -274,18 +328,26 @@ priv fn arm32_arguments(arguments: [u64], parameters: [gutted.decompile.CType]) 
     .Some((move registers, move slots))
 }
 
+priv fn arm32_buffer(address: u64, size: u64, parameters: [gutted.decompile.CType]) -> Option<u64> {
+    for i in 0..std.num.min(parameters.len(), BUFFER_COUNT) {
+        if !arm32_pointer(parameters[i]) { continue }
+        let first = BUFFERS + i * BUFFER
+        if address >= first && address < first + 256 && size <= first + 256 - address { return .Some(i) }
+    }
+    .None
+}
+
+priv fn arm32_volatile_buffer(address: u64, size: u64, parameters: [gutted.decompile.CType]) -> bool {
+    arm32_buffer(address, size, parameters) is .Some(i) && parameters[i].points_to_volatile
+}
+
 /// The emulator watches data operations. Only initialized incoming words,
 /// bounded private stack and distinct declared pointer buffers are modeled.
 priv fn arm32_access(address: u64, size: u64, write: bool, parameters: [gutted.decompile.CType], slots: [(u64, u64)]) -> bool {
     if size == 0 || size > 16 || address >= 0x1_0000_0000 || size > 0x1_0000_0000 - address { return false }
     let end = address + size
     if address >= STACK - 0x10000 && end <= STACK { return true }
-    for i in 0..parameters.len() {
-        let of = parameters[i]
-        if !arm32_pointer(of) || write && of.points_to_const { continue }
-        let first = BUFFERS + i * BUFFER
-        if address >= first && end <= first + 256 { return true }
-    }
+    if arm32_buffer(address, size, parameters) is .Some(i) { return !write || !parameters[i].points_to_const }
     // Incoming argument words can be read but their stores may be promoted
     // away by later stages and cannot yet be validated by this checker.
     if write { return false }
@@ -295,9 +357,18 @@ priv fn arm32_access(address: u64, size: u64, write: bool, parameters: [gutted.d
 
 priv fn arm32_trace_safe(world: gutted.ir.World, parameters: [gutted.decompile.CType], slots: [(u64, u64)]) -> bool {
     !world.trace_overflow && !world.trace.any({ event =>
-        (event.op is .Load | .Store) && (event.access != .Ordinary ||
-            !arm32_access(event.address, event.width.to_u64(), event.op is .Store, parameters, slots))
+        let size = event.width.to_u64()
+        let access: gutted.ir.MemoryAccess = if arm32_volatile_buffer(event.address, size, parameters) { .Volatile } else { .Ordinary }
+        event.access != access || !arm32_access(event.address, size, event.op is .Store, parameters, slots)
     })
+}
+
+@derive(Copy, Eq, Show)
+priv struct Arm32VolatileAccess { op: gutted.ir.Op, address: u64, width: u8, value: gutted.ir.Word }
+
+priv fn arm32_volatile_trace(world: gutted.ir.World, parameters: [gutted.decompile.CType]) -> Vec<Arm32VolatileAccess> {
+    [Arm32VolatileAccess { op: event.op, address: event.address, width: event.width, value: event.value }
+        for event in world.trace if arm32_volatile_buffer(event.address, event.width.to_u64(), parameters)]
 }
 
 priv fn arm32_buffers_equal(a: gutted.ir.World, b: gutted.ir.World, parameters: [gutted.decompile.CType]) -> bool {
@@ -451,11 +522,38 @@ pub fn Machine.run(
     .Some(value.low)
 }
 
+priv fn Machine.record_arm32_volatile_access(
+    mut m: Machine, p: gutted.processors.Processor, place: gutted.pcode.Varnode, access: gutted.emulate.Access,
+) -> bool {
+    if m.arm32_volatile_traffic.len() >= MOST_STEPS {
+        m.abi_problem = "the A32 volatile memory trace limit was reached"
+        return false
+    }
+    // The watch stops before the action. Commit only the current store before reading its bytes.
+    if access is .Write && m.e.run_operation(p) is .Some(stop) {
+        m.abi_problem = "the A32 checker could not complete a watched volatile store: $stop"
+        return false
+    }
+    let bytes = m.e.state.read(place) ?? {
+        m.abi_problem = "the A32 checker could not read the bytes of a watched volatile access"
+        return false
+    }
+    let value = gutted.ir.Word {}
+    for i in 0..bytes.len() {
+        if i < 8 { value.low |= bytes[i].to_u64() << (8 * i) }
+        else { value.high |= bytes[i].to_u64() << (8 * (i - 8)) }
+    }
+    let op: gutted.ir.Op = if access is .Write { .Store } else { .Load }
+    m.arm32_volatile_traffic.push(.{ op, address: place.offset, width: place.size.to_u8(), value })
+    true
+}
+
 priv fn run_machine_value(
     mut m: Machine, p: gutted.processors.Processor, address: u64, arguments: [u64], mut world: gutted.ir.World,
     parameters: [gutted.decompile.CType], result_width: u8, x87_result: bool, result_float: bool = false,
 ) -> Option<gutted.ir.Word> fails { gutted.emulate.MemoryFull } {
     m.abi_problem = ""
+    m.arm32_volatile_traffic.clear()
     let rv32 = validated_rv32(p, m.convention)
     let arm32 = validated_arm32(p, m.convention)
     if m.convention.rv32 && !rv32 || gutted.decompile.is_arm32_aapcs(m.convention) && !arm32 { return .None }
@@ -619,6 +717,8 @@ priv fn run_machine_value(
                     m.abi_problem = "the A32 checker cannot compare an untracked or disallowed memory access"
                     return .None
                 }
+                if arm32_volatile_buffer(place.offset, place.size.to_u64(), parameters) &&
+                    !m.record_arm32_volatile_access(p, place, access) { return .None }
             },
             .Unset { place } => {
                 if place.space == m.convention.registers { m.e.state.set(place, leftover(place.offset))? } else {
@@ -882,9 +982,8 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: "the A32 checker requires a declared nonvariadic prototype" })
             return checked
         }
-        if declaration is .Some((known, _)) && (arm32_volatile_type(known.result) ||
-            known.parameters.any({ parameter => arm32_volatile_type(parameter.of) })) {
-            checked.troubles.push(.{ at: address, what: "the A32 checker does not verify volatile declarations" })
+        if declaration is .Some((known, _)) && !arm32_volatile_signature(mut lens, known, subject.parameters, result.tree.result) {
+            checked.troubles.push(.{ at: address, what: "the A32 checker supports volatile only on 1-, 2- or 4-byte integer pointees" })
             return checked
         }
         if arm32_checker_issue(subject, result.tree.result, writes_c) is .Some(what) {
@@ -985,8 +1084,10 @@ pub fn check_function(
             } else {
                 let outcome = run_stage(subject.stages[at].1, m.convention, given, mut other, subject.parameters)
                 let within = !arm32 || arm32_trace_safe(other, subject.parameters, arm_slots)
-                same = within && same_result(outcome, expected.low, mask, i386 || rv32 || arm32)
-                detail = if !within { "A32 IR access is outside the modeled memory or trace is incomplete" }
+                let volatile_same = !arm32 || arm32_volatile_trace(other, subject.parameters) == m.arm32_volatile_traffic
+                same = within && volatile_same && same_result(outcome, expected.low, mask, i386 || rv32 || arm32)
+                detail = if !within { "A32 IR access has unverified bounds or volatility, or the trace is incomplete" }
+                    else if !volatile_same { "A32 volatile access order, address, width or value differs" }
                     else { "expected ${expected.low}, got $outcome" }
             }
             let memory_same = if arm32 { arm32_buffers_equal(other, world, subject.parameters) } else { memory_hash(other) == memory_hash(world) }
