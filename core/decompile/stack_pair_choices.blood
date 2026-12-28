@@ -1,14 +1,14 @@
 namespace gutted.decompile
 
-/// A load through a phi of two incoming addresses can select the argument
+/// A load through a choice of two incoming addresses can select the argument
 /// values directly if every path leaves the incoming bytes untouched. In
 /// particular, do not speculate either load on the other predecessor.
 priv fn select_stack_pairs(
-    mut f: gutted.ir.Function, order: [gutted.ir.BlockId], rv32: [WideStack], i386: [I386StackArgument],
+    mut f: gutted.ir.Function, order: [gutted.ir.BlockId], aligned: [WideStack], i386: [I386StackArgument],
 ) -> bool {
-    if rv32.len() + i386.len() < 2 || !f.calls.is_empty() { return false }
+    if aligned.len() + i386.len() < 2 || !f.calls.is_empty() { return false }
     let slots: Map<i64, gutted.ir.Input> = Map.new()
-    for part in rv32 {
+    for part in aligned {
         if part.width == 8 && !part.upper_only && !part.volatile && part.offset >= 0 && part.offset % 8 == 0 {
             slots.insert(part.offset, .Parameter(part.parameter))
         }
@@ -17,6 +17,10 @@ priv fn select_stack_pairs(
         if !part.volatile && part.offset >= 4 && part.offset % 4 == 0 { slots.insert(part.offset, .Stack(part.offset)) }
     }
     if slots.len() < 2 { return false }
+    // Predicated moves can put the two address phis in different blocks.
+    // Each replacement must use the predecessor order of its own phi.
+    let owners: Map<gutted.ir.ValueId, gutted.ir.BlockId> = Map.new()
+    for block in order { for phi in f.blocks[block.index].phis { owners.insert(phi, block) } }
     let choices: Vec<StackPairChoice> = []
     for block in order {
         for effect in f.blocks[block.index].effects {
@@ -31,7 +35,7 @@ priv fn select_stack_pairs(
                 continue
             }
             if f.op(effect) != .Load || f.width(effect) > 4 { return false }
-            if f.width(effect) == 4 && pair_choice(f, block, effect, slots) is .Some(choice) {
+            if f.width(effect) == 4 && pair_choice(f, effect, slots, owners) is .Some(choice) {
                 choices.push(choice)
             }
         }
@@ -39,13 +43,18 @@ priv fn select_stack_pairs(
     if choices.is_empty() { return false }
     let moved: Set<gutted.ir.ValueId> = Set.new()
     for choice in choices {
-        let origin = f.join_origins(f.values[choice.read.index].origin, f.values[choice.phi.index].origin)
+        let origin = f.join_origins(f.values[choice.read.index].origin, f.values[choice.address.index].origin)
         origin = f.join_origins(origin, f.values[f.arg(choice.read, 0).index].origin)
-        for i in 0u32..2 { origin = f.join_origins(origin, f.values[f.arg(choice.phi, i).index].origin) }
+        for i in 0..f.args(choice.address).len().to_u32() {
+            origin = f.join_origins(origin, f.values[f.arg(choice.address, i).index].origin)
+        }
         let first = f.input(choice.first, 8)
         let second = f.input(choice.second, 8)
-        let selected = f.push(.Phi, 8, [first, second], 0, origin)
-        f.blocks[choice.block.index].phis.push(selected)
+        let selected = if choice.owner is .Some(block) {
+            let phi = f.push(.Phi, 8, [first, second], 0, origin)
+            f.blocks[block.index].phis.push(phi)
+            phi
+        } else { f.push(.Select, 8, [f.arg(choice.address, 0), first, second], 0, origin) }
         let word = if choice.high {
             let count = f.push(.Constant, 8, [], 32, origin)
             f.push(.Shr, 8, [selected, count], 0, origin)
@@ -60,9 +69,9 @@ priv fn select_stack_pairs(
 
 @derive(Copy)
 priv struct StackPairChoice {
-    block: gutted.ir.BlockId
+    owner: Option<gutted.ir.BlockId>
     read: gutted.ir.ValueId
-    phi: gutted.ir.ValueId
+    address: gutted.ir.ValueId
     first: gutted.ir.Input
     second: gutted.ir.Input
     high: bool
@@ -71,19 +80,25 @@ priv struct StackPairChoice {
 /// Some targets select each word's address separately. Others select a
 /// single address, then load at offsets zero and four from that address.
 priv fn pair_choice(
-    f: gutted.ir.Function, block: gutted.ir.BlockId, read: gutted.ir.ValueId, slots: Map<i64, gutted.ir.Input>,
+    f: gutted.ir.Function, read: gutted.ir.ValueId, slots: Map<i64, gutted.ir.Input>,
+    owners: Map<gutted.ir.ValueId, gutted.ir.BlockId>,
 ) -> Option<StackPairChoice> {
     let address = f.arg(read, 0)
     if f.width(address) != 4 { return .None }
     let extra = f.op(address) == .Add && f.constant(f.arg(address, 1)) == .Some(4)
-    let phi = if extra { f.arg(address, 0) } else { address }
-    if f.op(phi) != .Phi || f.width(phi) != 4 || f.args(phi).len() != 2 || !f.blocks[block.index].phis.contains(phi) { return .None }
+    let choice = if extra { f.arg(address, 0) } else { address }
+    if f.width(choice) != 4 { return .None }
+    let (owner, start) = match f.op(choice) {
+        .Phi if f.args(choice).len() == 2 => (Option.Some(owners.lookup(choice)?), 0u32),
+        .Select if f.args(choice).len() == 3 => (Option<gutted.ir.BlockId>.None, 1u32),
+        _ => return .None,
+    }
     let displacement = if extra { 4i64 } else { 0 }
-    let a = frame_offset(f, f.arg(phi, 0))? + displacement
-    let b = frame_offset(f, f.arg(phi, 1))? + displacement
+    let a = frame_offset(f, f.arg(choice, start))? + displacement
+    let b = frame_offset(f, f.arg(choice, start + 1))? + displacement
     let high = !slots.contains(a)
     let lane = if high { 4i64 } else { 0 }
     let first = slots.lookup(a - lane)?
     let second = slots.lookup(b - lane)?
-    .Some(StackPairChoice { block, read, phi, first, second, high })
+    .Some(StackPairChoice { owner, read, address: choice, first, second, high })
 }

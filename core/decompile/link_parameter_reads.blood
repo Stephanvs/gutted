@@ -1,0 +1,120 @@
+namespace gutted.decompile
+
+/// Only an authoritative entry prototype supplies incoming parameter bytes.
+priv fn link_parameter_ranges(mut lens: gutted.model.Lens, address: u64, bound: BoundSignature) -> Vec<(i64, i64)> {
+    let ranges: Vec<(i64, i64)> = []
+    if bound.variadic || bound.arguments.len() > MOST_PARAMETERS { return move ranges }
+    let (known, strength) = lens.prototype_declaration_at(gutted.model.Address.new(address)) ?? return move ranges
+    if !authoritative_declaration(strength) || known.parameters.len() != bound.arguments.len() { return move ranges }
+    for i in 0..bound.arguments.len() {
+        if lens.is_exhausted() { return [] }
+        if volatile_storage(mut lens, known.parameters[i].of) { continue }
+        let (place, width) = bound.arguments[i]
+        if place is .Stack(start) && width > 0 && width <= 16 && start >= 0 && start <= I386_FRAME_LIMIT - width.to_i64() {
+            ranges.push((start, start + width.to_i64()))
+        }
+        if bound.high.lookup(i) is .Some(.Stack(start)) && start >= 0 && start <= I386_FRAME_LIMIT - 4 {
+            ranges.push((start, start + 4))
+        }
+    }
+    if lens.was_limited() { return [] }
+    move ranges
+}
+
+/// Record only selected addresses whose every arm names bytes in one incoming
+/// parameter. No read is moved or removed by this analysis.
+priv fn link_parameter_read_nodes(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], offsets: [StackAddress], ranges: [(i64, i64)],
+) -> Vec<bool> {
+    let safe = Vec.filled(f.values.len(), false)
+    if ranges.is_empty() || f.values.len() > 8192 || f.blocks.len() > 1024 { return move safe }
+    // This exception is read-only. Even a disjoint write into an incoming
+    // argument, or an unknown store address, keeps the original guard.
+    for block in order {
+        for id in f.blocks[block.index].effects {
+            if f.op(id) != .Store { continue }
+            let address = f.arg(id, 0)
+            let .At(start) = offsets[address.index] else { return Vec.filled(f.values.len(), false) }
+            let size = f.width(f.arg(id, 1)).to_i64()
+            if size <= 0 || start >= 0 || start > std.i64.MAX - size || start + size > 0 { return Vec.filled(f.values.len(), false) }
+        }
+    }
+    let accepted = Vec.filled(f.values.len(), false)
+    let budget = 16_384u64
+    let attempts = 0u64
+    for block in order {
+        for id in f.blocks[block.index].effects {
+            if f.settled(id) != id || f.op(id) != .Load || f.is_volatile(id) || !(f.width(id) is 1 | 2 | 4 | 8) { continue }
+            let address = f.arg(id, 0)
+            if offsets[address.index] is .At(_) { continue }
+            attempts += 1
+            if attempts > 64 { return Vec.filled(f.values.len(), false) }
+            let path = Vec.filled(f.values.len(), false)
+            let touched: Vec<gutted.ir.ValueId> = []
+            if link_parameter_address(f, address, offsets, ranges, f.width(id).to_i64(), 0, mut budget, mut path, mut touched, 0) && !touched.is_empty() {
+                accepted[id.index] = true
+                for node in touched { safe[node.index] = true }
+            }
+            if budget == 0 { return Vec.filled(f.values.len(), false) }
+        }
+    }
+    // live_values' ordered list omits phis. Inspect every live ID so a
+    // selected address cannot escape through a second, unproved phi.
+    let (_, live) = f.live_values(order)
+    for index in 0..f.values.len().to_u32() {
+        if !live[index] { continue }
+        let id = gutted.ir.ValueId { index }
+        let args = f.args(id)
+        for at in 0..args.len() {
+            let arg = f.settled(args[at])
+            if !safe[arg.index] { continue }
+            if f.op(id) is .Load && at == 0 && accepted[id.index] { continue }
+            if safe[id.index] {
+                if f.op(id) is .Phi { continue }
+                if f.op(id) is .Select && at > 0 { continue }
+                if (f.op(id) is .Add | .Sub) && stack_adjustment(f, id) is .Some((base, _)) && f.settled(base) == arg { continue }
+            }
+            // Stores, calls, comparisons, conditions and all unknown users may
+            // expose an address; retain the existing conservative proof.
+            return Vec.filled(f.values.len(), false)
+        }
+    }
+    for block in order {
+        if f.blocks[block.index].end.reads() is .Some(id) && safe[f.settled(id).index] { return Vec.filled(f.values.len(), false) }
+    }
+    move safe
+}
+
+/// Follow only finite phi/select arms and constant word-sized adjustments.
+priv fn link_parameter_address(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, offsets: [StackAddress], ranges: [(i64, i64)], width: i64,
+    adjustment: i64, mut budget: u64, mut path: Vec<bool>, mut touched: Vec<gutted.ir.ValueId>, depth: u64,
+) -> bool {
+    if budget == 0 || depth >= MOST_ADDRESS_PARTS || f.settled(id) != id || f.width(id) != 4 || adjustment < -I386_FRAME_LIMIT || adjustment > I386_FRAME_LIMIT { return false }
+    budget -= 1
+    if offsets[id.index] is .At(base) {
+        let start = base + adjustment
+        return start >= 0 && start <= I386_FRAME_LIMIT - width && ranges.any({ range => start >= range.0 && start + width <= range.1 })
+    }
+    if path[id.index] { return false }
+    path[id.index] = true
+    let args = f.args(id)
+    let ok = false
+    if f.op(id) is .Phi && !args.is_empty() && args.len() <= 16 {
+        ok = true
+        for arg in args {
+            if !link_parameter_address(f, arg, offsets, ranges, width, adjustment, mut budget, mut path, mut touched, depth + 1) { ok = false; break }
+        }
+    } else if f.op(id) is .Select && args.len() == 3 && !(offsets[args[0].index] is .At(_)) {
+        ok = link_parameter_address(f, args[1], offsets, ranges, width, adjustment, mut budget, mut path, mut touched, depth + 1) &&
+            link_parameter_address(f, args[2], offsets, ranges, width, adjustment, mut budget, mut path, mut touched, depth + 1)
+    } else if (f.op(id) is .Add | .Sub) && stack_adjustment(f, id) is .Some((base, delta)) {
+        let next = adjustment + delta
+        if next >= -I386_FRAME_LIMIT && next <= I386_FRAME_LIMIT {
+            ok = link_parameter_address(f, base, offsets, ranges, width, next, mut budget, mut path, mut touched, depth + 1)
+        }
+    }
+    path[id.index] = false
+    if ok { touched.push(id) }
+    ok
+}
