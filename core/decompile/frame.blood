@@ -30,14 +30,16 @@ priv fn promote_stack(
     let i386_stack: [I386StackArgument] = if convention.rv32 { [] } else { cdecl_stack }
     let spills = if is_i386_cdecl(convention) { i386_wide_spills(f, order) } else { [] }
     let rv32 = convention.rv32 && convention.word_size == 4 && convention.stack_arguments == 0
+    let arm32 = is_arm32_aapcs(convention)
     let rv32_stack: [WideStack] = if rv32 { wide_stack } else { [] }
     if select_stack_pairs(mut f, order, rv32_stack, i386_stack) { return true }
     let rv32_spills = if rv32 { rv32_wide_spills(f, order) } else { [] }
     let retained = retained_stack_ranges(f, order, i386_stack, spills, rv32_stack, rv32_spills)
     if retained == [ALL_STACK_SLOTS] { return false }
-    drop_padding(mut f, convention, order, retained, keep_lanes, i386_stack, spills, rv32_stack, rv32_spills)
+    // An A32 scratch register store may overwrite a slot that is read later.
+    if !arm32 { drop_padding(mut f, convention, order, retained, keep_lanes, i386_stack, spills, rv32_stack, rv32_spills) }
     let (values, _) = f.live_values(order)
-    let objects = frame_objects(f, order, values, saved, retained, i386_stack, rv32_stack)
+    let objects = frame_objects(f, order, values, saved, retained, i386_stack, rv32_stack, arm32)
     let accesses: Vec<(u32, i64, u32)> = []
     let pairs: Set<i64> = Set.new()
     let word = convention.word_size.to_i64()
@@ -61,8 +63,8 @@ priv fn promote_stack(
     let places = new_places(accesses, false, f.blocks.len(), word)
     if pairs.len() != 0 { merge_i386_stack_words(mut places, pairs) }
     if !wide_stack.is_empty() { seed_wide_arguments(mut places, mut f, wide_stack) }
-    if convention.rv32 && word == 4 && first == 0 && entry is .Some(signature) {
-        seed_rv32_stack_arguments(mut places, mut f, signature)
+    if (rv32 || arm32) && entry is .Some(signature) {
+        seed_narrow_stack_arguments(mut places, mut f, signature)
     }
     for block in order {
         let effects = std.mem.take(mut f.blocks[block.index].effects)
@@ -192,9 +194,9 @@ priv fn rv32_wide_spills(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> V
     move pairs
 }
 
-/// RV32 passes narrow scalars as extended words on the stack. Seed the
-/// promoted portion of the word from the declared payload at function entry.
-priv fn seed_rv32_stack_arguments(mut places: Places, mut f: gutted.ir.Function, signature: BoundSignature) {
+/// RV32 and AAPCS pass narrow scalars as extended words on the stack.
+/// Seed the promoted portion from the declared payload at function entry.
+priv fn seed_narrow_stack_arguments(mut places: Places, mut f: gutted.ir.Function, signature: BoundSignature) {
     for i in 0..signature.arguments.len() {
         let (.Stack(offset), payload) = signature.arguments[i] else { continue }
         if !(payload is 1 | 2) { continue }
@@ -394,7 +396,7 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
 
 priv fn frame_objects(
     f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], saved: [i64], retained: [(i64, i64)],
-    i386_stack: [I386StackArgument] = [], rv32_stack: [WideStack] = [],
+    i386_stack: [I386StackArgument] = [], rv32_stack: [WideStack] = [], require_bounded_objects: bool = false,
 ) -> Vec<(i64, i64)> {
     if retained.len() == 1 && retained[0] == ALL_STACK_SLOTS { return [ALL_STACK_SLOTS] }
     let starts: Vec<i64> = []
@@ -420,6 +422,8 @@ priv fn frame_objects(
     let extents = index_extents(f, order, values, starts)
     // An escaping or unbounded pointer leaves the gaps between objects uncertain.
     let all_bounded = extents.all({ extent => extent.bounded })
+    // An unbounded alias can reach a saved register across an inferred object boundary.
+    if require_bounded_objects && !all_bounded { return [ALL_STACK_SLOTS] }
     // An index without a limit can reach the objects behind its own. Compilers fold a number in the index into the
     // address, so that one array has several starts, and nothing tells them from arrays next to each other.
     let first_open = extents.find_index({ extent => extent.open || (!all_bounded && extent.displaced) })
@@ -564,14 +568,17 @@ priv fn index_and_distance(f: gutted.ir.Function, index: gutted.ir.ValueId) -> (
 
 /// Saved registers can lie on either side of a local object. Keep their boundaries after promotion.
 priv fn record_saves(f: gutted.ir.Function, convention: Convention, mut saved: Vec<i64>) {
+    let link: Option<u64> = if is_arm32_aapcs(convention) { convention.link_register } else { .None }
     for block in f.order() {
         for effect in f.blocks[block.index].effects {
             if !(f.op(effect) is .Store) || !(f.op(f.arg(effect, 1)) is .Input) { continue }
-            let .Some(offset) = frame_offset(f, f.arg(effect, 0)) else { continue }
+            let address = f.arg(effect, 0)
+            let .Some(offset) = frame_offset(f, address) else { continue }
             let value = f.arg(effect, 1)
-            if f.inputs[f.values[value.index].number] is .Register(register) && preserves_register(convention, register, f.width(value).to_u32()) {
-                saved.push(offset)
-            }
+            let .Register(register) = f.inputs[f.values[value.index].number] else { continue }
+            let width = f.width(value)
+            let link_save = link == .Some(register) && width == 4 && f.width(address) == 4 && offset <= -4 && offset % 4 == 0
+            if link_save || preserves_register(convention, register, width.to_u32()) { saved.push(offset) }
         }
     }
     saved.sort()

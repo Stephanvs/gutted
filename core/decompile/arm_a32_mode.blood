@@ -1,0 +1,86 @@
+namespace gutted.decompile
+
+priv fn arm_a32_address(at: u64) -> bool { at <= 0xffff_fffc && at % 4 == 0 }
+
+/// A32 is invariant on the supported edges. Keep the processor defaults for
+/// other bits and refuse any fact that calls for a different context.
+priv fn arm_a32_context(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, at: u64, entry: bool,
+) -> Option<gutted.processors.Context> {
+    if !arm_a32_address(at) { return .None }
+    let place = gutted.model.Address.new(at)
+    if !lens.mode_agrees(place, "TMode", 0, entry) { return .None }
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? return .None
+    let context = p.default_context(at)
+    context.set(variables[mode], 0)
+    for fact in lens.modes_at(place) {
+        if fact.variable == "TMode" { continue }
+        let index = variables.find_index({ variable => variable.name == fact.variable }) ?? return .None
+        let variable = variables[index]
+        if variable.last_bit < variable.first_bit || variable.last_bit - variable.first_bit >= 32 ||
+            context.get(variable).to_u64() != fact.value || !lens.mode_agrees(place, fact.variable, fact.value) { return .None }
+    }
+    // Branches can skip mapping symbols or enter a word that straddles
+    // two ranges. Check every byte, including the tail of the instruction.
+    // A direct call can also name an external function with no mapped bytes.
+    for offset in 0u64..4 {
+        let byte = gutted.model.Address.new(at + offset)
+        if offset != 0 && !lens.modes_at(byte).is_empty() { return .None }
+        if lens.region_at(byte) is .Some(mapped) && !mapped.value.access.execute { return .None }
+        if lens.decode_range_at(byte) is .Some(mapping) && mapping.value.kind != .A32 { return .None }
+        if lens.given_cover_at(byte) is .Some(cover) {
+            let .Code { context: words, .. } = cover.value else { return .None }
+            if !words.is_empty() && gutted.processors.Context.from_words(words) != context { return .None }
+        }
+    }
+    if lens.is_exhausted() { return .None }
+    .Some(move context)
+}
+
+/// These encodings can be returns. The link pass must still prove the
+/// original destination. The listing never follows their computed edges.
+priv fn arm_a32_return_candidate(word: u32) -> bool {
+    if word >> 28 == 15 { return false }
+    let bits = word & 0x0fff_ffff
+    if bits & 0x0fff_fff0 == 0x012f_ff10 || bits & 0x0fff_fff0 == 0x01a0_f000 { return bits & 15 != 15 }
+    // LDR pc, [sp, #±imm], LDR pc, [sp], #4, or POP including pc but not sp.
+    // The slot and the value read here are checked by the link proof.
+    bits & 0x0f7f_f000 == 0x051d_f000 || bits == 0x049d_f004 || bits & 0x0fff_a000 == 0x08bd_8000
+}
+
+priv fn arm_a32_instruction(
+    p: gutted.processors.Processor, instruction: gutted.processors.Instruction, bytes: [u8],
+    flow: gutted.processors.Flow, code: gutted.pcode.Code, first: u32,
+) -> bool {
+    if instruction.length() != 4 || bytes.len() < 4 || !instruction.changes().is_empty() || flow.delay_slot != .None ||
+        flow.kind is .Unclear | .ComputedCall | .ConditionalComputedCall | .ComputedCallThenEnd { return false }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    // BLX immediate has an unconditional encoding and switches to Thumb.
+    if word & 0xfe00_0000 == 0xfa00_0000 { return false }
+    let ops = code.ops.view_of()[first.to_u64()..]
+    let terminal = !ops.is_empty() && ops[ops.len() - 1].opcode is .Return | .BranchIndirect
+    let deferred = terminal && arm_a32_return_candidate(word)
+    if !deferred && (terminal || flow.kind is .ComputedJump | .ConditionalComputedJump | .JumpOrEnd) { return false }
+    let switch = p.register_named("TB") ?? return false
+    let switched = false
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if op.opcode is .CallIndirect | .Unimplemented || (op.opcode is .Return | .BranchIndirect) && i + 1 < ops.len() { return false }
+        if op.opcode is .CallOther {
+            let args = code.inputs(op)
+            if !deferred || switched || args.is_empty() || args[0].space != gutted.pcode.CONSTANT ||
+                p.user_operation(args[0].offset) != .Some("setISAMode") { return false }
+            switched = true
+        }
+        if !deferred && op.output is .Some(out) && out.space == switch.space &&
+            out.offset < switch.offset.saturating_add(switch.size.to_u64()) &&
+            switch.offset < out.offset.saturating_add(out.size.to_u64()) { return false }
+    }
+    true
+}
+
+priv fn refuse_arm_a32(mut listing: Listing, at: u64) {
+    listing.mode_refused = true
+    listing.troubles.push(Trouble { at, what: "the ARM instruction mode, context, or transfer is unsupported" })
+}
