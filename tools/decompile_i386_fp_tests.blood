@@ -1,0 +1,157 @@
+namespace gutted.tools.decompile
+
+priv const I386_FP_CODE: u64 = 0x1000
+priv const I386_FP_STACK: u64 = 0x8000C
+priv const I386_FP_STOP: u64 = 0x90000
+priv const I386_FP_DEST: u64 = 0x5FFB
+
+priv struct I386FpCase {
+    right: u64
+    left: u64
+    tag: u64
+    result: u64
+    difference: Option<u64> = .None
+}
+
+priv fn i386_fp_memory(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode {
+    .{ space: p.code_space(), offset, size }
+}
+
+priv fn i386_fp_frame(sample: I386FpCase) -> Vec<u8> {
+    let bytes = Vec.filled(22, 0xCCu8)
+    for (offset, width, bits) in [(0u64, 4u64, I386_FP_STOP), (4, 8, sample.right), (12, 4, sample.left), (16, 4, sample.tag)] {
+        for i in 0..width { bytes[1 + offset + i] = (bits >> (i * 8)).to_u8() }
+    }
+    move bytes
+}
+
+priv fn i386_fp_expected_memory(sample: I386FpCase) -> Vec<u8> {
+    let bytes = Vec.filled(10, 0xA5u8)
+    if sample.difference is .Some(bits) {
+        for i in 0..8u64 { bytes[i + 1] = (bits >> (i * 8)).to_u8() }
+    }
+    move bytes
+}
+
+priv fn run_i386_fp_machine(p: gutted.processors.Processor, code: [u8], sample: I386FpCase) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    e.state.set(esp, I386_FP_STACK)?
+    e.state.set(eax, 0xDEAD_BEEF)?
+    e.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    e.state.set(p.register_named("MXCSR") ?? fail NotFound {}, 0x1F80)?
+    for i in 0..8u64 { e.state.set(p.register_named("ST$i") ?? fail NotFound {}, 0)? }
+    e.state.set(p.register_named("FPUControlWord") ?? fail NotFound {}, 0x037F)?
+    e.state.set(p.register_named("FPUStatusWord") ?? fail NotFound {}, 0)?
+    e.state.set(p.register_named("FPUTagWord") ?? fail NotFound {}, 0xFFFF)?
+    let frame = i386_fp_frame(sample)
+    let stack = i386_fp_memory(p, I386_FP_STACK - 1, frame.len().to_u32())
+    let destination = i386_fp_memory(p, I386_FP_DEST - 1, 10)
+    e.state.write(i386_fp_memory(p, I386_FP_CODE, 0), code)?
+    e.state.write(stack, frame)?
+    e.state.write(destination, Vec.filled(10, 0xA5u8))?
+    e.jump(p, I386_FP_CODE)
+    e.finish_at(I386_FP_STOP)
+    assert e.run(p, 32) == .Finished
+    assert e.state.get(eax) == .Some(sample.result)
+    assert e.state.get(esp) == .Some(I386_FP_STACK + 4)
+    assert e.state.read(stack) == .Some(frame)
+    assert e.state.read(destination) == .Some(i386_fp_expected_memory(sample))
+}
+
+priv fn run_i386_fp_ir(f: gutted.ir.Function, sample: I386FpCase) {
+    let world = gutted.ir.World.new()
+    let frame = i386_fp_frame(sample)
+    for i in 0..frame.len() { world.write(I386_FP_STACK - 1 + i, frame[i]) }
+    let expected = i386_fp_expected_memory(sample)
+    for i in 0..expected.len() { world.write(I386_FP_DEST - 1 + i, 0xA5) }
+    let arguments = [sample.right, sample.left, sample.tag]
+    let inputs = [match place {
+        .Parameter(number) => arguments[number],
+        .StackPointer => I386_FP_STACK,
+        .Stack(offset) => world.load(I386_FP_STACK.wrapping_add(offset.to_u64()), 8),
+        .Register(_) => 0u64,
+    } for place in f.inputs]
+    assert f.run(inputs, mut world, 32) == .Returned(.Some(sample.result))
+    assert world.calls.is_empty()
+    for i in 0..frame.len() { assert world.read(I386_FP_STACK - 1 + i) == frame[i] }
+    for i in 0..expected.len() { assert world.read(I386_FP_DEST - 1 + i) == expected[i] }
+}
+
+priv fn check_i386_fp_parameters(
+    p: gutted.processors.Processor, library: gutted.library.Convention, move code: Vec<u8>, cases: [I386FpCase],
+) fails { NotFound, gutted.ir.BadRule, gutted.decompile.NoConvention, gutted.emulate.MemoryFull } {
+    for sample in cases { run_i386_fp_machine(p, code, sample)? }
+    let prototype = gutted.model.Prototype { convention: "__cdecl", result: .Integer { signed: true, size: 4 }, parameters: [
+        .{ name: "right", of: .Float(8) }
+        .{ name: "left", of: .Float(4) }
+        .{ name: "tag", of: .Integer { signed: true, size: 4 } }
+    ] }
+    assert gutted.decompile.scalar_arguments(p, library, prototype) == .Some([.Stack(4), .Stack(12), .Stack(16)])
+    let d = gutted.decompile.Decompiler.for_convention(p, library)?
+    let program = code_fragment(move code, [.Prototype { at: gutted.model.Address.new(I386_FP_CODE), prototype: prototype.clone() }])
+    let result = d.pseudocode(mut gutted.model.Lens.new(program), I386_FP_CODE)
+    assert result.troubles.is_empty() && result.tree.convention == "__cdecl"
+    let recovered = result.tree.recovered_prototype().ok() ?? fail NotFound {}
+    assert recovered.result == prototype.result && recovered.parameters == prototype.parameters
+    assert result.tree.result == gutted.decompile.CType.integer(4, true)
+    assert result.tree.parameters.len() == 3
+    assert result.tree.variables[result.tree.parameters[0].index].of == gutted.decompile.CType.floating(8)
+    assert result.tree.variables[result.tree.parameters[1].index].of == gutted.decompile.CType.floating(4)
+    assert result.tree.variables[result.tree.parameters[2].index].of == gutted.decompile.CType.integer(4, true)
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), I386_FP_CODE, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+        let ending = f.blocks.find_index({ block => block.end is .Return { .. } }) ?? fail NotFound {}
+        let returned = f.blocks[ending].end.reads() ?? fail NotFound {}
+        assert f.width(returned) == 4
+        for sample in cases { run_i386_fp_ir(f, sample) }
+    }
+}
+
+test "i386 cdecl stack float and double keep subtraction precision and signed zero before truncation" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86/control_flow-O2", "")?
+        check_i386_fp_parameters(opened.processor, opened.convention, [
+            0xF3, 0x0F, 0x5A, 0x44, 0x24, 0x0C       // cvtss2sd xmm0, dword ptr [esp+12]
+            0xF2, 0x0F, 0x5C, 0x44, 0x24, 0x04       // subsd xmm0, qword ptr [esp+4]
+            0xF2, 0x0F, 0x11, 0x05, 0xFB, 0x5F, 0, 0 // movsd qword ptr [0x5FFB], xmm0
+            0xF2, 0x0F, 0x2C, 0xC0                   // cvttsd2si eax, xmm0
+            0x03, 0x44, 0x24, 0x10                   // add eax, dword ptr [esp+16]
+            0xC3
+        ], [
+            // 5.25 - 1.5 = 3.75, then 3 + 19.
+            .{ right: 0x3FF8_0000_0000_0000, left: 0x40A8_0000, tag: 19, result: 22, difference: .Some(0x400E_0000_0000_0000) }
+            // -1.5 - 3.75 = -5.25, then -5 + 2.
+            .{ right: 0x400E_0000_0000_0000, left: 0xBFC0_0000, tag: 2, result: 0xFFFF_FFFD, difference: .Some(0xC015_0000_0000_0000) }
+            // If right narrows to binary32, this difference rounds to zero.
+            .{ right: 0x3FF0_0000_0000_0001, left: 0x3F80_0000, tag: 7, result: 7, difference: .Some(0xBCB0_0000_0000_0000) }
+            .{ right: 0, left: 0x8000_0000, tag: 13, result: 13, difference: .Some(0x8000_0000_0000_0000) }
+            .{ right: 0x8000_0000_0000_0000, left: 0, tag: 0xFFFF_FFF3, result: 0xFFFF_FFF3, difference: .Some(0) }
+        ])?
+    }
+}
+
+test "i386 cdecl stack double and float feed an ordered x87 comparison in source operand order" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86/control_flow-O2", "")?
+        check_i386_fp_parameters(opened.processor, opened.convention, [
+            0xDD, 0x44, 0x24, 0x04 // fld qword ptr [esp+4]
+            0xD9, 0x44, 0x24, 0x0C // fld dword ptr [esp+12]
+            0xDF, 0xE9             // fucomip st(0), st(1)
+            0xDD, 0xD8             // fstp st(0)
+            0x0F, 0x92, 0xC0       // setb al
+            0x0F, 0xB6, 0xC0       // movzx eax, al
+            0x03, 0x44, 0x24, 0x10 // add eax, dword ptr [esp+16]
+            0xC3
+        ], [
+            .{ right: 0x3FF8_0000_0000_0000, left: 0x40A8_0000, tag: 19, result: 19 }
+            .{ right: 0x3FF8_0000_0000_0000, left: 0xBFC0_0000, tag: 2, result: 3 }
+            .{ right: 0x3FF0_0000_0000_0001, left: 0x3F80_0000, tag: 7, result: 8 }
+            .{ right: 0, left: 0x8000_0000, tag: 13, result: 13 }
+            .{ right: 0x8000_0000_0000_0000, left: 0, tag: 0xFFFF_FFF3, result: 0xFFFF_FFF3 }
+        ])?
+    }
+}

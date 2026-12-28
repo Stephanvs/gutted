@@ -4,6 +4,19 @@ namespace gutted.decompile
 priv const ALL_STACK_SLOTS: (i64, i64) = (std.i64.MIN, std.i64.MAX - 1)
 priv const I386_FRAME_LIMIT: i64 = 0x8000_0000
 
+@derive(Copy)
+priv struct I386StackArgument { offset: i64, volatile: bool = false }
+
+@derive(Copy, Eq)
+priv enum I386StackTransfer { Contiguous, Words }
+
+priv fn I386StackArgument.transfer(part: I386StackArgument, offset: i64, width: u8) -> Option<I386StackTransfer> {
+    if part.volatile { return .None }
+    if width == 8 && offset == part.offset { return .Some(.Contiguous) }
+    if width == 4 && (offset == part.offset || offset == part.offset + 4) { return .Some(.Words) }
+    .None
+}
+
 /// Turns the slots of the stack that only this function can reach into values.
 ///
 /// An address in the frame that goes anywhere but into a load or a store belongs to an object that something
@@ -11,20 +24,26 @@ priv const I386_FRAME_LIMIT: i64 = 0x8000_0000
 /// the registers that the function saved. Everything inside stays in memory.
 priv fn promote_stack(
     mut f: gutted.ir.Function, convention: Convention, saved: [i64], keep_lanes: bool = false,
-    wide_stack: [WideStack] = [],
+    wide_stack: [WideStack] = [], i386_stack: [I386StackArgument] = [],
 ) -> bool {
     let order = f.order()
-    let retained = retained_stack_ranges(f, order)
+    let retained = retained_stack_ranges(f, order, i386_stack)
     if retained == [ALL_STACK_SLOTS] { return false }
-    drop_padding(mut f, convention, order, retained, keep_lanes)
+    drop_padding(mut f, convention, order, retained, keep_lanes, i386_stack)
     let (values, _) = f.live_values(order)
-    let objects = frame_objects(f, order, values, saved, retained)
+    let objects = frame_objects(f, order, values, saved, retained, i386_stack)
     let accesses: Vec<(u32, i64, u32)> = []
+    let pairs: Set<i64> = Set.new()
     let word = convention.word_size.to_i64()
     let first = convention.stack_arguments.to_i64()
     for block in order {
         for effect in f.blocks[block.index].effects {
             let .Some((offset, size)) = slot_of(f, effect, objects) else { continue }
+            let at = i386_stack.partition_point { part => part.offset + 8 <= offset }
+            if at < i386_stack.len() && i386_stack[at].offset <= offset && f.width(f.arg(effect, 0)) == 4 {
+                if pairs.insert(i386_stack[at].offset) { accesses.push((STACK, i386_stack[at].offset, 8)) }
+                continue
+            }
             // Bytes read from the same cdecl slot belong to one incoming argument.
             // Include the low bytes in the place; the actual access keeps its original width.
             let start = if word == 4 && offset >= first { offset - (offset - first) % word } else { offset }
@@ -33,6 +52,7 @@ priv fn promote_stack(
     }
     if accesses.is_empty() { return false }
     let places = new_places(accesses, false, f.blocks.len(), word)
+    if pairs.len() != 0 { merge_i386_stack_words(mut places, pairs) }
     if !wide_stack.is_empty() { seed_wide_arguments(mut places, mut f, wide_stack) }
     for block in order {
         let effects = std.mem.take(mut f.blocks[block.index].effects)
@@ -52,6 +72,23 @@ priv fn promote_stack(
     }
     close_places(mut places, mut f)
     true
+}
+
+/// A cdecl eight-byte argument can have four-byte alignment. Its two places
+/// share one entry input at the base, even when only one word is accessed.
+priv fn merge_i386_stack_words(mut places: Places, pairs: Set<i64>) {
+    let parts = std.mem.take(mut places.ranges)
+    let at = 0u64
+    while at < parts.len() {
+        let part = parts[at]
+        if pairs.contains(part.offset) {
+            places.ranges.push(.{ size: 8, ..part })
+            at += 2
+        } else {
+            places.ranges.push(part)
+            at += 1
+        }
+    }
 }
 
 /// Seed only the promoted bytes. Later stores update these same places, and
@@ -125,8 +162,9 @@ priv fn retains_memory_access(f: gutted.ir.Function, id: gutted.ir.ValueId) -> b
 
 /// Keep observable stack accesses and accesses that may wrap an i386 address in memory,
 /// including direct accesses that overlap them or one another.
-priv fn retained_stack_ranges(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> Vec<(i64, i64)> {
+priv fn retained_stack_ranges(f: gutted.ir.Function, order: [gutted.ir.BlockId], i386_stack: [I386StackArgument] = []) -> Vec<(i64, i64)> {
     let bounds: Vec<(i64, i64)> = []
+    let transfers: Vec<Option<I386StackTransfer>> = Vec.filled(i386_stack.len(), .None)
     let indexed: Vec<(i64, gutted.ir.ValueId, u32, u8)> = []
     let other: Vec<gutted.ir.ValueId> = []
     for block in order {
@@ -142,8 +180,22 @@ priv fn retained_stack_ranges(f: gutted.ir.Function, order: [gutted.ir.BlockId])
                 if address_width == 4 {
                     // This transfer has no single interval in signed stack offsets.
                     if end > I386_FRAME_LIMIT { return [ALL_STACK_SLOTS] }
+                    // A contiguous transfer can touch different bytes from two words at address zero.
+                    let at = i386_stack.partition_point { part => part.offset + 8 <= offset }
+                    let contiguous = false
+                    for i in at..i386_stack.len() {
+                        let part = i386_stack[i]
+                        if part.offset >= end { break }
+                        let transfer: Option<I386StackTransfer> = if retained { .None } else { part.transfer(offset, width) }
+                        if transfer == .Some(.Contiguous) { contiguous = true }
+                        if transfer.is_some() && (transfers[i].is_none() || transfers[i] == transfer) {
+                            transfers[i] = transfer
+                        } else {
+                            bounds.push((part.offset, part.offset + 8))
+                        }
+                    }
                     // ESP is word-aligned. A transfer spanning two words may cross address zero.
-                    if !retained && end <= floor_to(offset, 4) + 4 { continue }
+                    if !retained && (contiguous || end <= floor_to(offset, 4) + 4) { continue }
                 }
                 bounds.push((offset, end))
                 continue
@@ -187,7 +239,7 @@ priv fn retained_stack_ranges(f: gutted.ir.Function, order: [gutted.ir.BlockId])
             bounds.push((start, start + size))
         }
     }
-    cover_indexed_accesses(f, order, [], bounds)
+    cover_indexed_accesses(f, order, [], bounds, i386_stack)
 }
 
 /// Objects are sorted, disjoint, and can have gaps between them.
@@ -201,7 +253,10 @@ priv fn shared_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values
     frame_objects(f, order, values, saved, retained_stack_ranges(f, order))
 }
 
-priv fn frame_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], saved: [i64], retained: [(i64, i64)]) -> Vec<(i64, i64)> {
+priv fn frame_objects(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], saved: [i64], retained: [(i64, i64)],
+    i386_stack: [I386StackArgument] = [],
+) -> Vec<(i64, i64)> {
     if retained.len() == 1 && retained[0] == ALL_STACK_SLOTS { return [ALL_STACK_SLOTS] }
     let starts: Vec<i64> = []
     for id in values {
@@ -255,7 +310,7 @@ priv fn frame_objects(f: gutted.ir.Function, order: [gutted.ir.BlockId], values:
     let bounded_starts = [bound.0 for bound in bounds]
     let objects = join_pieces(f, order, move objects, bounded_starts)
     for range in retained { bounds.push(range) }
-    cover_indexed_accesses(f, order, move objects, bounds)
+    cover_indexed_accesses(f, order, move objects, bounds, i386_stack)
 }
 
 /// Joins neighbors that are parts of one object: a load or a store touches both, or the code only writes to the second,
@@ -319,10 +374,15 @@ priv fn has_bound(starts: [i64], offset: i64) -> bool {
 }
 
 /// Direct accesses connected by overlapping bytes to an indexed or shared object must all stay in memory.
-priv fn cover_indexed_accesses(f: gutted.ir.Function, order: [gutted.ir.BlockId], move objects: Vec<(i64, i64)>, bounds: [(i64, i64)]) -> Vec<(i64, i64)> {
-    if bounds.is_empty() { return move objects }
+priv fn cover_indexed_accesses(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], move objects: Vec<(i64, i64)>, bounds: [(i64, i64)],
+    i386_stack: [I386StackArgument] = [],
+) -> Vec<(i64, i64)> {
+    if bounds.is_empty() && (objects.is_empty() || i386_stack.is_empty()) { return move objects }
     let parts: Vec<(i64, i64, bool)> = [(bound.0, bound.1, true) for bound in bounds]
     for (start, end) in objects { parts.push((start, end, true)) }
+    // Sharing either word keeps the entire argument in memory.
+    for part in i386_stack { parts.push((part.offset, part.offset + 8, false)) }
     for block in order {
         for effect in f.blocks[block.index].effects {
             let .Some(width) = memory_access_width(f, effect) else { continue }
@@ -610,12 +670,17 @@ priv fn incoming_index_limit(f: gutted.ir.Function, positions: [u32], join: u32,
 }
 
 /// Removes stores of registers that hold nothing to the frame. Compilers push any register to make room.
-priv fn drop_padding(mut f: gutted.ir.Function, convention: Convention, order: [gutted.ir.BlockId], retained: [(i64, i64)], keep_lanes: bool) {
+priv fn drop_padding(
+    mut f: gutted.ir.Function, convention: Convention, order: [gutted.ir.BlockId], retained: [(i64, i64)], keep_lanes: bool,
+    i386_stack: [I386StackArgument],
+) {
     for block in order {
         let effects = std.mem.take(mut f.blocks[block.index].effects)
         for effect in effects {
             let is_padding = f.op(effect) is .Store && !retains_memory_access(f, effect) &&
-                frame_offset(f, f.arg(effect, 0)).is_some() && (retained.is_empty() || slot_of(f, effect, retained).is_some()) &&
+                frame_offset(f, f.arg(effect, 0)) is .Some(offset) &&
+                !i386_stack.any({ part => part.offset <= offset && offset < part.offset + 8 }) &&
+                (retained.is_empty() || slot_of(f, effect, retained).is_some()) &&
                 is_nothing(f, convention, f.arg(effect, 1), keep_lanes)
             if !is_padding { f.blocks[block.index].effects.push(effect) }
         }

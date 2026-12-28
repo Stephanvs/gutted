@@ -10,21 +10,36 @@ priv fn scalar_float(of: gutted.model.Type, depth: u32 = 0) -> Option<u8> {
     }
 }
 
+priv fn is_eight_byte_integer(of: gutted.model.Type, depth: u32 = 0) -> bool {
+    if depth >= 64 { return false }
+    match of {
+        .Integer { size: 8, .. } => true,
+        .Const(inner) | .Volatile(inner) => is_eight_byte_integer(inner, depth + 1),
+        _ => false,
+    }
+}
+
 /// Bytes occupied by a scalar. Zero means void or an unsupported type.
 pub fn size_of(of: gutted.model.Type) -> u8 { register_size(of).ok() ?? 0 }
 
-priv fn register_size(of: gutted.model.Type, wide: bool = false, word_size: u8 = 8) -> Result<u8, str> {
+priv fn register_size(of: gutted.model.Type, wide: bool = false, word_size: u8 = 8, fixed_i386: bool = false) -> Result<u8, str> {
     match move model_type(of, 0, word_size) {
         .Ok(value) => {
             let size = value.size()
             if word_size == 4 {
                 if value.is_float() { return .Err("$size-byte floating-point value") }
                 if unspecified_scalar(of) { return .Err("unspecified scalar type") }
+                if fixed_i386 && size == 8 && is_eight_byte_integer(of) { return .Ok(size) }
             }
             if size <= word_size || wide { .Ok(size) } else { .Err("$size-byte integer") }
         },
         .Err(reason) => .Err(move reason),
     }
+}
+
+priv fn parameter_size(of: gutted.model.Type, wide: bool, word_size: u8, fixed_i386: bool) -> Result<u8, str> {
+    if fixed_i386 && scalar_float(of) is .Some(width) { return .Ok(width) }
+    register_size(of, wide, word_size, fixed_i386)
 }
 
 /// A wide parameter that starts in a register can end in another register
@@ -113,12 +128,11 @@ priv fn unspecified_scalar(of: gutted.model.Type, depth: u32 = 0) -> bool {
     }
 }
 
-/// Darwin arm64 packs fixed stack arguments at their natural alignment.
-/// Use the same offset calculation when checking an inferred signature.
+/// Darwin arm64 uses natural alignment. On i386 cdecl eight-byte scalars occupy two four-byte words.
 priv fn next_stack_argument(mut stack: u64, width: u8, packed: bool, word_size: u8 = 8) -> gutted.ir.Input {
-    let stride = if packed { width.to_u64() } else { word_size.to_u64() }
-    let offset = (stack + stride - 1) / stride * stride
-    stack = offset + stride
+    let alignment = if packed { width.to_u64() } else { word_size.to_u64() }
+    let offset = (stack + alignment - 1) / alignment * alignment
+    stack = offset + std.num.max(alignment, width.to_u64())
     .Stack(offset.to_i64())
 }
 
@@ -134,8 +148,13 @@ priv fn bind_signature(abi: Convention, known: gutted.model.Prototype) -> Result
     } else if abi.word_size != 8 { return .Err("${abi.word_size}-byte calling conventions are unsupported") }
     let wide: Option<WideRegisters> = if abi.shared_slots { .None } else { abi.wide }
     let allow_wide = wide.is_some()
-    if prototype_problem(known, allow_wide, abi.word_size) is .Some(reason) { return .Err(move reason) }
-    let width = register_size(known.result, allow_wide, abi.word_size).ok() ?? 0
+    let fixed_i386 = is_i386_cdecl(abi) && !known.variadic
+    if prototype_problem(known, allow_wide, abi.word_size, fixed_i386) is .Some(reason) { return .Err(move reason) }
+    let width = register_size(known.result, allow_wide, abi.word_size, fixed_i386).ok() ?? 0
+    let i386_high: Option<u64> = if fixed_i386 && width == 8 {
+        let .Some(high) = abi.i386_result_high else { return .Err("the i386 integer result requires EDX:EAX") }
+        .Some(high)
+    } else { .None }
     let paired = width == 16 || allow_wide && known.parameters.any({ parameter => register_size(parameter.of, true).ok() == .Some(16) })
     let floating = scalar_float(known.result).is_some()
     let mixed = known.parameters.any({ parameter => scalar_float(parameter.of).is_some() })
@@ -148,7 +167,7 @@ priv fn bind_signature(abi: Convention, known: gutted.model.Prototype) -> Result
         if !known.convention.trim().is_empty() && known.convention != abi.name {
             return .Err("$kind registers are unknown for this calling convention")
         }
-        if (floating || mixed) && abi.float_arguments.is_empty() && !(abi.rv64 && abi.rv64_float_bytes == .Some(0)) {
+        if !fixed_i386 && (floating || mixed) && abi.float_arguments.is_empty() && !(abi.rv64 && abi.rv64_float_bytes == .Some(0)) {
             return .Err("floating-point registers are unknown for this calling convention")
         }
     }
@@ -156,14 +175,14 @@ priv fn bind_signature(abi: Convention, known: gutted.model.Prototype) -> Result
     let bound = BoundSignature {
         result: if fp_result { abi.float_arguments[0] } else { abi.result }, width, floating_result: floating
         result_extension: if abi.rv64 { rv64_extension(known.result, fp_result) } else { .None }
-        result_high: if width == 16 && wide is .Some(registers) { .Some(registers.result_high) } else { .None }
+        result_high: if width == 16 && wide is .Some(registers) { .Some(registers.result_high) } else { i386_high }
         variadic: known.variadic, has_float_parameters: mixed
     }
     let (integers, floats) = (0u64, 0u64)
     let stack = abi.stack_arguments
     for at in 0..known.parameters.len() {
         let of = known.parameters[at].of
-        let width = register_size(of, allow_wide, abi.word_size).ok() ?? 0
+        let width = parameter_size(of, allow_wide, abi.word_size, fixed_i386).ok() ?? 0
         if width == 16 && wide is .Some(registers) {
             let slot = if registers.even && integers % 2 != 0 { integers + 1 } else { integers }
             if slot + 1 < abi.arguments.len() {
@@ -213,11 +232,11 @@ priv fn bind_signature(abi: Convention, known: gutted.model.Prototype) -> Result
     .Ok(move bound)
 }
 
-priv fn prototype_problem(known: gutted.model.Prototype, wide: bool = false, word_size: u8 = 8) -> Option<str> {
-    if register_size(known.result, wide, word_size) is .Err(reason) { return .Some("the result has an unsupported type ($reason)") }
+priv fn prototype_problem(known: gutted.model.Prototype, wide: bool = false, word_size: u8 = 8, fixed_i386: bool = false) -> Option<str> {
+    if register_size(known.result, wide, word_size, fixed_i386) is .Err(reason) { return .Some("the result has an unsupported type ($reason)") }
     if known.parameters.len() > MOST_PARAMETERS { return .Some("the prototype has more than $MOST_PARAMETERS parameters") }
     for at in 0..known.parameters.len() {
-        match register_size(known.parameters[at].of, wide, word_size) {
+        match parameter_size(known.parameters[at].of, wide, word_size, fixed_i386) {
             .Err(reason) => return .Some("parameter ${at + 1} has an unsupported type ($reason)"),
             .Ok(0) => return .Some("parameter ${at + 1} has type void"),
             .Ok(_) => {},
