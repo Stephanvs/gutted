@@ -21,7 +21,7 @@ priv fn descriptive_argument_name(name: str) -> bool {
     true
 }
 
-priv struct NamingSignature { parameters: Vec<Option<(str, CType)>>, variadic: bool }
+priv struct NamingSignature { parameters: Vec<Option<(str, CType)>>, variadic: bool, result: CType }
 
 priv fn naming_signature(mut lens: gutted.model.Lens, target: u64) -> Option<NamingSignature> {
     let (_, known, strength) = prototype_source(mut lens, gutted.model.Address.new(target))?
@@ -29,7 +29,91 @@ priv fn naming_signature(mut lens: gutted.model.Lens, target: u64) -> Option<Nam
     let parameters: Vec<Option<(str, CType)>> = [if descriptive_argument_name(parameter.name) {
         .Some((parameter.name.clone(), signature_type(parameter.of)))
     } else { .None } for parameter in known.parameters]
-    .Some(NamingSignature { parameters: move parameters, variadic: known.variadic })
+    .Some(NamingSignature { parameters: move parameters, variadic: known.variadic, result: signature_type(known.result) })
+}
+
+priv fn getter_name(mut lens: gutted.model.Lens, target: u64, spelling: str) -> Option<str> {
+    let at = gutted.model.Address.new(target)
+    for _ in 0u32..8 {
+        if lens.name_declaration_at(at) is .Some((name, strength)) && !name.text.is_empty() {
+            if !authoritative_declaration(strength) || !(name.role is .Function | .Import | .Export) ||
+                name.text != spelling || !spelling.starts_with("get_") { return .None }
+            let result = spelling[4..]
+            if !descriptive_argument_name(result) || result.starts_with("_") || result.ends_with("_") { return .None }
+            return .Some(result.clone())
+        }
+        at = lens.thunk_at(at)?
+    }
+    .None
+}
+
+priv fn record_naming_clue(mut clues: Map<u32, Option<str>>, variable: u32, move name: str) {
+    match clues.get_view(variable) {
+        .None => clues.insert(variable, .Some(move name)),
+        .Some(.Some(previous)) if previous != name => clues.insert(variable, .None),
+        _ => {},
+    }
+}
+
+/// A getter names the value of an initializer. A later write or an escape of
+/// the variable's address makes that value insufficient to name the variable.
+priv fn add_getter_clues(
+    mut lens: gutted.model.Lens, tree: Tree, syntax: LiveSyntax, eligible: Set<u32>,
+    signatures: Map<u64, Option<NamingSignature>>, source: gutted.ir.Function, mut clues: Map<u32, Option<str>>,
+) {
+    if source.values.len() > SYNTAX_ROWS { return }
+    let initializers: Map<u32, ExpressionId> = Map.new()
+    let declarations: Set<u32> = Set.new()
+    let mutable: Set<u32> = Set.new()
+    for id in syntax.statements {
+        match tree.statements[id.index] {
+            .Declare { variable, value } => {
+                if !eligible.contains(variable.index) { continue }
+                if !declarations.insert(variable.index) { let _ = mutable.insert(variable.index) }
+                if value is .Some(initial) && syntax.references[initial.index] == 1 &&
+                    tree.expressions[initial.index].form is .Call { at: .Some(_), arguments, .. } && arguments.is_empty() {
+                    initializers.insert(variable.index, initial)
+                }
+            },
+            .Assign { to, .. } => {
+                if tree.expressions[to.index].form is .Variable(variable) { let _ = mutable.insert(variable.index) }
+            },
+            _ => {},
+        }
+    }
+    if initializers.len() == 0 { return }
+    for id in syntax.expressions {
+        if tree.expressions[id.index].form is .AddressOf(inner) && tree.expressions[inner.index].form is .Variable(variable) {
+            let _ = mutable.insert(variable.index)
+        }
+    }
+    // Both calls and named address constants can render as Form.Call.
+    let calls: Set<(gutted.ir.OriginId, u64)> = Set.new()
+    for value in source.values {
+        if value.op is .Call && value.width > 0 && value.origin != gutted.ir.NOWHERE &&
+            source.calls.get_view(value.number) is .Some(site) && !site.is_jump && site.target is .Some(target) {
+            let _ = calls.insert((value.origin, target))
+        }
+    }
+    for value in source.values {
+        if value.op is .Constant && value.width == 8 { let _ = calls.remove((value.origin, value.number)) }
+    }
+    let names: Map<u64, Option<str>> = Map.new()
+    for variable in initializers.keys_view() {
+        if mutable.contains(variable) || tree.parameters.contains(VariableId { index: variable }) { continue }
+        let declared = tree.variables[variable]
+        if declared.name != OTHER || declared.count.is_some() { continue }
+        let .Some(initial) = initializers.get_view(variable) else { continue }
+        let expression = tree.expressions[initial.index]
+        let .Call { name, at: .Some(target), .. } = expression.form else { continue }
+        let .Some(.Some(signature)) = signatures.get_view(target) else { continue }
+        if signature.variadic || !signature.parameters.is_empty() || signature.result.size() == 0 ||
+            signature.result != expression.of || declared.of != expression.of || !calls.contains((expression.origin, target)) { continue }
+        if !names.contains(target) {
+            names.insert(target, if name.len() <= LONGEST_SUGGESTED_NAME + 4 { getter_name(mut lens, target, name) } else { .None })
+        }
+        if names.get_view(target) is .Some(.Some(result)) { record_naming_clue(mut clues, variable, result.clone()) }
+    }
 }
 
 /// Both explicit casts and the implicit conversion at the call must preserve the value.
@@ -71,7 +155,7 @@ priv fn naming_collision(taken: Set<str>, name: str) -> bool {
     decimal_name_suffix(name[split + 1..]) && taken.contains(name[..split])
 }
 
-priv fn suggest_variable_names(mut lens: gutted.model.Lens, mut tree: Tree, edits: [(u32, str)]) {
+priv fn suggest_variable_names(mut lens: gutted.model.Lens, mut tree: Tree, edits: [(u32, str)], source: gutted.ir.Function) {
     if tree.statements.len() > SYNTAX_ROWS || tree.expressions.len() > SYNTAX_ROWS || tree.variables.len() > SYNTAX_ROWS ||
         tree.body.len() > SYNTAX_ROWS || tree.parameters.len() > MOST_PARAMETERS || edits.len() > SYNTAX_ROWS { return }
     let edited: Set<u32> = Set.new()
@@ -126,13 +210,10 @@ priv fn suggest_variable_names(mut lens: gutted.model.Lens, mut tree: Tree, edit
             let .Some((name, of)) = signature.parameters[i] else { continue }
             let .Some(variable) = argument_variable(tree, arguments[i], of) else { continue }
             if !eligible.contains(variable.index) { continue }
-            match clues.get_view(variable.index) {
-                .None => clues.insert(variable.index, .Some(name.clone())),
-                .Some(.Some(previous)) if previous != name => clues.insert(variable.index, .None),
-                _ => {},
-            }
+            record_naming_clue(mut clues, variable.index, name.clone())
         }
     }
+    add_getter_clues(mut lens, tree, syntax, eligible, signatures, source, mut clues)
     if lens.is_exhausted() { return }
 
     let unique: Set<str> = Set.new()
