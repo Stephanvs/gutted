@@ -82,5 +82,7 @@ float indexed_union_read(const struct RecordGroup *p, unsigned index);
 unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned value);
 unsigned read_mode(const struct RecordFlags *p);
 void write_mode(struct RecordFlags *p, unsigned value);
+unsigned long long scan_bytes(const char *src);
+unsigned long long scan_report(char *src);
 
 #endif

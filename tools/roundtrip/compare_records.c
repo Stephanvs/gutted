@@ -31,6 +31,8 @@
 #define indexed_union_write recovered_indexed_union_write
 #define read_mode recovered_read_mode
 #define write_mode recovered_write_mode
+#define scan_bytes recovered_scan_bytes
+#define scan_report recovered_scan_report
 #include <recovered.h>
 #undef update_sample
 #undef update_pair
@@ -60,6 +62,8 @@
 #undef indexed_union_write
 #undef read_mode
 #undef write_mode
+#undef scan_bytes
+#undef scan_report
 
 _Static_assert(sizeof(struct Frame) == sizeof(struct struct_Frame), "Frame size");
 _Static_assert(_Alignof(struct Frame) == _Alignof(struct struct_Frame), "Frame alignment");
@@ -103,6 +107,32 @@ static int failed(const char *name, unsigned vector)
 {
     fprintf(stderr, "%s differed on vector %u\n", name, vector);
     return 1;
+}
+
+static int compare_scans(void)
+{
+    static const unsigned lengths[] = { 0, 1, 2, 3, 7, 15, 31, 63, 127, 128, 254, 255, 256, 299 };
+    struct { unsigned char before[8]; char data[320]; unsigned char after[8]; } original, recovered, expected;
+
+    for (unsigned vector = 0; vector < sizeof lengths / sizeof *lengths; ++vector) {
+        unsigned length = lengths[vector];
+        memset(&expected, 0xa5, sizeof expected);
+        for (unsigned j = 0; j < sizeof expected.data; ++j)
+            expected.data[j] = (char)(1u + ((j * 73u + vector * 41u) % 255u));
+        expected.data[length] = 0;
+        memcpy(&original, &expected, sizeof original);
+        memcpy(&recovered, &expected, sizeof recovered);
+        if (scan_bytes(original.data) != length || recovered_scan_bytes(recovered.data) != length ||
+            memcmp(&original, &expected, sizeof original) || memcmp(&recovered, &expected, sizeof recovered))
+            return failed("scan_bytes", vector);
+        unsigned long long original_result = scan_report(original.data);
+        unsigned long long recovered_result = recovered_scan_report(recovered.data);
+        expected.data[0] = (char)length;
+        if (original_result != length || recovered_result != length ||
+            memcmp(&original, &expected, sizeof original) || memcmp(&recovered, &expected, sizeof recovered))
+            return failed("scan_report", vector);
+    }
+    return 0;
 }
 
 int main(void)
@@ -295,6 +325,8 @@ int main(void)
                 return failed("indexed_union_write", i);
         }
     }
+    if (compare_scans())
+        return 1;
     puts("65536 record vectors passed");
     return 0;
 }

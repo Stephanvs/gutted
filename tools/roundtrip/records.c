@@ -37,3 +37,19 @@ float indexed_union_read(const struct RecordGroup *p, unsigned index) { return p
 unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned value) { return p->values[index].bits = value + 3u; }
 unsigned read_mode(const struct RecordFlags *p) { return p->mode; }
 void write_mode(struct RecordFlags *p, unsigned value) { p->mode = value; }
+
+unsigned long long scan_bytes(const char *src)
+{
+    unsigned long long i = 0;
+    while (src[i])
+        ++i;
+    return i;
+}
+unsigned long long scan_report(char *src)
+{
+    unsigned long long i = 0;
+    while (src[i])
+        ++i;
+    src[0] = (char)i;
+    return i;
+}

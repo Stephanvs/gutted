@@ -1,0 +1,173 @@
+namespace gutted.decompile
+
+priv struct InlineStrlenCase {
+    comparison: Option<gutted.ir.Op> = .None
+    test_byte: u64 = 0
+    split: bool = false
+    reversed: bool = false
+    stride: u64 = 1
+}
+
+priv fn inline_strlen_fixture(example: InlineStrlenCase = .{}) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x100)
+    let base = f.input(.Register(0), 8)
+    let report = f.push(.Constant, 8, [], 0x300, gutted.ir.NOWHERE)
+    let initial_origin = f.one_origin(0x104)
+    let zero = f.push(.Constant, 8, [], 0, initial_origin)
+    let stride = f.push(.Constant, 8, [], example.stride, gutted.ir.NOWHERE)
+    let index = f.push(.Phi, 8, [zero, zero], 0, initial_origin)
+    let address = f.push(.Add, 8, [base, index], 0, f.one_origin(0x108))
+    let byte = f.push(.Load, 1, [address], 0, f.one_origin(0x10c))
+    let next = f.push(.Add, 8, [index, stride], 0, f.one_origin(0x110))
+    f.set_args(index, [zero, next])
+
+    let condition = if example.comparison is .Some(op) {
+        let sentinel = f.push(.Constant, 1, [], example.test_byte, gutted.ir.NOWHERE)
+        f.push(op, 1, [byte, sentinel], 0, f.one_origin(0x114))
+    } else { byte }
+    let head = gutted.ir.BlockId { index: 1 }
+    let back = if example.split { gutted.ir.BlockId { index: 2 } } else { head }
+    let done = gutted.ir.BlockId { index: if example.split { 3 } else { 2 } }
+    let continues_on_true = example.comparison != .Some(.Eq)
+    let (yes, no) = if continues_on_true != example.reversed { (back, done) } else { (done, back) }
+    let before = f.push(.Store, 0, [report, zero], 0, f.one_origin(0x100))
+    let after = f.push(.Store, 0, [report, index], 0, f.one_origin(0x120))
+    f.blocks.push(.{ effects: [before], end: .Jump(head) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, back], phis: [index], effects: [byte],
+        end: .Branch { condition, yes, no }, end_origin: f.one_origin(0x118) })
+    if example.split { f.blocks.push(.{ before: [head], end: .Jump(head), end_origin: f.one_origin(0x11c) }) }
+    f.blocks.push(.{ before: [head], effects: [after], end: .Return { value: .Some(index) } })
+    assert f.faults() == []
+    (move f, base)
+}
+
+priv fn inline_strlen_bases(base: gutted.ir.ValueId) -> Set<gutted.ir.ValueId> {
+    let bases: Set<gutted.ir.ValueId> = Set.new()
+    let _ = bases.insert(base)
+    bases
+}
+
+test "inline strlen recognizes byte and zero comparisons on direct and split backedges" {
+    let rules = gutted.ir.Rules.none()
+    for comparison in [Option<gutted.ir.Op>.None, .Some(.Eq), .Some(.Ne)] {
+        for split in [false, true] {
+            let (f, base) = inline_strlen_fixture(.{ comparison, split })
+            let view = strlen_view(f, rules, inline_strlen_bases(base)) ?? fail NotFound {}
+            assert view.faults() == []
+            let order = view.order()
+            let effects: Vec<gutted.ir.ValueId> = []
+            for block in order {
+                let part = view.blocks[block.index]
+                assert part.phis.is_empty()
+                assert part.end is .Jump(_) | .Return { .. }
+                for id in part.effects { effects.push(id) }
+            }
+            assert [view.op(id) for id in effects] == [.Store, .Named, .Store]
+            let builtin = effects[1]
+            let value = view.values[builtin.index]
+            assert view.names[value.number] == "__builtin_strlen" && value.width == 8
+            assert view.args(builtin).len() == 1
+            let argument = view.arg(builtin, 0)
+            assert view.op(argument) == .Input && view.width(argument) == 8
+            assert view.inputs[view.values[argument.index].number] == .Register(0)
+            assert view.arg(effects[2], 1) == builtin
+            assert view.first_address(view.values[effects[0].index].effect_origin) == .Some(0x100)
+            assert view.first_address(view.values[effects[2].index].effect_origin) == .Some(0x120)
+            let last = order[order.len() - 1]
+            assert view.blocks[last.index].end is .Return { value: .Some(id) } && id == builtin
+            let origins = view.addresses(value.origin)
+            for address in [0x104u64, 0x10c, 0x110, 0x118] { assert origins.contains(address) }
+
+            assert f.blocks[1].end is .Branch { .. } && f.op(f.blocks[1].effects[0]) == .Load
+            for length in 0u64..4 {
+                let world = gutted.ir.World.new()
+                for offset in 0..length { world.write(0x200 + offset, 0x81) }
+                world.write(0x201 + length, 0xff)
+                assert f.run([0x200], mut world, 16) == .Returned(.Some(length))
+                assert world.load(0x300, 8) == length
+            }
+        }
+    }
+}
+
+test "inline strlen preserves volatile and explicitly retained reads" {
+    let (f, base) = inline_strlen_fixture()
+    let bases = inline_strlen_bases(base)
+    let rules = gutted.ir.Rules.none()
+    let byte = f.blocks[1].effects[0]
+    f.preserve_reads()
+    assert f.faults() == [] && strlen_view(f, rules, bases).is_none()
+    f.mark_volatile(byte)
+    assert f.faults() == [] && strlen_view(f, rules, bases).is_none()
+}
+
+test "inline strlen cancels an initial minus one only with the matching displacement" {
+    let rules = gutted.ir.Rules.none()
+    for grouping in 0u32..3 {
+        let (f, base) = inline_strlen_fixture(.{ split: true })
+        let bases = inline_strlen_bases(base)
+        let index = f.blocks[1].phis[0]
+        let load = f.blocks[1].effects[0]
+        let next = f.arg(index, 1)
+        let one = f.arg(next, 1)
+        let minus_one = f.push(.Constant, 8, [], std.u64.MAX, gutted.ir.NOWHERE)
+        f.set_args(index, [minus_one, next])
+        assert strlen_view(f, rules, bases).is_none()
+        let address = match grouping {
+            0 => f.push(.Add, 8, [base, next], 0, gutted.ir.NOWHERE),
+            1 => f.push(.Add, 8, [one, f.arg(load, 0)], 0, gutted.ir.NOWHERE),
+            _ => {
+                let offset = f.push(.Add, 8, [one, base], 0, gutted.ir.NOWHERE)
+                f.push(.Add, 8, [index, offset], 0, gutted.ir.NOWHERE)
+            },
+        }
+        f.set_args(load, [address])
+        f.blocks[3].end = .Return { value: .Some(next) }
+        assert f.faults() == []
+        let view = strlen_view(f, rules, bases) ?? fail NotFound {}
+        let order = view.order()
+        let last = view.blocks[order[order.len() - 1].index]
+        let .Return { value: .Some(length) } = last.end else { fail NotFound {} }
+        assert view.op(length) == .Named
+        let stored = view.arg(last.effects[last.effects.len() - 1], 1)
+        assert view.op(stored) == .Sub && view.arg(stored, 0) == length && view.constant(view.arg(stored, 1)) == .Some(1)
+        let world = gutted.ir.World.new()
+        assert f.run([0x200], mut world, 16) == .Returned(.Some(0))
+        assert world.load(0x300, 8) == std.u64.MAX
+    }
+}
+
+test "inline strlen requires unit stride and the nonzero edge to continue" {
+    let rules = gutted.ir.Rules.none()
+    for example in [
+        InlineStrlenCase { stride: 2 }
+        .{ reversed: true }
+        .{ comparison: .Some(.Eq), reversed: true }
+        .{ comparison: .Some(.Ne), test_byte: 1 }
+        .{ comparison: .Some(.SignedLess) }
+    ] {
+        let (f, base) = inline_strlen_fixture(example)
+        assert strlen_view(f, rules, inline_strlen_bases(base)).is_none()
+    }
+}
+
+test "inline strlen requires the approved input as its base" {
+    let (f, _) = inline_strlen_fixture()
+    let other = f.input(.Register(8), 8)
+    assert strlen_view(f, gutted.ir.Rules.none(), inline_strlen_bases(other)).is_none()
+}
+
+test "inline strlen rejects extra loop effects and an escaping load" {
+    let (f, base) = inline_strlen_fixture()
+    let bases = inline_strlen_bases(base)
+    let rules = gutted.ir.Rules.none()
+    let byte = f.blocks[1].effects[0]
+    let after = f.blocks[2].effects[0]
+    let report = f.arg(after, 0)
+    let extra = f.push(.Store, 0, [report, byte], 0, f.one_origin(0x116))
+    f.blocks[1].effects.push(extra)
+    assert f.faults() == [] && strlen_view(f, rules, bases).is_none()
+    f.blocks[1].effects = [byte]
+    f.set_args(after, [report, byte])
+    assert f.faults() == [] && strlen_view(f, rules, bases).is_none()
+}

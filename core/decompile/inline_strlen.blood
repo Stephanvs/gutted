@@ -1,0 +1,135 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct StringLengthLoop {
+    head: gutted.ir.BlockId
+    latch: gutted.ir.BlockId
+    exit: gutted.ir.BlockId
+    counter: gutted.ir.ValueId
+    step: gutted.ir.ValueId
+    load: gutted.ir.ValueId
+    base: gutted.ir.ValueId
+    preincrement: bool
+}
+
+/// A rendering copy can name the scan without introducing a machine call in the analyzed IR.
+priv fn strlen_view(f: gutted.ir.Function, rules: gutted.ir.Rules, bases: Set<gutted.ir.ValueId>) -> Option<gutted.ir.Function> {
+    if bases.is_empty() { return .None }
+    let loops = simple_loops(f)
+    if loops.is_empty() { return .None }
+    let uses = count_uses(f)
+    let scans: Vec<StringLengthLoop> = []
+    for candidate in loops {
+        if string_length_loop(f, candidate, bases, uses) is .Some(scan) { scans.push(scan) }
+    }
+    if scans.is_empty() { return .None }
+
+    let source = f.clone()
+    for scan in scans {
+        let block = source.blocks[scan.head.index]
+        let origin = source.join_origins(source.values[scan.load.index].source_origin(), block.end_origin)
+        origin = source.join_origins(origin, source.values[scan.counter.index].origin)
+        origin = source.join_origins(origin, source.values[scan.step.index].origin)
+        let name = source.names.len()
+        source.names.push("__builtin_strlen")
+        let length = source.push(.Named, 8, [scan.base], name, origin)
+        source.blocks[scan.head.index].effects = [length]
+        source.blocks[scan.head.index].end = .Jump(scan.exit)
+        source.drop_edge(scan.latch, scan.head)
+        // Block merging would otherwise forward the one remaining phi input (zero).
+        source.blocks[scan.head.index].phis.clear()
+        if scan.preincrement {
+            // The final increment returns the length. A separate use of the
+            // incoming counter still observes length - 1, even for an empty string.
+            let one = source.push(.Constant, 8, [], 1, origin)
+            let previous = source.push(.Sub, 8, [length, one], 0, origin)
+            source.redirect(scan.counter, previous)
+            source.redirect(scan.step, length)
+        } else {
+            source.redirect(scan.counter, length)
+        }
+    }
+    source = source.simplify(rules)
+    split_edges(mut source)
+    if !source.faults().is_empty() { return .None }
+    .Some(move source)
+}
+
+priv fn string_length_loop(
+    f: gutted.ir.Function, candidate: SimpleLoop, bases: Set<gutted.ir.ValueId>, uses: [u32],
+) -> Option<StringLengthLoop> {
+    let head = f.blocks[candidate.head.index]
+    if head.phis.len() != 1 || head.effects.len() != 1 { return .None }
+    let counter = head.phis[0]
+    if f.width(counter) != 8 { return .None }
+    let start = f.constant(f.arg(counter, candidate.in_edge))?
+    if start != 0 && start != std.u64.MAX { return .None }
+    let preincrement = start != 0
+    let step = f.arg(counter, candidate.back_edge)
+    let stride = other_addend(f, step, counter)?
+    if f.constant(stride) != .Some(1) { return .None }
+
+    let load = head.effects[0]
+    if f.op(load) != .Load || f.width(load) != 1 || f.values[load.index].access != .Ordinary || uses[load.index] != 1 { return .None }
+    let base = scan_base(f, f.arg(load, 0), counter, start)?
+    if !bases.contains(base) { return .None }
+
+    let .Branch { condition, yes, no } = head.end else { return .None }
+    let nonzero = nonzero_byte_test(f, condition, load, uses)?
+    let (repeat, exit) = if nonzero { (yes, no) } else { (no, yes) }
+    if repeat == exit || exit == candidate.head || repeat != candidate.latch { return .None }
+    if repeat != candidate.head && is_passage(f, repeat, candidate.head) != .Some(candidate.head) { return .None }
+
+    .Some(StringLengthLoop { head: candidate.head, latch: candidate.latch, exit, counter, step, load, base, preincrement })
+}
+
+/// Normalizing a counter can leave (base + 1) + (i - 1). Require exactly
+/// one base and one counter, with all offsets cancelling at the first read.
+@overflow(wrap)
+priv fn scan_base(
+    f: gutted.ir.Function, address: gutted.ir.ValueId, counter: gutted.ir.ValueId, start: u64,
+) -> Option<gutted.ir.ValueId> {
+    let base: Option<gutted.ir.ValueId> = .None
+    let index = false
+    let displacement = start
+    let open: Vec<gutted.ir.ValueId> = [address]
+    for _ in 0..9 {
+        let .Some(id) = open.try_pop() else { break }
+        if f.width(id) != 8 { return .None }
+        if id == counter && !index { index = true }
+        else if f.op(id) == .Input && base.is_none() { base = .Some(id) }
+        else if f.op(id) == .Add {
+            open.push(f.arg(id, 0))
+            open.push(f.arg(id, 1))
+        }
+        else if f.op(id) == .Sub {
+            displacement -= f.constant(f.arg(id, 1))?
+            open.push(f.arg(id, 0))
+        } else { displacement += f.constant(id)? }
+    }
+    if open.is_empty() && index && displacement == 0 { base } else { .None }
+}
+
+priv fn other_addend(f: gutted.ir.Function, addition: gutted.ir.ValueId, known: gutted.ir.ValueId) -> Option<gutted.ir.ValueId> {
+    if f.op(addition) != .Add || f.width(addition) != 8 { return .None }
+    let (left, right) = (f.arg(addition, 0), f.arg(addition, 1))
+    if left == known { .Some(right) } else if right == known { .Some(left) } else { .None }
+}
+
+/// Whether the true branch follows a nonzero byte. The checked byte and its
+/// test must have no other consumers when the original scan is removed.
+priv fn nonzero_byte_test(
+    f: gutted.ir.Function, condition: gutted.ir.ValueId, load: gutted.ir.ValueId, uses: [u32],
+) -> Option<bool> {
+    if condition == load { return .Some(true) }
+    let op = f.op(condition)
+    if !(op is .Eq | .Ne) || uses[condition.index] != 1 { return .None }
+    let (left, right) = (f.arg(condition, 0), f.arg(condition, 1))
+    let value = if f.constant(right) == .Some(0) { left } else if f.constant(left) == .Some(0) { right } else { return .None }
+    while f.op(value) is .SignExtend | .ZeroExtend {
+        let inner = f.arg(value, 0)
+        if uses[value.index] != 1 || f.width(inner) >= f.width(value) { return .None }
+        value = inner
+    }
+    if value == load { .Some(op == .Ne) } else { .None }
+}
