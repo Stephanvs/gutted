@@ -54,14 +54,20 @@ priv fn x87_exact_storage(f: gutted.ir.Function, value: gutted.ir.ValueId, sourc
     true
 }
 
-/// When the last operation is an exact widening, the value already has
-/// its declared precision. Emit the nominal expression in the C view while
-/// keeping the actual ST0 bits in every executable stage.
-priv fn x87_return_view(f: gutted.ir.Function, size: u8, rules: gutted.ir.Rules) -> Option<gutted.ir.Function> {
-    if f.float_result != .Some(10) || !(size is 4 | 8) || !f.calls.is_empty() || f.blocks.len() != 1 { return .None }
-    let block = f.blocks[0]
-    let .Return { value: .Some(returned) } = block.end else { return .None }
-    if block.effects.is_empty() || !block.before.is_empty() { return .None }
+priv fn x87_widened_input(f: gutted.ir.Function, wide: gutted.ir.ValueId, size: u8) -> Option<gutted.ir.ValueId> {
+    if f.extended_float(wide) != .Some(.FloatFromFloat) ||
+        f.float_widths.lookup(f.values[wide.index].number) != .Some(.{ inputs: [size.to_u32()], output: 10 }) { return .None }
+    let input = f.settled(f.arg(wide, 0))
+    if f.width(input) == size { .Some(input) } else { .None }
+}
+
+/// The conversion and optional sign operation must be the final effects
+/// on this edge. Earlier effects, including stores, remain in their order.
+priv fn nominal_x87_edge(
+    f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, returned: gutted.ir.ValueId, size: u8,
+) -> Option<(gutted.ir.ValueId, gutted.ir.OriginId)> {
+    let block = f.blocks[at.index]
+    if block.effects.is_empty() { return .None }
     let last = block.effects[block.effects.len() - 1]
     if !x87_exact_storage(f, returned, last) { return .None }
     let operation = f.extended_float(last)?
@@ -73,24 +79,61 @@ priv fn x87_return_view(f: gutted.ir.Function, size: u8, rules: gutted.ir.Rules)
         if !x87_exact_storage(f, f.arg(last, 0), previous) { return .None }
         previous
     } else { last }
-    if f.extended_float(wide) != .Some(.FloatFromFloat) ||
-        f.float_widths.lookup(f.values[wide.index].number) != .Some(.{ inputs: [size.to_u32()], output: 10 }) { return .None }
-    let input = f.settled(f.arg(wide, 0))
-    if f.width(input) != size { return .None }
-    let view = f.clone()
+    let input = x87_widened_input(f, wide, size)?
     let origin = view.join_origins(f.values[returned.index].origin, f.values[last.index].origin)
     origin = view.join_origins(origin, f.values[wide.index].origin)
-    view.blocks[0].effects.retain { id => id != last && id != wide }
-    let value = if sign {
-        let id = ordered_effect(mut view, gutted.ir.ENTRY, operation, size, [input], 0, origin)
-        view.values[id.index].effect_origin = f.values[last.index].effect_origin
-        id
-    } else {
-        view.values[input.index].origin = view.join_origins(f.values[input.index].origin, origin)
-        input
+    view.blocks[at.index].effects.truncate(block.effects.len() - if sign { 2 } else { 1 })
+    if !sign { return .Some((input, origin)) }
+    let value = ordered_effect(mut view, at, operation, size, [input], 0, origin)
+    view.values[value.index].effect_origin = f.values[last.index].effect_origin
+    .Some((value, origin))
+}
+
+/// A shared return can use a narrower phi if every incoming edge supplies
+/// its own exact widening and cannot continue to another destination.
+priv fn nominal_x87_join(
+    f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, returned: gutted.ir.ValueId, size: u8,
+) -> Option<gutted.ir.ValueId> {
+    let finish = f.blocks[at.index]
+    if finish.phis != [returned] || finish.before.len() < 2 || f.width(returned) != 16 { return .None }
+    let values: Vec<gutted.ir.ValueId> = []
+    let origin = view.join_origins(f.values[returned.index].origin, finish.end_origin)
+    for i in 0..finish.before.len() {
+        let from = finish.before[i]
+        if from == at || f.blocks[from.index].end != .Jump(at) { return .None }
+        let (input, part) = nominal_x87_edge(f, mut view, from, f.arg(returned, i.to_u32()), size)?
+        values.push(input)
+        origin = view.join_origins(origin, part)
+        origin = view.join_origins(origin, f.blocks[from.index].end_origin)
     }
-    view.blocks[0].end = .Return { value: .Some(value) }
+    let nominal = view.push(.Phi, size, values, 0, origin)
+    view.blocks[at.index].phis = [nominal]
+    .Some(nominal)
+}
+
+/// Only the C view uses the nominal precision. A single unproved exit
+/// retains the raw ST0 result and the precision warning for the function.
+priv fn x87_return_view(f: gutted.ir.Function, size: u8, rules: gutted.ir.Rules) -> Option<gutted.ir.Function> {
+    if f.float_result != .Some(10) || !(size is 4 | 8) || !f.calls.is_empty() { return .None }
+    let view = f.clone()
+    let found = false
+    for at in f.order() {
+        let block = f.blocks[at.index]
+        let .Return { value } = block.end else { continue }
+        let returned = value?
+        let nominal = if block.effects.is_empty() {
+            nominal_x87_join(f, mut view, at, returned, size)?
+        } else {
+            let (input, origin) = nominal_x87_edge(f, mut view, at, returned, size)?
+            view.values[input.index].origin = view.join_origins(view.values[input.index].origin, origin)
+            input
+        }
+        view.blocks[at.index].end = .Return { value: .Some(nominal) }
+        found = true
+    }
+    if !found { return .None }
     view.float_result = .Some(size)
+    if !view.faults().is_empty() { return .None }
     view = view.simplify(rules)
     if !view.faults().is_empty() { return .None }
     .Some(move view)
