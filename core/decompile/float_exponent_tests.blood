@@ -1,0 +1,109 @@
+namespace gutted.decompile
+
+priv const EXPONENT_LIMITS: [(u8, u64, u64, str); 2] = [
+    (4, 0x0080_0000, 0x7f80_0000, "float"),
+    (8, 0x0010_0000_0000_0000, 0x7ff0_0000_0000_0000, "double"),
+]
+
+priv fn exponent_mask_test(width: u8, register: u64, mask: u64, limit: u64, op: gutted.ir.Op,
+    reverse: bool = false, commute: bool = false, shift: u64 = 0)
+    -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let input = f.input(.Register(register), width)
+    if shift != 0 {
+        let count = f.push(.Constant, width, [], shift, gutted.ir.NOWHERE)
+        input = f.push(.Shr, width, [input, count], 0, f.one_origin(64))
+    }
+    let factor = f.push(.Constant, width, [], mask, gutted.ir.NOWHERE)
+    let bits = f.push(.And, width, if commute { [factor, input] } else { [input, factor] }, 0, f.one_origin(68))
+    let bound = f.push(.Constant, width, [], limit, gutted.ir.NOWHERE)
+    let flag = f.push(op, 1, if reverse { [bound, bits] } else { [bits, bound] }, 0, f.one_origin(72))
+    let result = f.push(.ZeroExtend, 4, [flag], 0, f.one_origin(76))
+    f.blocks.push(.{ end: .Return { value: .Some(result) } })
+    (move f, bits)
+}
+
+test "float exponent masks recover finite and nonfinite tests at both precisions" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    let program = gutted.model.Program.new([], [])
+    for (width, least, infinity, scalar) in EXPONENT_LIMITS {
+        let sign = gutted.ir.sign_of(width)
+        for (op, bound, reverse, inverted) in [
+            (gutted.ir.Op.Ne, infinity, false, false), (.Ne, infinity, true, false),
+            (.Eq, infinity, false, true), (.Eq, infinity, true, true),
+            (.Less, infinity, false, false), (.LessEqual, infinity - least, false, false),
+            (.Less, infinity - least, true, true), (.LessEqual, infinity, true, true),
+        ] {
+            for commute in [false, true] {
+                let (f, _) = exponent_mask_test(width, 16, infinity, bound, op, reverse, commute)
+                assert f.faults() == []
+                for magnitude in [0u64, 1, least - 1, least, infinity - 1, infinity, infinity + 1,
+                    infinity + (least >> 1), sign - 1] {
+                    let expected = if (magnitude < infinity) != inverted { 1u64 } else { 0u64 }
+                    for polarity in [0u64, sign] {
+                        let world = gutted.ir.World.new()
+                        assert f.run([magnitude | polarity], mut world, 1) == .Returned(.Some(expected))
+                    }
+                }
+                let inputs = float_inputs(f, abi) ?? fail NotFound {}
+                let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, inputs)
+                let relation = if inverted { "==" } else { "!=" }
+                let text = tree.write_c(source).text
+                assert text.contains("($scalar a)") && text.contains("return isfinite(a) $relation 0;")
+                assert tree.expressions.any({ exp => exp.form is .Call { name: "isfinite", .. } &&
+                    source.addresses(exp.origin) == [68, 72] })
+            }
+        }
+    }
+}
+
+test "float exponent comparisons against a shifted all-ones field classify finiteness" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    let program = gutted.model.Program.new([], [])
+    for (width, least, infinity, scalar) in EXPONENT_LIMITS {
+        let maximum = infinity / least
+        let shift = if width == 4 { 23u64 } else { 52u64 }
+        let (f, _) = exponent_mask_test(width, 16, maximum, maximum, .Ne, true, true, shift)
+        assert f.faults() == []
+        let inputs = float_inputs(f, abi) ?? fail NotFound {}
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, inputs)
+        let text = tree.write_c(source).text
+        assert text.contains("($scalar a)") && text.contains("return isfinite(a) != 0;")
+        assert tree.expressions.any({ exp => exp.form is .Call { name: "isfinite", .. } &&
+            source.addresses(exp.origin) == [64, 68, 72] })
+    }
+}
+
+test "float exponent masks preserve raw integer and shared exponent uses" {
+    let abi = return_abi()
+    abi.float_arguments = [16]
+    for (width, least, infinity, scalar) in EXPONENT_LIMITS {
+        for (register, mask, bound, op) in [
+            (0u64, infinity, infinity, gutted.ir.Op.Ne),
+            (16, infinity | 1, infinity, .Ne),
+            (16, infinity - least, infinity - least, .Ne),
+            (16, infinity, infinity - least, .Less),
+            (16, infinity, infinity + 1, .Less),
+        ] {
+            let (f, _) = exponent_mask_test(width, register, mask, bound, op)
+            assert f.faults() == [] && float_inputs(f, abi).is_none()
+        }
+        let (f, bits) = exponent_mask_test(width, 16, infinity, infinity, .Ne)
+        let address = f.push(.Constant, 8, [], 128, gutted.ir.NOWHERE)
+        let store = f.push(.Store, 0, [address, bits], 0, f.one_origin(80))
+        f.blocks[0].effects.push(store)
+        assert f.faults() == [] && float_inputs(f, abi).is_none()
+
+        f.address = 64
+        let program = gutted.model.Program.new([], [("person", .Stated)])
+        says(mut program, "person", 0, [.Prototype { at: at(64), prototype: .{
+            result: .Integer { signed: true, size: 4 }, parameters: [.{ name: "value", of: .Float(width) }],
+        } }])
+        let layout = InputLayout { places: [.Register(16)] }
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, layout)
+        let text = tree.write_c(source).text
+        assert text.contains("($scalar value)") && !text.contains("isfinite(") && text.contains(" & ")
+    }
+}
