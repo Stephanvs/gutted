@@ -4,20 +4,126 @@ namespace gutted.ir
 /// low subtraction has no borrow. Its final carry means y <= x.
 priv fn carry_order(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
     if width != 1 || args.len() != 2 || b.f.width(args[0]) != 1 || b.f.width(args[1]) != 1 { return .None }
-    if op is .Or { return b.compare_carry_order(args, .None, false, [], origin) }
+    if op is .Or {
+        if b.compare_literal_carry_order(args, .None, false, [], origin) is .Some(id) { return .Some(id) }
+        return b.compare_carry_order(args, .None, false, [], origin)
+    }
     if !(op is .Eq | .Ne | .Xor) { return .None }
     for (flags, gate) in [(args[0], args[1]), (args[1], args[0])] {
         if b.f.values[flags.index].count != 2 { continue }
         let pair = [b.f.arg(flags, 0), b.f.arg(flags, 1)]
         if b.f.op(flags) is .Or && b.f.constant(gate) is .Some(bit) && bit <= 1 {
             let inverted = (op is .Eq) == (bit == 0)
+            if b.compare_literal_carry_order(pair, .None, inverted, [flags, gate], origin) is .Some(id) { return .Some(id) }
             return b.compare_carry_order(pair, .None, inverted, [flags, gate], origin)
         }
         if b.f.op(flags) is .Xor && b.f.op(gate) is .SignedLess {
+            if b.compare_literal_carry_order(pair, .Some(gate), op is .Eq, [flags], origin) is .Some(id) { return .Some(id) }
             return b.compare_carry_order(pair, .Some(gate), op is .Eq, [flags], origin)
         }
     }
     .None
+}
+
+priv fn Builder.compare_literal_carry_order(mut b: Builder, flags: [ValueId], sign: Option<ValueId>, inverted: bool, joins: [ValueId], origin: OriginId) -> Option<ValueId> {
+    let signed = sign.is_some()
+    let base_kind: Op = if signed { .SignedBorrow } else { .Less }
+    let step_kind: Op = if signed { .SignedCarry } else { .Carry }
+    for (base, step) in [(flags[0], flags[1]), (flags[1], flags[0])] {
+        if b.f.op(base) != base_kind || b.f.op(step) != step_kind { continue }
+        if b.f.width(base) != 1 || b.f.width(step) != 1 ||
+            b.f.values[base.index].count != 2 || b.f.values[step.index].count != 2 { continue }
+        let used: Vec<ValueId> = [base, step]
+        let found = if sign is .Some(gate) { signed_carry_literal(b.f, base, step, gate, mut used) }
+            else { unsigned_carry_literal(b.f, base, step, mut used) }
+        let .Some((x, high, low)) = found else { continue }
+        let whole = origin
+        for id in joins { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+        for id in used { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+        let literal = wide_literal(mut b, high, low)
+        let relation: Op = if signed {
+            if inverted { .SignedLessEqual } else { .SignedLess }
+        } else if inverted { .Less } else { .LessEqual }
+        return .Some(b.make(relation, 1, if inverted { [literal, x] } else { [x, literal] }, 0, whole))
+    }
+    .None
+}
+
+priv fn carry_literal_high(f: Function, high: ValueId, mut used: Vec<ValueId>) -> Option<ValueId> {
+    if f.op(high) != .Truncate || f.width(high) != 8 { return .None }
+    let shifted = upper_shift(f, high, 16)?
+    for id in [high, shifted, f.arg(shifted, 1)] { used.push(id) }
+    .Some(f.arg(shifted, 0))
+}
+
+priv fn carry_literal_low(f: Function, test_value: ValueId, op: Op, x: ValueId, mut used: Vec<ValueId>) -> Option<u64> {
+    if f.op(test_value) != op || f.width(test_value) != 1 || f.values[test_value.index].count != 2 { return .None }
+    let (a, c) = (f.arg(test_value, 0), f.arg(test_value, 1))
+    let (lane, bound) = if op.commutes() && f.op(a) is .Constant { (c, a) } else { (a, c) }
+    if f.op(lane) != .Truncate || f.width(lane) != 8 || f.arg(lane, 0) != x || f.width(bound) != 8 { return .None }
+    for id in [test_value, lane, bound] { used.push(id) }
+    f.constant(bound)
+}
+
+/// The first flag means H < K. The second can only be set when H == K,
+/// at which point it supplies L <= bound - 1.
+priv fn unsigned_carry_literal(f: Function, base: ValueId, step: ValueId, mut used: Vec<ValueId>) -> Option<(ValueId, u64, u64)> {
+    let (complement, reversed) = (f.arg(base, 0), f.arg(base, 1))
+    if f.width(complement) != 8 || f.op(reversed) != .Sub || f.width(reversed) != 8 { return .None }
+    let complemented = f.constant(complement)?
+    let high = ~complemented
+    let (ones, h) = (f.arg(reversed, 0), f.arg(reversed, 1))
+    if f.width(ones) != 8 || f.constant(ones) != .Some(std.u64.MAX) { return .None }
+    let x = carry_literal_high(f, h, mut used)?
+    let (a, c) = (f.arg(step, 0), f.arg(step, 1))
+    let (difference, extension) = if f.op(a) is .Sub { (a, c) } else { (c, a) }
+    if f.op(difference) != .Sub || f.width(difference) != 8 || f.op(extension) != .ZeroExtend || f.width(extension) != 8 { return .None }
+    let previous = f.arg(difference, 0)
+    if f.width(previous) != 8 || f.constant(previous) != .Some(high.wrapping_sub(1)) || f.arg(difference, 1) != h { return .None }
+    let compare = f.arg(extension, 0)
+    let low = if f.op(compare) is .Eq {
+        if carry_literal_low(f, compare, .Eq, x, mut used)? != 0 { return .None }
+        0u64
+    } else {
+        let bound = carry_literal_low(f, compare, .Less, x, mut used)?
+        if bound == 0 { return .None }
+        bound - 1
+    }
+    for id in [complement, reversed, ones, difference, previous, extension] { used.push(id) }
+    .Some((x, high, low))
+}
+
+/// Subtract K + 1 and add a bit when L is nonzero. The two overflow
+/// flags correct the sign of the wrapped subtraction.
+priv fn signed_carry_literal(f: Function, base: ValueId, step: ValueId, sign: ValueId, mut used: Vec<ValueId>) -> Option<(ValueId, u64, u64)> {
+    let (h, next) = (f.arg(base, 0), f.arg(base, 1))
+    let x = carry_literal_high(f, h, mut used)?
+    if f.width(next) != 8 { return .None }
+    let next_high = f.constant(next)?
+    if next_high == sign_of(8) { return .None }
+    let high = next_high.wrapping_sub(1)
+    let (a, c) = (f.arg(step, 0), f.arg(step, 1))
+    let (sum, extension) = if f.op(a) is .Add { (a, c) } else { (c, a) }
+    if f.op(sum) != .Add || f.width(sum) != 8 || f.op(extension) != .ZeroExtend || f.width(extension) != 8 { return .None }
+    let (p, q) = (f.arg(sum, 0), f.arg(sum, 1))
+    let negative = if p == h { q } else if q == h { p } else { return .None }
+    if f.width(negative) != 8 || f.constant(negative) != .Some(0u64.wrapping_sub(next_high)) { return .None }
+    if carry_literal_low(f, f.arg(extension, 0), .Ne, x, mut used)? != 0 { return .None }
+
+    if f.values[sign.index].count != 2 { return .None }
+    let (difference, zero) = (f.arg(sign, 0), f.arg(sign, 1))
+    if f.op(difference) != .Sub || f.width(difference) != 8 || f.width(zero) != 8 ||
+        f.constant(zero) != .Some(0) || f.arg(difference, 0) != h { return .None }
+    let select = f.arg(difference, 1)
+    if f.op(select) != .Select || f.width(select) != 8 || f.values[select.index].count != 3 { return .None }
+    let condition = f.arg(select, 0)
+    let (yes, no) = (f.arg(select, 1), f.arg(select, 2))
+    let (on_zero, on_nonzero, condition_op) = if f.op(condition) is .Ne { (no, yes, Op.Ne) } else { (yes, no, Op.Eq) }
+    if carry_literal_low(f, condition, condition_op, x, mut used)? != 0 { return .None }
+    if f.width(on_zero) != 8 || f.constant(on_zero) != .Some(next_high) ||
+        f.width(on_nonzero) != 8 || f.constant(on_nonzero) != .Some(high) { return .None }
+    for id in [next, sum, extension, negative, sign, difference, zero, select, yes, no] { used.push(id) }
+    .Some((x, high, 1))
 }
 
 priv fn Builder.compare_carry_order(mut b: Builder, flags: [ValueId], sign: Option<ValueId>, inverted: bool, joins: [ValueId], origin: OriginId) -> Option<ValueId> {

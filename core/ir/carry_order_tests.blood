@@ -130,3 +130,140 @@ test "wide carry comparisons reject different inputs, carry bits and signed resu
         assert differs
     }
 }
+
+@derive(Copy, Eq)
+priv enum CarryLiteralForm { Exact, OtherLow, WrongOffset, WrongAdjustment, WrongGate, OffShift }
+
+priv fn compare_carry_literal(mut f: Function, x: ValueId, other: ValueId, high: u64, low: u64, signed: bool, swap: bool, form: CarryLiteralForm) -> ValueId {
+    let (h, l) = order_slices(mut f, x, if swap { .Sar } else { .Shr }, true, 10)
+    let h = if form is .OffShift {
+        let count = f.push(.Constant, 16, [], 63, NOWHERE)
+        let shifted = f.push(.Shr, 16, [x, count], 0, NOWHERE)
+        f.push(.Truncate, 8, [shifted], 0, NOWHERE)
+    } else { h }
+    let l = if form is .OtherLow { f.push(.Truncate, 8, [other], 0, NOWHERE) } else { l }
+    if signed {
+        let next = high.wrapping_add(1)
+        let k = f.push(.Constant, 8, [], high, f.one_origin(20))
+        let incremented = f.push(.Constant, 8, [], next, f.one_origin(21))
+        let negative = f.push(.Constant, 8, [], 0u64.wrapping_sub(next).wrapping_add(bit(form is .WrongOffset)), f.one_origin(22))
+        let zero = f.push(.Constant, 8, [], 0, f.one_origin(23))
+        let sum = f.push(.Add, 8, if swap { [negative, h] } else { [h, negative] }, 0, f.one_origin(24))
+        let different = f.push(if form is .WrongGate { .Eq } else { .Ne }, 1, [l, zero], 0, f.one_origin(25))
+        let carry = f.push(.ZeroExtend, 8, [different], 0, f.one_origin(26))
+        let base = f.push(.SignedBorrow, 1, [h, incremented], 0, f.one_origin(27))
+        let step = f.push(.SignedCarry, 1, if swap { [carry, sum] } else { [sum, carry] }, 0, f.one_origin(28))
+        let flags = f.push(.Xor, 1, if swap { [step, base] } else { [base, step] }, 0, f.one_origin(29))
+        let equal = f.push(if swap { .Ne } else { .Eq }, 1, [zero, l], 0, f.one_origin(30))
+        let (yes, no) = if swap { (k, incremented) } else { (incremented, k) }
+        let adjusted = f.push(.Select, 8, if form is .WrongAdjustment { [equal, no, yes] } else { [equal, yes, no] }, 0, f.one_origin(31))
+        let difference = f.push(.Sub, 8, [h, adjusted], 0, f.one_origin(32))
+        let sign = f.push(.SignedLess, 1, [difference, zero], 0, f.one_origin(33))
+        return f.push(.Ne, 1, if swap { [flags, sign] } else { [sign, flags] }, 0, f.one_origin(34))
+    }
+
+    let complement = f.push(.Constant, 8, [], ~high, f.one_origin(20))
+    let ones = f.push(.Constant, 8, [], std.u64.MAX, f.one_origin(21))
+    let reversed = f.push(.Sub, 8, [ones, h], 0, f.one_origin(22))
+    let base = f.push(.Less, 1, [complement, reversed], 0, f.one_origin(23))
+    let previous = f.push(.Constant, 8, [], high.wrapping_sub(if form is .WrongOffset { 2 } else { 1 }), f.one_origin(24))
+    let difference = f.push(.Sub, 8, [previous, h], 0, f.one_origin(25))
+    let limit = f.push(.Constant, 8, [], low + 1, f.one_origin(26))
+    let cmp = f.push(if form is .WrongGate { .LessEqual } else { .Less }, 1, [l, limit], 0, f.one_origin(27))
+    let carry = f.push(.ZeroExtend, 8, [cmp], 0, f.one_origin(28))
+    let step = f.push(.Carry, 1, if swap { [carry, difference] } else { [difference, carry] }, 0, f.one_origin(29))
+    let flags = f.push(.Or, 1, if swap { [step, base] } else { [base, step] }, 0, f.one_origin(30))
+    let zero = f.push(.Constant, 1, [], 0, f.one_origin(31))
+    f.push(.Eq, 1, if swap { [zero, flags] } else { [flags, zero] }, 0, f.one_origin(32))
+}
+
+test "wide literal carry comparisons preserve the boundary and the volatile input" {
+    let rules = Rules.new(true)?
+    for (signed, high, low) in [
+        (true, 0x1234_5678_9ABC_DEF0u64, 1u64), (true, 0x8765_4321_0FED_CBA9, 1),
+        (false, 0x1234_5678_9ABC_DEF0, 1), (false, 0x8765_4321_0FED_CBA9, 0x8000_0000_0000_0000),
+    ] {
+        for swap in [false, true] {
+            let f = Function.new(0)
+            let address = f.input(.Parameter(0), 8)
+            let x = f.push(.Load, 16, [address], 0, f.one_origin(1))
+            f.mark_volatile(x)
+            let original = compare_carry_literal(mut f, x, x, high, low, signed, swap, .Exact)
+            f.blocks.push(.{ effects: [x], end: .Return { value: .Some(original) } })
+            let optimized = f.clone().simplify(rules)
+            let result = result_of(optimized)?
+            let relation: Op = if signed { .SignedLess } else { .Less }
+            assert f.faults() == [] && optimized.faults() == []
+            assert optimized.op(result) == relation && optimized.width(result) == 1
+            let source = optimized.arg(result, if signed { 0 } else { 1 })
+            let literal = optimized.arg(result, if signed { 1 } else { 0 })
+            assert optimized.blocks[0].effects == [source] && optimized.is_volatile(source)
+            assert optimized.width(source) == 16 && optimized.width(literal) == 16
+            let origins: Vec<u64> = [10, 11, 12]
+            for at in 20u64..(if signed { 35 } else { 33 }) { origins.push(at) }
+            assert optimized.addresses(optimized.values[result.index].origin) == origins
+
+            let samples = carry_order_samples()
+            for h in [high - 1, high, high + 1, high ^ sign_of(8)] {
+                for l in [0u64, low - 1, low, low + 1, std.u64.MAX] { samples.push(Word { high: h, low: l }) }
+            }
+            let bound = Word { high, low }
+            for value in samples {
+                let world = World.new()
+                world.trace_limit = 2
+                world.store(16, 8, value.low)
+                world.store(24, 8, value.high)
+                let (left, right) = if signed { (value, bound) } else { (bound, value) }
+                let answer = wide_op(relation, 1, 16, left, right, Word {}) ?? fail NotFound {}
+                let read = memory_event(.Load, 16, 16, value, .Some(1), .Volatile)
+                assert f.run_wide([Word { low: 16 }], mut world, 1) == .Returned(.Some(answer))
+                assert world.trace == [read]
+                assert optimized.run_wide([Word { low: 16 }], mut world, 1) == .Returned(.Some(answer))
+                assert world.trace == [read, read]
+            }
+        }
+    }
+}
+
+test "wide literal carry comparisons reject mismatched limbs, constants and overflow" {
+    let rules = Rules.new(true)?
+    for (signed, high, form) in [
+        (false, 0x1234_5678_9ABC_DEF0u64, CarryLiteralForm.OtherLow),
+        (false, 0x1234_5678_9ABC_DEF0, .WrongOffset),
+        (false, 0x1234_5678_9ABC_DEF0, .WrongGate),
+        (false, 0x1234_5678_9ABC_DEF0, .OffShift),
+        (true, 0x1234_5678_9ABC_DEF0, .OtherLow),
+        (true, 0x1234_5678_9ABC_DEF0, .WrongOffset),
+        (true, 0x1234_5678_9ABC_DEF0, .WrongAdjustment),
+        (true, 0x1234_5678_9ABC_DEF0, .WrongGate),
+        (true, 0x7FFF_FFFF_FFFF_FFFF, .Exact),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        let other = f.input(.Parameter(1), 16)
+        let original = compare_carry_literal(mut f, x, other, high, 1, signed, false, form)
+        f.blocks.push(.{ end: .Return { value: .Some(original) } })
+        let b = Builder.adopt(f.clone(), rules)
+        let op = f.op(original)
+        assert carry_order(mut b, op, 1, f.args(original), f.values[original.index].origin).is_none()
+        let optimized = f.clone().simplify(rules)
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        let bound = Word { high, low: 1 }
+        let differs = false
+        let samples = carry_order_samples()
+        let overflow = high ^ sign_of(8)
+        for h in [high - 1, high, high + 1, overflow - 1, overflow, overflow.wrapping_add(1)] {
+            for l in [0u64, 1, 2, std.u64.MAX] { samples.push(Word { high: h, low: l }) }
+        }
+        for value in samples {
+            let inputs = [value, Word { low: 3 }]
+            let .Returned(.Some(before)) = f.run_wide(inputs, mut world, 1) else { fail NotFound {} }
+            let relation: Op = if signed { .SignedLess } else { .Less }
+            let (left, right) = if signed { (value, bound) } else { (bound, value) }
+            if wide_op(relation, 1, 16, left, right, Word {}) != .Some(before) { differs = true }
+            assert optimized.run_wide(inputs, mut world, 1) == .Returned(.Some(before))
+        }
+        assert differs
+    }
+}
