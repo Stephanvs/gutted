@@ -14,6 +14,9 @@ unsigned __int128 wide_select(unsigned __int128 left, unsigned __int128 right, u
 int wide_equal(unsigned __int128 left, unsigned __int128 right);
 int wide_unsigned_less(unsigned __int128 left, unsigned __int128 right);
 int wide_signed_less(__int128 left, __int128 right);
+int wide_equal_literal(unsigned __int128 value);
+int wide_signed_less_literal(__int128 value);
+int wide_literal_unsigned_less(unsigned __int128 value);
 unsigned __int128 wide_shift_left(unsigned __int128 value);
 unsigned __int128 wide_shift_right(unsigned __int128 value);
 __int128 wide_signed_shift_right(__int128 value);

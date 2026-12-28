@@ -34,7 +34,13 @@
 #define wide_rotate_right recovered_wide_rotate_right
 #define wide_swap_halves recovered_wide_swap_halves
 #define wide_swap_bytes recovered_wide_swap_bytes
+#define wide_equal_literal recovered_wide_equal_literal
+#define wide_signed_less_literal recovered_wide_signed_less_literal
+#define wide_literal_unsigned_less recovered_wide_literal_unsigned_less
 #include <recovered.h>
+#undef wide_equal_literal
+#undef wide_signed_less_literal
+#undef wide_literal_unsigned_less
 #undef wide_identity
 #undef wide_xor
 #undef wide_and
@@ -85,6 +91,9 @@ CHECK_SIGNATURE(wide_select);
 CHECK_SIGNATURE(wide_equal);
 CHECK_SIGNATURE(wide_unsigned_less);
 CHECK_SIGNATURE(wide_signed_less);
+CHECK_SIGNATURE(wide_equal_literal);
+CHECK_SIGNATURE(wide_signed_less_literal);
+CHECK_SIGNATURE(wide_literal_unsigned_less);
 CHECK_SIGNATURE(wide_shift_left);
 CHECK_SIGNATURE(wide_shift_right);
 CHECK_SIGNATURE(wide_signed_shift_right);
@@ -132,6 +141,12 @@ static const struct Halves edges[] = {
     {UINT64_MAX, 0},
     {UINT64_MAX, UINT64_MAX - 1},
     {UINT64_MAX, UINT64_MAX},
+    {UINT64_C(0x123456789abcdeef), UINT64_MAX},
+    {UINT64_C(0x123456789abcdef0), 0},
+    {UINT64_C(0x123456789abcdef0), 1},
+    {UINT64_C(0x123456789abcdef0), 2},
+    {UINT64_C(0x123456789abcdef0), UINT64_MAX},
+    {UINT64_C(0x123456789abcdef1), 0},
     {UINT64_C(0x0123456789abcdef), UINT64_C(0xfedcba9876543210)},
     {UINT64_C(0xaaaaaaaaaaaaaaaa), UINT64_C(0x5555555555555555)},
     {UINT64_C(0x5555555555555555), UINT64_C(0xaaaaaaaaaaaaaaaa)},
@@ -209,6 +224,9 @@ int main(void)
         CHECK(wide_equal, a, b);
         CHECK(wide_unsigned_less, a, b);
         CHECK(wide_signed_less, signed_a, signed_b);
+        CHECK(wide_equal_literal, a);
+        CHECK(wide_signed_less_literal, signed_a);
+        CHECK(wide_literal_unsigned_less, a);
         CHECK(wide_shift_left, a);
         CHECK(wide_shift_right, a);
         CHECK(wide_signed_shift_right, signed_a);

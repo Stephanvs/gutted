@@ -18,6 +18,11 @@ unsigned __int128 wide_select(unsigned __int128 left, unsigned __int128 right, u
 int wide_equal(unsigned __int128 left, unsigned __int128 right) { return left == right; }
 int wide_unsigned_less(unsigned __int128 left, unsigned __int128 right) { return left < right; }
 int wide_signed_less(__int128 left, __int128 right) { return left < right; }
+
+#define WIDE_LITERAL (((unsigned __int128)0x123456789abcdef0ULL << 64) | 1ULL)
+int wide_equal_literal(unsigned __int128 value) { return value == WIDE_LITERAL; }
+int wide_signed_less_literal(__int128 value) { return value < (__int128)WIDE_LITERAL; }
+int wide_literal_unsigned_less(unsigned __int128 value) { return WIDE_LITERAL < value; }
 unsigned __int128 wide_shift_left(unsigned __int128 value) { return value << 17; }
 unsigned __int128 wide_shift_right(unsigned __int128 value) { return value >> 29; }
 __int128 wide_signed_shift_right(__int128 value) { return value >> 37; }
