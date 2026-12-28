@@ -48,6 +48,12 @@ enum RecordMode {
     RECORD_ALT = 0x322,
 };
 
+enum RecordOptions {
+    OPTION_A = 0x10000u,
+    OPTION_B = 0x80u,
+    OPTION_C = 0x400000u,
+};
+
 float update_sample(struct Frame *frame);
 double update_pair(struct Frame *frame);
 float from_table(const struct Frame *table, unsigned long long i);
@@ -68,6 +74,8 @@ unsigned embedded_union_write(struct RecordGroup *p, unsigned value);
 int enum_exact(enum RecordMode value);
 int enum_low_unique(enum RecordMode value);
 int enum_low_ambiguous(enum RecordMode value);
+unsigned filter_options(enum RecordOptions options);
+enum RecordOptions default_options(void);
 double indexed_item_read(const struct RecordGroup *p, unsigned index);
 unsigned char indexed_item_write(struct RecordGroup *p, unsigned index, unsigned char value);
 float indexed_union_read(const struct RecordGroup *p, unsigned index);

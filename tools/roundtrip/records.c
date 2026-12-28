@@ -29,6 +29,8 @@ unsigned embedded_union_write(struct RecordGroup *p, unsigned value) { return p-
 int enum_exact(enum RecordMode value) { return value == RECORD_IDLE; }
 int enum_low_unique(enum RecordMode value) { return (unsigned char)value == (unsigned char)RECORD_IDLE; }
 int enum_low_ambiguous(enum RecordMode value) { return (unsigned char)value == (unsigned char)RECORD_ACTIVE; }
+unsigned filter_options(enum RecordOptions options) { return options & (OPTION_A | OPTION_B); }
+enum RecordOptions default_options(void) { return OPTION_A | OPTION_B; }
 double indexed_item_read(const struct RecordGroup *p, unsigned index) { return p->items[index].amount; }
 unsigned char indexed_item_write(struct RecordGroup *p, unsigned index, unsigned char value) { return p->items[index].mark = value; }
 float indexed_union_read(const struct RecordGroup *p, unsigned index) { return p->values[index].sample + 1.0f; }

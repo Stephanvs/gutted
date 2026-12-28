@@ -23,6 +23,8 @@
 #define enum_exact recovered_enum_exact
 #define enum_low_unique recovered_enum_low_unique
 #define enum_low_ambiguous recovered_enum_low_ambiguous
+#define filter_options recovered_filter_options
+#define default_options recovered_default_options
 #define indexed_item_read recovered_indexed_item_read
 #define indexed_item_write recovered_indexed_item_write
 #define indexed_union_read recovered_indexed_union_read
@@ -50,6 +52,8 @@
 #undef enum_exact
 #undef enum_low_unique
 #undef enum_low_ambiguous
+#undef filter_options
+#undef default_options
 #undef indexed_item_read
 #undef indexed_item_write
 #undef indexed_union_read
@@ -117,6 +121,12 @@ int main(void)
         { 0x55555555u, 0x80000005u },
         { 0x1fffu, 0u },
         { 0xffffe000u, 0x80000002u },
+    };
+    static const unsigned option_edges[] = {
+        0u, OPTION_A, OPTION_B, OPTION_C,
+        OPTION_A | OPTION_B, OPTION_A | OPTION_C, OPTION_B | OPTION_C,
+        OPTION_A | OPTION_B | OPTION_C, 0x7fu, 0x81u, 0xffffu,
+        0x10001u, 0x3fffffu, 0x7fffffu,
     };
     struct Frame frame[3];
     struct struct_Frame recovered_frame[3];
@@ -249,6 +259,15 @@ int main(void)
             return failed("enum_low_unique", i);
         if (enum_low_ambiguous(mode) != recovered_enum_low_ambiguous(enum_bits))
             return failed("enum_low_ambiguous", i);
+
+        unsigned option_bits = i < sizeof option_edges / sizeof *option_edges ? option_edges[i] : b & 0x7fffffu;
+        unsigned expected_options = option_bits & (OPTION_A | OPTION_B);
+        if (filter_options((enum RecordOptions)option_bits) != expected_options ||
+            recovered_filter_options(option_bits) != expected_options)
+            return failed("filter_options", i);
+        if (default_options() != (OPTION_A | OPTION_B) ||
+            recovered_default_options() != (OPTION_A | OPTION_B))
+            return failed("default_options", i);
 
         uint64_t other_a = ~a;
         uint32_t other_b = ~b;
