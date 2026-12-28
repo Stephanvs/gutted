@@ -203,7 +203,7 @@ priv struct Lifter {
     result_high: Option<u64> = .None
     /// A declared float can use the integer bank on RISC-V.
     float_result_register: Option<u64> = .None
-    /// A declared i386 result uses only its bytes at the low end of EAX.
+    /// A declared 32-bit ABI result uses only its bytes at the low end of the return register.
     integer_result_width: Option<u8> = .None
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
@@ -266,8 +266,8 @@ priv fn lift(
             let extension = signature.extensions.lookup(i) ?? continue
             let (.Register(offset), width) = signature.arguments[i] else { continue }
             let value = l.f.input(.Register(offset), width)
-            let full = extended_register(mut l.f, value, extension, gutted.ir.NOWHERE)
-            write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, offset.to_i64(), 8, full, gutted.ir.NOWHERE)
+            let full = extended_register(mut l.f, value, extension, stack_width, gutted.ir.NOWHERE)
+            write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, offset.to_i64(), stack_width.to_u32(), full, gutted.ir.NOWHERE)
         }
     }
     if entry is .Some(signature) && !signature.high.is_empty() {
@@ -286,15 +286,20 @@ priv fn lift(
         }
     }
     let link_name = if convention.rv64 { "ra" } else { "x30" }
-    let link: Option<u64> = if (convention.rv64 || p.id.starts_with("AARCH64:LE:64:")) &&
+    let link: Option<u64> = if convention.rv32 {
+        convention.link_register
+    } else if (convention.rv64 || p.id.starts_with("AARCH64:LE:64:")) &&
         p.register_named(link_name) is .Some(reg) && reg.space == l.convention.registers && reg.size == 8 {
         .Some(reg.offset)
     } else { .None }
     let exits: Vec<IndirectExit> = []
     for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) } }
     close_places(mut l.places, mut l.f)
-    if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(register, exits) }
-    mark_volatile_parameters(mut lens, mut l.f, convention)
+    let outside = if convention.rv32 && entry is .Some(bound) {
+        argument_pointer_stores(mut lens, l.f, bound, stack_width)
+    } else { Set.new() }
+    if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(register, exits, outside) }
+    mark_volatile_parameters(mut lens, mut l.f, convention, outside)
     if mode is .Decompile(_) {
         mark_volatile_accesses(mut lens, mut l.f)
         if keep_unused_reads {
@@ -379,7 +384,9 @@ priv fn Lifter.find_blocks(mut l: Lifter, mut lens: gutted.model.Lens) {
         let decoded = l.listing.instructions[at]
         for index in decoded.first..decoded.end {
             let op = l.listing.code.ops[index]
-            if op.opcode is .BranchIndirect { for way in l.jump_points(at) { let _ = l.block_at(way.1) } }
+            if op.opcode is .BranchIndirect || l.convention.rv32 && op.opcode is .Return {
+                for way in l.jump_points(at) { let _ = l.block_at(way.1) }
+            }
             if !(op.opcode is .Branch | .BranchIf) { continue }
             let to = l.listing.code.inputs(op)[0]
             if op.opcode is .BranchIf && to.space != gutted.pcode.CONSTANT && !l.listing.by_address.contains(to.offset) && l.listing.mode.is_elsewhere(mut lens, l.f.address, to.offset) {
@@ -445,8 +452,9 @@ priv fn Lifter.walk(l: Lifter, block: gutted.ir.BlockId, mut ops: Vec<(u32, u32)
                     ops.push((at.instruction, index))
                     return .Branches { yes: l.target(at.instruction, index), no: l.after(at.instruction, at.operation), instruction: at.instruction, op: index }
                 },
-                .Return => return .Returns,
-                .BranchIndirect => return if l.jump_points(at.instruction).is_empty() { .Leaves { op: index, returns: true } } else { .Switches { instruction: at.instruction, op: index } },
+                // The RV32 decoder recognizes the return register encoding. Prove the value in it below.
+                .Return if !l.convention.rv32 => return .Returns,
+                .Return | .BranchIndirect => return if l.jump_points(at.instruction).is_empty() { .Leaves { op: index, returns: true } } else { .Switches { instruction: at.instruction, op: index } },
                 _ => ops.push((at.instruction, index)),
             }
             if l.listing.call_target(op) is .Some(target) && never_returns(mut lens, target) { return .NeverReturns }
@@ -516,7 +524,7 @@ priv struct IndirectExit {
 /// Find the copies and phis reachable from each branch target before checking their sources.
 priv fn incoming_links(
     f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], reloaded: Set<gutted.ir.ValueId>,
-    rv64: bool,
+    riscv: bool, width: u8,
 ) -> (Set<gutted.ir.ValueId>, Vec<gutted.ir.ValueId>) {
     let open = roots.to_vec()
     let seen: Set<gutted.ir.ValueId> = Set.new()
@@ -524,7 +532,7 @@ priv fn incoming_links(
     let links: Vec<gutted.ir.ValueId> = []
     let loads: Vec<gutted.ir.ValueId> = []
     while open.try_pop() is .Some(id) {
-        if !seen.insert(id) || f.width(id) != 8 { continue }
+        if !seen.insert(id) || f.width(id) != width { continue }
         let value = f.values[id.index]
         let args = f.args(id)
         let sources = match value.op {
@@ -536,8 +544,8 @@ priv fn incoming_links(
             .Phi => args,
             .Or | .Add if f.constant(args[0]) == .Some(0) => args[1..],
             .Or | .Shl | .Shr | .Add if f.constant(args[1]) == .Some(0) => args[..1],
-            .And if rv64 && rv64_link_mask(f, args[0]) => args[1..],
-            .And if rv64 && rv64_link_mask(f, args[1]) => args[..1],
+            .And if riscv && riscv_link_mask(f, args[0], width) => args[1..],
+            .And if riscv && riscv_link_mask(f, args[1], width) => args[..1],
             _ => continue,
         }
         for source in sources {
@@ -644,6 +652,7 @@ priv fn private_link_slot(f: gutted.ir.Function, offsets: [StackAddress], roots:
 /// Each path back from the load must encounter the same exact save first.
 priv fn reaching_link_save(
     f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, width: u8, mut budget: u64,
+    outside: Set<gutted.ir.ValueId> = Set.new(),
 ) -> Option<gutted.ir.ValueId> {
     let open: Vec<(gutted.ir.BlockId, u64)> = [(block, before)]
     let seen: Set<gutted.ir.BlockId> = Set.new()
@@ -662,7 +671,7 @@ priv fn reaching_link_save(
             next -= 1
             let effect = body.effects[next]
             if f.op(effect) is .Call | .Named { return .None }
-            if f.op(effect) != .Store { continue }
+            if f.op(effect) != .Store || outside.contains(effect) { continue }
             let .At(start) = offsets[f.arg(effect, 0).index] else { return .None }
             let size = f.width(f.arg(effect, 1)).to_i64()
             if start > std.i64.MAX - size || width == 4 && start + size > I386_FRAME_LIMIT { return .None }
@@ -681,12 +690,12 @@ priv fn reaching_link_save(
 
 priv fn reloaded_links(
     f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], loads: [gutted.ir.ValueId],
-    rv64: bool,
+    riscv: bool, width: u8, outside: Set<gutted.ir.ValueId> = Set.new(),
 ) -> Set<gutted.ir.ValueId> {
     let reloaded: Set<gutted.ir.ValueId> = Set.new()
-    let offsets = lift_stack_addresses(f)
+    let offsets = lift_stack_addresses(f, width)
     let wanted: Set<gutted.ir.ValueId> = Set.new()
-    for load in loads { if offsets[f.arg(load, 0).index] is .At(slot) && slot <= -8 { let _ = wanted.insert(load) } }
+    for load in loads { if offsets[f.arg(load, 0).index] is .At(slot) && slot <= -width.to_i64() { let _ = wanted.insert(load) } }
     if wanted.is_empty() || !private_link_slot(f, offsets, roots) { return move reloaded }
     let pairs: Vec<(gutted.ir.ValueId, gutted.ir.ValueId)> = []
     let budget = 4 * (f.values.len() + f.blocks.len())
@@ -697,26 +706,29 @@ priv fn reloaded_links(
             let load = effects[at]
             if !wanted.contains(load) { continue }
             let .At(slot) = offsets[f.arg(load, 0).index] else { continue }
-            if reaching_link_save(f, offsets, block, at, slot, 8, mut budget) is .Some(save) { pairs.push((load, f.arg(save, 1))) }
+            if reaching_link_save(f, offsets, block, at, slot, width, mut budget, outside) is .Some(save) { pairs.push((load, f.arg(save, 1))) }
         }
     }
     if pairs.is_empty() { return move reloaded }
     // The store must get the incoming link through registers alone.
     let sources = [pair.1 for pair in pairs]
-    let (saved, _) = incoming_links(f, register, sources, Set.new(), rv64)
+    let (saved, _) = incoming_links(f, register, sources, Set.new(), riscv, width)
     for (load, source) in pairs { if saved.contains(source) { let _ = reloaded.insert(load) } }
     move reloaded
 }
 
 /// Leaving blocks have no successors, so a deferred tail call cannot clobber any other block's registers.
-priv fn Lifter.finish_indirect_exits(mut l: Lifter, register: u64, exits: [IndirectExit]) {
+priv fn Lifter.finish_indirect_exits(mut l: Lifter, register: u64, exits: [IndirectExit], outside: Set<gutted.ir.ValueId>) {
     let roots = [exit.target for exit in exits]
-    let (proven, loads) = incoming_links(l.f, register, roots, Set.new(), l.convention.rv64)
+    let riscv = l.convention.rv32 || l.convention.rv64
+    let width = if l.convention.rv32 { 4u8 } else { 8 }
+    let (proven, loads) = incoming_links(l.f, register, roots, Set.new(), riscv, width)
     if l.f.calls.is_empty() && !loads.is_empty() {
-        let reloaded = reloaded_links(l.f, register, roots, loads, l.convention.rv64)
+        let reloaded = reloaded_links(l.f, register, roots, loads, riscv, width, outside)
         if !reloaded.is_empty() {
-            let (checked, _) = incoming_links(l.f, register, roots, reloaded, l.convention.rv64)
-            if roots.all({ id => checked.contains(id) }) { proven = move checked }
+            let (checked, _) = incoming_links(l.f, register, roots, reloaded, riscv, width)
+            // An RV32 branch can restore its incoming link even if another branch jumps elsewhere.
+            if l.convention.rv32 || roots.all({ id => checked.contains(id) }) { proven = move checked }
         }
     }
     for exit in exits {
@@ -767,7 +779,7 @@ priv fn Lifter.fill(
         if op.opcode is .Branch | .BranchIf { l.call(block, .Some(to.offset), .None, op.address.offset, true, origin) } else {
             let pointer = l.read(block, to, origin)
             let has_targets = l.listing.jumps.get_view(op.address.offset) is .Some(targets) && !targets.is_empty()
-            if returns && check_link && op.opcode is .BranchIndirect && !has_targets {
+            if returns && check_link && (op.opcode is .BranchIndirect | .Return) && !has_targets {
                 exits.push(IndirectExit { block, target: pointer, instruction: op.address.offset, origin })
                 l.read_return(block)
                 return
@@ -1078,13 +1090,13 @@ priv fn signature_accesses(abi: Convention, bound: BoundSignature, mut accesses:
         if bound.high.lookup(i) is .Some(high) {
             accesses.push((registers, offset.to_i64(), word))
             if high is .Register(upper) { accesses.push((registers, upper.to_i64(), word)) }
-        } else { accesses.push((registers, offset.to_i64(), if bound.extensions.contains(i) { 8 } else { width.to_u32() })) }
+        } else { accesses.push((registers, offset.to_i64(), if bound.extensions.contains(i) { word } else { width.to_u32() })) }
     }
     if bound.result_high is .Some(high) {
         accesses.push((registers, bound.result.to_i64(), word))
         accesses.push((registers, high.to_i64(), word))
     } else if bound.width != 0 {
-        let size = if bound.x87_result.is_some() { 10 } else if bound.result_extension.is_some() { 8 } else { bound.width.to_u32() }
+        let size = if bound.x87_result.is_some() { 10 } else if bound.result_extension.is_some() { word } else { bound.width.to_u32() }
         accesses.push((registers, bound.result.to_i64(), size))
     }
 }
@@ -1107,7 +1119,7 @@ priv fn Lifter.call_sizes(
             } else if op.opcode is .Branch || op.opcode is .BranchIf && way is .Leaves { op: tail, .. } && tail == index {
                 gutted.model.Address.new(l.listing.code.inputs(op)[0].offset)
             } else {
-                if op.opcode is .CallIndirect | .BranchIndirect { untyped = true }
+                if op.opcode is .CallIndirect | .BranchIndirect | .Return { untyped = true }
                 continue
             }
             // Different calls to the same target can read different registers.
@@ -1154,7 +1166,7 @@ priv fn Lifter.stack_argument(
     let address = l.f.push(.Add, width, [stack, displacement], 0, origin)
     // A wide i386 argument occupies two stack words. Compute each address
     // at ESP width so the upper word follows the same wrap as a separate push.
-    if l.convention.word_size == 4 && size == 8 {
+    if is_i386_cdecl(l.convention) && size == 8 {
         let low = ordered_effect(mut l.f, block, .Load, 4, [address], 0, origin)
         let above = memory_chunk_address(mut l.f, address, 4, origin)
         let high = ordered_effect(mut l.f, block, .Load, 4, [above], 0, origin)
@@ -1244,8 +1256,8 @@ priv fn Lifter.call(
     } else if x87_result.is_some() {
         write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), 10, call, origin)
     } else if extension is .Some(kind) {
-        let value = extended_register(mut l.f, call, kind, origin)
-        write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), 8, value, origin)
+        let value = extended_register(mut l.f, call, kind, word_size, origin)
+        write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), word_size.to_u32(), value, origin)
     } else if result > 0 {
         let register = result_register.to_i64()
         let place = l.places.ranges[find_place(l.places, registers, register)]

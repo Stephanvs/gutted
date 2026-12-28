@@ -80,10 +80,11 @@ pub struct Subject {
 }
 
 /// The arguments for one run. Pointers lead into the buffers.
-pub fn pick_arguments(subject: Subject, seed: u64, i386: bool = false) -> Vec<u64> {
+pub fn pick_arguments(subject: Subject, seed: u64, i386: bool = false, rv32: bool = false) -> Vec<u64> {
     let state = seed ^ subject.address
     let arguments: Vec<u64> = []
-    for at in 0..8u64 {
+    let count = if rv32 { std.num.max(8u64, subject.parameters.len()) } else { 8u64 }
+    for at in 0..count {
         let number = pick_number(mut state)
         if subject.parameters.get_view(at) is .Some(of) {
             if of.is_pointer() {
@@ -101,6 +102,7 @@ pub fn pick_arguments(subject: Subject, seed: u64, i386: bool = false) -> Vec<u6
                 number = if of.is_signed() { gutted.ir.signed(number, of.size()).to_u64() } else { number & gutted.ir.mask_of(of.size()) }
             }
         }
+        if rv32 && at < subject.parameters.len() { number = rv32_word(number, subject.parameters[at]) }
         arguments.push(number)
     }
     arguments
@@ -158,6 +160,44 @@ priv fn in_memory(p: gutted.processors.Processor, offset: u64, size: u32) -> gut
 
 priv fn in_register(c: gutted.decompile.Convention, offset: u64) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: c.registers, size: c.word_size.to_u32(), offset } }
 
+/// Check the processor and register layout validated by the ILP32 constructor.
+priv fn validated_rv32(p: gutted.processors.Processor, c: gutted.decompile.Convention) -> bool {
+    if !c.rv32 || c.rv64 || c.word_size != 4 || p.id != "RISCV:LE:32:default" || p.is_big_endian() ||
+        c.popped != 0 || c.stack_arguments != 0 || c.long_size != .Some(4) || c.shared_slots ||
+        c.variadic_on_stack || !c.float_arguments.is_empty() || c.wide.is_some() || c.arguments.len() != 8 { return false }
+    let sp = p.register_named("sp") ?? return false
+    let link = p.register_named("ra") ?? return false
+    if sp.space != c.registers || sp.size != 4 || sp.offset != c.stack_pointer || link.space != c.registers ||
+        link.size != 4 || c.link_register != .Some(link.offset) { return false }
+    for i in 0u64..8 {
+        let register = p.register_named("a$i") ?? return false
+        if register.space != c.registers || register.size != 4 || register.offset != c.arguments[i] { return false }
+    }
+    c.result == c.arguments[0]
+}
+
+/// The physical 32-bit value of a narrow declared argument or result.
+priv fn rv32_word(bits: u64, of: gutted.decompile.CType) -> u64 {
+    if of.stars == 0 && of.base is .Bool { return bits & 1 }
+    if of.size() is 1 | 2 {
+        return (if of.is_signed() { gutted.ir.signed(bits, of.size()).to_u64() } else { bits & gutted.ir.mask_of(of.size()) }) & 0xFFFF_FFFF
+    }
+    bits & 0xFFFF_FFFF
+}
+
+priv fn rv32_argument(arguments: [u64], parameters: [gutted.decompile.CType], at: u64) -> u64 {
+    if at < parameters.len() { rv32_word(arguments[at], parameters[at]) } else { arguments[at] & 0xFFFF_FFFF }
+}
+
+/// Fixed integer arguments beyond a7 occupy four-byte words from entry SP+0.
+priv fn rv32_stack(arguments: [u64], parameters: [gutted.decompile.CType]) -> Option<Vec<(u64, u64)>> {
+    if arguments.len() < parameters.len() || parameters.any({ of => !rv32_integer(of) }) { return .None }
+    let slots: Vec<(u64, u64)> = []
+    if parameters.len() <= 8 { return .Some(move slots) }
+    for i in 8u64..parameters.len() { slots.push((STACK + 4 * (i - 8), rv32_argument(arguments, parameters, i))) }
+    .Some(move slots)
+}
+
 /// i386 cdecl gives each supported scalar one or two consecutive four-byte words.
 /// Eight-byte integers and doubles have only four-byte alignment on the stack.
 priv fn i386_stack_slots(first: u64, arguments: [u64], parameters: [gutted.decompile.CType]) -> Option<Vec<(u64, u8, u64)>> {
@@ -210,7 +250,9 @@ pub fn Machine.new(p: gutted.processors.Processor, move convention: gutted.decom
         }
     }
     e.finish_at(RETURN_TO)
-    let link = gutted.emulate.find_register(p, if convention.rv64 { "ra" } else { "x30" })
+    let link: Option<gutted.pcode.Varnode> = if convention.rv32 {
+        if validated_rv32(p, convention) && convention.link_register is .Some(offset) { .Some(in_register(convention, offset)) } else { .None }
+    } else { gutted.emulate.find_register(p, if convention.rv64 { "ra" } else { "x30" }) }
     let ready = e.checkpoint()?
     Machine { e: move e, ready: move ready, convention: move convention, link }
 }
@@ -229,17 +271,27 @@ priv fn run_machine_value(
     mut m: Machine, p: gutted.processors.Processor, address: u64, arguments: [u64], mut world: gutted.ir.World,
     parameters: [gutted.decompile.CType], result_width: u8, x87_result: bool,
 ) -> Option<gutted.ir.Word> fails { gutted.emulate.MemoryFull } {
-    if arguments.len() < m.convention.arguments.len() || arguments.len() < parameters.len() { return .None }
+    let rv32 = validated_rv32(p, m.convention)
+    if m.convention.rv32 && !rv32 { return .None }
+    if rv32 && (x87_result || !(result_width is 1 | 2 | 4)) { return .None }
+    if (!rv32 && arguments.len() < m.convention.arguments.len()) || arguments.len() < parameters.len() { return .None }
     let i386 = gutted.decompile.is_i386_cdecl(m.convention)
     if !m.e.go_back(p, m.ready) { return .None }
     m.is_outside = false
-    for at in 0..m.convention.arguments.len() { m.e.state.set(in_register(m.convention, m.convention.arguments[at]), arguments[at])? }
+    for at in 0..m.convention.arguments.len() {
+        let offset = m.convention.arguments[at]
+        let value = if at >= arguments.len() { leftover(offset) } else if rv32 { rv32_argument(arguments, parameters, at) } else { arguments[at] }
+        m.e.state.set(in_register(m.convention, offset), value)?
+    }
     let stack = if i386 { I386_STACK } else { STACK }
     m.e.state.set(in_register(m.convention, m.convention.stack_pointer), stack)?
     if m.convention.popped > 0 { m.e.state.set(in_memory(p, stack, m.convention.word_size.to_u32()), RETURN_TO)? } else if m.link is .Some(link) { m.e.state.set(link, RETURN_TO)? }
     if i386 {
         let slots = i386_stack_slots(m.convention.stack_arguments, arguments, parameters) ?? return .None
         for (place, width, bits) in slots { m.e.state.set(in_memory(p, place, width.to_u32()), bits)? }
+    } else if rv32 {
+        let slots = rv32_stack(arguments, parameters) ?? return .None
+        for (place, bits) in slots { m.e.state.set(in_memory(p, place, 4), bits)? }
     }
     for buffer in 0..BUFFER_COUNT {
         for at in 0..64u64 {
@@ -278,7 +330,7 @@ priv fn run_machine_value(
             },
             .ReplacedCall { address: target, return_to } => {
                 // The checker does not yet know the outgoing i386 argument types.
-                if i386 { return .None }
+                if i386 || rv32 { return .None }
                 let given = [m.e.state.get(in_register(m.convention, register)) ?? 0 for register in m.convention.arguments]
                 let answer = world.call(target, given)
                 for register in 0..0x840u64 {
@@ -296,7 +348,7 @@ priv fn run_machine_value(
             },
             // A jump to another function is its last call, and only a breakpoint sees it.
             .Breakpoint { address: target } => {
-                if i386 { return .None }
+                if i386 || rv32 { return .None }
                 let given = [m.e.state.get(in_register(m.convention, register)) ?? 0 for register in m.convention.arguments]
                 let answer = world.call(target, given)
                 m.e.state.set(in_register(m.convention, m.convention.result), answer)?
@@ -308,6 +360,7 @@ priv fn run_machine_value(
             },
             .Unset { place } => {
                 if place.space == m.convention.registers { m.e.state.set(place, leftover(place.offset))? } else {
+                    if rv32 { return .None }
                     m.e.state.set(place, 0)?
                     m.is_outside = true
                 }
@@ -333,10 +386,13 @@ priv fn stage_inputs(
 ) -> Option<Vec<u64>> {
     let i386 = gutted.decompile.is_i386_cdecl(c)
     let stack = if i386 { I386_STACK } else { STACK }
-    world.store(stack, c.word_size, if c.popped > 0 { RETURN_TO } else { 0 })
+    if !c.rv32 { world.store(stack, c.word_size, if c.popped > 0 { RETURN_TO } else { 0 }) }
     if i386 {
         let slots = i386_stack_slots(c.stack_arguments, arguments, parameters) ?? return .None
         for (place, width, bits) in slots { world.store(place, width, bits) }
+    } else if c.rv32 {
+        let slots = rv32_stack(arguments, parameters) ?? return .None
+        for (place, bits) in slots { world.store(place, 4, bits) }
     }
     // A logical input can have several uses of different widths. Read the widest
     // slot once and let the interpreter clip narrower uses.
@@ -349,11 +405,14 @@ priv fn stage_inputs(
     let inputs: Vec<u64> = []
     for input in f.inputs {
         let value = match input {
-            .Parameter(number) => if number < arguments.len() { arguments[number] } else { return .None },
+            .Parameter(number) => if number < arguments.len() {
+                if c.rv32 { rv32_argument(arguments, parameters, number.to_u64()) } else { arguments[number] }
+            } else { return .None },
             .StackPointer => stack,
-            .Register(offset) => if c.arguments.find_index({ a => a == offset }) is .Some(at) {
-                if at >= arguments.len() { return .None }
-                arguments[at]
+            .Register(offset) => if c.rv32 && c.link_register == .Some(offset) { RETURN_TO }
+            else if c.arguments.find_index({ a => a == offset }) is .Some(at) {
+                if at >= arguments.len() { if c.rv32 { leftover(offset) } else { return .None } }
+                else if c.rv32 { rv32_argument(arguments, parameters, at) } else { arguments[at] }
             } else { leftover(offset) },
             .Stack(offset) => world.load(stack.wrapping_add(offset.to_u64()), widths[inputs.len()]),
         }
@@ -434,6 +493,19 @@ priv fn world_for(blank: gutted.ir.World, subject: Subject, tree: gutted.decompi
     (move world, move changes)
 }
 
+priv fn rv32_integer(of: gutted.decompile.CType) -> bool {
+    of.stars == 0 && (of.base is .Integer { .. } | .Character | .Bool) && (of.size() is 1 | 2 | 4)
+}
+
+priv fn rv32_checker_issue(subject: Subject, result: gutted.decompile.CType, writes_c: bool) -> Option<str> {
+    if writes_c { return .Some("C output is unsupported by the RV32 checker") }
+    if !rv32_integer(result) || subject.parameters.len() > 16 || subject.parameters.any({ of => !rv32_integer(of) }) {
+        return .Some("the RV32 checker supports up to 16 1-, 2-, or 4-byte integer parameters and an integer result")
+    }
+    if subject.stages.any({ stage => !stage.1.calls.is_empty() }) { return .Some("the RV32 checker supports only leaf functions") }
+    .None
+}
+
 priv fn i386_integer(of: gutted.decompile.CType) -> bool {
     of.stars == 0 && (of.base is .Integer { .. } | .Character | .Bool) &&
         (of.size() == 1 || of.size() == 2 || of.size() == 4 || of.size() == 8)
@@ -471,6 +543,22 @@ pub fn check_function(
     })
     subject.parameters = [result.tree.variables[parameter.index].of for parameter in result.tree.parameters]
     let i386 = gutted.decompile.is_i386_cdecl(decompiler.convention)
+    let rv32 = validated_rv32(p, decompiler.convention)
+    if decompiler.convention.rv32 && !rv32 {
+        checked.troubles.push(.{ at: address, what: "the RV32 checker requires a validated processor and convention" })
+        return checked
+    }
+    if rv32 {
+        let declaration = lens.prototype_declaration_at(gutted.model.Address.new(address))
+        if !(declaration is .Some((known, strength)) && strength is .Stated | .Debug | .Loaded && !known.variadic) {
+            checked.troubles.push(.{ at: address, what: "the RV32 checker requires a declared nonvariadic prototype" })
+            return checked
+        }
+        if rv32_checker_issue(subject, result.tree.result, writes_c) is .Some(what) {
+            checked.troubles.push(.{ at: address, what: move what })
+            return checked
+        }
+    }
     let x87 = i386 && i386_x87_result(result.tree.result)
     for trouble in result.troubles {
         if x87 && trouble.at == address && trouble.what == gutted.decompile.X87_RETURN_PRECISION {
@@ -504,14 +592,18 @@ pub fn check_function(
     if subject.stages.is_empty() { return checked }
     // Use the declaration on i386: a wrongly truncated final stage must not
     // make us ignore the high half of an EDX:EAX result.
-    let mask = if x87 { 0u64 } else if i386 { gutted.ir.mask_of(result.tree.result.size()) }
+    let mask = if x87 { 0u64 } else if i386 || rv32 { gutted.ir.mask_of(result.tree.result.size()) }
         else { result_mask(subject.stages[subject.stages.len() - 1].1) }
     for case in 0..cases {
-        let given = pick_arguments(subject, case, i386)
+        let given = pick_arguments(subject, case, i386, rv32)
         let (world, _) = world_for(blank, subject, result.tree, case)
         let start = world.clone()
         let .Some(expected) = run_machine_value(mut m, p, address, given, mut world, subject.parameters, result.tree.result.size(), x87)? else { continue }
         checked.ran += 1
+        if rv32 && rv32_word(expected.low, result.tree.result) != (expected.low & 0xFFFF_FFFF) {
+            if checked.first_wrong.is_empty() { checked.first_wrong = "case $case: physical return ${expected.low} is not extended according to the declared type" }
+            continue
+        }
         for at in 0..subject.stages.len() {
             let other = start.clone()
             let same: bool = false
@@ -522,7 +614,7 @@ pub fn check_function(
                 detail = "expected ST0 $expected, got $outcome"
             } else {
                 let outcome = run_stage(subject.stages[at].1, m.convention, given, mut other, subject.parameters)
-                same = same_result(outcome, expected.low, mask, i386)
+                same = same_result(outcome, expected.low, mask, i386 || rv32)
                 detail = "expected ${expected.low}, got $outcome"
             }
             if same && call_hash(other) == call_hash(world) && memory_hash(other) == memory_hash(world) {

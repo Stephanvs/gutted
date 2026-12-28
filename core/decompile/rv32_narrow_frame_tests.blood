@@ -1,0 +1,126 @@
+namespace gutted.decompile
+
+test "RV32 interior stack bytes render as uses of the ninth declared parameter" {
+    let abi = rv32_prototype_abi()
+    for (offset, payload, signed) in [(3i64, 1u8, true), (1, 2, false)] {
+        let parameters: Vec<gutted.model.Parameter> = [
+            .{ name: "r$i", of: .Integer { signed: false, size: 4 } } for i in 0u32..8
+        ]
+        parameters.push(.{ name: "ninth", of: .Integer { size: payload, signed } })
+        let known = gutted.model.Prototype { result: .Integer { signed: false, size: 4 }, parameters: move parameters }
+        let .Ok(bound) = bind_signature(abi, known) else { fail NotFound {} }
+        let inputs = InputLayout { places: bound_input_places(bound) }
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let byte = rv32_stack_test_address(mut f, sp, offset)
+        let read = f.push(.Load, 1, [byte], 0, f.one_origin(0x20))
+        let result = resized(mut f, read, 4, gutted.ir.NOWHERE)
+        f.blocks.push(.{ effects: [read], end: .Return { value: .Some(result) } })
+        assert promote_stack(mut f, abi, [0], false, [], [], .Some(move bound))
+        f = f.simplify(gutted.ir.Rules.new(false)?)
+        assert f.faults() == []
+        let program = gutted.model.Program.new([], [("user", .Stated)])
+        says(mut program, "user", 1, [.Prototype { at: at(0x20), prototype: known }])
+        let (tree, _) = make_tree(mut gutted.model.Lens.new(program), abi, false, [0], move f, false, false, inputs)
+        let argument = tree.parameters[8]
+        let variable = tree.variables[argument.index]
+        assert variable.name == "ninth" && variable.of == CType.integer(payload, signed)
+        let live = live_syntax(tree) ?? fail NotFound {}
+        assert live.expressions.any({ id => tree.expressions[id.index].form is .Variable(local) && local == argument })
+        assert !live.expressions.any({ id => tree.expressions[id.index].form is .Call { name, .. } && name is "frame_address" | "unknown" })
+    }
+}
+
+test "RV32 overlapping reads stay ordered while a disjoint extension byte is promoted" {
+    let abi = rv32_prototype_abi()
+    let entry: Option<BoundSignature> = .Some(rv32_stack_test_signature(abi)?)
+    for requirement in [gutted.ir.MemoryAccess.PreserveRead, .Volatile] {
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let observed = f.push(.Load, 1, [sp], 0, f.one_origin(0x20))
+        f.values[observed.index].access = requirement
+        let half = f.push(.Load, 2, [sp], 0, f.one_origin(0x24))
+        let high = rv32_stack_test_address(mut f, sp, 2)
+        let extension = f.push(.Load, 1, [high], 0, f.one_origin(0x28))
+        let upper = resized(mut f, extension, 4, gutted.ir.NOWHERE)
+        let lower = resized(mut f, half, 4, gutted.ir.NOWHERE)
+        let count = f.push(.Constant, 4, [], 16, gutted.ir.NOWHERE)
+        let shifted = f.push(.Shl, 4, [upper, count], 0, gutted.ir.NOWHERE)
+        let result = f.push(.Or, 4, [lower, shifted], 0, gutted.ir.NOWHERE)
+        f.blocks.push(.{ effects: [observed, half, extension], end: .Return { value: .Some(result) } })
+        assert promote_stack(mut f, abi, [0], false, [], [], entry)
+        f = f.simplify(gutted.ir.Rules.new(false)?)
+        assert f.faults() == [] && f.blocks[0].effects.len() == 2
+        assert [f.values[id.index].access for id in f.blocks[0].effects] == [requirement, .Ordinary]
+        assert [f.width(id) for id in f.blocks[0].effects] == [1u8, 2]
+        assert f.inputs == [.StackPointer, .Stack(0)]
+
+        for (byte, word, expected) in [(0x80u64, 0xffff_ff80u64, 0x00ff_ff80u64), (0x7f, 0x7f, 0x7f)] {
+            let world = gutted.ir.World.new()
+            world.trace_limit = 2
+            world.store(0x1000, 4, word)
+            assert f.run([0x1000, byte], mut world, 1) == .Returned(.Some(expected))
+            assert [event.instruction for event in world.trace] == [.Some(0x20u64), .Some(0x24)]
+            assert [event.width for event in world.trace] == [1u8, 2] && !world.trace_overflow
+        }
+    }
+}
+
+test "RV32 a volatile payload overwrite does not re-extend adjacent stack bytes" {
+    let abi = rv32_prototype_abi()
+    let entry: Option<BoundSignature> = .Some(rv32_stack_test_signature(abi)?)
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let replacement = f.push(.Constant, 1, [], 0x7f, gutted.ir.NOWHERE)
+    let write = f.push(.Store, 0, [sp, replacement], 0, f.one_origin(0x20))
+    f.mark_volatile(write)
+    let high = rv32_stack_test_address(mut f, sp, 3)
+    let read = f.push(.Load, 1, [high], 0, f.one_origin(0x24))
+    f.blocks.push(.{ effects: [write, read], end: .Return { value: .Some(read) } })
+    assert promote_stack(mut f, abi, [0], false, [], [], entry)
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults() == [] && f.blocks[0].effects.len() == 1 && f.inputs == [.StackPointer, .Stack(0)]
+    for stack in [0x1000u64, 0xffff_fffc] {
+        let world = gutted.ir.World.new()
+        world.store(stack, 4, 0xffff_ff80)
+        assert f.run([stack, 0x80], mut world, 1) == .Returned(.Some(0xff))
+        assert world.load(stack, 4) == 0xffff_ff7f
+    }
+}
+
+test "RV32 volatile reads at entry SP do not borrow the address of a local" {
+    let abi = rv32_prototype_abi()
+    for width in [1u8, 2] {
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let below = rv32_stack_test_address(mut f, sp, -4)
+        let word = f.push(.Constant, 4, [], 8, gutted.ir.NOWHERE)
+        let store = f.push(.Store, 0, [below, word], 0, f.one_origin(0x20))
+        let observed = f.push(.Load, width, [sp], 0, f.one_origin(0x24))
+        f.mark_volatile(store)
+        f.mark_volatile(observed)
+        let result = resized(mut f, observed, 4, gutted.ir.NOWHERE)
+        f.blocks.push(.{ effects: [store, observed], end: .Return { value: .Some(result) } })
+        let parameters: Vec<gutted.model.Parameter> = [
+            .{ name: "r$i", of: .Integer { signed: false, size: 4 } } for i in 0u32..8
+        ]
+        parameters.push(.{ name: "ninth", of: .Integer { signed: false, size: width } })
+        let known = gutted.model.Prototype { result: .Integer { signed: false, size: 4 }, parameters: move parameters }
+        let .Ok(bound) = bind_signature(abi, known) else { fail NotFound {} }
+        let inputs = InputLayout { places: bound_input_places(bound) }
+        let entry: Option<BoundSignature> = .Some(move bound)
+        assert f.faults() == [] && !promote_stack(mut f, abi, [0], false, [], [], entry)
+        let program = gutted.model.Program.new([], [("user", .Stated)])
+        says(mut program, "user", 1, [.Prototype { at: at(0x20), prototype: known }])
+        let (tree, origins) = make_tree(mut gutted.model.Lens.new(program), abi, false, [0], move f, false, false, inputs)
+        let read = tree.expressions.find_index({ expression =>
+            expression.form is .Follow(pointer) && tree.type_of(pointer).points_to_volatile &&
+            origins.first_address(expression.origin) == .Some(0x24)
+        }) ?? fail NotFound {}
+        let .Follow(pointer) = tree.expressions[read].form else { fail NotFound {} }
+        assert tree.type_of(pointer).size() == 4 && tree.type_of(pointer).target().size() == width
+        let .Cast(address) = tree.expressions[pointer.index].form else { fail NotFound {} }
+        let .Call { name: "frame_address", at: .None, arguments } = tree.expressions[address.index].form else { fail NotFound {} }
+        assert arguments.len() == 1 && tree.expressions[arguments[0].index].form is .Number(0)
+    }
+}

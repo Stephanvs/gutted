@@ -1,0 +1,183 @@
+namespace gutted.decompile
+
+priv fn rv32_stack_test_signature(abi: Convention) -> BoundSignature fails { NotFound } {
+    let parameters: Vec<gutted.model.Parameter> = [
+        .{ name: "word$i", of: .Integer { size: 4, signed: false } } for i in 0u32..8
+    ]
+    for (size, signed) in [(1u8, true), (1, false), (2, true), (2, false)] {
+        parameters.push(.{ name: "stack${parameters.len() - 8}", of: .Integer { size, signed } })
+    }
+    let prototype = gutted.model.Prototype {
+        result: .Integer { size: 4, signed: false }, parameters: move parameters
+    }
+    bind_signature(abi, prototype).ok() ?? fail NotFound {}
+}
+
+priv fn rv32_stack_test_address(mut f: gutted.ir.Function, sp: gutted.ir.ValueId, offset: i64) -> gutted.ir.ValueId {
+    if offset == 0 { return sp }
+    let delta = f.push(.Constant, 4, [], offset.to_u64() & 0xffff_ffff, gutted.ir.NOWHERE)
+    f.push(.Add, 4, [sp, delta], 0, gutted.ir.NOWHERE)
+}
+
+test "RV32 stack promotion exposes the declared payload and extends each incoming word" {
+    let abi = rv32_prototype_abi()
+    assert abi.stack_arguments == 0 && parameter_position(abi, [], .Stack(0)) == .Some(8)
+    let entry: Option<BoundSignature> = .Some(rv32_stack_test_signature(abi)?)
+    let rules = gutted.ir.Rules.new(false)?
+    for (offset, payload, bits, word) in [
+        (0i64, 1u8, 0x80u64, 0xffff_ff80u64), (0, 1, 0x7f, 0x7f), (4, 1, 0x80, 0x80),
+        (8, 2, 0x8001, 0xffff_8001), (8, 2, 0x7fff, 0x7fff), (12, 2, 0x8001, 0x8001),
+    ] {
+        for (byte, width) in [(0i64, 4u8), (0, 1), (0, 2), (2, 2), (3, 1)] {
+            let f = gutted.ir.Function.new(0x20)
+            let sp = f.input(.StackPointer, 4)
+            let address = rv32_stack_test_address(mut f, sp, offset + byte)
+            let read = f.push(.Load, width, [address], 0, f.one_origin(0x20))
+            let result = resized(mut f, read, 4, gutted.ir.NOWHERE)
+            f.blocks.push(.{ effects: [read], end: .Return { value: .Some(result) } })
+            let original = f.clone()
+            let saved: Vec<i64> = []
+            let troubles: Vec<Trouble> = []
+            let shown: Vec<(str, gutted.ir.Function)> = []
+            let promoted = stack_stages(move f, abi, rules, mut saved, mut troubles, .Final, mut shown, false, [], [], entry)
+                ?? fail NotFound {}
+            assert troubles.is_empty() && promoted.faults() == [] && promoted.blocks[0].effects.is_empty()
+            if width == 4 {
+                let (live, _) = promoted.live_values(promoted.order())
+                let inputs = [(promoted.inputs[promoted.values[id.index].number], promoted.width(id)) for id in live if promoted.op(id) == .Input]
+                assert inputs == [(gutted.ir.Input.Stack(offset), payload)]
+            }
+            let expected = gutted.ir.Outcome.Returned(.Some(word >> (8 * byte.to_u64()) & gutted.ir.mask_of(width)))
+            for stack in [0x1000u64, 0xffff_fffc] {
+                let before = gutted.ir.World.new()
+                let after = gutted.ir.World.new()
+                before.store((stack + offset.to_u64()) & 0xffff_ffff, 4, word)
+                let supplied = [if input is .Stack(_) { bits } else { stack } for input in promoted.inputs]
+                assert original.run([stack], mut before, 1) == expected
+                assert promoted.run(supplied, mut after, 1) == expected
+            }
+        }
+    }
+}
+
+test "RV32 stack stores update the entry word without extending the replacement bytes" {
+    let abi = rv32_prototype_abi()
+    let entry: Option<BoundSignature> = .Some(rv32_stack_test_signature(abi)?)
+    let rules = gutted.ir.Rules.new(false)?
+    for (offset, width, replacement, expected) in [
+        (0i64, 1u8, 0x19u64, 0xffff_ff19u64), (3, 1, 0x55, 0x55ff_ff80), (0, 4, 0x89ab_cdef, 0x89ab_cdef),
+    ] {
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let address = rv32_stack_test_address(mut f, sp, offset)
+        let bits = f.push(.Constant, width, [], replacement, gutted.ir.NOWHERE)
+        let write = f.push(.Store, 0, [address, bits], 0, f.one_origin(0x20))
+        let read = f.push(.Load, 4, [sp], 0, f.one_origin(0x24))
+        f.blocks.push(.{ effects: [write, read], end: .Return { value: .Some(read) } })
+        let original = f.clone()
+        assert promote_stack(mut f, abi, [0], false, [], [], entry)
+        f = f.simplify(rules)
+        assert f.faults() == [] && f.blocks[0].effects.is_empty()
+        let before = gutted.ir.World.new()
+        before.store(0x1000, 4, 0xffff_ff80)
+        let after = gutted.ir.World.new()
+        let inputs = [if input is .Stack(0) { 0x80u64 } else { 0x1000 } for input in f.inputs]
+        assert original.run([0x1000], mut before, 1) == .Returned(.Some(expected))
+        assert f.run(inputs, mut after, 1) == .Returned(.Some(expected))
+    }
+}
+
+test "RV32 stack binding leaves an argument in memory when a transfer may wrap into it" {
+    let abi = rv32_prototype_abi()
+    let entry: Option<BoundSignature> = .Some(rv32_stack_test_signature(abi)?)
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let crossing = rv32_stack_test_address(mut f, sp, -2)
+    let bits = f.push(.Constant, 4, [], 0x4433_2211, gutted.ir.NOWHERE)
+    let write = f.push(.Store, 0, [crossing, bits], 0, f.one_origin(0x20))
+    let read = f.push(.Load, 4, [sp], 0, f.one_origin(0x24))
+    f.blocks.push(.{ effects: [write, read], end: .Return { value: .Some(read) } })
+    assert f.faults() == [] && !promote_stack(mut f, abi, [0], false, [], [], entry)
+    assert f.blocks[0].effects == [write, read] && f.inputs == [.StackPointer]
+}
+
+test "RV32 keeps g87's cdecl-only private double spill in memory" {
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let address = rv32_stack_test_address(mut f, sp, -12)
+    let bits = f.push(.Constant, 8, [], 0x4009_21fb_5444_2d18, gutted.ir.NOWHERE)
+    let write = f.push(.Store, 0, [address, bits], 0, f.one_origin(0x20))
+    let read = f.push(.Load, 8, [address], 0, f.one_origin(0x24))
+    f.blocks.push(.{ effects: [write, read], end: .Return { value: .Some(read) } })
+    let cdecl_lift = f.clone()
+    let cdecl = i386_frame_abi()
+    cdecl.name = "__cdecl"
+    cdecl.long_size = .Some(4)
+    assert promote_stack(mut cdecl_lift, cdecl, [0])
+    assert f.faults() == [] && !promote_stack(mut f, rv32_prototype_abi(), [0])
+    assert f.blocks[0].effects == [write, read] && f.inputs == [.StackPointer]
+}
+
+test "RV32 keeps a cross-word load when given an unrelated cdecl argument description" {
+    let abi = rv32_prototype_abi()
+    let entry: Option<BoundSignature> = .Some(rv32_stack_test_signature(abi)?)
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let read = f.push(.Load, 8, [sp], 0, f.one_origin(0x20))
+    f.blocks.push(.{ effects: [read], end: .Return { value: .Some(read) } })
+    assert f.faults() == [] && !promote_stack(mut f, abi, [0], false, [], [.{ offset: 0 }], entry)
+    assert f.blocks[0].effects == [read] && f.inputs == [.StackPointer]
+}
+
+test "i386 frame promotion keeps a split double between narrow parameters" {
+    let abi = i386_frame_abi()
+    abi.name = "__cdecl"
+    abi.long_size = .Some(4)
+    let prototype = gutted.model.Prototype {
+        result: .Integer { size: 4, signed: false }, parameters: [
+            .{ name: "byte", of: .Integer { size: 1, signed: true } },
+            .{ name: "value", of: .Float(8) },
+            .{ name: "tail", of: .Integer { size: 2, signed: false } },
+        ]
+    }
+    let .Ok(bound) = bind_signature(abi, prototype) else { fail NotFound {} }
+    assert bound.arguments == [(.Stack(4), 1), (.Stack(8), 8), (.Stack(16), 2)]
+    assert parameter_position(abi, [], .Stack(0)).is_none()
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let reads: Vec<gutted.ir.ValueId> = []
+    let origin = f.one_origin(0x20)
+    for (offset, width) in [(0i64, 4u8), (4, 1), (8, 4), (12, 4), (16, 2)] {
+        let address = i386_frame_address(mut f, sp, offset)
+        reads.push(f.push(.Load, width, [address], 0, origin))
+    }
+    let result = reads[0]
+    for read in reads.view_of()[1..] {
+        result = f.push(.Xor, 4, [result, resized(mut f, read, 4, origin)], 0, origin)
+    }
+    f.blocks.push(.{ effects: move reads, end: .Return { value: .Some(result) } })
+    let original = f.clone()
+    assert promote_stack(mut f, abi, [0], false, [], [.{ offset: 8 }], .Some(move bound))
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults() == [] && f.blocks[0].effects.is_empty()
+    let (live, _) = f.live_values(f.order())
+    let locations = [(f.inputs[f.values[id.index].number], f.width(id)) for id in live if f.op(id) == .Input]
+    assert locations.len() == 4 && locations.contains((.Stack(0), 4)) && locations.contains((.Stack(4), 1)) &&
+        locations.contains((.Stack(8), 8)) && locations.contains((.Stack(16), 2))
+    let expected = gutted.ir.Outcome.Returned(.Some(0x1111_2222 ^ 0x80 ^ 0x5444_2d18 ^ 0x4009_21fb ^ 0x8001))
+    for stack in [0x1000u64, 0xffff_fff4] {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        for (offset, width, bits) in [
+            (0u64, 4u8, 0x1111_2222u64), (4, 1, 0x80), (8, 4, 0x5444_2d18), (12, 4, 0x4009_21fb), (16, 2, 0x8001),
+        ] {
+            before.store((stack + offset) & 0xffff_ffff, width, bits)
+        }
+        let supplied = [match input {
+            .Stack(0) => 0x1111_2222u64, .Stack(4) => 0x80, .Stack(8) => 0x4009_21fb_5444_2d18,
+            .Stack(16) => 0x8001, _ => stack,
+        } for input in f.inputs]
+        assert original.run([stack], mut before, 1) == expected
+        assert f.run(supplied, mut after, 1) == expected
+    }
+}

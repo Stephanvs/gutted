@@ -32,6 +32,14 @@ The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the d
 
 Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
+### Linux RV32
+
+Gutted recognizes little-endian ELF32 programs that use the RISC-V ILP32 integer calling convention. It follows ordinary and compressed instructions. A fixed declaration can contain integers up to four bytes and 32-bit pointers. The first eight arguments arrive in `a0` through `a7`, the ninth at `sp+0` and the tenth at `sp+4`. Offsets refer to the stack pointer on entry, before the function allocates locals. Use `--variable-locations` to see these places beside the parameter names.
+
+The [RV32 examples](../../tools/roundtrip/rv32.c) include a sum over an array, a pointer return and a ten-argument function. Run `blood run gutted.tools.roundtrip.main -- rv32` to compare the recovered C with the originals. The decompiler can recognize a return after the function saves and reloads `ra`. If a write may have changed the saved address, the jump can remain indirect.
+
+Variadic signatures, floating-point arguments and results, and reduced-register RV32E are outside this model. Missing ELF flags also prevent selecting this convention.
+
 ### Linux RV64
 
 Open `samples/bin/linux-riscv64/control_flow-O2` and try `gut decompile gcd` or `gut decompile digits`. The decompiler follows ordinary and compressed instructions. It recognizes returns through `ra`, including a saved link restored from a private stack slot. The first eight integer arguments use `a0` through `a7`. Stack arguments start at the incoming `sp`, even when the function adjusts it before the first load.
@@ -307,7 +315,7 @@ The pseudocode types `float80` and `float128` represent ten and sixteen bytes re
 
 The IR interpreter evaluates tagged operations in software at their original precision. A ten-byte memory transfer uses eight bytes followed by two, leaving adjacent bytes untouched. Tests execute x87 loads, arithmetic, stack pops, branch joins, loops and stores in both lifted and optimized IR, including values that would round to a different result in `double`. The standard `Function.run` interface accepts inputs and results up to eight bytes. `Function.run_wide` takes and returns `Word` values with separate `low` and `high` halves for up to sixteen bytes. Addresses and synthetic call arguments remain limited to eight bytes. Full x87 stack and calling convention recovery remain incomplete.
 
-Set `World.trace_limit` to a positive number before running the IR to record memory operations. Each entry in `World.trace` contains the operation, address, width, value, instruction and access kind. A 16-byte transfer records one entry. The trace accumulates across runs. When the limit is reached, the next access sets `trace_overflow` and execution continues. Tracing is off by default.
+Set `World.trace_limit` to a positive number before running the IR to record memory operations. Each entry in `World.trace` contains the operation, address, width, value, instruction and access kind. A 16-byte transfer records one entry. A trace of the lifted stage includes ordinary reads whose values go unused. A later stage can remove them. The trace accumulates across runs. When the limit is reached, the next access sets `trace_overflow` and execution continues. Tracing is off by default.
 
 Run `python -B tools/workflow_float_recovery.py build/gut.exe` to count tagged IR operations, generic calls in the output and export refusals separately. The sample programs exercise x87 precision. Synthetic tests also cover 16-byte floating-point arithmetic.
 
