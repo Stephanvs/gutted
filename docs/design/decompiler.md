@@ -244,6 +244,8 @@ Run `blood run gutted.tools.roundtrip.main` from the repository root with Clang 
 
 7. For Linux RV64, the driver builds [15 integer functions](../../tools/roundtrip/integer.c) and [24 scalar floating-point functions](../../tools/roundtrip/scalars.c) at both optimization levels. The scalar suite runs separately for LP64, LP64F and LP64D. The native runners check the regenerated C at both levels, giving 348,576 comparisons. Cases include a ninth floating-point argument with and without integer registers left, mixed calls and values kept across a call.
 
+8. The [sign suite](../../tools/roundtrip/sign.c) checks negation, absolute value and sign copying at both precisions. Each function must reduce to one return expression. The [runner](../../tools/roundtrip/compare_sign.c) compares the exact result bits, including signed zeros and NaN payloads, with both a bit-mask calculation and the original C function. Across x86-64, AArch64 and the three RV64 calling conventions, the two target and host optimization levels give 24,960 comparisons.
+
 The comparison only covers the branches those inputs reach. [Separate tests](../../tools/decompile_tests.blood) check inferred parameters, variable names and the printed code.
 
 ## 11. Size and hostility
