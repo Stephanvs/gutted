@@ -33,8 +33,11 @@ added during normalization. The `_Noreturn` annotations come from declarations.
   [err.h interface](https://man.openbsd.org/warn.3). The warning functions take
   the format first. The terminating functions take an exit status before the format.
 * The `libgcc_s` entries in `posix.tsv` describe the soft-float, parity, population-count,
-  first-set-bit and redundant sign-bit helpers. The declarations use `int` for 32-bit integer
-  operands and results and `long long` for 64-bit ones on both targets.
+  first-set-bit, zero-count, redundant sign-bit, integer arithmetic and conversion helpers.
+  The declarations use `int` for 32-bit integer operands and results, `long long` for
+  64-bit ones, and GCC `__int128` types for 128-bit operands and results. The wide
+  declarations apply to targets supporting the GCC 128-bit integer ABI. Comparison
+  helpers are omitted because their result width depends on the target ABI.
   [GCC soft-float routines](https://gcc.gnu.org/onlinedocs/gccint/Soft-float-library-routines.html)
   · [GCC integer routines](https://gcc.gnu.org/onlinedocs/gccint/Integer-library-routines.html)
 * The other rows in `c.tsv` and `posix.tsv` use musl's `generic-musl` headers under the MIT license.

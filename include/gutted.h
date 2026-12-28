@@ -55,6 +55,30 @@ static inline int32_t parity_u128(unsigned __int128 value)
     return popcount_u128(value) & 1;
 }
 
+static inline int32_t clz_u128(unsigned __int128 value)
+{
+    uint64_t high = (uint64_t)(value >> 64);
+    uint64_t half = high ? high : (uint64_t)value;
+    int32_t count = high ? 0 : 64;
+    if (!half) return 128;
+    for (uint64_t mask = UINT64_C(1) << 63; !(half & mask); mask >>= 1)
+        count++;
+    return count;
+}
+
+static inline int32_t ctz_u128(unsigned __int128 value)
+{
+    uint64_t low = (uint64_t)value;
+    uint64_t half = low ? low : (uint64_t)(value >> 64);
+    int32_t count = low ? 0 : 64;
+    if (!half) return 128;
+    while (!(half & 1)) {
+        half >>= 1;
+        count++;
+    }
+    return count;
+}
+
 static inline int32_t ffs_i128(__int128 value)
 {
     unsigned __int128 bits = (unsigned __int128)value;

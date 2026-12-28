@@ -28,7 +28,7 @@ static void check_wide_bits(unsigned __int128 bits)
 {
     const unsigned __int128 sign = (unsigned __int128)1 << 127;
     __int128 signed_value = bits & sign ? -1 - (__int128)~bits : (__int128)bits;
-    int32_t count = 0, first = 0, leading = 0;
+    int32_t count = 0, first = 0, leading = 0, leading_zero = 0, trailing_zero = 0;
     unsigned sign_bit = (unsigned)(bits >> 127);
     for (unsigned i = 0; i < 128; i++) {
         unsigned bit = (unsigned)((bits >> i) & 1);
@@ -39,8 +39,14 @@ static void check_wide_bits(unsigned __int128 bits)
         if ((unsigned)((bits >> i) & 1) != sign_bit) break;
         leading++;
     }
+    while (leading_zero < 128 && !((bits >> (127 - leading_zero)) & 1))
+        leading_zero++;
+    while (trailing_zero < 128 && !((bits >> trailing_zero) & 1))
+        trailing_zero++;
     check("wide popcount", popcount_u128(bits), count);
     check("wide parity", parity_u128(bits), count % 2);
+    check("wide clz", clz_u128(bits), leading_zero);
+    check("wide ctz", ctz_u128(bits), trailing_zero);
     check("wide ffs", ffs_i128(signed_value), first);
     check("wide clrsb", clrsb_i128(signed_value), leading);
 }
