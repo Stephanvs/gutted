@@ -1,0 +1,173 @@
+namespace gutted.decompile
+
+priv struct InlineMemsetCase {
+    comparison: gutted.ir.Op = .Less
+    reverse_test: bool = false
+    body_on_false: bool = false
+    back_first: bool = false
+    start: u64 = 0
+    stride: u64 = 1
+    index_width: u8 = 8
+    byte_width: u8 = 1
+}
+
+priv fn inline_memset_fixture(example: InlineMemsetCase = .{}) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x100)
+    let base = f.input(.Parameter(0), 8)
+    let byte = f.input(.Parameter(1), example.byte_width)
+    let size = example.index_width
+    let count = f.input(.Parameter(2), size)
+    let start = f.push(.Constant, size, [], example.start, f.one_origin(0x101))
+    let counter = f.push(.Phi, size, [start, start], 0, f.one_origin(0x104))
+    let stride = f.push(.Constant, size, [], example.stride, f.one_origin(0x105))
+    let index = if size == 8 { counter } else { f.push(.ZeroExtend, 8, [counter], 0, gutted.ir.NOWHERE) }
+    let address = f.push(.Add, 8, [index, base], 0, f.one_origin(0x108))
+    let store = f.push(.Store, 0, [address, byte], 0, f.one_origin(0x10c))
+    let step = f.push(.Add, size, [stride, counter], 0, f.one_origin(0x110))
+    f.set_args(counter, if example.back_first { [step, start] } else { [start, step] })
+    let predicate = f.push(example.comparison, 1, if example.reverse_test { [count, counter] } else { [counter, count] }, 0, f.one_origin(0x114))
+
+    let head = gutted.ir.BlockId { index: 1 }
+    let body = gutted.ir.BlockId { index: 2 }
+    let exit = gutted.ir.BlockId { index: 3 }
+    let (yes, no) = if example.body_on_false { (exit, body) } else { (body, exit) }
+    let report = f.push(.Constant, 8, [], 0x300, gutted.ir.NOWHERE)
+    let before = f.push(.Store, 0, [report, start], 0, f.one_origin(0x100))
+    let after = f.push(.Store, 0, [report, counter], 0, f.one_origin(0x120))
+    f.blocks.push(.{ effects: [before], end: .Jump(head) })
+    f.blocks.push(.{ before: if example.back_first { [body, gutted.ir.ENTRY] } else { [gutted.ir.ENTRY, body] },
+        phis: [counter], end: .Branch { condition: predicate, yes, no }, end_origin: f.one_origin(0x118) })
+    f.blocks.push(.{ before: [head], effects: [store], end: .Jump(head), end_origin: f.one_origin(0x11c) })
+    f.blocks.push(.{ before: [head], effects: [after], end: .Return { value: .Some(counter) } })
+    assert f.faults() == []
+    (move f, base)
+}
+
+priv fn inline_memset_destinations(base: gutted.ir.ValueId) -> Set<gutted.ir.ValueId> {
+    let destinations: Set<gutted.ir.ValueId> = Set.new()
+    let _ = destinations.insert(base)
+    destinations
+}
+
+test "inline memset guards a byte fill and forwards the completed count" {
+    let rules = gutted.ir.Rules.none()
+    for example in [
+        InlineMemsetCase {},
+        .{ comparison: .LessEqual, reverse_test: true, body_on_false: true, back_first: true },
+        .{ comparison: .Ne, reverse_test: true },
+        .{ comparison: .Eq, body_on_false: true },
+    ] {
+        let (f, base) = inline_memset_fixture(example)
+        let view = memset_view(f, rules, inline_memset_destinations(base)) ?? fail NotFound {}
+        assert view.faults() == [] && simple_loops(view).is_empty()
+        let effects: Vec<gutted.ir.ValueId> = []
+        for id in view.order() {
+            assert view.blocks[id.index].phis.is_empty()
+            effects.append_copy(view.blocks[id.index].effects)
+        }
+        assert [view.op(id) for id in effects] == [.Store, .Named, .Store]
+        let call = effects[1]
+        let value = view.values[call.index]
+        assert view.names[value.number] == "__builtin_memset" && value.width == 0
+        assert [view.width(arg) for arg in view.args(call)] == [8, 1, 8]
+        let count = view.arg(call, 2)
+        assert view.arg(effects[2], 1) == count
+        assert view.addresses(value.origin) == [0x101, 0x104, 0x105, 0x108, 0x10c, 0x110, 0x114, 0x118, 0x11c]
+        assert view.first_address(view.values[effects[0].index].effect_origin) == .Some(0x100)
+        assert view.first_address(view.values[effects[2].index].effect_origin) == .Some(0x120)
+
+        assert f.blocks[1].phis.len() == 1 && f.op(f.blocks[2].effects[0]) == .Store
+        for n in [0u64, 1, 5, 0x8000_0000_0000_0000, std.u64.MAX] {
+            let destination = if n == 0 { 0u64 } else { 0x200 }
+            if n < 6 {
+                let original = gutted.ir.World.new()
+                assert f.run([destination, 0xa5, n], mut original, 32) == .Returned(.Some(n))
+                for at in 0..n { assert original.read(destination + at) == 0xa5 }
+                assert original.read(destination + n) == 0 && original.load(0x300, 8) == n
+            }
+            let rendered = gutted.ir.World.new()
+            rendered.counted.insert(value.number, [8, 1, 8])
+            assert view.run([destination, 0xa5, n], mut rendered, 8) == .Returned(.Some(n))
+            assert rendered.load(0x300, 8) == n
+            if n == 0 { assert rendered.calls.is_empty() }
+            else { assert rendered.calls.len() == 1 && rendered.calls[0].arguments == [destination, 0xa5, n] }
+        }
+    }
+}
+
+test "inline memset retains the values on an independent edge to the exit" {
+    let (f, base) = inline_memset_fixture()
+    let take_loop = f.input(.Parameter(3), 1)
+    let head = gutted.ir.BlockId { index: 1 }
+    let exit = gutted.ir.BlockId { index: 3 }
+    f.blocks[0].end = .Branch { condition: take_loop, yes: head, no: exit }
+    f.blocks[3].before.push(gutted.ir.ENTRY)
+    let bypass = f.push(.Constant, 8, [], 37, gutted.ir.NOWHERE)
+    let value = f.push(.Phi, 8, [f.blocks[1].phis[0], bypass], 0, gutted.ir.NOWHERE)
+    f.blocks[3].phis = [value]
+    let after = f.blocks[3].effects[0]
+    f.set_args(after, [f.arg(after, 0), value])
+    f.blocks[3].end = .Return { value: .Some(value) }
+    assert f.faults() == []
+    let view = memset_view(f, gutted.ir.Rules.none(), inline_memset_destinations(base)) ?? fail NotFound {}
+    assert view.faults() == []
+    for (mode, count, expected, calls) in [(0u64, 3u64, 37u64, 0u64), (1, 0, 0, 0), (1, 3, 3, 1)] {
+        let world = gutted.ir.World.new()
+        let args = [0x200u64, 0xff, count, mode]
+        assert f.run(args, mut world, 16) == .Returned(.Some(expected))
+        assert view.run(args, mut world, 16) == .Returned(.Some(expected))
+        assert world.calls.len() == calls && world.load(0x300, 8) == expected
+    }
+}
+
+test "inline memset requires a trusted destination and exact unsigned iteration bounds" {
+    let rules = gutted.ir.Rules.none()
+    for example in [
+        InlineMemsetCase { comparison: .SignedLess },
+        .{ comparison: .LessEqual },
+        .{ comparison: .Less, body_on_false: true },
+        .{ comparison: .Ne, body_on_false: true },
+        .{ start: 1 }, .{ stride: 2 }, .{ index_width: 4 }, .{ byte_width: 2 },
+    ] {
+        let (f, base) = inline_memset_fixture(example)
+        assert memset_view(f, rules, inline_memset_destinations(base)).is_none()
+    }
+    let (f, _) = inline_memset_fixture()
+    let wrong = f.input(.Parameter(3), 8)
+    assert memset_view(f, rules, inline_memset_destinations(wrong)).is_none()
+}
+
+test "inline memset refuses ambiguous stores, live effects, and side exits" {
+    let rules = gutted.ir.Rules.none()
+    for reason in ["volatile", "extra store", "head load", "varying byte", "varying count", "shifted address", "side exit"] {
+        let (f, base) = inline_memset_fixture()
+        let store = f.blocks[2].effects[0]
+        let (address, byte) = (f.arg(store, 0), f.arg(store, 1))
+        let counter = f.blocks[1].phis[0]
+        let .Branch { condition: predicate, no: exit, .. } = f.blocks[1].end else { fail NotFound {} }
+        match reason {
+            "volatile" => f.mark_volatile(store),
+            "extra store" => f.blocks[2].effects.push(f.push(.Store, 0, [address, byte], 0, gutted.ir.NOWHERE)),
+            "head load" => f.blocks[1].effects.push(f.push(.Load, 1, [address], 0, gutted.ir.NOWHERE)),
+            "varying byte" => {
+                let current = f.push(.Truncate, 1, [counter], 0, gutted.ir.NOWHERE)
+                f.set_args(store, [address, current])
+            },
+            "varying count" => {
+                let shifted = f.push(.Add, 8, [counter, f.arg(predicate, 1)], 0, gutted.ir.NOWHERE)
+                f.set_args(predicate, [counter, shifted])
+            },
+            "shifted address" => {
+                let next = f.arg(counter, 1)
+                f.set_args(address, [base, next])
+            },
+            _ => {
+                let leave = f.input(.Parameter(3), 1)
+                let head = gutted.ir.BlockId { index: 1 }
+                f.blocks[2].end = .Branch { condition: leave, yes: exit, no: head }
+                f.blocks[exit.index].before.push(.{ index: 2 })
+            },
+        }
+        assert f.faults() == [] && memset_view(f, rules, inline_memset_destinations(base)).is_none()
+    }
+}
