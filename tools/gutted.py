@@ -990,6 +990,7 @@ class Gutted(CliClient):
         bookmark_kind: str | None = None,
         function: str | None = None,
         callees: bool = False,
+        recovered: bool = False,
         matching: str | None = None,
         limit: int | None = None,
         after: str | None = None,
@@ -1007,6 +1008,8 @@ class Gutted(CliClient):
             '    List strings or imports used by this function name or address\n'
             'callees\n'
             '    Include uses in local functions called by --function\n'
+            'recovered\n'
+            '    Include strings assembled by stores in decompiled functions\n'
             'matching\n'
             '    Only rows that contain this text\n'
             "    CLI default is ''.\n"
@@ -1025,6 +1028,7 @@ class Gutted(CliClient):
                 ('bookmark_kind', 'Option<gutted.model.BookmarkKind>', bookmark_kind),
                 ('function', 'Option<str>', function),
                 ('callees', 'bool', callees),
+                ('recovered', 'bool', recovered),
                 ('matching', 'str', matching),
                 ('limit', 'u64', limit),
                 ('after', 'Option<str>', after),
