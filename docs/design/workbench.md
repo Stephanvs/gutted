@@ -8,7 +8,7 @@ The [UI design principles](workbench-design.md#ui-design-principles) define how 
 
 ## Run it
 
-Use Blood 0.0.25 and the [desktop prerequisites](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/ui/README.md#add-it-to-a-project). Start in the repository root so the sample, library, and bundled OpenMono font resolve. On Windows and macOS, run
+Use Blood 0.0.25 and install the desktop prerequisites listed under **Add it to a project** in the [Blood UI guide](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/ui#add-it-to-a-project). Start in the repository root so the sample, library, and bundled OpenMono font resolve. On Windows and macOS, run
 
 ```sh
 blood pkg fetch
