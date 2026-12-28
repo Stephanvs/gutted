@@ -1,0 +1,149 @@
+namespace gutted
+
+priv fn recovered_string_cells(
+    session: Session, at: gutted.model.Address, literal: gutted.decompile.StringOccurrence,
+) -> Vec<gutted.model.Text> {
+    let site = gutted.model.Text {}
+    let value = gutted.model.Text {}
+    let used = gutted.model.Text {}
+    let instruction: Option<gutted.model.Address> = if literal.at is .Some(origin) { .Some(gutted.model.Address.new(origin)) } else { .None }
+    if instruction is .Some(where) { site.write(session.address_text(where), .Address, instruction, .None) }
+    else { site.plain("?") }
+    // There is no data definition to edit. Link the bytes to the store that
+    // finished the initializer and keep the function separately navigable.
+    let bytes = [literal.text.byte(i) for i in 0..literal.text.len()]
+    value.write(quoted(bytes, 1, false, false), .Text, instruction, .None)
+    used.write(session.name_of(at), .Name, .Some(at), .Some(.Function(at)))
+    [move site, cell("char [${bytes.len() + 1}]", .Type, .None), move value, move used, cell("recovered", .Keyword, .None)]
+}
+
+priv fn recovered_cursor_error() -> Refusal {
+    Refusal.bad_input("Invalid recovered string cursor.", "Use the --after value from the previous page with the same options.")
+}
+
+priv fn recovered_cursor(session: Session, after: Option<str>) -> Option<SourceCursor> fails { Refusal } {
+    let .Some(text) = after else { return .None }
+    if !text.starts_with("r:") { return .None }
+    if text.len() > 41 { fail recovered_cursor_error() }
+    let cursor = source_start(session, .None, .Some(text[2..].clone())) catch { _ => fail recovered_cursor_error() }
+    if cursor.is_none() { fail recovered_cursor_error() }
+    cursor
+}
+
+/// Ordinary string definitions retain their address cursors. Once they are
+/// exhausted, r:FUNCTION/INDEX resumes at a literal within a decompilation.
+priv fn list_recovered_strings(
+    session: Session, function: Option<str>, callees: bool, after: Option<str>, move rows: Rows,
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_listing_cancelled()?
+    if rows.limit > 1000 { fail Refusal.bad_input("--limit must be between 1 and 1000 with --recovered.", "") }
+    if rows.matching.len() > MAX_STORED_ITEM { fail Refusal.bad_input("--matching exceeds $MAX_STORED_ITEM bytes.", "") }
+    let resume = recovered_cursor(session, after)?
+    let page = new_bounded_table(rows.table.columns.clone())
+    if resume.is_none() {
+        if function is .Some(place) { list_function_uses(session, .Strings, place, callees, after, mut rows)? }
+        else { list_strings(session, after, mut rows)? }
+        let last = ""
+        for row in move rows.table.rows {
+            let address = row.cells[0].text.clone()
+            if !add_bounded_row(mut page, move row.cells)? {
+                page.table.more = .Some(move last)
+                return .SourceMatches { table: move page.table, diagnostics: [] }
+            }
+            last = move address
+        }
+        if rows.table.more.is_some() {
+            page.table.more = move rows.table.more
+            return .SourceMatches { table: move page.table, diagnostics: [] }
+        }
+    }
+
+    check_debug_file(session)?
+    let scope: Vec<gutted.model.Address> = []
+    let selected = 0u64
+    let cursor = SourceCursor { at: gutted.model.Address.new(0) }
+    if function is .Some(place) {
+        let root = function_containing(session, session.place(place)?)?
+        scope = if callees { with_callees(session, [root])? } else { [root] }
+        if resume is .Some(start) {
+            selected = scope.find_index({ address => address == start.at }) ?? fail recovered_cursor_error()
+        }
+        cursor = resume ?? SourceCursor { at: scope[selected] }
+    } else {
+        let first = resume ?? source_start(session, .None, .None)? ?? return .SourceMatches { table: move page.table, diagnostics: [] }
+        cursor = first
+    }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let decompiler = decompiler_for(processor, session.knowledge.convention, cursor.at)?
+    decompiler.include_strings = true
+    let diagnostics: Vec<SourceDiagnostic> = []
+    let (bytes, spans) = (MOST_SOURCE_BYTES, MOST_SOURCE_SPANS)
+    let visited = 0u64
+    loop {
+        check_listing_cancelled()?
+        let at = cursor.at
+        if visited == 64 { page.table.more = .Some("r:$at/0"); break }
+        visited += 1
+        match move try recover_function(session, decompiler, at) {
+            .Err(why) => {
+                if cursor.scanned > 0 { fail recovered_cursor_error() }
+                if function.is_some() && !callees { fail move why }
+                diagnostics.push(.Skipped { at, refusal: move why })
+            },
+            .Ok(result) => {
+                let size = result.text.text.len()
+                for warning in result.troubles { size += warning.what.len() + 64 }
+                if size > bytes || result.text.spans.len() > spans {
+                    if visited == 1 { fail Refusal.bad_input("Source at $at exceeds the recovered string limit.", "Inspect this function with 'gut decompile $at'.") }
+                    page.table.more = .Some("r:$at/0")
+                    break
+                }
+                bytes -= size
+                spans -= result.text.spans.len()
+                if result.strings is .Some(literals) {
+                    if cursor.scanned > literals.len() { fail recovered_cursor_error() }
+                    let i = cursor.scanned
+                    while i < literals.len() {
+                        if i % 256 == 0 { check_listing_cancelled()? }
+                        let literal = literals[i]
+                        // File-backed strings already belong to the ordinary listing.
+                        if literal.address.is_none() {
+                            let cells = recovered_string_cells(session, at, literal)
+                            if rows.matching.is_empty() || cells.any({ item => item.text.contains(rows.matching) }) {
+                                if page.table.rows.len() == rows.limit || !add_bounded_row(mut page, move cells)? {
+                                    page.table.more = .Some("r:$at/$i")
+                                    break
+                                }
+                            }
+                        }
+                        i += 1
+                    }
+                    if !result.troubles.is_empty() && cursor.scanned == 0 && (i > 0 || page.table.more.is_none()) {
+                        diagnostics.push(.Incomplete { at, warnings: move result.troubles })
+                    }
+                    if page.table.more.is_some() { break }
+                } else {
+                    if cursor.scanned > 0 { fail recovered_cursor_error() }
+                    let why = Refusal.bad_input("Recovered strings at $at exceed the syntax or text limit.", "Inspect this function with 'gut decompile $at'.")
+                    if function.is_some() && !callees { fail move why }
+                    diagnostics.push(.Skipped { at, refusal: move why })
+                }
+            },
+        }
+        if function.is_some() {
+            selected += 1
+            if selected >= scope.len() { break }
+            cursor = SourceCursor { at: scope[selected] }
+        } else {
+            let next = session.program.function_from(at.plus(1) ?? break) ?? break
+            if next.space != gutted.model.Space.main() { break }
+            cursor = SourceCursor { at: next }
+        }
+    }
+    check_listing_cancelled()?
+    let answer = Answer.SourceMatches { table: move page.table, diagnostics: move diagnostics }
+    if std.json.encode(answer).len() > MAX_STORED_OUTPUT || answer.to_text().len() > MAX_STORED_OUTPUT {
+        fail Refusal.bad_input("The recovered string page exceeds 2 MiB.", "Use a smaller --limit or specify --function.")
+    }
+    move answer
+}

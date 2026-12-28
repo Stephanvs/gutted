@@ -65,6 +65,7 @@ priv enum TableTransform {
     Scale { factor: u64, inverse: u64 },
     Rotate { amount: u64, parts: [gutted.ir.ValueId; 4] },
     Swap,
+    PromotedSwap { from: u8 },
     Extend { signed: bool, from: u8 },
 }
 
@@ -104,6 +105,75 @@ priv fn table_rotation(f: gutted.ir.Function, a: gutted.ir.ValueId, b: gutted.ir
     .Some((source, .Rotate { amount, parts: [left, right, left_literal, right_literal] }))
 }
 
+/// Prove the byte positions of a zero-extended selector even when its zero lanes disappeared.
+priv fn table_zero_lane_swap(
+    f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId,
+    mut origins: Vec<gutted.ir.OriginId>,
+) -> Option<TableTransform> {
+    let width = f.width(index)
+    let from = f.width(selector)
+    if !(width is 2 | 4 | 8) || from == 0 || from >= width { return .None }
+    let all = gutted.ir.mask_of(from)
+    let pieces: Vec<Piece> = [.{ value: index, mask: gutted.ir.mask_of(width), offset: 0 }]
+    let seen = 0u64
+    for _ in 0..64 {
+        let .Some(piece) = pieces.try_pop() else { break }
+        let value = piece.value
+        let part_width = f.width(value)
+        if part_width > 8 { return .None }
+        let mask = piece.mask & gutted.ir.mask_of(part_width)
+        if mask == 0 { continue }
+        let offset = piece.offset
+        if value == selector {
+            let bit = mask.trailing_zeros()
+            if bit % 8 != 0 || mask >> bit != 255 || seen & mask != 0 ||
+                bit.to_i64() + offset != 8 * (width.to_i64() - 1) - bit.to_i64() { return .None }
+            seen |= mask
+            continue
+        }
+        if value != index { origins.push(f.values[value.index].origin) }
+        let op = f.op(value)
+        if op is .Constant && (f.constant(value)? & mask) == 0 { continue }
+        let args = f.args(value)
+        if op is .ZeroExtend | .Truncate {
+            if args.len() != 1 || (if op is .ZeroExtend { f.width(args[0]) >= part_width } else { f.width(args[0]) <= part_width }) { return .None }
+            pieces.push(.{ value: args[0], mask, offset })
+            continue
+        }
+        if args.len() != 2 || f.width(args[0]) != part_width || f.width(args[1]) != part_width { return .None }
+        let (inner, other) = (args[0], args[1])
+        if op is .Or {
+            pieces.push(.{ value: other, mask, offset })
+            pieces.push(.{ value: inner, mask, offset })
+            continue
+        }
+        if (op is .And | .Mul) && f.op(inner) is .Constant {
+            let first = inner
+            inner = other
+            other = first
+        }
+        let number = f.constant(other)?
+        origins.push(f.values[other.index].origin)
+        match op {
+            .And => mask &= number,
+            .Shl | .Mul => {
+                let amount = fixed_left_distance(op, number)?
+                if amount >= 8 * part_width.to_u64() || amount % 8 != 0 { return .None }
+                mask >>= amount
+                offset += amount.to_i64()
+            },
+            .Shr => {
+                if number >= 8 * part_width.to_u64() || number % 8 != 0 { return .None }
+                mask <<= number
+                offset -= number.to_i64()
+            },
+            _ => return .None,
+        }
+        pieces.push(.{ value: inner, mask, offset })
+    }
+    if pieces.is_empty() && seen == all { .Some(.PromotedSwap { from }) } else { .None }
+}
+
 /// Walk back to the selector through at most two transforms and one extension.
 /// The outermost operation comes first, which is the order for undoing them.
 priv fn table_steps(
@@ -127,15 +197,15 @@ priv fn table_steps(
             value = next
             continue
         }
-        if operations == 2 || width > 8 || !(op is .Add | .Sub | .Xor | .Mul | .Or) { return .None }
+        if operations == 2 || width > 8 || !(op is .Add | .Sub | .Xor | .Mul | .Or | .Shl) { return .None }
         let left = f.arg(value, 0)
         let right = f.arg(value, 1)
         if f.width(left) != width || f.width(right) != width { return .None }
-        let rotation: Option<(gutted.ir.ValueId, TableTransform)> = if (op is .Or | .Xor) && width == f.width(selector) {
+        let rotation: Option<(gutted.ir.ValueId, TableTransform)> = if (op is .Or | .Xor) && width >= f.width(selector) {
             table_rotation(f, left, right, width)
         } else { .None }
         // A staged swap can end with a rotation of an intermediate value.
-        if op is .Or && width == f.width(selector) && !(rotation is .Some((word, _)) && word == selector) {
+        if op is .Or && width >= f.width(selector) && !(rotation is .Some((word, _)) && word == selector) {
             let first = origins.len()
             if swapped_word(f, value, { part =>
                 if part != value { origins.push(f.values[part.index].origin) }
@@ -144,6 +214,14 @@ priv fn table_steps(
                 operations += 1
                 value = next
                 continue
+            }
+            origins.truncate(first)
+        }
+        if op is .Or | .Shl | .Mul {
+            let first = origins.len()
+            if table_zero_lane_swap(f, value, selector, mut origins) is .Some(transform) {
+                steps[i] = .Some(TableStep { value, width, transform })
+                return .Some(steps)
             }
             origins.truncate(first)
         }
@@ -201,6 +279,11 @@ priv fn TableStep.undo(step: TableStep, key: u64) -> Option<u64> {
             let original = key.swap_bytes() >> shift
             if (original.swap_bytes() >> shift) == key { .Some(original) } else { .None }
         },
+        .PromotedSwap { from } => {
+            let shift = 64 - 8 * step.width.to_u64()
+            let original = (key.swap_bytes() >> shift) & gutted.ir.mask_of(from)
+            if (original.swap_bytes() >> shift) == key { .Some(original) } else { .None }
+        },
         .Extend { signed, from } => {
             // A key outside the image of the extension could never select this arm.
             let narrow = key & gutted.ir.mask_of(from)
@@ -250,7 +333,7 @@ priv fn Dispatch.collect(mut d: Dispatch, f: gutted.ir.Function, guarded: Set<u6
                 d.table_origins.push(f.values[step.value.index].origin)
                 if step.literal is .Some(literal) { d.table_origins.push(f.values[literal.index].origin) }
                 match step.transform {
-                    .Reverse(_) | .Xor(_) | .Swap => include_selector = true,
+                    .Reverse(_) | .Xor(_) | .Swap | .PromotedSwap { .. } => include_selector = true,
                     .Rotate { parts, .. } => {
                         for part in parts { d.table_origins.push(f.values[part.index].origin) }
                         include_selector = true

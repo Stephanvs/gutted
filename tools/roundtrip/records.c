@@ -26,3 +26,10 @@ double embedded_item_read(const struct RecordGroup *p) { return p->items[1].amou
 unsigned char embedded_item_write(struct RecordGroup *p, unsigned char value) { return p->items[1].mark = value; }
 float embedded_union_read(const struct RecordGroup *p) { return p->values[1].sample + 1.0f; }
 unsigned embedded_union_write(struct RecordGroup *p, unsigned value) { return p->values[0].bits = value + 3u; }
+int enum_exact(enum RecordMode value) { return value == RECORD_IDLE; }
+int enum_low_unique(enum RecordMode value) { return (unsigned char)value == (unsigned char)RECORD_IDLE; }
+int enum_low_ambiguous(enum RecordMode value) { return (unsigned char)value == (unsigned char)RECORD_ACTIVE; }
+double indexed_item_read(const struct RecordGroup *p, unsigned index) { return p->items[index].amount; }
+unsigned char indexed_item_write(struct RecordGroup *p, unsigned index, unsigned char value) { return p->items[index].mark = value; }
+float indexed_union_read(const struct RecordGroup *p, unsigned index) { return p->values[index].sample + 1.0f; }
+unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned value) { return p->values[index].bits = value + 3u; }

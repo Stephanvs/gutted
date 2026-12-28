@@ -1,0 +1,98 @@
+namespace gutted.tools.decompile
+
+priv const VOLATILE_BRANCH_ENTRY: u64 = 0x1000
+priv const VOLATILE_BRANCH_READ: u64 = 0x1010
+priv const VOLATILE_BRANCH_DATA: u64 = 0x4000
+
+priv fn volatile_branch_program(bytes: [u8], qualified: bool) -> gutted.model.Program {
+    let entry = gutted.model.Address.new(VOLATILE_BRANCH_ENTRY)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let pointee = if qualified { gutted.model.Type.Volatile(word.clone()) } else { word.clone() }
+    code_fragment(bytes.to_vec(), [
+        .Name { at: entry, name: .{ text: "read_port_if_enabled", role: .Function } },
+        .Prototype { at: entry, prototype: .{ result: .Void, parameters: [
+            .{ name: "port", of: .Pointer(move pointee) },
+            .{ name: "enabled", of: move word },
+        ] } },
+    ])
+}
+
+priv fn volatile_branch_machine_reads(p: gutted.processors.Processor, bytes: [u8], enabled: u64) -> Vec<u64> fails {
+    gutted.emulate.MemoryFull, NotFound,
+} {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let space = p.code_space()
+    let data = gutted.pcode.Varnode { space, offset: VOLATILE_BRANCH_DATA, size: 4 }
+    e.state.write(.{ space, offset: VOLATILE_BRANCH_ENTRY, size: 0 }, bytes)?
+    e.state.set(data, 17)?
+    for (name, value) in [("RSP", 0x8000u64), ("RBP", 0), ("RDI", VOLATILE_BRANCH_DATA), ("RSI", enabled)] {
+        let register = p.register_named(name) ?? fail NotFound {}
+        e.state.set(register, value)?
+    }
+    e.state.set(.{ space, offset: 0x8000, size: 8 }, 0x2000)?
+    e.finish_at(0x2000)
+    e.set_watches([.{ space, first: VOLATILE_BRANCH_DATA, last: VOLATILE_BRANCH_DATA + 3, access: .Read }])
+    e.jump(p, VOLATILE_BRANCH_ENTRY)
+    let stopped = e.run(p, 32)
+    if stopped == .Finished { return [] }
+    assert stopped == .Watch { access: .Read, place: data }
+    let instruction = e.program_counter()
+    assert e.run(p, 32) == .Finished
+    [instruction]
+}
+
+test "volatile pointer spill across a branch preserves the machine read on the selected path" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let bytes: Vec<u8> = [
+            0x55, 0x48, 0x89, 0xe5 // push rbp; mov rbp, rsp
+            0x48, 0x89, 0x7d, 0xf8 // mov [rbp - 8], rdi
+            0x85, 0xf6, 0x74, 0x06 // test esi, esi; jz 0x1012
+            0x48, 0x8b, 0x45, 0xf8 // mov rax, [rbp - 8]
+            0x8b, 0x00, 0x5d, 0xc3 // mov eax, [rax]; pop rbp; ret
+        ]
+        let skipped = volatile_branch_machine_reads(opened.processor, bytes, 0)?
+        let taken = volatile_branch_machine_reads(opened.processor, bytes, 1)?
+        assert skipped.is_empty() && taken == [VOLATILE_BRANCH_READ]
+
+        for qualified in [true, false] {
+            let program = volatile_branch_program(bytes, qualified)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let lifted = d.at_stage(mut gutted.model.Lens.new(program), VOLATILE_BRANCH_ENTRY, mut troubles, .Lift) ?? fail NotFound {}
+            assert troubles.is_empty() && lifted.faults() == []
+            let marked: Vec<u64> = []
+            for block in lifted.order() {
+                for id in lifted.blocks[block.index].effects {
+                    if lifted.is_volatile(id) { marked.push(lifted.first_address(lifted.values[id.index].origin) ?? 0) }
+                }
+            }
+            if qualified { assert marked == taken } else { assert marked.is_empty() }
+
+            let f = d.at_stage(mut gutted.model.Lens.new(program), VOLATILE_BRANCH_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == []
+            for enabled in [0u64, 1] {
+                let world = gutted.ir.World.new()
+                world.store(VOLATILE_BRANCH_DATA, 4, 17)
+                world.trace_limit = 4
+                assert gutted.tools.decompile_check.run_stage(f, d.convention, [VOLATILE_BRANCH_DATA, enabled, 0, 0, 0, 0], mut world) == .Returned(.None)
+                assert !world.trace_overflow
+                let machine = if enabled == 0 { skipped.view_of() } else { taken.view_of() }
+                let expected: Vec<gutted.ir.MemoryEvent> = [gutted.ir.MemoryEvent {
+                    op: .Load, address: VOLATILE_BRANCH_DATA, width: 4, value: .{ low: 17 }, instruction: .Some(at), access: .Volatile,
+                } for at in machine if qualified]
+                assert world.trace == expected
+            }
+
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), VOLATILE_BRANCH_ENTRY)
+            assert result.troubles.is_empty()
+            let reads = parameter_dereferences(result.text)
+            if qualified {
+                assert [span.at for span in reads] == [.Some(gutted.model.Address.new(VOLATILE_BRANCH_READ))]
+                assert (result.text.text.find("if (") ?? fail NotFound {}) < reads[0].from
+            } else {
+                assert reads.is_empty()
+            }
+        }
+    }
+}

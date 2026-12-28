@@ -37,6 +37,12 @@ struct RecordGroup {
     unsigned char tail;
 };
 
+enum RecordMode {
+    RECORD_IDLE = 0x111,
+    RECORD_ACTIVE = 0x222,
+    RECORD_ALT = 0x322,
+};
+
 float update_sample(struct Frame *frame);
 double update_pair(struct Frame *frame);
 float from_table(const struct Frame *table, unsigned long long i);
@@ -54,5 +60,12 @@ double embedded_item_read(const struct RecordGroup *p);
 unsigned char embedded_item_write(struct RecordGroup *p, unsigned char value);
 float embedded_union_read(const struct RecordGroup *p);
 unsigned embedded_union_write(struct RecordGroup *p, unsigned value);
+int enum_exact(enum RecordMode value);
+int enum_low_unique(enum RecordMode value);
+int enum_low_ambiguous(enum RecordMode value);
+double indexed_item_read(const struct RecordGroup *p, unsigned index);
+unsigned char indexed_item_write(struct RecordGroup *p, unsigned index, unsigned char value);
+float indexed_union_read(const struct RecordGroup *p, unsigned index);
+unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned value);
 
 #endif

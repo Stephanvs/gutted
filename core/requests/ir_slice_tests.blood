@@ -1,0 +1,183 @@
+namespace gutted
+
+priv fn check_slice_inputs(page: IrSlicePage, root: IrValue, inputs: [IrOperand]) {
+    assert page.root == root.id && !page.forward
+    assert page.nodes.any({ node => node.definition == root && node.distance == 0 })
+    assert [true for edge in page.edges if edge.user == root.id].len() == inputs.len()
+    for input in inputs {
+        let distance: u32 = if input.value.id == root.id { 0 } else { 1 }
+        assert page.nodes.any({ node => node.definition == input.value && node.distance == distance })
+        assert page.edges.contains(IrSliceEdge {
+            definition: input.value.id, user: root.id, index: input.index, predecessor: input.predecessor,
+        })
+    }
+}
+
+test "IR slice agrees with gcd phi inputs and preserves the loop predecessor" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let revision = session.program.revision()
+        let request = cli.parse<Request>(["ir-slice", "0x1001f4e", "v14", "--depth", "1"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("phi slice"))?
+        assert reply.additions == Saved {} && session.saved == Saved {} && session.program.revision() == revision
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        assert session.ask(.IrSlice { place: "gcd", value: "14", depth: 1 }, asker("decimal"))?.answer == reply.answer
+        let .IrSlice { page } = reply.answer else { fail NotFound {} }
+        assert page.at == at(0x1001f40) && page.stage == .Lift && page.depth == 1
+        assert page.warnings.is_empty() && page.exits.is_empty() && page.nodes.len() == 2
+        let .IrUses { definition, inputs, .. } = ir_uses(session, "gcd", "v14")? else { fail NotFound {} }
+        check_slice_inputs(page, definition, inputs)
+        assert page.edges.contains(IrSliceEdge { definition: 14, user: 14, index: 1, predecessor: .Some(3) })
+        let text = reply.answer.to_text()
+        assert text.contains("backward slice of v14") && text.contains("v14 -> v14, operand 1 from block 3")
+
+        let .IrUses { definition: condition, users, .. } = ir_uses(session, "gcd", "v27")? else { fail NotFound {} }
+        assert users.len() == 1
+        let .Branch { block, at: site } = users[0] else { fail NotFound {} }
+        let forward = cli.parse<Request>(["ir-slice", "gcd", "v27", "--forward", "--depth", "1"])?
+        let answer = session.ask(forward, asker("branch slice"))?.answer
+        let .IrSlice { page: branches } = answer else { fail NotFound {} }
+        assert branches.root == condition.id && branches.forward && branches.edges.is_empty()
+        assert branches.nodes.len() == 1 && branches.nodes[0].definition == condition && branches.nodes[0].distance == 0
+        assert branches.exits == [IrSliceExit { input: condition.id, block, kind: "branch", at: site }]
+        assert answer.to_text().contains("v27 -> branch")
+        assert session.program.revision() == revision
+    } }
+}
+
+test "IR slice uses the selected stage and accepts both retained effect flags" {
+    let defaults = cli.parse<Request>(["ir-slice", "gcd", "v14"])?
+    let legacy = std.json.decode<Request>(r#"{"IrSlice":{"place":"gcd","value":"v14"}}"#)?
+    for request in [std.json.encode(defaults), std.json.encode(legacy)] {
+        let decoded = std.json.decode<Request>(request)?
+        assert decoded is .IrSlice {
+            place: "gcd", value: "v14", forward: false, depth: 64, stage: .Lift,
+            keep_unused_reads: false, keep_unused_divisions: false,
+        }
+    }
+    let with_flags = cli.parse<Request>([
+        "ir-slice", "gcd", "v5", "--forward", "--depth", "256", "--stage", "optimized",
+        "--keep-unused-reads", "--keep-unused-divisions",
+    ])?
+    let encoded = std.json.encode(with_flags)
+    let decoded = std.json.decode<Request>(encoded)?
+    assert decoded is .IrSlice {
+        place: "gcd", value: "v5", forward: true, depth: 256, stage: .Optimized,
+        keep_unused_reads: true, keep_unused_divisions: true,
+    }
+    assert std.json.encode(decoded) == encoded
+
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let request = cli.parse<Request>(["ir-slice", "gcd", "v5", "--stage", "optimized", "--depth", "1"])?
+        let answer = session.ask(request, asker("optimized slice"))?.answer
+        let .IrSlice { page } = answer else { fail NotFound {} }
+        let .IrUses { definition, inputs, .. } = ir_uses(session, "gcd", "v5", .Optimized)? else { fail NotFound {} }
+        assert page.stage == .Optimized && page.at == session.place("gcd")?
+        check_slice_inputs(page, definition, inputs)
+    } }
+}
+
+test "IR slice keeps shortest distances, repeated operands and reachable exits" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let root = f.input(.Register(7), 1)
+        let direct = f.push(.Add, 1, [root, root], 0, gutted.ir.NOWHERE)
+        let later = f.push(.Add, 1, [direct, direct], 0, gutted.ir.NOWHERE)
+        let shared = f.push(.Add, 1, [root, later], 0, gutted.ir.NOWHERE)
+        let phi = f.push(.Phi, 1, [shared, later], 0, gutted.ir.NOWHERE)
+        let left = gutted.ir.BlockId { index: 1 }
+        let right = gutted.ir.BlockId { index: 2 }
+        let join = gutted.ir.BlockId { index: 3 }
+        let empty = gutted.ir.BlockId { index: 4 }
+        f.tables.push(.{ values: [0], targets: [left] })
+        f.blocks.push(.{ end: .Switch { index: root, table: 0, other: right }, end_origin: f.one_origin(0x10) })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: direct, yes: join, no: empty }, end_origin: f.one_origin(0x20) })
+        f.blocks.push(.{ before: [left, right], phis: [phi], end: .Return { value: .Some(phi) } })
+        f.blocks.push(.{ before: [right], end: .Return { value: .None } })
+        assert f.faults() == []
+
+        let zero = ir_slice_page(at(0), f, root, true, 0, [])?
+        assert zero.nodes.len() == 1 && zero.nodes[0].definition.id == root.index && zero.nodes[0].distance == 0
+        assert zero.edges.is_empty() && zero.exits.is_empty()
+        let bounded = ir_slice_page(at(0), f, root, true, 2, [])?
+        assert bounded.nodes.len() == 5 && bounded.forward && bounded.depth == 2
+        for (id, distance) in [(root, 0u32), (direct, 1), (shared, 1), (later, 2), (phi, 2)] {
+            assert bounded.nodes.any({ node => node.definition.id == id.index && node.distance == distance })
+        }
+        for index in 0u32..2 {
+            assert bounded.edges.contains(IrSliceEdge {
+                definition: root.index, user: direct.index, index, predecessor: .None,
+            })
+        }
+        assert bounded.exits.len() == 2
+        assert bounded.exits.contains(IrSliceExit { input: root.index, block: 0, kind: "switch", at: .Some(at(0x10)) })
+        assert bounded.exits.contains(IrSliceExit { input: direct.index, block: 2, kind: "branch", at: .Some(at(0x20)) })
+
+        let warnings: Vec<gutted.decompile.Trouble> = [.{ at: 0x30, what: "missing code" }]
+        let full = ir_slice_page(at(0), f, root, true, 256, warnings.clone())?
+        assert full.nodes == bounded.nodes && full.exits.len() == 3 && full.warnings == warnings
+        assert full.exits.contains(IrSliceExit { input: phi.index, block: 3, kind: "return", at: .None })
+        assert full.edges.contains(IrSliceEdge { definition: shared.index, user: phi.index, index: 0, predecessor: .Some(1) })
+        assert full.edges.contains(IrSliceEdge { definition: later.index, user: phi.index, index: 1, predecessor: .Some(2) })
+    }
+}
+
+test "IR slice rejects malformed, absent and dead IDs and out-of-range depth" {
+    assert (try cli.parse<Request>(["ir-slice", "gcd", "v14", "--depth", "many"])).is_err()
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        for (value, reason) in [("v-1", Reason.BadInput), ("v4294967296", .BadInput), ("v4294967295", .NotFound), ("v51", .NotFound)] {
+            let request = Request.IrSlice { place: "gcd", value: value.clone() }
+            let refusal = (try session.ask(request, asker("bad slice ID"))).err() ?? fail NotFound {}
+            assert refusal.reason == reason
+            if value == "v51" { assert refusal.message.contains("dead") }
+        }
+        for depth in [257u64, std.u64.MAX] {
+            let request = Request.IrSlice { place: "gcd", value: "v14", depth }
+            let refusal = (try session.ask(request, asker("bad slice depth"))).err() ?? fail NotFound {}
+            assert refusal.reason == .BadInput
+        }
+        provide { Monitor.Stopping } {
+            let request = Request.IrSlice { place: "gcd", value: "v14" }
+            assert (try session.ask(request, asker("cancel slice"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "IR slice caps the combined number of nodes, operand slots and exits" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let root = f.input(.Register(7), 4)
+        f.names.push("combine")
+        let effect = f.push(.Named, 0, Vec.filled(MOST_IR_EDGES - 2, root), 0, gutted.ir.NOWHERE)
+        f.blocks.push(.{ effects: [effect], end: .Return { value: .None } })
+        assert f.faults() == []
+        let bounded = ir_slice_page(at(0), f, root, true, 1, [])?
+        assert bounded.nodes.len() == 2 && bounded.edges.len() == MOST_IR_EDGES - 2 && bounded.exits.is_empty()
+
+        f.blocks[0].end = .Return { value: .Some(root) }
+        let refusal = (try ir_slice_page(at(0), f, root, true, 1, [])).err() ?? fail NotFound {}
+        assert refusal.reason == .BadInput
+    }
+}
+
+test "IR slice caps both JSON bytes and escaped text bytes on a one-node slice" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let root = f.input(.Register(7), 4)
+        f.blocks.push(.{ end: .Return { value: .Some(root) } })
+        let base = ir_slice_page(at(0), f, root, false, 0, [])?
+        assert base.nodes.len() == 1
+        for json_only in [true, false] {
+            let warning = if json_only { "\\".repeat(MAX_STORED_OUTPUT / 2) } else { "\n".repeat(MAX_STORED_OUTPUT / 4) }
+            let oversized = base.clone()
+            oversized.warnings.push(.{ at: 0, what: move warning })
+            assert (std.json.encode(oversized).len() > MAX_STORED_OUTPUT) == json_only
+            assert (ir_slice_text(oversized).len() > MAX_STORED_OUTPUT) != json_only
+            let refusal = (try ir_slice_page(at(0), f, root, false, 0, move oversized.warnings)).err() ?? fail NotFound {}
+            assert refusal.reason == .BadInput
+        }
+    }
+}

@@ -1,0 +1,141 @@
+namespace gutted.ir
+
+@derive(Copy, Eq)
+priv enum SignBorrow { Exact, OtherLow, Reversed, SignedLow, NarrowDifference, NarrowMask, WrongShift, WrongPolarity }
+
+priv fn join_sign_borrow(mut f: Function, x: ValueId, y: ValueId, narrow: bool, negative_mask: bool, form: SignBorrow) -> ValueId {
+    let width = f.width(x)
+    let half = width / 2
+    let (h, l) = order_slices(mut f, x, .Sar, narrow, 10)
+    let (k, r) = order_slices(mut f, y, .Shr, narrow, 20)
+    let low = f.push(.Sub, half, [l, r], 0, f.one_origin(30))
+    let source = if form is .OtherLow {
+        let z = f.input(.Parameter(2), width)
+        f.push(.Truncate, half, [z], 0, NOWHERE)
+    } else { r }
+    let difference_width = if form is .NarrowDifference { half } else { width }
+    let a = if difference_width == half { l } else {
+        f.push(if form is .SignedLow { .SignExtend } else { .ZeroExtend }, width, [l], 0, f.one_origin(31))
+    }
+    let c = if difference_width == half { source } else { f.push(.ZeroExtend, width, [source], 0, f.one_origin(32)) }
+    let difference = f.push(.Sub, difference_width, if form is .Reversed { [c, a] } else { [a, c] }, 0, f.one_origin(33))
+    let correction = if form is .WrongShift { 8 * half.to_u64() - 1 } else { 8 * difference_width.to_u64() - 1 }
+    let distance = f.push(.Constant, difference_width, [], correction, f.one_origin(34))
+    let shift: Op = if negative_mask != (form is .WrongPolarity) { .Sar } else { .Shr }
+    let shifted = f.push(shift, difference_width, [difference, distance], 0, f.one_origin(35))
+    let size = f.width(h)
+    let extra = if form is .NarrowMask {
+        let byte = f.push(.Truncate, 1, [shifted], 0, NOWHERE)
+        f.push(.ZeroExtend, size, [byte], 0, f.one_origin(36))
+    } else if size == difference_width { shifted } else { f.push(.Truncate, size, [shifted], 0, f.one_origin(36)) }
+    let high = if negative_mask || narrow {
+        let pair = f.push(.Sub, size, [h, k], 0, f.one_origin(37))
+        f.push(if negative_mask { .Add } else { .Sub }, size, if negative_mask && narrow { [extra, pair] } else { [pair, extra] }, 0, f.one_origin(38))
+    } else {
+        let pair = f.push(.Add, size, [extra, k], 0, f.one_origin(37))
+        f.push(.Sub, size, [h, pair], 0, f.one_origin(38))
+    }
+    let extended = if narrow { f.push(.SignExtend, width, [high], 0, f.one_origin(39)) } else { high }
+    let count = f.push(.Constant, width, [], 4 * width.to_u64(), NOWHERE)
+    let top = f.push(.Shl, width, [extended, count], 0, f.one_origin(40))
+    let bottom = f.push(.ZeroExtend, width, [low], 0, f.one_origin(41))
+    f.push(.Or, width, if narrow { [top, bottom] } else { [bottom, top] }, 0, f.one_origin(42))
+}
+
+test "wide arithmetic sign-bit borrow recovers the mask and single-bit forms" {
+    let rules = Rules.new(true)?
+    for width in [2u8, 4, 8] {
+        let half_mask = mask_of(width / 2)
+        let half_sign = sign_of(width / 2)
+        let sign = sign_of(width)
+        let edges = [0u64, 1, half_sign - 1, half_sign, half_mask, half_mask + 1, sign - 1, sign, sign + half_mask, mask_of(width)]
+        for negative_mask in [false, true] {
+            for narrow in [false, true] {
+                let f = Function.new(0)
+                let x = f.input(.Parameter(0), width)
+                let y = f.input(.Parameter(1), width)
+                let joined = join_sign_borrow(mut f, x, y, narrow, negative_mask, .Exact)
+                f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+                let b = Builder.adopt(f.clone(), rules)
+                let raw = b.make(.Or, width, f.args(joined), 0, f.values[joined.index].origin)
+                assert b.f.op(raw) == .Sub && b.f.width(raw) == width
+                assert b.f.arg(raw, 0) == x && b.f.arg(raw, 1) == y
+                let origins: Vec<u64> = [10, 12, 20, 22, 30, 31, 32, 33, 34, 35, 37, 38, 40, 41, 42]
+                if narrow {
+                    origins.push(11)
+                    origins.push(21)
+                    origins.push(36)
+                    origins.push(39)
+                }
+                origins.sort()
+                assert b.f.addresses(b.f.values[raw.index].origin) == origins
+                let optimized = f.clone().simplify(rules)
+                let result = result_of(optimized)?
+                assert optimized.op(result) == .Sub && optimized.width(result) == width && optimized.values.len() == 3
+                assert optimized.addresses(optimized.values[result.index].origin) == origins
+                assert f.faults() == [] && optimized.faults() == []
+                let world = World.new()
+                for a in edges {
+                    for c in edges {
+                        let expected = fold(.Sub, width, width, a, c, 0) ?? fail NotFound {}
+                        assert f.run([a, c], mut world, 1) == .Returned(.Some(expected))
+                        assert optimized.run([a, c], mut world, 1) == .Returned(.Some(expected))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "wide arithmetic sign-bit borrow preserves both limbs at 128 bits" {
+    let rules = Rules.new(true)?
+    let sign = sign_of(8)
+    let max = std.u64.MAX
+    for (narrow, negative_mask) in [(true, false), (true, true), (false, false), (false, true)] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        let y = f.input(.Parameter(1), 16)
+        let joined = join_sign_borrow(mut f, x, y, narrow, negative_mask, .Exact)
+        f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+        let optimized = f.clone().simplify(rules)
+        let result = result_of(optimized)?
+        assert optimized.op(result) == .Sub && optimized.width(result) == 16 && optimized.values.len() == 3
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        for (a, c, expected) in [
+            (Word { low: sign, high: sign }, Word { low: sign - 1 }, Word { low: 1, high: sign }),
+            (Word { low: sign - 1, high: sign }, Word { low: sign }, Word { low: max, high: sign - 1 }),
+            (Word { high: 0x1234 }, Word { low: 1, high: 0x0234 }, Word { low: max, high: 0x0FFF }),
+            (Word {}, Word { low: 1 }, Word { low: max, high: max }),
+        ] {
+            assert f.run_wide([a, c], mut world, 1) == .Returned(.Some(expected))
+            assert optimized.run_wide([a, c], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}
+
+test "wide arithmetic sign-bit borrow keeps inequivalent corrections" {
+    let rules = Rules.new(true)?
+    for (form, negative_mask, a, c) in [
+        (SignBorrow.OtherLow, true, 0u64, 1u64), (.Reversed, false, 0, 1),
+        (.SignedLow, true, 0x8000_0000, 0), (.NarrowDifference, false, 0x8000_0000, 0),
+        (.NarrowMask, true, 0, 1), (.WrongShift, true, 0x8000_0000, 0),
+        (.WrongPolarity, false, 0, 1), (.WrongPolarity, true, 0, 1),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 8)
+        let y = f.input(.Parameter(1), 8)
+        let joined = join_sign_borrow(mut f, x, y, true, negative_mask, form)
+        f.blocks.push(.{ end: .Return { value: .Some(joined) } })
+        let b = Builder.adopt(f.clone(), rules)
+        assert wide_arithmetic(mut b, .Or, 8, f.args(joined), NOWHERE).is_none()
+        let optimized = f.clone().simplify(rules)
+        assert optimized.op(result_of(optimized)?) == .Or
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        let .Returned(.Some(original)) = f.run([a, c, 0], mut world, 1) else { fail NotFound {} }
+        let expected = fold(.Sub, 8, 8, a, c, 0) ?? fail NotFound {}
+        assert original != expected
+        assert optimized.run([a, c, 0], mut world, 1) == .Returned(.Some(original))
+    }
+}

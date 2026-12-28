@@ -26,6 +26,18 @@ static inline int32_t compare_u64(uint64_t left, uint64_t right)
     return left < right ? 0 : left > right ? 2 : 1;
 }
 
+#if defined(__SIZEOF_INT128__)
+static inline int32_t compare_i128(__int128 left, __int128 right)
+{
+    return left < right ? 0 : left > right ? 2 : 1;
+}
+
+static inline int32_t compare_u128(unsigned __int128 left, unsigned __int128 right)
+{
+    return left < right ? 0 : left > right ? 2 : 1;
+}
+#endif
+
 static inline uint32_t float_bits(float value)
 {
     uint32_t bits;

@@ -18,6 +18,8 @@ pub struct Decompiler {
     pub style: Style = Style {}
     /// Collect typed tree rows while instruction origins are still available.
     pub include_syntax: bool = false
+    /// Collect raw string occurrences while the instruction origins are available.
+    pub include_strings: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -27,6 +29,8 @@ pub struct Decompiled {
     pub text: gutted.model.Text
     pub tree: Tree
     pub nodes: Vec<SyntaxNode> = []
+    /// Absent when disabled or when a complete collection would exceed its limits.
+    pub strings: Option<Vec<StringOccurrence>> = .None
     pub troubles: Vec<Trouble>
 }
 
@@ -110,17 +114,18 @@ priv fn recover_stack(
     let f = gutted.ir.Function.new(address)
     let saved: Vec<i64> = []
     let extra: Map<u64, VariadicLayout> = Map.new()
+    let resolved: Map<u64, u64> = Map.new()
     // Only the last round has all the code, so only that one is shown.
     for round in 0..MOST_ROUNDS {
         found.clear()
         shown.clear()
-        let .Some((lifted, alternatives)) = lift(mut lens, processor, convention, address, jumps, extra, mode, entry, mut found, keep_unused_reads, keep_unused_divisions) else {
+        let .Some((lifted, alternatives)) = lift(mut lens, processor, convention, address, jumps, extra, mode, entry, mut found, keep_unused_reads, keep_unused_divisions, resolved) else {
             troubles.append_cloned(found)
             return .None
         }
         // A leaf or a wrapper can spill incoming lanes before their first
         // scalar use. Keep the stores until all uses can be checked.
-        let keep_lanes = entry.is_none() && mode is .Decompile && keep_forwarded_lanes(mut lens, lifted, convention)
+        let keep_lanes = entry.is_none() && mode is .Decompile(_) && keep_forwarded_lanes(mut lens, lifted, convention)
         let spills = if keep_lanes && !alternatives.is_empty() { discarded_spills(mut lens, lifted, convention) } else { [] }
         f = stack_stages(move lifted, home, rules, mut saved, mut troubles, stages, mut shown, keep_lanes)?
         let integer = !alternatives.is_empty() && has_integer_return(mut lens, f, convention)
@@ -138,13 +143,21 @@ priv fn recover_stack(
                 shown = move snapshots
             }
         }
-        if !find_jumps(mut lens, f, mut jumps) {
-            if !(mode is .Decompile) || !extra.is_empty() || round + 1 == MOST_ROUNDS { break }
-            extra = variadic_layouts(mut lens, f, convention)
-            if extra.is_empty() { break }
+        if find_jumps(mut lens, f, mut jumps) {
+            // New predecessors can change both a pointer and a format string.
+            resolved.clear()
+            extra.clear()
+            if round + 1 == MOST_ROUNDS { found.push(Trouble { at: address, what: "jump table discovery reached its round limit" }) }
             continue
         }
-        if round + 1 == MOST_ROUNDS { found.push(Trouble { at: address, what: "jump table discovery reached its round limit" }) }
+        if mode is .Discover(_) || round + 1 == MOST_ROUNDS { break }
+        if resolved.is_empty() {
+            resolved = constant_call_targets(mut lens, f, convention)
+            if !resolved.is_empty() { continue }
+        }
+        if !extra.is_empty() { break }
+        extra = variadic_layouts(mut lens, f, convention)
+        if extra.is_empty() { break }
     }
     troubles.append_cloned(found)
     .Some((move f, move saved))
@@ -189,10 +202,13 @@ pub fn Decompiler.analyze(d: Decompiler, mut lens: gutted.model.Lens, address: u
     d.rewrite(mut lens, address, mut troubles, .All, watch)
 }
 
-priv fn Decompiler.rewrite(d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>, stages: Stages, watch: (str, gutted.ir.Function) -> ()) -> Option<(gutted.ir.Function, Vec<i64>)> {
+priv fn Decompiler.rewrite(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>,
+    stages: Stages, watch: (str, gutted.ir.Function) -> (), span: Option<gutted.model.Extent> = .None,
+) -> Option<(gutted.ir.Function, Vec<i64>)> {
     let jumps: Map<u64, Vec<u64>> = Map.new()
     let shown: Vec<(str, gutted.ir.Function)> = []
-    let (f, saved) = recover_stack(d.processor, d.convention, d.rules, mut lens, address, .Decompile, mut jumps, mut troubles, stages, mut shown, d.keep_unused_reads, d.keep_unused_divisions)?
+    let (f, saved) = recover_stack(d.processor, d.convention, d.rules, mut lens, address, .Decompile(span), mut jumps, mut troubles, stages, mut shown, d.keep_unused_reads, d.keep_unused_divisions)?
     if stages is .One(.Lift) | .One(.Simplify) {
         let (_, early) = shown.try_pop()?
         return .Some((move early, move saved))
@@ -391,9 +407,18 @@ pub fn Decompiler.pseudocode(d: Decompiler, mut lens: gutted.model.Lens, address
     d.render(mut lens, address, .Final, { _, _ => {} })
 }
 
-priv fn Decompiler.render(d: Decompiler, mut lens: gutted.model.Lens, address: u64, stages: Stages, watch: (str, gutted.ir.Function) -> ()) -> Decompiled {
+/// Start at the first byte of a main-memory extent. Only instructions that
+/// fit entirely inside it can contribute to the recovered function.
+pub fn Decompiler.pseudocode_in(d: Decompiler, mut lens: gutted.model.Lens, extent: gutted.model.Extent) -> Decompiled {
+    d.render(mut lens, extent.start.offset(), .Final, { _, _ => {} }, .Some(extent))
+}
+
+priv fn Decompiler.render(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, stages: Stages,
+    watch: (str, gutted.ir.Function) -> (), span: Option<gutted.model.Extent> = .None,
+) -> Decompiled {
     let troubles: Vec<Trouble> = []
-    let .Some((f, saved)) = d.rewrite(mut lens, address, mut troubles, stages, watch) else {
+    let .Some((f, saved)) = d.rewrite(mut lens, address, mut troubles, stages, watch, span) else {
         return Decompiled { text: gutted.model.Text {}, tree: Tree {}, troubles: move troubles }
     }
     let parameters = InputLayout {}
@@ -421,7 +446,9 @@ priv fn Decompiler.render(d: Decompiler, mut lens: gutted.model.Lens, address: u
             if prototype.is_none() { parameters = recover_float_inputs(mut lens, f, d.convention) ?? InputLayout {} }
         }
     }
-    let (tree, origins) = make_tree(mut lens, d.convention, d.shows_texts, saved, move f, d.argument_names, d.processor.id.contains(":BE:"), parameters)
+    let (tree, origins) = make_tree(mut lens, d.convention, d.shows_texts, saved, move f, d.argument_names,
+        d.processor.id.contains(":BE:"), parameters, d.style.suggest_names)
+    if d.style.variable_locations { annotate_locations(mut tree, d.processor, d.convention, prototype) }
     for expression in tree.expressions {
         if expression.form is .Call { name: "frame_address", at: .None, .. } {
             troubles.push(Trouble { at: origins.first_address(expression.origin) ?? address, what: "the address is outside the recovered stack frame" })
@@ -430,10 +457,11 @@ priv fn Decompiler.render(d: Decompiler, mut lens: gutted.model.Lens, address: u
     }
     let text = write_project_c(mut lens, tree, origins, d.style)
     let nodes = if d.include_syntax { tree.syntax_nodes(origins) } else { [] }
+    let strings: Option<Vec<StringOccurrence>> = if d.include_strings { tree.string_occurrences(origins) } else { .None }
     let seen: Set<(u64, str)> = Set.new()
     let unique: Vec<Trouble> = []
     for problem in move troubles {
         if seen.insert((problem.at, problem.what.clone())) { unique.push(move problem) }
     }
-    Decompiled { text: move text, tree: move tree, nodes: move nodes, troubles: move unique }
+    Decompiled { text: move text, tree: move tree, nodes: move nodes, strings: move strings, troubles: move unique }
 }

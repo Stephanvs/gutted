@@ -34,6 +34,19 @@ int main(void)
             check("unsigned compare", compare_u64(unsigned_order[i], unsigned_order[j]), rank);
         }
     }
+#if defined(__SIZEOF_INT128__)
+    const unsigned __int128 top = (unsigned __int128)1 << 127;
+    const __int128 max = (__int128)(top - 1);
+    const __int128 signed_wide[] = { -max - 1, -max, -1, 0, 1, (__int128)1 << 64, max };
+    const unsigned __int128 unsigned_wide[] = { 0, 1, UINT64_MAX, (unsigned __int128)1 << 64, top - 1, top, ~((unsigned __int128)0) };
+    for (unsigned i = 0; i < 7; i++) {
+        for (unsigned j = 0; j < 7; j++) {
+            unsigned rank = (i >= j) + (i > j);
+            check("wide signed compare", compare_i128(signed_wide[i], signed_wide[j]), rank);
+            check("wide unsigned compare", compare_u128(unsigned_wide[i], unsigned_wide[j]), rank);
+        }
+    }
+#endif
     static const uint32_t singles[] = {
         0, 0x80000000u, 1, 0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc12345u
     };
