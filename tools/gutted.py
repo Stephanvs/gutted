@@ -1360,6 +1360,8 @@ class Gutted(CliClient):
         keep_unused_reads: bool = False,
         keep_unused_divisions: bool = False,
         argument_names: bool = False,
+        variable_locations: bool = False,
+        suggest_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
         single_line_prototype: bool = False,
@@ -1392,6 +1394,10 @@ class Gutted(CliClient):
             '    Preserve integer divisions whose results are unused\n'
             'argument_names\n'
             '    Label arguments at direct calls using the declared parameter names\n'
+            'variable_locations\n'
+            '    Annotate variables with their recovered storage locations\n'
+            'suggest_names\n'
+            '    Suggest names for recovered variables\n'
             'indent\n'
             '    Spaces per indentation level (0 to 16, default 4)\n'
             'width\n'
@@ -1438,6 +1444,8 @@ class Gutted(CliClient):
                 ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
+                ('variable_locations', 'bool', variable_locations),
+                ('suggest_names', 'bool', suggest_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),
                 ('single_line_prototype', 'bool', single_line_prototype),
@@ -1733,6 +1741,8 @@ class Gutted(CliClient):
         keep_unused_reads: bool = False,
         keep_unused_divisions: bool = False,
         argument_names: bool = False,
+        variable_locations: bool = False,
+        suggest_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
         single_line_prototype: bool = False,
@@ -1783,6 +1793,10 @@ class Gutted(CliClient):
             '    Preserve integer divisions whose results are unused in C, HTML or IR output\n'
             'argument_names\n'
             '    Label arguments at direct calls in C or HTML using the declared parameter names\n'
+            'variable_locations\n'
+            '    Annotate variables with their recovered storage locations in C or HTML\n'
+            'suggest_names\n'
+            '    Suggest names for recovered variables in C or HTML\n'
             'indent\n'
             '    Spaces per indentation level (0 to 16, default 4)\n'
             'width\n'
@@ -1847,6 +1861,8 @@ class Gutted(CliClient):
                 ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
+                ('variable_locations', 'bool', variable_locations),
+                ('suggest_names', 'bool', suggest_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),
                 ('single_line_prototype', 'bool', single_line_prototype),
