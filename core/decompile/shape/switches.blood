@@ -62,6 +62,7 @@ priv fn Dispatch.miss(mut d: Dispatch, f: gutted.ir.Function, from: gutted.ir.Bl
 priv enum TableTransform {
     Offset(u64), Reverse(u64), Xor(u64),
     Scale { factor: u64, inverse: u64 },
+    Rotate { amount: u64, parts: [gutted.ir.ValueId; 4] },
     Extend { signed: bool, from: u8 },
 }
 
@@ -73,7 +74,35 @@ priv struct TableStep {
     transform: TableTransform
 }
 
-/// Walk back to the selector through at most two constant operations and one extension.
+priv fn table_rotation(f: gutted.ir.Function, a: gutted.ir.ValueId, b: gutted.ir.ValueId, width: u8) -> Option<(gutted.ir.ValueId, TableTransform)> {
+    let (left, right) = if f.op(a) is .Shr { (b, a) } else { (a, b) }
+    if f.op(right) != .Shr { return .None }
+    let source = f.arg(right, 0)
+    let right_literal = f.arg(right, 1)
+    let right_count = f.constant(right_literal)?
+    let (other, left_literal, amount) = match f.op(left) {
+        .Shl => {
+            let literal = f.arg(left, 1)
+            (f.arg(left, 0), literal, f.constant(literal)?)
+        },
+        .Mul => {
+            // The IR can normalize a left shift into multiplication by a power of two.
+            let first = f.arg(left, 0)
+            let second = f.arg(left, 1)
+            let (input, literal) = if f.op(first) is .Constant { (second, first) } else { (first, second) }
+            let factor = f.constant(literal)?
+            if factor.popcount() != 1 { return .None }
+            (input, literal, factor.trailing_zeros())
+        },
+        _ => return .None,
+    }
+    let bits = 8 * width.to_u64()
+    if source != other || f.width(source) != width || f.width(left_literal) != width || f.width(right_literal) != width { return .None }
+    if amount == 0 || amount >= bits || right_count != bits - amount { return .None }
+    .Some((source, .Rotate { amount, parts: [left, right, left_literal, right_literal] }))
+}
+
+/// Walk back to the selector through at most two transforms and one extension.
 /// The outermost operation comes first, which is the order for undoing them.
 priv fn table_steps(f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId) -> Option<[Option<TableStep>; 3]> {
     let value = index
@@ -93,10 +122,17 @@ priv fn table_steps(f: gutted.ir.Function, index: gutted.ir.ValueId, selector: g
             value = next
             continue
         }
-        if operations == 2 || width > 8 || !(op is .Add | .Sub | .Xor | .Mul) { return .None }
+        if operations == 2 || width > 8 || !(op is .Add | .Sub | .Xor | .Mul | .Or) { return .None }
         let left = f.arg(value, 0)
         let right = f.arg(value, 1)
         if f.width(left) != width || f.width(right) != width { return .None }
+        if (op is .Or | .Xor) && width == f.width(selector) &&
+            table_rotation(f, left, right, width) is .Some((next, transform)) {
+            steps[i] = .Some(TableStep { value, width, transform })
+            operations += 1
+            value = next
+            continue
+        }
         let swapped = f.op(left) is .Constant
         let (next, literal) = if swapped { (right, left) } else { (left, right) }
         let number = f.constant(literal)?
@@ -113,7 +149,8 @@ priv fn table_steps(f: gutted.ir.Function, index: gutted.ir.ValueId, selector: g
                 }
                 .Scale { factor: number, inverse }
             },
-            _ => .Offset(number),
+            .Add => .Offset(number),
+            _ => return .None,
         }
         steps[i] = .Some(TableStep { value, width, literal: .Some(literal), transform })
         operations += 1
@@ -131,6 +168,13 @@ priv fn TableStep.undo(step: TableStep, key: u64) -> Option<u64> {
         .Scale { factor, inverse } => {
             let original = key.wrapping_mul(inverse) & mask
             if gutted.ir.fold(.Mul, step.width, step.width, original, factor, 0) == .Some(key) { .Some(original) } else { .None }
+        },
+        .Rotate { amount, .. } => {
+            let complement = 8 * step.width.to_u64() - amount
+            let original = ((key >> amount) | (key << complement)) & mask
+            // The shifted pieces are disjoint, so OR and XOR give the same result.
+            let rotated = ((original << amount) | (original >> complement)) & mask
+            if rotated == key { .Some(original) } else { .None }
         },
         .Extend { signed, from } => {
             // A key outside the image of the extension could never select this arm.
@@ -255,7 +299,14 @@ priv fn comparison_switches(mut f: gutted.ir.Function) {
                     let .Some(step) = item else { break }
                     origin = f.join_origins(origin, f.values[step.value.index].origin)
                     if step.literal is .Some(literal) { origin = f.join_origins(origin, f.values[literal.index].origin) }
-                    if step.transform is .Reverse(_) | .Xor(_) { include_selector = true }
+                    match step.transform {
+                        .Reverse(_) | .Xor(_) => include_selector = true,
+                        .Rotate { parts, .. } => {
+                            for part in parts { origin = f.join_origins(origin, f.values[part.index].origin) }
+                            include_selector = true
+                        },
+                        _ => {},
+                    }
                 }
                 if include_selector { origin = f.join_origins(origin, f.values[d.index.index].origin) }
             }
