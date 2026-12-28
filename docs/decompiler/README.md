@@ -22,7 +22,11 @@ The [decompiler](../design/decompiler.md) uses the program's calling convention 
 
 Open `samples/bin/linux-x86/control_flow-O2` and run `gut decompile 0x118f0`. The two unsigned arguments come from `ESP + 4` and `ESP + 8` on entry. The loop computes the remainder with `a % b` and returns the greatest common divisor.
 
-Gutted recognizes GCC cdecl in 32-bit x86 ELF files. Each fixed pointer or integer argument up to 32 bits occupies one four-byte stack slot. A declared integer result uses AL, AX or EAX. A returned pointer uses EAX, and a void declaration ignores writes to EAX. With a declaration such as `const unsigned *at(const unsigned *p, unsigned index)`, the decompiler can show `return p + index;` for an address calculation scaled by four. A `volatile` pointee keeps the individual reads and writes visible. Calls without a declaration carry a warning because the arguments on the outgoing stack are unknown. This support does not yet cover Windows x86 or variadic signatures.
+Gutted recognizes GCC cdecl in 32-bit x86 ELF files. Each fixed pointer or integer argument up to 32 bits occupies one four-byte stack slot. A declared integer result uses AL, AX or EAX. A returned pointer uses EAX, and a void declaration ignores writes to EAX. With a declaration such as `const unsigned *at(const unsigned *p, unsigned index)`, the decompiler can show `return p + index;` for an address calculation scaled by four. A `volatile` pointee keeps the individual reads and writes visible. Calls without a declaration carry a warning because the arguments on the outgoing stack are unknown.
+
+Run `gut decompile main` on the same sample to see calls such as `printf("classify: %d\n", 1)`. The compiler uses a call followed by a pop to obtain the instruction address. Gutted follows that address to the format string. For a known `printf` or `scanf` family declaration, a literal format can identify additional arguments on the stack. Each pointer, `long`, `size_t` or `ptrdiff_t` takes four bytes. A `long long` or promoted `double` takes eight bytes at four-byte alignment. A dynamic format leaves the argument list incomplete.
+
+Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
 ### Linux RV64
 

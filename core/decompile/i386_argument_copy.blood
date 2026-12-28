@@ -1,0 +1,76 @@
+namespace gutted.decompile
+
+/// C arguments occupy a contiguous frame. A compiler can forward several of
+/// them with one unaligned vector move. Keep the actual memory transfers in
+/// every executable stage, where a word address can wrap independently.
+priv fn i386_argument_copy_view(
+    f: gutted.ir.Function, convention: Convention, known: gutted.model.Prototype, saved: [i64], rules: gutted.ir.Rules,
+) -> Option<gutted.ir.Function> {
+    if !is_i386_cdecl(convention) || known.variadic || !f.values.any({ v => v.op == .Load && v.width is 8 | 16 }) { return .None }
+    let bound = bind_signature(convention, known).ok()?
+    if !private_spill_frame(f) { return .None }
+    let uses = count_uses(f)
+    let pairs: Map<gutted.ir.ValueId, gutted.ir.ValueId> = Map.new()
+    let order = f.order()
+    for block in order {
+        let effects = f.blocks[block.index].effects
+        for at in 1..effects.len() {
+            let (read, write) = (effects[at - 1], effects[at])
+            if f.op(read) != .Load || f.op(write) != .Store || f.arg(write, 1) != read || uses[read.index] != 1 { continue }
+            let width = f.width(read)
+            if !(width is 8 | 16) || retains_memory_access(f, read) || retains_memory_access(f, write) { continue }
+            let start = frame_offset(f, f.arg(read, 0)) ?? continue
+            let destination = frame_offset(f, f.arg(write, 0)) ?? continue
+            let end = destination + width.to_i64()
+            if start < 4 || start % 4 != 0 || end > 0 || destination % 4 != 0 ||
+                saved.any({ offset => offset >= destination && offset < end }) { continue }
+            let complete = true
+            for lane in 0..width.to_u64() / 4 {
+                let offset = start + lane.to_i64() * 4
+                let .Some(index) = bound.arguments.find_index({ slot => slot.0 == .Stack(offset) && slot.1 == 4 }) else {
+                    complete = false
+                    break
+                }
+                if !(known.parameters[index].of is .Integer { size: 4, .. } | .Pointer(_)) {
+                    complete = false
+                    break
+                }
+            }
+            if complete { pairs.insert(read, write) }
+        }
+    }
+    if pairs.is_empty() { return .None }
+    let view = f.clone()
+    for block in order {
+        view.blocks[block.index].effects.clear()
+        let effects = f.blocks[block.index].effects
+        let at = 0u64
+        while at < effects.len() {
+            let read = effects[at]
+            at += 1
+            let .Some(write) = pairs.lookup(read) else {
+                view.blocks[block.index].effects.push(read)
+                continue
+            }
+            at += 1
+            let origin = view.join_origins(f.values[read.index].origin, f.values[write.index].origin)
+            let lanes: Vec<gutted.ir.ValueId> = []
+            for lane in 0..f.width(read).to_u32() / 4 {
+                let source = memory_chunk_address(mut view, f.arg(read, 0), lane * 4, origin)
+                lanes.push(ordered_effect(mut view, block, .Load, 4, [source], 0, origin))
+            }
+            for lane in 0..lanes.len() {
+                let target = memory_chunk_address(mut view, f.arg(write, 0), lane.to_u32() * 4, origin)
+                let _ = ordered_effect(mut view, block, .Store, 0, [target, lanes[lane]], 0, origin)
+            }
+        }
+    }
+    if !promote_stack(mut view, convention, saved) { return .None }
+    // Never split an observable or escaped transfer in the source.
+    for block in order {
+        if view.blocks[block.index].effects.any({ id => id.index.to_u64() >= f.values.len() }) { return .None }
+    }
+    view = view.simplify(rules)
+    if !view.faults().is_empty() || view.inputs.any({ input => input is .Stack(offset) && offset < 0 }) { return .None }
+    .Some(move view)
+}

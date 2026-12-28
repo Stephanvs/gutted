@@ -44,7 +44,7 @@ priv fn integer_length(modifier: FormatLength) -> Option<IntegerLength> {
         .Long => .Some(.Long),
         .LongLong => .Some(.LongLong),
         .Maximum => .Some(.Maximum),
-        // On the supported 64-bit ABIs, ptrdiff_t and size_t are signed and unsigned counterparts.
+        // On the supported ABIs, ptrdiff_t and size_t are signed and unsigned counterparts.
         .Size | .PointerDifference => .Some(.PointerWidth),
         _ => .None,
     }
@@ -117,7 +117,7 @@ priv fn record_format_argument(
     true
 }
 
-priv fn conversions(format: str, long_size: Option<u8> = .None, syslog: bool = false) -> Conversions {
+priv fn conversions(format: str, long_size: Option<u8> = .None, syslog: bool = false, word_size: u8 = 8) -> Conversions {
     let result = Conversions {}
     let numbered: Vec<Option<FormatArgument>> = []
     let at = 0u64
@@ -164,10 +164,10 @@ priv fn conversions(format: str, long_size: Option<u8> = .None, syslog: bool = f
             length is .Plain | .Long | .LongDouble
         }
         if !valid_length { return Conversions { understood: false, floating: result.floating } }
-        // A single l on an integer depends on the target's data model (LP64 or LLP64).
-        let size: u8 = if kind is 's' | 'p' | 'n' { 8 }
+        // The size of long can be different from the size of a pointer.
+        let size: u8 = if kind is 's' | 'p' | 'n' || length is .Size | .PointerDifference { word_size }
             else if kind == 'c' || length is .Plain | .Short | .Char { 4 }
-            else if length is .LongLong | .Maximum | .Size | .PointerDifference { 8 }
+            else if length is .LongLong | .Maximum { 8 }
             else if length is .Long && long_size is .Some(width) && (width == 4 || width == 8) { width }
             else { 0 }
         let argument = format_argument(kind, length, size)
@@ -197,12 +197,14 @@ priv struct VariadicLayout {
 /// A spilled argument consumes a stack slot without closing the other bank.
 priv fn variadic_layout(abi: Convention, fixed: u64, format: Conversions) -> Option<VariadicLayout> {
     if !format.understood || fixed > MOST_PARAMETERS || format.widths.len() > MOST_PARAMETERS - fixed { return .None }
-    if format.floating && (format.doubles.is_empty() || abi.float_arguments.is_empty() && abi.rv64_float_bytes != .Some(0)) { return .None }
+    let cdecl = is_i386_cdecl(abi)
+    if !cdecl && abi.word_size != 8 { return .None }
+    if format.floating && (format.doubles.is_empty() || !cdecl && abi.float_arguments.is_empty() && abi.rv64_float_bytes != .Some(0)) { return .None }
     let layout = VariadicLayout {}
     let integers = fixed
     let floats = 0u64
     // Fixed parameters beyond the integer bank already occupy stack slots.
-    let prefix = (fixed - std.num.min(fixed, abi.arguments.len())) * 8
+    let prefix = (fixed - std.num.min(fixed, abi.arguments.len())) * abi.word_size.to_u64()
     if abi.stack_arguments > std.i64.MAX.to_u64() - prefix { return .None }
     let stack = abi.stack_arguments + prefix
     for i in 0..format.widths.len() {
@@ -225,10 +227,12 @@ priv fn variadic_layout(abi: Convention, fixed: u64, format: Conversions) -> Opt
         if lane is .Some(register) {
             layout.arguments.push((.Register(register), width))
         } else {
-            if stack > std.i64.MAX.to_u64() - 8 { return .None }
+            // i386 passes wide scalars in consecutive words at four-byte alignment.
+            let stride = std.num.max(abi.word_size, width).to_u64()
+            if stack > std.i64.MAX.to_u64() - stride { return .None }
             layout.arguments.push((.Stack(stack.to_i64()), width))
-            stack += 8
-            layout.stack_reads += 1
+            stack += stride
+            layout.stack_reads += stride / abi.word_size.to_u64()
         }
     }
     .Some(move layout)
@@ -247,11 +251,11 @@ priv fn variadic_layouts(mut lens: gutted.model.Lens, f: gutted.ir.Function, con
             let known = prototype_at(mut lens, gutted.model.Address.new(to)) ?? continue
             if !known.variadic { continue }
             let fixed = known.parameters.len()
-            let format = print_format(mut lens, to, known, f, f.args(id), convention.long_size) ?? continue
+            let format = print_format(mut lens, to, known, f, f.args(id), convention.long_size, convention.word_size) ?? continue
             if format.floating {
                 if !known.convention.trim().is_empty() && known.convention != convention.name { continue }
                 if known.parameters.any({ parameter => unspecified_scalar(parameter.of) }) { continue }
-                let of = signature_type(known.parameters[fixed - 1].of)
+                let of = signature_type(known.parameters[fixed - 1].of, convention.word_size)
                 if of.stars != 1 || !(of.base is .Character) { continue }
             }
             let layout = variadic_layout(convention, fixed, format) ?? continue
@@ -357,14 +361,18 @@ priv fn format_integer(of: gutted.model.Type, width: u8, signed: bool, depth: u6
     }
 }
 
-priv fn format_signature(name: str, known: gutted.model.Prototype) -> bool {
+priv fn matches_format_convention(name: str, word_size: u8) -> bool {
+    word_size == 8 || word_size == 4 && (name.trim().is_empty() || name == "__cdecl")
+}
+
+priv fn format_signature(name: str, known: gutted.model.Prototype, word_size: u8 = 8) -> bool {
     let prefix = format_prefix(name) ?? return false
-    matches_format_signature(prefix, known)
+    matches_format_signature(prefix, known, word_size)
 }
 
 /// Verify the fixed arguments before giving the format authority over the unnamed ones.
-priv fn matches_format_signature(prefix: FormatPrefix, known: gutted.model.Prototype) -> bool {
-    if !known.variadic || known.parameters.len() != prefix.position + 1 { return false }
+priv fn matches_format_signature(prefix: FormatPrefix, known: gutted.model.Prototype, word_size: u8 = 8) -> bool {
+    if !known.variadic || known.parameters.len() != prefix.position + 1 || !matches_format_convention(known.convention, word_size) { return false }
     let result_matches = if prefix.destination is .LogPriority | .StandardError | .ExitStatus {
         signature_type(known.result) == CType { base: .Void }
     } else { format_integer(known.result, 4, true) }
@@ -372,8 +380,8 @@ priv fn matches_format_signature(prefix: FormatPrefix, known: gutted.model.Proto
     let format = signature_type(known.parameters[prefix.position].of)
     if format.base != .Character || format.stars != 1 { return false }
     if prefix.flag is .Some(index) && !format_integer(known.parameters[index].of, 4, true) { return false }
-    if prefix.limit is .Some(index) && !format_integer(known.parameters[index].of, 8, false) { return false }
-    if prefix.object_size is .Some(index) && !format_integer(known.parameters[index].of, 8, false) { return false }
+    if prefix.limit is .Some(index) && !format_integer(known.parameters[index].of, word_size, false) { return false }
+    if prefix.object_size is .Some(index) && !format_integer(known.parameters[index].of, word_size, false) { return false }
     if prefix.locale is .Some(index) && !locale_pointer(known.parameters[index].of) { return false }
     let destination = known.parameters[0].of
     match prefix.destination {
@@ -395,19 +403,20 @@ priv fn matches_format_signature(prefix: FormatPrefix, known: gutted.model.Proto
 /// Only known formatted I/O signatures give a literal authority to decide arity.
 priv fn print_format(
     mut lens: gutted.model.Lens, target: u64, known: gutted.model.Prototype, f: gutted.ir.Function, args: [gutted.ir.ValueId], long_size: Option<u8> = .None,
+    word_size: u8 = 8,
 ) -> Option<Conversions> {
     let name = symbol_of(mut lens, target)
-    if scan_format_position(name, known) is .Some(position) {
+    if scan_format_position(name, known, word_size) is .Some(position) {
         if args.len <= position { return .None }
         let address = f.constant(args[position])?
         if address == 0 { return .None }
-        return .Some(scan_conversions(text_at(mut lens, address)?))
+        return .Some(scan_conversions(text_at(mut lens, address)?, word_size))
     }
     let prefix = format_prefix(name)?
-    if args.len <= prefix.position || !matches_format_signature(prefix, known) { return .None }
+    if args.len <= prefix.position || !matches_format_signature(prefix, known, word_size) { return .None }
     let address = f.constant(args[prefix.position])?
     if address == 0 && prefix.destination is .StandardError | .ExitStatus { return .None }
     let format = text_at(mut lens, address)?
     if format.is_empty() && prefix.destination is .ExitStatus { return .None }
-    .Some(conversions(format, long_size, prefix.destination is .LogPriority))
+    .Some(conversions(format, long_size, prefix.destination is .LogPriority, word_size))
 }

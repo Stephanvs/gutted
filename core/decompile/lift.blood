@@ -65,6 +65,7 @@ priv fn list_code(
     let bytes: [u8; 48] = [0; 48]
     let aarch64 = p.id.starts_with("AARCH64:LE:")
     let x86 = p.id.starts_with("x86:LE:")
+    let i386 = p.id == I386
     let riscv = p.id.starts_with("RISCV:LE:")
     while open.try_pop() is .Some(at) {
         if listing.by_address.contains(at) { continue }
@@ -88,6 +89,10 @@ priv fn list_code(
         let flow = p.flow(mut instruction, mut targets)
         let first = listing.code.ops.len().to_u32()
         p.write_pcode(mut instruction, mut listing.code)
+        if i386 && flow.kind is .Call && targets.len() == 1 && flow.next is .Some(next) &&
+            instruction.length() == 5 && bytes[0] == 0xe8 {
+            lower_i386_pc_thunk(mut lens, p, mut listing.code, first, targets[0].offset, next, mode)
+        }
         if aarch64 {
             coalesce_aarch64_logic(mut listing.code, first.to_u64(), p.spaces())
         } else if x86 && flow.kind is .Next {
@@ -107,6 +112,53 @@ priv fn list_code(
         if flow.next is .Some(next) { open.push(next) }
     }
     listing
+}
+
+/// A near call has already pushed the next address. An exact PC thunk copies that
+/// address to a register and returns without any other effects.
+priv fn lower_i386_pc_thunk(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, mut code: gutted.pcode.Code,
+    first: u32, target: u64, next: u64, mode: LiftMode,
+) {
+    if target == next || code.ops.len() != first.to_u64() + 3 { return }
+    let adjust = code.ops[first]
+    let push = code.ops[first + 1]
+    let index = code.ops.len() - 1
+    let call = code.ops[index]
+    let stack = p.register_named("ESP") ?? return
+    let word = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 4 }
+    let address = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: next }
+    let stored = code.inputs(push)
+    let adjusted = code.inputs(adjust)
+    if adjust.opcode != .IntSub || adjust.output != .Some(stack) || adjusted.len() != 2 || adjusted[0] != stack || adjusted[1] != word || push.opcode != .Store ||
+        stored.len() != 3 || stored[1] != stack || stored[2] != address || call.opcode != .Call ||
+        call.input_count != 1 || code.inputs(call)[0].offset != target { return }
+    let register = i386_pc_thunk(mut lens, p, target, mode) ?? return
+    if never_returns(mut lens, target) { return }
+    let site = gutted.model.Extent.new(gutted.model.Address.new(call.address.offset), 5) ?? return
+    if !lens.fixups_in(site).is_empty() || lens.was_limited() { return }
+    code.truncate(index)
+    code.push(.Copy, call.address, call.index, .Some(register), [address])
+    code.push(.IntAdd, call.address, call.index + 1, .Some(stack), [stack, word])
+}
+
+/// Match exactly `mov reg, [esp]; ret` in executable bytes. ESP cannot hold the result.
+priv fn i386_pc_thunk(mut lens: gutted.model.Lens, p: gutted.processors.Processor, target: u64, mode: LiftMode) -> Option<gutted.pcode.Varnode> {
+    let at = gutted.model.Address.new(target)
+    let span = gutted.model.Extent.new(at, 4)?
+    let mapping = lens.region_at(at)?
+    if !mapping.value.access.execute || mapping.value.access.write || !mapping.extent.contains(span.last()) ||
+        span.last().offset() > std.u32.MAX.to_u64() { return .None }
+    for offset in 1u64..4 {
+        if lens.region_at(gutted.model.Address.new(target + offset))?.extent != mapping.extent { return .None }
+    }
+    let bytes: [u8; 4] = [0; 4]
+    if mode.fetch(mut lens, target, mut bytes) != 4 || bytes[0] != 0x8b || (bytes[1] & 0xc7) != 4 || bytes[2] != 0x24 || bytes[3] != 0xc3 ||
+        !lens.fixups_in(span).is_empty() { return .None }
+    let registers = ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"]
+    let register = registers[((bytes[1] >> 3) & 7).to_u64()]
+    if register == "ESP" { return .None }
+    p.register_named(register)
 }
 
 priv fn Listing.call_target(listing: Listing, op: gutted.pcode.Op) -> Option<u64> {
@@ -1087,6 +1139,16 @@ priv fn Lifter.stack_argument(
     let width = l.f.width(stack)
     let displacement = l.f.push(.Constant, width, [], offset.to_u64() & gutted.ir.mask_of(width), origin)
     let address = l.f.push(.Add, width, [stack, displacement], 0, origin)
+    // A wide i386 argument occupies two stack words. Compute each address
+    // at ESP width so the upper word follows the same wrap as a separate push.
+    if l.convention.word_size == 4 && size == 8 {
+        let low = ordered_effect(mut l.f, block, .Load, 4, [address], 0, origin)
+        let above = memory_chunk_address(mut l.f, address, 4, origin)
+        let high = ordered_effect(mut l.f, block, .Load, 4, [above], 0, origin)
+        let shift = l.f.push(.Constant, 8, [], 32, origin)
+        let upper = l.f.push(.Shl, 8, [resized(mut l.f, high, 8, origin), shift], 0, origin)
+        return l.f.push(.Or, 8, [resized(mut l.f, low, 8, origin), upper], 0, origin)
+    }
     ordered_effect(mut l.f, block, .Load, size, [address], 0, origin)
 }
 
