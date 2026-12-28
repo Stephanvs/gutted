@@ -33,18 +33,40 @@ priv fn possible_float_widths(mut lens: gutted.model.Lens, f: gutted.ir.Function
     move widths
 }
 
+priv fn forwarded_float_width(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Option<u8> {
+    if f.calls.is_empty() { return .None }
+    let own = prototype_at(mut lens, gutted.model.Address.new(f.address))
+    if declared_result(mut lens, f.address, own).is_some() { return .None }
+    let width: Option<u8> = .None
+    let targets: Set<u64> = Set.new()
+    for call in f.calls {
+        let target = call.target?
+        if !targets.insert(target) { continue }
+        let known = authoritative_prototype_at(mut lens, gutted.model.Address.new(target))?
+        let here = scalar_float(known.result)?
+        let bound = bind_signature(abi, known).ok()?
+        if bound.result == abi.result || width.is_some() && width != .Some(here) { return .None }
+        width = .Some(here)
+    }
+    width
+}
+
 /// The original register state is still available here. Reading the other result
 /// can open more phis, so finish them in the alternative before discarding the places.
 priv fn float_return_candidates(
     mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, order: [gutted.ir.BlockId],
 ) -> Vec<gutted.ir.Function> {
     if !(l.listing.mode is .Decompile) || !l.listing.troubles.is_empty() { return [] }
-    let widths = possible_float_widths(mut lens, l.f)
+    let widths: Vec<u8> = if l.f.calls.is_empty() { possible_float_widths(mut lens, l.f) } else {
+        let .Some(width) = forwarded_float_width(mut lens, l.f, l.convention) else { return [] }
+        [width]
+    }
     if widths.is_empty() { return [] }
     let name = if p.id.starts_with("x86:LE:64:") { "XMM0_Qa" }
         else if p.id.starts_with("AARCH64:LE:64:") { "d0" } else { return [] }
     let .Some(lane) = p.register_named(name) else { return [] }
     if lane.space != l.convention.registers { return [] }
+    if !l.f.calls.is_empty() && l.convention.float_arguments.get_cloned(0) != .Some(lane.offset) { return [] }
     let offset = lane.offset.to_i64()
     // read_place assumes a covered range. A leaf may only have touched other vector registers.
     let .Some(at) = l.places.ranges.find_index({ r => r.space == lane.space.index && r.offset == offset }) else { return [] }
@@ -84,7 +106,20 @@ priv fn choose_float_return(
         let warnings: Vec<Trouble> = []
         let snapshots: Vec<(str, gutted.ir.Function)> = []
         let other = stack_stages(move candidate, abi, rules, mut slots, mut warnings, stages, mut snapshots, true)?
-        if !supported_float_return(other) && !returns_pool_scalar(mut lens, other) { continue }
+        if other.calls.is_empty() {
+            if !supported_float_return(other) && !returns_pool_scalar(mut lens, other) { continue }
+        } else {
+            match forwarded_float_proof(mut lens, other, abi) {
+                .Some(.Proven) => {},
+                .Some(.WiderPhi) => {
+                    // A join can still combine whole registers even when the return reads four bytes.
+                    let proof = other.clone()
+                    narrow(mut proof)
+                    if !forwards_float_call(mut lens, proof.simplify(rules), abi) { continue }
+                },
+                .None => continue,
+            }
+        }
         if !spills.is_empty() && !scalar_spill_result(other, abi, rules, spills) { continue }
         if selected.is_some() { return .None }
         selected = .Some((move other, move slots, move snapshots))
@@ -92,12 +127,54 @@ priv fn choose_float_return(
     move selected
 }
 
+priv fn forwards_float_call(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> bool {
+    forwarded_float_proof(mut lens, f, abi) is .Some(.Proven)
+}
+
+@derive(Copy)
+priv enum ForwardedFloatProof { Proven, WiderPhi }
+
+/// Every return and every incoming arm of a returned phi must trace to a
+/// call. SSA availability ties each arm to its call on that path.
+priv fn forwarded_float_proof(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Option<ForwardedFloatProof> {
+    let width = f.float_result?
+    if forwarded_float_width(mut lens, f, abi) != .Some(width) { return .None }
+    let order = f.order()
+    let calls = alternative_scalar_calls(f, order)?
+    if calls.any({ id => f.width(id) != width }) { return .None }
+    let results: Vec<gutted.ir.ValueId> = []
+    for block in order {
+        let body = f.blocks[block.index]
+        if body.effects.any({ id => f.op(id) is .Store | .Named }) { return .None }
+        match body.end {
+            .Return { value: .Some(id) } => results.push(id),
+            .Return { value: .None } | .Stop => return .None,
+            _ => {},
+        }
+    }
+
+    let seen_results: Set<gutted.ir.ValueId> = Set.new()
+    let wider_phi = false
+    while results.try_pop() is .Some(id) {
+        if !seen_results.insert(id) { continue }
+        if f.width(id) != width { return .None }
+        match f.op(id) {
+            .Call => {},
+            .Phi => for arg in f.args(id) { results.push(arg) },
+            .Truncate if f.op(f.arg(id, 0)) is .Phi => wider_phi = true,
+            _ => return .None,
+        }
+    }
+    if wider_phi { return .Some(.WiderPhi) }
+    if calls.all({ id => seen_results.contains(id) }) { .Some(.Proven) } else { .None }
+}
+
 /// Windows x64 Clang can reserve one slot with push rax, spill scalar
 /// arguments there, then discard the slot with pop rax just before ret.
 /// Check the unsimplified load and store before stack promotion combines
 /// the spilled values into an apparent integer result.
 priv fn discarded_spills(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Vec<u64> {
-    if !abi.shared_slots || f.blocks.len() != 2 { return [] }
+    if !abi.shared_slots || !f.calls.is_empty() || f.blocks.len() != 2 { return [] }
     let body = f.blocks[1]
     let .Return { value: .Some(result) } = body.end else { return [] }
     if f.op(result) != .Load || f.width(result) != 8 || body.effects.len() < 3 { return [] }
@@ -190,13 +267,20 @@ priv fn ends_on_null(f: gutted.ir.Function, block: gutted.ir.BlockId, id: gutted
     true
 }
 
-/// As in settle_result, an integer result must be available on every returning path.
+/// A leaf's integer result must be available on every returning path.
 /// A null left behind by a traversal is weaker evidence than a computed FP result.
+/// For a forwarded call, even one arm with an integer result makes the lane ambiguous.
 priv fn has_integer_return(mut lens: gutted.model.Lens, f: gutted.ir.Function, convention: Convention) -> bool {
+    let wrapper = !f.calls.is_empty()
     let found = false
     for block in f.order() {
         let .Return { value: .Some(id) } = f.blocks[block.index].end else { continue }
-        let width = result_width(mut lens, f, id, convention, 0)
+        // The nested-join rule can supply a width even when some arms are missing.
+        let width = result_width(mut lens, f, id, convention, if wrapper { 1 } else { 0 })
+        if wrapper {
+            if width != 0 && width != UNTOUCHED { return true }
+            continue
+        }
         if width == 0 { return false }
         if width != UNTOUCHED && !ends_on_null(f, block, id) { found = true }
     }

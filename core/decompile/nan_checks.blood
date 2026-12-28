@@ -1,0 +1,225 @@
+namespace gutted.decompile
+
+// Truth tables for the six possible outcomes of a comparison. Distinguish
+// which operand is NaN so a check of only one can never stand in for both.
+priv const ORDERED: u8 = 7       // less, equal, greater
+priv const UNORDERED: u8 = 56    // left only, right only, both
+priv const OUTCOMES: u8 = 63
+
+priv fn comparison_for(mask: u8) -> Option<(gutted.ir.Op, bool, bool)> {
+    // Operator, exchange operands, negate. !(x < y) includes NaNs, x >= y does not.
+    if mask == 2 { return .Some((.FloatEqual, false, false)) }
+    if mask == OUTCOMES ^ 2 { return .Some((.FloatNotEqual, false, false)) }
+    let negate = mask & UNORDERED == UNORDERED
+    match if negate { mask ^ OUTCOMES } else { mask } {
+        1 => .Some((.FloatLess, false, negate)),
+        3 => .Some((.FloatLessEqual, false, negate)),
+        4 => .Some((.FloatLess, true, negate)),
+        6 => .Some((.FloatLessEqual, true, negate)),
+        _ => .None,
+    }
+}
+
+priv struct TruthTable {
+    masks: Map<gutted.ir.ValueId, u8> = Map.new()
+    values: Vec<gutted.ir.ValueId> = []
+}
+
+priv fn TruthTable.add(mut table: TruthTable, id: gutted.ir.ValueId, mask: u8) {
+    table.masks.insert(id, mask)
+    table.values.push(id)
+}
+
+priv fn TruthTable.mask(table: TruthTable, f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<u8> {
+    if f.width(id) != 1 { return .None }
+    match f.constant(id) {
+        .Some(0) => .Some(0),
+        .Some(1) => .Some(OUTCOMES),
+        _ => table.masks.lookup(id),
+    }
+}
+
+priv fn TruthTable.combine(table: TruthTable, f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<u8> {
+    if f.width(id) != 1 || f.args(id).len() != 2 { return .None }
+    let a = table.mask(f, f.arg(id, 0))?
+    let b = table.mask(f, f.arg(id, 1))?
+    match f.op(id) {
+        .Or => .Some(a | b),
+        .And => .Some(a & b),
+        .Xor | .Ne => .Some(a ^ b),
+        .Eq => .Some(OUTCOMES ^ a ^ b),
+        _ => .None,
+    }
+}
+
+// FCMP can branch inside the instruction. Either both arms supply flags to
+// the same join, or an ordered branch duplicates the unordered return.
+@derive(Copy)
+priv enum FlagFlow {
+    Linear
+    Join(gutted.ir.BlockId)
+    Return { condition: gutted.ir.ValueId, taken: bool }
+}
+
+priv fn same_return(f: gutted.ir.Function, a: gutted.ir.BlockId, b: gutted.ir.BlockId) -> bool {
+    let other = f.blocks[b.index]
+    other.effects.is_empty() && other.phis.is_empty() && other.end is .Return && other.end == f.blocks[a.index].end
+}
+
+priv fn flag_flow(f: gutted.ir.Function, head: gutted.ir.BlockId, first: u64, mut table: TruthTable) -> Option<FlagFlow> {
+    let block = f.blocks[head.index]
+    let effects = block.effects.view_of()
+    if first + 2 > effects.len() { return .None }
+    let x = effects[first]
+    let y = effects[first + 1]
+    if f.op(x) != .FloatIsNan || f.op(y) != .FloatIsNan { return .None }
+    let a = f.arg(x, 0)
+    let b = f.arg(y, 0)
+    if a == b || !(f.width(a) is 4 | 8) || f.width(a) != f.width(b) { return .None }
+    let at = f.first_address(f.values[x.index].origin)?
+    table.add(x, 8 | 32)
+    table.add(y, 16 | 32)
+    let guarded = first + 2 == effects.len()
+    let flow = FlagFlow.Linear
+    let predicates: Vec<gutted.ir.ValueId> = []
+    if guarded {
+        let .Branch { condition, yes, no } = block.end else { return .None }
+        if yes == no || f.op(condition) != .Or || table.combine(f, condition) != .Some(UNORDERED) { return .None }
+        let skip = f.blocks[yes.index]
+        let check = f.blocks[no.index]
+        if skip.before != [head] || check.before != [head] || !skip.phis.is_empty() || !check.phis.is_empty() ||
+            !skip.effects.is_empty() || check.effects.len() != 3 { return .None }
+        table.add(condition, UNORDERED)
+        predicates.append_copy(check.effects)
+        match check.end {
+            .Jump(join) => {
+                if skip.end != .Jump(join) || f.blocks[join.index].before.len() != 2 || join == head { return .None }
+                flow = .Join(join)
+            },
+            .Branch { condition: flag, yes: t, no: e } => {
+                let taken = same_return(f, yes, t)
+                if !taken && !same_return(f, yes, e) { return .None }
+                flow = .Return { condition: flag, taken }
+            },
+            _ => return .None,
+        }
+    } else {
+        if first + 4 > effects.len() { return .None }
+        predicates = [effects[first + 2], effects[first + 3]]
+    }
+    for id in predicates {
+        let op = f.op(id)
+        if !(op is .FloatEqual | .FloatLess | .FloatLessEqual) { return .None }
+        let reverse = f.arg(id, 0) == b && f.arg(id, 1) == a
+        if !reverse && (f.arg(id, 0) != a || f.arg(id, 1) != b) { return .None }
+        let less: u8 = if reverse { 4 } else { 1 }
+        table.add(id, if op == .FloatEqual { 2 } else if op == .FloatLess { less } else { less | 2 })
+    }
+    // P-code gives each flag a distinct origin. A folded masking instruction
+    // can also contribute a later address, for example to x86 SETE.
+    for id in table.values { if f.first_address(f.values[id.index].origin) != .Some(at) { return .None } }
+    if flow is .Join(join) && block.end is .Branch { yes, .. } {
+        let merged = f.blocks[join.index]
+        let u = if merged.before[0] == yes { 0u32 } else { 1u32 }
+        for phi in merged.phis {
+            if f.width(phi) != 1 { return .None }
+            let unordered = table.mask(f, f.arg(phi, u))?
+            let ordered = table.mask(f, f.arg(phi, 1 - u))?
+            table.add(phi, (unordered & UNORDERED) | (ordered & ORDERED))
+        }
+    }
+    .Some(flow)
+}
+
+priv struct FlagUses {
+    users: Map<gutted.ir.ValueId, Vec<gutted.ir.ValueId>> = Map.new()
+    ends: Vec<u32>
+}
+
+/// Evaluate only Boolean readers of the flags. A second result escaping
+/// this group means the instruction has another purpose, so leave it intact.
+priv fn FlagUses.result(uses: FlagUses, f: gutted.ir.Function, head: gutted.ir.BlockId, flow: FlagFlow, mut table: TruthTable) -> Option<(gutted.ir.ValueId, u8)> {
+    let index: u64 = 0
+    while index < table.values.len() {
+        if table.values.len() > 48 { return .None }
+        let id = table.values[index]
+        index += 1
+        if uses.users.get_view(id) is .Some(readers) {
+            for user in readers.view_of() {
+                if table.masks.lookup(user).is_none() && table.combine(f, user) is .Some(mask) { table.add(user, mask) }
+            }
+        }
+    }
+    let root: Option<gutted.ir.ValueId> = .None
+    for id in table.values {
+        let count = uses.ends[id.index]
+        if !(flow is .Linear) && f.blocks[head.index].end.reads() == .Some(id) { count -= 1 }
+        if uses.users.get_view(id) is .Some(readers) {
+            for user in readers.view_of() { if table.masks.lookup(user).is_none() { count += 1 } }
+        }
+        if count == 0 { continue }
+        if root.is_some() || count != 1 { return .None }
+        root = .Some(id)
+    }
+    let id = root?
+    let mask = table.masks.lookup(id)?
+    if flow is .Return { condition, taken } {
+        if condition != id { return .None }
+        mask = (mask & ORDERED) | (if taken { UNORDERED } else { 0 })
+    }
+    .Some((id, mask))
+}
+
+/// Work on a private copy after the final IR observer has run. The new
+/// comparison occupies the original instruction's place in the effect list.
+priv fn comparison_view(f: gutted.ir.Function, rules: gutted.ir.Rules) -> Option<gutted.ir.Function> {
+    if !f.values.any({ v => v.op == .FloatIsNan }) { return .None }
+    let uses = FlagUses { ends: Vec.filled(f.values.len(), 0) }
+    for i in 0..f.values.len().to_u32() {
+        let id = gutted.ir.ValueId { index: i }
+        for arg in f.args(id) { uses.users.push_entry(arg, id) }
+    }
+    for block in f.blocks { if block.end.reads() is .Some(id) { uses.ends[id.index] += 1 } }
+    let out = f.clone()
+    let removed: Set<gutted.ir.ValueId> = Set.new()
+    for head in f.order() {
+        let block = f.blocks[head.index]
+        for first in 0..block.effects.len() {
+            let x = block.effects[first]
+            if f.op(x) != .FloatIsNan || removed.contains(x) { continue }
+            let table = TruthTable {}
+            let .Some(flow) = flag_flow(f, head, first, mut table) else { continue }
+            let .Some((root, mask)) = uses.result(f, head, flow, mut table) else { continue }
+            let .Some((op, reverse, negate)) = comparison_for(mask) else { continue }
+            let a = f.arg(x, 0)
+            let b = f.arg(block.effects[first + 1], 0)
+            let origin = gutted.ir.NOWHERE
+            for id in table.values {
+                origin = out.join_origins(origin, f.values[id.index].origin)
+                if f.op(id).float_predicate() { let _ = removed.insert(id) }
+            }
+            if !(flow is .Linear) && block.end is .Branch { yes, no, .. } {
+                origin = out.join_origins(origin, block.end_origin)
+                origin = out.join_origins(origin, f.blocks[yes.index].end_origin)
+                out.blocks[head.index].end = .Jump(no)
+                out.blocks[yes.index] = gutted.ir.Block {}
+                if flow is .Join(join) {
+                    out.blocks[join.index].before = [no]
+                    out.blocks[join.index].phis.clear()
+                }
+            }
+            let compare = out.push(op, 1, if reverse { [b, a] } else { [a, b] }, 0, origin)
+            out.blocks[head.index].effects[first] = compare
+            let result = if negate {
+                let zero = out.push(.Constant, 1, [], 0, origin)
+                out.push(.Eq, 1, [compare, zero], 0, origin)
+            } else { compare }
+            out.redirect(root, result)
+        }
+    }
+    if removed.is_empty() { return .None }
+    for block in mut out.blocks { block.effects.retain { id => !removed.contains(id) } }
+    out = out.normalize(rules)
+    if !out.faults().is_empty() { return .None }
+    .Some(move out)
+}

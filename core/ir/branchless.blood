@@ -1,5 +1,30 @@
 namespace gutted.ir
 
+/// These operations have just two results. The nonzero result encodes the
+/// source's sign bit.
+priv fn sign_bit_values(f: Function, id: ValueId) -> Option<(ValueId, u64)> {
+    let op = f.op(id)
+    let width = f.width(id)
+    if !(op is .And | .Shr | .Sar) || !(width is 1 | 2 | 4 | 8) { return .None }
+    let x = f.arg(id, 0)
+    let right = f.arg(id, 1)
+    if f.width(x) != width || f.width(right) != width { return .None }
+    let amount = f.constant(right)?
+    let top = 8 * width.to_u64() - 1
+    match op {
+        .And if amount == sign_of(width) => .Some((x, amount)),
+        .Shr if amount == top => .Some((x, 1)),
+        .Sar if amount >= top => .Some((x, mask_of(width))),
+        _ => .None,
+    }
+}
+
+priv fn Builder.signed_zero(mut b: Builder, x: ValueId, invert: bool, origin: OriginId) -> ValueId {
+    let zero = b.constant(b.f.width(x), 0, NOWHERE)
+    if invert { b.make(.SignedLessEqual, 1, [zero, x], 0, origin) }
+    else { b.make(.SignedLess, 1, [x, zero], 0, origin) }
+}
+
 /// Negation is written as multiplication by -1 after the arithmetic rules run.
 priv fn negated_pair(f: Function, a: ValueId, b: ValueId) -> Option<(ValueId, ValueId)> {
     let width = f.width(a)
@@ -13,20 +38,25 @@ priv fn negated_pair(f: Function, a: ValueId, b: ValueId) -> Option<(ValueId, Va
     .None
 }
 
-/// The top bit of x | -x is set for every nonzero x, including the most negative
-/// number. Its complement, ~x & (x - 1), has the top bit set only for zero.
+/// Recover a comparison from an operation that encodes it in its top bit.
 priv fn Builder.mask_sign(mut b: Builder, id: ValueId, invert: bool, origin: OriginId) -> Option<ValueId> {
     let width = b.f.width(id)
+    if sign_bit_values(b.f, id) is .Some((x, set)) && set & sign_of(width) != 0 {
+        let whole = b.f.join_origins(origin, b.f.values[id.index].origin)
+        return .Some(b.signed_zero(x, invert, whole))
+    }
     if width > 8 || !(b.f.op(id) is .Or | .And) { return .None }
     let a = b.f.arg(id, 0)
     let c = b.f.arg(id, 1)
     if b.f.width(a) != width || b.f.width(c) != width { return .None }
     if b.f.op(id) is .Or {
+        // The top bit of x | -x is set for every nonzero x.
         let (x, neg) = negated_pair(b.f, a, c)?
         let whole = b.f.join_origins(origin, b.f.values[id.index].origin)
         whole = b.f.join_origins(whole, b.f.values[neg.index].origin)
         return .Some(b.make(if invert { .Eq } else { .Ne }, 1, [x, b.constant(width, 0, NOWHERE)], 0, whole))
     }
+    // Its complement, ~x & (x - 1), has the top bit set only for zero.
     for (complement, previous) in [(a, c), (c, a)] {
         if b.f.op(complement) != .Sub || b.f.op(previous) != .Add { continue }
         let x = b.f.arg(complement, 1)
@@ -54,12 +84,69 @@ priv fn Builder.count_endpoint(mut b: Builder, value: ValueId, shift: u64, origi
     .Some(b.make(.Eq, 1, [count, limit], 0, whole))
 }
 
+priv fn masked_choice_flag(mut f: Function, mask: ValueId, width: u8) -> Option<(ValueId, OriginId)> {
+    let v = f.values[mask.index]
+    if v.width != width { return .None }
+    let parts = f.args(mask)
+    if v.op is .Select && parts.len() == 3 {
+        // The builder turns negation of an extended flag into this choice.
+        let (when, yes, no) = (parts[0], parts[1], parts[2])
+        if f.width(yes) != width || f.width(no) != width || f.constant(yes) != .Some(mask_of(width)) || f.constant(no) != .Some(0) { return .None }
+        if f.width(when) != 1 || !f.is_bool(when) { return .None }
+        let whole = f.join_origins(v.origin, f.values[yes.index].origin)
+        return .Some((when, f.join_origins(whole, f.values[no.index].origin)))
+    }
+    if !(v.op is .Sub | .Mul) || parts.len() != 2 { return .None }
+    let (source, literal) = if v.op is .Sub || f.op(parts[0]) is .Constant { (parts[1], parts[0]) } else { (parts[0], parts[1]) }
+    let factor = if v.op is .Sub { 0u64 } else { mask_of(width) }
+    if f.width(source) != width || f.width(literal) != width || f.constant(literal) != .Some(factor) { return .None }
+    let when = if width == 1 { source } else {
+        if f.op(source) != .ZeroExtend || f.args(source).len() != 1 { return .None }
+        f.arg(source, 0)
+    }
+    if f.width(when) != 1 || !f.is_bool(when) { return .None }
+    let whole = f.join_origins(v.origin, f.values[literal.index].origin)
+    if source != when { whole = f.join_origins(whole, f.values[source.index].origin) }
+    .Some((when, whole))
+}
+
+/// y ^ ((x ^ y) & mask) keeps y at zero and takes x at all ones.
+priv fn masked_choice(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if !(width is 1 | 2 | 4 | 8) || b.f.width(args[0]) != width || b.f.width(args[1]) != width { return .None }
+    for (no, masked) in [(args[0], args[1]), (args[1], args[0])] {
+        if b.f.op(masked) != .And || b.f.args(masked).len() != 2 { continue }
+        let (left, right) = (b.f.arg(masked, 0), b.f.arg(masked, 1))
+        if b.f.width(left) != width || b.f.width(right) != width { continue }
+        for (different, mask) in [(left, right), (right, left)] {
+            if b.f.op(different) != .Xor || b.f.args(different).len() != 2 { continue }
+            let (a, c) = (b.f.arg(different, 0), b.f.arg(different, 1))
+            let yes = if a == no { c } else if c == no { a } else { continue }
+            if b.f.width(yes) != width { continue }
+            let .Some((when, mask_origin)) = masked_choice_flag(mut b.f, mask, width) else { continue }
+            let whole = b.f.join_origins(origin, mask_origin)
+            whole = b.f.join_origins(whole, b.f.values[different.index].origin)
+            whole = b.f.join_origins(whole, b.f.values[masked.index].origin)
+            return .Some(b.make(.Select, width, [when, yes, no], 0, whole))
+        }
+    }
+    .None
+}
+
 priv fn branchless(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
-    if args.len() != 2 || !(op is .Shr | .Sar | .Carry | .SignedLess | .SignedLessEqual) { return .None }
+    if args.len() != 2 { return .None }
+    if op is .Xor { return masked_choice(mut b, width, args, origin) }
+    if !(op is .Shr | .Sar | .Carry | .Eq | .Ne | .SignedLess | .SignedLessEqual) { return .None }
     let size = b.f.width(args[0])
     if size != b.f.width(args[1]) || size == 0 { return .None }
     if op.compares() {
         if width != 1 { return .None }
+        if op is .Eq | .Ne {
+            let expected = b.f.constant(args[1])?
+            let (x, set) = sign_bit_values(b.f, args[0])?
+            if expected != 0 && expected != set { return .None }
+            let whole = b.f.join_origins(origin, b.f.values[args[0].index].origin)
+            return .Some(b.signed_zero(x, (op is .Eq) == (expected == 0), whole))
+        }
         if op is .Carry {
             // x + (-x) wraps once, except at zero.
             let (x, neg) = negated_pair(b.f, args[0], args[1])?

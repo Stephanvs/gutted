@@ -1,0 +1,119 @@
+namespace gutted.tools.decompile
+
+priv const UNUSED_READ_ENTRY: u64 = 0x1000
+
+priv fn unused_read_program(move bytes: Vec<u8>, conditional: bool) -> gutted.model.Program {
+    let entry = gutted.model.Address.new(UNUSED_READ_ENTRY)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "p", of: .Pointer(word.clone()) }]
+    if conditional { parameters.push(.{ name: "selector", of: word.clone() }) }
+    code_fragment(move bytes, [
+        .Name { at: entry, name: .{ text: "read_word", role: .Function } },
+        .Prototype { at: entry, prototype: .{ result: move word, parameters: move parameters } },
+    ])
+}
+
+priv fn reaches_read(f: gutted.ir.Function, start: gutted.ir.BlockId, address: u64) -> bool {
+    let open: Vec<gutted.ir.BlockId> = [start]
+    let seen: Set<gutted.ir.BlockId> = Set.new()
+    while open.try_pop() is .Some(block) {
+        if !seen.insert(block) { continue }
+        if f.blocks[block.index].effects.any({ id => f.op(id) == .Load &&
+            f.first_address(f.values[id.index].origin) == .Some(address) }) { return true }
+        open.append_copy(f.targets(block))
+    }
+    false
+}
+
+priv fn check_unused_reads(
+    mut d: gutted.decompile.Decompiler, program: gutted.model.Program, sites: [u64], conditional: bool = false,
+) fails { NotFound } {
+    assert !d.keep_unused_reads
+    let returned = sites[sites.len() - 1]
+    for keep in [false, true] {
+        d.keep_unused_reads = keep
+        let wanted: Vec<u64> = if keep { sites.to_vec() } else { [returned] }
+        for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), UNUSED_READ_ENTRY, mut troubles, stage) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == []
+            let order = f.order()
+            let (_, live) = f.live_values(order)
+            let effects: Vec<u64> = []
+            let live_reads: Vec<u64> = []
+            for block in order {
+                for id in f.blocks[block.index].effects {
+                    let .Some(at) = f.first_address(f.values[id.index].origin) else { continue }
+                    if f.op(id) != .Load || !sites.any({ site => site == at }) { continue }
+                    assert f.width(id) == 4 && !f.is_volatile(id)
+                    effects.push(at)
+                    if live[id.index] { live_reads.push(at) }
+                }
+            }
+            if stage is .Lift { assert effects.view_of() == sites }
+            else { assert effects == wanted }
+            assert live_reads == wanted
+            if keep && conditional {
+                assert order.any({ block =>
+                    let .Branch { yes, no, .. } = f.blocks[block.index].end else { return false }
+                    reaches_read(f, yes, sites[0]) != reaches_read(f, no, sites[0]) &&
+                        reaches_read(f, yes, returned) && reaches_read(f, no, returned)
+                })
+            }
+        }
+
+        let result = d.pseudocode(mut gutted.model.Lens.new(program), UNUSED_READ_ENTRY)
+        assert result.troubles.is_empty()
+        let text = result.text.text
+        let body_start = text.find("{") ?? fail NotFound {}
+        let body = text[body_start..]
+        assert !text.contains("volatile") && body.count("*p") == wanted.len()
+        let dereferences = [span for span in result.text.spans if span.ink == .Punctuation &&
+            text[span.from..span.to] == "*" && span.at is .Some(at) && sites.any({ site => site == at.offset() })]
+        assert [span.at for span in dereferences] == [.Some(gutted.model.Address.new(at)) for at in wanted]
+        let discarded = [true for line in body.lines() if line.contains("*p") && line.trim().ends_with(";") &&
+            !line.contains("return ") && !line.contains("=")]
+        assert discarded.len() == wanted.len() - 1
+        if !keep { assert body.lines().any({ line => line.contains("return ") && line.contains("*p") }) }
+        if keep && conditional {
+            let branch = text.find("if (") ?? fail NotFound {}
+            assert branch < dereferences[0].from
+        }
+    }
+}
+
+test "keep unused reads preserves repeated ordinary reads and their origins" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, Vec<u8>, Vec<u64>)> = [
+            // mov ecx, [rdi]; mov edx, [rdi]; mov eax, [rdi]; ret.
+            ("linux-x86_64/control_flow-O2", [0x8b, 0x0f, 0x8b, 0x17, 0x8b, 0x07, 0xc3], [0x1000, 0x1002, 0x1004]),
+            // ldr w1, [x0]; ldr w2, [x0]; ldr w0, [x0]; ret.
+            ("macos-aarch64/control_flow-O2", [
+                1, 0, 0x40, 0xb9, 2, 0, 0x40, 0xb9, 0, 0, 0x40, 0xb9, 0xc0, 0x03, 0x5f, 0xd6,
+            ], [0x1000, 0x1004, 0x1008]),
+        ]
+        for (sample, bytes, sites) in cases {
+            let opened = open_program("samples/bin/$sample", "")?
+            let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+            check_unused_reads(mut d, unused_read_program(bytes.clone(), false), sites)?
+        }
+    }
+}
+
+test "keep unused reads leaves a discarded read on its original conditional path" {
+    provide { std.sys.Host } {
+        let cases: Vec<(str, Vec<u8>, Vec<u64>)> = [
+            // test esi, esi; jz join; mov ecx, [rdi]; join: mov eax, [rdi]; ret.
+            ("linux-x86_64/control_flow-O2", [0x85, 0xf6, 0x74, 2, 0x8b, 0x0f, 0x8b, 0x07, 0xc3], [0x1004, 0x1006]),
+            // cbz w1, join; ldr w2, [x0]; join: ldr w0, [x0]; ret.
+            ("macos-aarch64/control_flow-O2", [
+                0x41, 0, 0, 0x34, 2, 0, 0x40, 0xb9, 0, 0, 0x40, 0xb9, 0xc0, 0x03, 0x5f, 0xd6,
+            ], [0x1004, 0x1008]),
+        ]
+        for (sample, bytes, sites) in cases {
+            let opened = open_program("samples/bin/$sample", "")?
+            let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+            check_unused_reads(mut d, unused_read_program(bytes.clone(), true), sites, true)?
+        }
+    }
+}

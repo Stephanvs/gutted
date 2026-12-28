@@ -493,6 +493,12 @@ EXAMPLE int format_double(char *out, size_t count, int width, int precision, dou
     return snprintf(out, count, "%*.*f:%d", width, precision, value, tag);
 }
 
+/* UTF-8 bytes followed by digits that could extend a C escape. */
+EXAMPLE int format_utf8(char *out, size_t count, int tag)
+{
+    return snprintf(out, count, "\303\251A\342\202\254f\360\237\231\2027:%d", tag);
+}
+
 EXAMPLE int format_float(char *out, size_t count, float value, int tag)
 {
     int first = snprintf(out, count, "%.7g", value);
@@ -532,6 +538,18 @@ EXAMPLE int is_positive_zero(const float *p)
 EXAMPLE uint64_t double_exponent(const double *p)
 {
     return (__builtin_bit_cast(uint64_t, *p) >> 52) & 2047;
+}
+
+EXAMPLE float copy_sign32(uint32_t magnitude, uint32_t donor)
+{
+    uint32_t sign = UINT32_C(1) << 31;
+    return __builtin_bit_cast(float, (magnitude & ~sign) | (donor & sign));
+}
+
+EXAMPLE double copy_sign64(uint64_t magnitude, uint64_t donor)
+{
+    uint64_t sign = UINT64_C(1) << 63;
+    return __builtin_bit_cast(double, (magnitude & ~sign) | (donor & sign));
 }
 
 INFER float scalar_product(float a, float b, float c)

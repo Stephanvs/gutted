@@ -137,7 +137,7 @@ def main():
         print(f"  {count} {reason} warnings, including {examples[reason]}")
     # Warnings are deduplicated by name within a function. Count live operations individually.
     signatures = Counter({key: count for key, count in totals.items() if isinstance(key, tuple)})
-    print(f"{sum(signatures.values())} floating-point fallback operations by source width in bytes (inputs -> output).")
+    print(f"{sum(signatures.values())} tagged floating-point operations by source width in bytes (inputs -> output).")
     for (inputs, output), count in signatures.most_common():
         print(f"  {count:5}  {', '.join(map(str, inputs))} -> {output}")
 

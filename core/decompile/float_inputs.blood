@@ -7,47 +7,199 @@ priv struct InputLayout {
     floating: Set<gutted.ir.ValueId> = Set.new()
 }
 
+priv struct ScalarCallInputs {
+    id: gutted.ir.ValueId
+    places: Vec<Option<gutted.ir.Input>>
+}
+
+/// A conditional value forwards its consumers' interpretation to each data arm.
+/// Visit each phi or select once per interpretation, including loop backedges.
+priv fn joined_inputs(
+    f: gutted.ir.Function, move open: Vec<gutted.ir.ValueId>, floating: bool, mut inputs: Set<gutted.ir.ValueId>,
+) -> Option<(Option<gutted.ir.ValueId>, bool)> {
+    let seen: Set<gutted.ir.ValueId> = Set.new()
+    let first: Option<gutted.ir.ValueId> = .None
+    let unchanged = true
+    while open.try_pop() is .Some(id) {
+        let op = f.op(id)
+        match op {
+            .Input => {
+                let _ = inputs.insert(id)
+                if first.is_none() { first = .Some(id) }
+                else if first != .Some(id) { unchanged = false }
+            },
+            .Phi | .Select => {
+                if !seen.insert(id) { continue }
+                let width = f.width(id)
+                if floating && !(width is 4 | 8) { return .None }
+                let args = f.args(id)
+                let arms = if op == .Select { args[1..] } else { args }
+                for arg in arms {
+                    if floating && f.width(arg) != width { return .None }
+                    open.push(arg)
+                }
+            },
+            _ => unchanged = false,
+        }
+    }
+    .Some((first, unchanged))
+}
+
 /// Each live input must have a consistent interpretation. A stack argument
 /// has no register class to tell us whether its bits represent a float.
-priv fn input_uses(f: gutted.ir.Function, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], live: [bool]) -> Option<Set<gutted.ir.ValueId>> {
+priv fn input_uses(
+    f: gutted.ir.Function, abi: Convention, order: [gutted.ir.BlockId], values: [gutted.ir.ValueId], live: [bool],
+    calls: [ScalarCallInputs] = [],
+) -> Option<Set<gutted.ir.ValueId>> {
     let floating: Set<gutted.ir.ValueId> = Set.new()
-    let raw: Set<gutted.ir.ValueId> = Set.new()
+    let scalar_uses: Vec<gutted.ir.ValueId> = []
+    let raw_uses: Vec<gutted.ir.ValueId> = []
+    if !calls.is_empty() {
+        let forwarded: Vec<gutted.ir.ValueId> = []
+        for call in calls {
+            let args = f.args(call.id)
+            for i in 0..args.len() {
+                if call.places[i].is_some() { forwarded.push(args[i]) } else { raw_uses.push(args[i]) }
+            }
+        }
+        let _ = joined_inputs(f, move forwarded, true, mut floating)?
+        if floating.is_empty() { return .None }
+    }
+    let classes = class_uses(f, abi, order, values, live)
     for block in order {
-        let body = f.blocks[block.index]
-        if body.end.reads() is .Some(id) && f.op(id) is .Input { let _ = raw.insert(id) }
-        // live_values visits the arms of a phi separately from its consumers.
-        for phi in body.phis {
-            if !live[phi.index] { continue }
-            for arg in f.args(phi) { if f.op(arg) is .Input { let _ = raw.insert(arg) } }
+        if f.blocks[block.index].end.reads() is .Some(id) && f.op(id) is .Input | .Phi | .Select {
+            raw_uses.push(id)
         }
     }
     for id in values {
         let op = f.op(id)
-        for arg in f.args(id) {
-            if !(f.op(arg) is .Input) { continue }
-            if op.is_float() && op != .FloatFromInt {
-                if raw.contains(arg) { return .None }
-                let _ = floating.insert(arg)
-            } else {
-                if floating.contains(arg) { return .None }
-                let _ = raw.insert(arg)
-            }
+        if op == .Call { continue }
+        let scalar = op.is_float() && op != .FloatFromInt || classes.contains(id)
+        // A select's condition is used independently of how consumers read its arms.
+        let args = f.args(id)
+        let uses = if op == .Select { args[..1] } else { args }
+        for arg in uses {
+            if !(f.op(arg) is .Input | .Phi | .Select) { continue }
+            if scalar { scalar_uses.push(arg) } else { raw_uses.push(arg) }
         }
     }
+    let _ = joined_inputs(f, move scalar_uses, true, mut floating)?
     if floating.is_empty() { return .None }
+    let raw: Set<gutted.ir.ValueId> = Set.new()
+    let _ = joined_inputs(f, move raw_uses, false, mut raw)?
+    if values.any({ id => floating.contains(id) && raw.contains(id) }) { return .None }
     .Some(move floating)
 }
 
-/// Require a complete prefix with one live input per position. Only a
-/// shared-slot ABI orders integer and floating-point registers relative to
-/// each other. Stack arguments follow the exhausted register bank.
 priv fn float_inputs(f: gutted.ir.Function, abi: Convention) -> Option<InputLayout> {
     if abi.float_arguments.is_empty() || !f.calls.is_empty() || !f.inputs.any({ input =>
         input is .Register(offset) && abi.float_arguments.contains(offset) || input is .Stack(_)
     }) { return .None }
     let order = f.order()
     let (values, live) = f.live_values(order)
-    let floating = input_uses(f, order, values, live)?
+    let floating = input_uses(f, abi, order, values, live)?
+    order_float_inputs(f, abi, values, move floating)
+}
+
+priv fn scalar_call_inputs(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention, id: gutted.ir.ValueId) -> Option<ScalarCallInputs> {
+    let site = f.calls[f.values[id.index].number]
+    if site.double_arguments != 0 { return .None }
+    let known = authoritative_prototype_at(mut lens, gutted.model.Address.new(site.target?))?
+    if known.variadic { return .None }
+    let bound = bind_signature(abi, known).ok()?
+    if !bound.has_float_parameters { return .None }
+    let args = f.args(id)
+    if args.len() != bound.arguments.len() || f.width(id) != bound.width { return .None }
+    let places: Vec<Option<gutted.ir.Input>> = []
+    for i in 0..args.len() {
+        let (place, width) = bound.arguments[i]
+        if f.width(args[i]) != width { return .None }
+        places.push(if scalar_float(known.parameters[i].of).is_some() { .Some(place) } else { .None })
+    }
+    .Some(ScalarCallInputs { id, places: move places })
+}
+
+/// Each recorded direct call must occur once in the reachable effects. Starting at the
+/// successors of every call checks for a later call or a return to the same site.
+priv fn alternative_scalar_calls(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> Option<Vec<gutted.ir.ValueId>> {
+    if f.calls.is_empty() { return .None }
+    let calls: Vec<gutted.ir.ValueId> = []
+    let sites = Vec.filled(f.calls.len(), false)
+    let call_blocks = Vec.filled(f.blocks.len(), false)
+    let open: Vec<gutted.ir.BlockId> = []
+    for block in order {
+        for id in f.blocks[block.index].effects {
+            if f.op(id) != .Call { continue }
+            let site = f.values[id.index].number
+            if call_blocks[block.index] || site >= sites.len() || sites[site] || f.calls[site].target.is_none() { return .None }
+            sites[site] = true
+            call_blocks[block.index] = true
+            calls.push(id)
+            open.append_copy(f.targets(block))
+        }
+    }
+    if calls.len() != f.calls.len() { return .None }
+    let seen = Vec.filled(f.blocks.len(), false)
+    while open.try_pop() is .Some(next) {
+        if call_blocks[next.index] { return .None }
+        if seen[next.index] { continue }
+        seen[next.index] = true
+        open.append_copy(f.targets(next))
+    }
+    .Some(move calls)
+}
+
+priv fn eligible_scalar_calls(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention,
+) -> Option<(Vec<gutted.ir.BlockId>, Vec<ScalarCallInputs>)> {
+    if abi.float_arguments.is_empty() || abi.shared_slots && abi.arguments.len() != abi.float_arguments.len() { return .None }
+    let order = f.order()
+    let sites = alternative_scalar_calls(f, order)?
+    let calls: Vec<ScalarCallInputs> = []
+    for id in sites { calls.push(scalar_call_inputs(mut lens, f, abi, id)?) }
+    .Some((move order, move calls))
+}
+
+/// Every arm of each forwarded argument must retain the same entry value.
+priv fn forwarded_scalar_slots(f: gutted.ir.Function, call: ScalarCallInputs) -> Option<Vec<(gutted.ir.ValueId, gutted.ir.Input, u8)>> {
+    let forwarded: Vec<(gutted.ir.ValueId, gutted.ir.Input, u8)> = []
+    let inputs: Set<gutted.ir.ValueId> = Set.new()
+    let args = f.args(call.id)
+    for i in 0..args.len() {
+        let .Some(place) = call.places[i] else { continue }
+        let (entry, unchanged) = joined_inputs(f, [args[i]], true, mut inputs)?
+        let .Some(id) = entry else { continue }
+        if !unchanged || forwarded.any({ slot => slot.0 == id || slot.1 == place }) { return .None }
+        forwarded.push((id, place, f.width(args[i])))
+    }
+    if forwarded.is_empty() { .None } else { .Some(move forwarded) }
+}
+
+priv fn keep_forwarded_lanes(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> bool {
+    f.calls.is_empty() || eligible_scalar_calls(mut lens, f, abi).is_some()
+}
+
+/// A fixed direct call can establish the meaning of unchanged incoming bits. Alternative
+/// calls must all agree on the entry values, widths and locations in their bound signatures.
+priv fn recover_float_inputs(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Option<InputLayout> {
+    if f.calls.is_empty() { return float_inputs(f, abi) }
+    let (order, calls) = eligible_scalar_calls(mut lens, f, abi)?
+    if calls.len() > 1 {
+        let first = forwarded_scalar_slots(f, calls[0])?
+        for call in calls[1..] {
+            let other = forwarded_scalar_slots(f, call)?
+            if first.len() != other.len() || !first.all({ slot => other.contains(slot) }) { return .None }
+        }
+    }
+    let (values, live) = f.live_values(order)
+    let floating = input_uses(f, abi, order, values, live, calls)?
+    order_float_inputs(f, abi, values, move floating)
+}
+
+/// Require a complete prefix with one live input per position. Only a
+/// shared-slot ABI orders integer and floating-point registers relative to
+/// each other. Stack arguments follow the exhausted register bank.
+priv fn order_float_inputs(f: gutted.ir.Function, abi: Convention, values: [gutted.ir.ValueId], move floating: Set<gutted.ir.ValueId>) -> Option<InputLayout> {
     let lanes: Set<u64> = Set.new()
     let stack: Vec<(i64, u8)> = []
     let shared = abi.shared_slots && abi.float_arguments.len() == abi.arguments.len()

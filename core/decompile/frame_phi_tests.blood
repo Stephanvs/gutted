@@ -1,0 +1,161 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum FramePhiCase {
+    Guarded, ReorderedPredecessors, SwappedOperands, MissingGuard, WrongValue, Escaped,
+    SignExtended, MissingLowerGuard, ZeroExtended, KnownZero,
+}
+
+priv fn frame_phi_example(case: FramePhiCase) -> (gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0)
+    let sp = f.input(.StackPointer, 8)
+    let signed = case is .SignExtended | .MissingLowerGuard
+    let width: u8 = if signed || case is .ZeroExtended { 4 } else { 8 }
+    let a = f.input(.Parameter(0), width)
+    let b = f.input(.Parameter(1), width)
+    let choose_left = f.input(.Parameter(2), 1)
+    let zero = f.push(.Constant, width, [], 0, gutted.ir.NOWHERE)
+    let two = f.push(.Constant, width, [], 2, gutted.ir.NOWHERE)
+    let three = f.push(.Constant, width, [], 3, gutted.ir.NOWHERE)
+    let left_check = f.push(.Less, 1, [a, two], 0, gutted.ir.NOWHERE)
+    let right_check = f.push(if signed { .SignedLess } else { .Less }, 1, [three, if case is .WrongValue { a } else { b }], 0, gutted.ir.NOWHERE)
+    let right_negative = f.push(.SignedLess, 1, [b, zero], 0, gutted.ir.NOWHERE)
+    let reversed = case is .ReorderedPredecessors | .SwappedOperands
+    let right_value = if case is .KnownZero { zero } else { b }
+    let selected = f.push(.Phi, width, if reversed { [right_value, a] } else { [a, right_value] }, 0, gutted.ir.NOWHERE)
+    let index = if width == 8 { selected } else {
+        f.push(if signed { .SignExtend } else { .ZeroExtend }, 8, [selected], 0, gutted.ir.NOWHERE)
+    }
+    let array = indexed_frame_address(mut f, sp, -32, 8, index)
+    let near = address_in_frame(mut f, sp, -12)
+    let beyond = address_in_frame(mut f, sp, -8)
+    let written = f.push(.Constant, 4, [], 0x4433_2211, gutted.ir.NOWHERE)
+    let initial = f.push(.Constant, 4, [], 0x8877_6655, gutted.ir.NOWHERE)
+    let outside = f.push(.Constant, 4, [], 0xccbb_aa99, gutted.ir.NOWHERE)
+    let indexed = f.push(.Store, 0, [array, written], 0, gutted.ir.NOWHERE)
+    let near_store = f.push(.Store, 0, [near, initial], 0, gutted.ir.NOWHERE)
+    let beyond_store = f.push(.Store, 0, [beyond, outside], 0, gutted.ir.NOWHERE)
+    let near_load = f.push(.Load, 4, [near], 0, gutted.ir.NOWHERE)
+    let beyond_load = f.push(.Load, 4, [beyond], 0, gutted.ir.NOWHERE)
+    let result = f.push(.Xor, 4, [near_load, beyond_load], 0, gutted.ir.NOWHERE)
+
+    let left = gutted.ir.BlockId { index: 1 }
+    let right = gutted.ir.BlockId { index: 2 }
+    let upper = gutted.ir.BlockId { index: 3 }
+    let join = gutted.ir.BlockId { index: 4 }
+    let exit = gutted.ir.BlockId { index: 5 }
+    let lower_edge: gutted.ir.End = if case is .SignExtended { .Branch { condition: right_negative, yes: exit, no: upper } } else { .Jump(upper) }
+    let unguarded = case is .MissingGuard | .KnownZero
+    let upper_edge: gutted.ir.End = if unguarded { .Jump(join) } else { .Branch { condition: right_check, yes: exit, no: join } }
+    let exit_predecessors: Vec<gutted.ir.BlockId> = [left, join]
+    if !unguarded { exit_predecessors.push(upper) }
+    if case is .SignExtended { exit_predecessors.push(right) }
+    let effects: Vec<gutted.ir.ValueId> = [indexed]
+    if case is .Escaped {
+        f.calls.push(.{ target: .Some(64), instruction: 24, is_jump: false })
+        effects.push(f.push(.Call, 0, [array], 0, gutted.ir.NOWHERE))
+    }
+    f.blocks.push(.{ effects: [near_store, beyond_store], end: .Branch { condition: choose_left, yes: left, no: right } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: left_check, yes: join, no: exit } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: lower_edge })
+    f.blocks.push(.{ before: [right], end: upper_edge })
+    f.blocks.push(.{ before: if case is .ReorderedPredecessors { [upper, left] } else { [left, upper] },
+        phis: [selected], effects: move effects, end: .Jump(exit) })
+    f.blocks.push(.{ before: move exit_predecessors, effects: [near_load, beyond_load], end: .Return { value: .Some(result) } })
+    (move f, indexed, near_load, beyond_load)
+}
+
+test "frame phi guards use the larger source bound and preserve memory and returns on both paths" {
+    for case in [FramePhiCase.Guarded, .ReorderedPredecessors] {
+        let (f, indexed, near, beyond) = frame_phi_example(case)
+        let objects = frame_extent_objects(f, [0])
+        assert objects == [(-24, -8)]
+        assert slot_of(f, near, objects).is_none() && slot_of(f, beyond, objects) == .Some((-8, 4))
+        let original = f.clone()
+        let abi = Convention { registers: .{ index: 0 }, arguments: [0, 1, 2], result: 3, stack_pointer: 4, kept: [], popped: 0, stack_arguments: 0 }
+        assert promote_stack(mut f, abi, [0])
+        assert f.blocks[0].effects.len() == 1 && f.blocks[4].effects == [indexed] && f.blocks[5].effects == [near]
+        f = f.normalize(gutted.ir.Rules.new(false)?)
+        assert f.faults() == []
+
+        let stack = 0x1000u64
+        for (a, b) in [(0u64, 3u64), (1, 4), (2, 0), (3, 1), (4, 2), (std.u64.MAX, std.u64.MAX)] {
+            for arm in [0u64, 1] {
+                let (index, limit) = if arm == 0 { (b, 4u64) } else { (a, 2u64) }
+                let input = [stack, a, b, arm]
+                let before = gutted.ir.World.new()
+                let after = gutted.ir.World.new()
+                let near: u64 = if index == 3 && index < limit { 0x4433_2211 } else { 0x8877_6655 }
+                let expected = gutted.ir.Outcome.Returned(.Some(near ^ 0xccbb_aa99))
+                assert original.run(input, mut before, 8) == expected && f.run(input, mut after, 8) == expected
+                for offset in 0u64..4 {
+                    let address = stack - 24 + offset * 4
+                    let value: u64 = if index < limit && index == offset { 0x4433_2211 } else if offset == 3 { 0x8877_6655 } else { 0 }
+                    assert before.load(address, 4) == value && after.load(address, 4) == value
+                }
+                assert before.load(stack - 8, 4) == 0xccbb_aa99 && after.load(stack - 8, 4) == 0
+            }
+        }
+    }
+}
+
+test "frame phi guards leave swapped sources wrong or missing guards and escapes open" {
+    for case in [FramePhiCase.SwappedOperands, .MissingGuard, .WrongValue, .Escaped] {
+        let (f, _, _, beyond) = frame_phi_example(case)
+        let objects = frame_extent_objects(f, [0])
+        assert objects == [(-24, 0)]
+        assert slot_of(f, beyond, objects).is_none()
+    }
+}
+
+test "frame phi guards combine an edge check with a constant incoming source" {
+    let (f, _, near, _) = frame_phi_example(.KnownZero)
+    let objects = frame_extent_objects(f, [0])
+    assert objects == [(-24, -16)]
+    assert slot_of(f, near, objects) == .Some((-12, 4))
+}
+
+test "frame phi guards respect extension and require nonnegativity on the signed edge" {
+    for (case, expected) in [(FramePhiCase.SignExtended, -8i64), (.ZeroExtended, -8), (.MissingLowerGuard, 0)] {
+        let (f, _, near, beyond) = frame_phi_example(case)
+        let objects = frame_extent_objects(f, [0])
+        assert objects == [(-24, expected)]
+        assert slot_of(f, near, objects).is_none() && slot_of(f, beyond, objects).is_some() == (expected == -8)
+    }
+}
+
+test "frame phi guards preserve a check on the current index and leave loop carried proofs open" {
+    for (guard_access, guard_next) in [(true, true), (false, true), (false, false)] {
+        let f = gutted.ir.Function.new(0)
+        let sp = f.input(.StackPointer, 8)
+        let first = f.input(.Parameter(0), 8)
+        let one = f.push(.Constant, 8, [], 1, gutted.ir.NOWHERE)
+        let two = f.push(.Constant, 8, [], 2, gutted.ir.NOWHERE)
+        let four = f.push(.Constant, 8, [], 4, gutted.ir.NOWHERE)
+        let index = f.push(.Phi, 8, [], 0, gutted.ir.NOWHERE)
+        let next = f.push(.Add, 8, [index, one], 0, gutted.ir.NOWHERE)
+        f.set_args(index, [first, next])
+        let first_small = f.push(.Less, 1, [first, two], 0, gutted.ir.NOWHERE)
+        let index_small = f.push(.Less, 1, [index, four], 0, gutted.ir.NOWHERE)
+        let repeat = f.push(.Less, 1, [if guard_next { next } else { index }, four], 0, gutted.ir.NOWHERE)
+        let array = indexed_frame_address(mut f, sp, -32, 8, index)
+        let scalar = address_in_frame(mut f, sp, -8)
+        let word = f.push(.Constant, 4, [], 42, gutted.ir.NOWHERE)
+        let indexed = f.push(.Store, 0, [array, word], 0, gutted.ir.NOWHERE)
+        let load = f.push(.Load, 4, [scalar], 0, gutted.ir.NOWHERE)
+        let head = gutted.ir.BlockId { index: 1 }
+        let body = gutted.ir.BlockId { index: 2 }
+        let latch = gutted.ir.BlockId { index: 3 }
+        let exit = gutted.ir.BlockId { index: 4 }
+        let enter: gutted.ir.End = if guard_access { .Branch { condition: index_small, yes: body, no: exit } } else { .Jump(body) }
+        f.blocks.push(.{ end: .Branch { condition: first_small, yes: head, no: exit } })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY, latch], phis: [index], end: enter })
+        f.blocks.push(.{ before: [head], effects: [indexed], end: .Jump(latch) })
+        f.blocks.push(.{ before: [body], end: .Branch { condition: repeat, yes: head, no: exit } })
+        f.blocks.push(.{ before: if guard_access { [gutted.ir.ENTRY, head, latch] } else { [gutted.ir.ENTRY, latch] },
+            effects: [load], end: .Return { value: .Some(load) } })
+        let objects = frame_extent_objects(f, [0])
+        assert objects == [(-24, if guard_access { -8 } else { 0 })]
+        assert slot_of(f, load, objects).is_some() == guard_access
+    }
+}

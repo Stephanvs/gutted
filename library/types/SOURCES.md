@@ -13,18 +13,27 @@ line and reports matches and the most frequent omissions.
 
 ## Sources and licenses
 
-The signatures were normalized from the following public headers in Zig's
-`lib/libc/include`. These are selected interfaces. The tables replace platform
+The catalogs cover selected interfaces from public headers in Zig's
+`lib/libc/include` and compiler runtime documentation. The tables replace platform
 aliases with their underlying C types, use opaque pointers for some handles,
 callbacks and records, and omit source-only qualifiers. The one-based format
 and buffer-length annotations describe the API contract where known. They were
 added during normalization. The `_Noreturn` annotations come from declarations.
 
-* The `__snprintf_chk` row in `posix.tsv` describes the fortified libc call in
-  the macOS control flow sample. It adds the check flag and object size before
-  the format argument.
+* The fortified `printf` family in `posix.tsv` follows the glibc
+  [stdio declarations](https://sourceware.org/git/?p=glibc.git;a=blob;f=libio/bits/stdio2-decl.h).
+  The check flag precedes the format string. The buffer variants also take
+  the object size. The macOS control flow sample uses `__snprintf_chk`.
 * The [LSB interface for `__stack_chk_fail`](https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/baselib---stack-chk-fail-1.html)
   takes no arguments and never returns. The Linux and macOS samples both use it.
+* The `warn`, `warnx`, `err` and `errx` declarations follow the BSD
+  [err.h interface](https://man.openbsd.org/warn.3). The warning functions take
+  the format first. The terminating functions take an exit status before the format.
+* The `libgcc_s` entries in `posix.tsv` describe the soft-float, parity, population-count,
+  first-set-bit and redundant sign-bit helpers. The declarations use `int` for 32-bit integer
+  operands and results and `long long` for 64-bit ones on both targets.
+  [GCC soft-float routines](https://gcc.gnu.org/onlinedocs/gccint/Soft-float-library-routines.html)
+  · [GCC integer routines](https://gcc.gnu.org/onlinedocs/gccint/Integer-library-routines.html)
 * The other rows in `c.tsv` and `posix.tsv` use musl's `generic-musl` headers under the MIT license.
   The public header exception in musl's COPYRIGHT permits omission of the
   copyright and permission notices. The headers are `ctype.h`, `dlfcn.h`,

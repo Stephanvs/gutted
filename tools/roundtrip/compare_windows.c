@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include "windows.c"
+#include "../../include/gutted.h"
 #include <recovered.h>
 
 #define CHECK(bits, name, ...) do { \

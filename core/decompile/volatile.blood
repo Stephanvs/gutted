@@ -1,0 +1,189 @@
+namespace gutted.decompile
+
+priv const MOST_ADDRESS_PARTS: u64 = 24
+priv const CACHED_VOLATILE_ACCESSES: u64 = 256
+
+priv fn address_arity(op: gutted.ir.Op) -> Option<u64> {
+    match op {
+        .ZeroExtend | .SignExtend | .Truncate => .Some(1),
+        .Add | .Sub | .Mul | .And | .Or | .Xor | .Shl | .Shr | .Sar => .Some(2),
+        _ => .None,
+    }
+}
+
+/// Evaluate a small tree of pure integer operations with the IR's width and wrapping rules.
+priv fn volatile_address(f: gutted.ir.Function, id: gutted.ir.ValueId, mut left: u64) -> Option<u64> {
+    if left == 0 { return .None }
+    left -= 1
+    let value = f.settled(id)
+    let width = f.width(value)
+    if !(width is 1 | 2 | 4 | 8) { return .None }
+    if f.constant(value) is .Some(bits) { return .Some(bits & gutted.ir.mask_of(width)) }
+    let op = f.op(value)
+    let arity = address_arity(op)?
+    let args = f.args(value)
+    if args.len() != arity { return .None }
+    let a = volatile_address(f, args[0], mut left)?
+    let b = if arity == 2 { volatile_address(f, args[1], mut left)? } else { 0 }
+    gutted.ir.fold(op, width, f.width(f.settled(args[0])), a, b, 0)
+}
+
+@derive(Copy)
+priv enum VolatileTypePart { Alias(gutted.model.TypeId), Qualified }
+
+priv fn volatile_type_part(of: gutted.model.Type, mut before_pointer: bool, mut parts: u64) -> Option<VolatileTypePart> {
+    if parts >= MOST_TYPE_PARTS { return .None }
+    parts += 1
+    match of {
+        .Volatile(inner) if before_pointer => volatile_type_part(inner, mut before_pointer, mut parts),
+        .Volatile(_) => .Some(.Qualified),
+        .Const(inner) => volatile_type_part(inner, mut before_pointer, mut parts),
+        .Array { of: inner, .. } if !before_pointer => volatile_type_part(inner, mut before_pointer, mut parts),
+        .Pointer(to) if before_pointer => {
+            before_pointer = false
+            volatile_type_part(to, mut before_pointer, mut parts)
+        },
+        .Named(id) => .Some(.Alias(id)),
+        _ => .None,
+    }
+}
+
+priv fn volatile_storage(mut lens: gutted.model.Lens, of: gutted.model.Type, pointee: bool = false) -> bool {
+    let parts: u64 = 0
+    let before_pointer = pointee
+    let part = volatile_type_part(of, mut before_pointer, mut parts) ?? return false
+    let seen: Vec<gutted.model.TypeId> = []
+    while part is .Alias(id) {
+        if parts >= MOST_TYPE_PARTS || seen.contains(id) || lens.is_exhausted() { return false }
+        seen.push(id)
+        let declaration = lens.declaration_view(id) ?? return false
+        let .Alias(inner) = declaration.shape else { return false }
+        part = volatile_type_part(inner, mut before_pointer, mut parts) ?? return false
+    }
+    true
+}
+
+/// The visible extent ends wherever a stronger annotation takes over.
+priv fn overlaps_volatile(mut lens: gutted.model.Lens, address: u64, width: u8) -> bool {
+    let at = gutted.model.Address.new(address)
+    let size = width.to_u64()
+    let .Some(area) = gutted.model.Extent.new(at, size) else { return false }
+    let i: u64 = 0
+    while i < size && !lens.is_exhausted() {
+        let place = at.space.at(address + i)
+        if lens.cover_at(place) is .Some(known) {
+            if authoritative_declaration(known.strength) && known.value is .Data { of, .. } && volatile_storage(mut lens, of) { return true }
+            i = std.num.min(area.last().offset(), known.extent.last().offset()) - address + 1
+        } else {
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn mark_volatile_accesses(mut lens: gutted.model.Lens, mut f: gutted.ir.Function) {
+    let accesses: Map<(u64, u8), bool> = Map.new()
+    for block in 0..f.blocks.len() {
+        for i in 0..f.blocks[block].effects.len() {
+            let id = f.blocks[block].effects[i]
+            let op = f.op(id)
+            if !(op is .Load | .Store) { continue }
+            if lens.is_exhausted() { return }
+            let args = f.args(id)
+            if args.len() != (if op is .Load { 1 } else { 2 }) { continue }
+            let width = if op is .Load { f.width(id) } else { f.width(f.settled(args[1])) }
+            if !(width is 1 | 2 | 4 | 8 | 16) { continue }
+            let left = MOST_ADDRESS_PARTS
+            let address = volatile_address(f, args[0], mut left) ?? continue
+            let key = (address, width)
+            let found = accesses.lookup(key) ?? {
+                let overlaps = overlaps_volatile(mut lens, address, width)
+                if accesses.len() < CACHED_VOLATILE_ACCESSES { accesses.insert(key, overlaps) }
+                overlaps
+            }
+            if found { f.mark_volatile(id) }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum VolatileAddressKind { Pointer, Offset }
+
+/// A pointer can survive full-width addition or subtraction of an integer offset.
+/// All other operations here are useful only for constructing that offset.
+priv fn volatile_parameter_address(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, inputs: [Option<VolatileAddressKind>], mut left: u64,
+) -> Option<VolatileAddressKind> {
+    if left == 0 { return .None }
+    left -= 1
+    let value = f.settled(id)
+    let v = f.values[value.index]
+    if !(v.width is 1 | 2 | 4 | 8) { return .None }
+    if v.op is .Constant { return .Some(.Offset) }
+    if v.op is .Input {
+        if v.number >= inputs.len() { return .None }
+        let .Some(kind) = inputs[v.number] else { return .None }
+        if kind is .Pointer && v.width != 8 { return .None }
+        return .Some(kind)
+    }
+    let arity = address_arity(v.op)?
+    let args = f.args(value)
+    if args.len() != arity { return .None }
+    let a = volatile_parameter_address(f, args[0], inputs, mut left)?
+    if arity == 1 { return if a is .Offset { .Some(.Offset) } else { .None } }
+    let b = volatile_parameter_address(f, args[1], inputs, mut left)?
+    match (a, b) {
+        (.Offset, .Offset) => .Some(.Offset),
+        (.Pointer, .Offset) if v.width == 8 && v.op is .Add | .Sub => .Some(.Pointer),
+        (.Offset, .Pointer) if v.width == 8 && v.op is .Add => .Some(.Pointer),
+        _ => .None,
+    }
+}
+
+priv fn mark_volatile_parameters(mut lens: gutted.model.Lens, mut f: gutted.ir.Function, convention: Convention) {
+    if lens.is_exhausted() { return }
+    let at = gutted.model.Address.new(f.address)
+    let (known, strength) = lens.prototype_declaration_at(at) ?? return
+    if !authoritative_declaration(strength) || known.parameters.len() > MOST_PARAMETERS ||
+        !known.convention.trim().is_empty() && known.convention != convention.name { return }
+    // Keep the original target qualifiers while using the resolved types for ABI placement.
+    let pointers: Vec<bool> = []
+    for parameter in known.parameters {
+        if lens.is_exhausted() { return }
+        pointers.push(volatile_storage(mut lens, parameter.of, true))
+    }
+    if lens.is_exhausted() || !pointers.contains(true) { return }
+    let resolved = resolve_prototype(mut lens, move known)
+    let bound = bind_signature(convention, resolved).ok() ?? return
+    let kinds: Vec<Option<VolatileAddressKind>> = []
+    for i in 0..resolved.parameters.len() {
+        let of = resolved.parameters[i].of
+        let c = from_model(of)
+        if pointers[i] && bound.arguments[i].1 == 8 && c.is_pointer() {
+            kinds.push(.Some(.Pointer))
+        } else if !unspecified_scalar(of) && !c.is_pointer() && c.base is .Integer { .. } | .Character | .Bool {
+            kinds.push(.Some(.Offset))
+        } else {
+            kinds.push(.None)
+        }
+    }
+    let inputs: Vec<Option<VolatileAddressKind>> = []
+    for input in f.inputs {
+        let index: Option<u64> = if input is .Parameter(position) { .Some(position.to_u64()) } else {
+            let first = bound.arguments.find_index({ binding => binding.0 == input })
+            if first is .Some(i) && bound.arguments[i + 1..].any({ binding => binding.0 == input }) { .None } else { first }
+        }
+        inputs.push(if index is .Some(i) { kinds.get_cloned(i) ?? .None } else { .None })
+    }
+    if !inputs.any({ kind => kind is .Some(.Pointer) }) { return }
+    for block in 0..f.blocks.len() {
+        for i in 0..f.blocks[block].effects.len() {
+            let id = f.blocks[block].effects[i]
+            if !(f.op(id) is .Load | .Store) || f.is_volatile(id) { continue }
+            if f.args(id).is_empty() { continue }
+            let address = f.arg(id, 0)
+            let left = MOST_ADDRESS_PARTS
+            if volatile_parameter_address(f, address, inputs, mut left) is .Some(.Pointer) { f.mark_volatile(id) }
+        }
+    }
+}

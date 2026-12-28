@@ -47,13 +47,13 @@ Add processor and format support alongside these tasks when a sample exposes a g
 
 ### Prioritize by sample results
 
-Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). Across 858 functions in 16 builds, scalar floating-point recovery reduced warnings from 700 in 172 functions to 320 in 52. Of those remaining, 296 concern floating-point operations and conversions. These counts reflect the mix of code in the samples.
+Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). The 858 functions in 16 sample builds produce 24 warnings in 20 functions. Nine warnings concern `UndefinedInstructionException` and eight concern `LOCK` or `UNLOCK`. These counts reflect the mix of code in the samples.
 
 With Clang or GCC installed, the last check compiles six recovered copies of `average_temperature` at two optimization levels. It compares each result bit for bit with the original C for 79 lists, including the empty list. It also checks the types and layout in `push` without executing its absolute-address write.
 
-Run the `float_recovery` and `extended_float_source` checks to distinguish source recovery from numerical execution. All 858 functions produce C without generic floating-point calls. The optimized graphs retain 2,788 symbolic x87 operations in 32 functions. Of these, 1,496 have two ten-byte inputs and a ten-byte result. Repeated operations can share one warning, so the 296 numerical evaluation notices count fewer entries.
+Run the `float_recovery` and `extended_float_source` checks to distinguish source recovery from numerical execution. All 858 functions produce C without generic floating-point calls. The optimized graphs retain 2,788 tagged x87 operations in 32 functions. Of these, 1,496 have two ten-byte inputs and a ten-byte result. The interpreter evaluates the tagged operations with the software floating-point implementation. None of these graphs reports a missing numerical evaluator.
 
-Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Follow each stack register through the surrounding loads, operations and pops. Compare the resulting values with extended-precision arithmetic before enabling numerical execution.
+Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Verify stack order across merges and calls. The [machine-code tests](../tools/decompile_x87_run_tests.blood) already exercise arithmetic, repeated pops and exact ten-byte stores on straight-line paths.
 
 ## Work in parallel
 
@@ -74,6 +74,26 @@ python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs
 python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs --split-tests
 python -B tools/related_work.py struct-members --limit 5
 ```
+
+The Blood decompiler queue has twelve independent briefs. Each can have one implementation owner and one test owner. This PowerShell example prints up to 24 assignments without starting workers. It skips work that overlaps local edits.
+
+```powershell
+python -B tools/plan_work.py --jobs 64 --avoid-edits --briefs --split-tests |
+    ConvertFrom-Json |
+    Where-Object { $_.id -like 'decompile-*' } |
+    Select-Object -First 24
+```
+
+Each brief reserves its Blood implementation and a separate test file. Start by reproducing the missing behavior with that test. If a change also requires a shared interface, agree on the interface with the other owners and reserve the additional file before editing. The integrator runs the combined tests, recompiles the recovered sample functions and updates the feature tables. A passing example alone does not close a feature.
+
+For the core decompiler, work in this order when two changes need the same files.
+
+1. Reproduce incorrect results on a small compiled function. Check the original and recovered C at both optimization levels, including writes through pointers. Keep the failing input as a regression test.
+2. Settle shared representations first. For example, a function returning two registers needs a result model shared by the ABI binder, the intermediate representation and the C writer. Assign one owner to that change. Other contributors can prepare independent caller, callee and target fixtures against the agreed interface.
+3. Run independent recovery changes together. A range proof, an imported helper and a switch transformation can each have an owner and an interpreter test. Recheck instruction links and declarations when combining them. Test multi-function exports together as well as individually.
+4. Expand the target matrix after the common path passes. For each new calling convention, check argument order, spills, return registers and the behavior of stripped functions with and without supplied declarations.
+
+When a brief passes but the inventory row still has gaps, replace its acceptance criterion with the next missing case before selecting another batch. Keep the earlier tests in the file claims. Count completed inventory rows separately from merged changes.
 
 The planner reads every row in the [inventory](README.md) and joins it to the [work items](../tools/work_items). Each item lists the behavior to verify for each feature, required work, file claims and focused checks. An item becomes ready after all features in its prerequisites are done. By default the planner selects ready items in name order and skips overlapping files and directories. A path ending in `/` claims that directory and its descendants.
 

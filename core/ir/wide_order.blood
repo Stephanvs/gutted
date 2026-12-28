@@ -4,14 +4,23 @@ namespace gutted.ir
 /// carries a sign, and the low comparison decides whether equality is allowed.
 priv fn wide_order(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
     if width != 1 { return .None }
+    if op is .Eq | .Ne { return b.zero_lane_differences(op, args, origin) }
     if op is .Select {
         let tie = args[0]
-        let (high, low) = match b.f.op(tie) {
+        let (unequal, equal) = match b.f.op(tie) {
             .Eq => (args[2], args[1]),
             .Ne => (args[1], args[2]),
             _ => return .None,
         }
-        return b.ordered_halves(high, low, tie, [tie], origin)
+        let relation: Op = match b.f.constant(unequal) {
+            .Some(0) => .Eq,
+            .Some(1) => .Ne,
+            _ => return b.ordered_halves(unequal, equal, tie, false, [tie], origin),
+        }
+        // The equal arm checks the other slice. Either slice can be the guard.
+        if b.f.op(equal) != relation { return .None }
+        if b.compare_halves(tie, equal, relation, [unequal], origin) is .Some(id) { return .Some(id) }
+        return b.compare_halves(equal, tie, relation, [unequal], origin)
     }
     if !(op is .And | .Or) { return .None }
     let same: Op = if op is .And { .Eq } else { .Ne }
@@ -24,48 +33,150 @@ priv fn wide_order(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: O
         let kind = b.f.op(high)
         if op is .Or {
             if !(kind is .Less | .SignedLess) || b.f.op(other) != .And { continue }
-        } else if !(kind is .LessEqual | .SignedLessEqual) || b.f.op(other) != .Or { continue }
+        } else if !(kind is .Less | .SignedLess | .LessEqual | .SignedLessEqual) || b.f.op(other) != .Or { continue }
         let guard: Op = if op is .Or { .Eq } else { .Ne }
         for at in 0u32..2 {
             let tie = b.f.arg(other, at)
             if b.f.op(tie) != guard { continue }
             let low = b.f.arg(other, 1 - at)
-            if b.ordered_halves(high, low, tie, [tie, other], origin) is .Some(id) { return .Some(id) }
+            if b.ordered_halves(high, low, tie, op is .And, [tie, other], origin) is .Some(id) { return .Some(id) }
         }
     }
     .None
 }
 
-priv fn Builder.ordered_halves(mut b: Builder, high: ValueId, low: ValueId, tie: ValueId, joins: [ValueId], origin: OriginId) -> Option<ValueId> {
+/// A bitwise OR is zero only when both lane differences are zero. XOR,
+/// subtraction and widening all preserve the corresponding zero test.
+priv fn Builder.zero_lane_differences(mut b: Builder, op: Op, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    let (merged, zero) = (args[0], args[1])
+    if b.f.op(merged) != .Or || b.f.constant(zero) != .Some(0) { return .None }
+    let (a, c) = (b.f.arg(merged, 0), b.f.arg(merged, 1))
+    let left = if b.f.op(a) is .ZeroExtend | .SignExtend { b.f.arg(a, 0) } else { a }
+    let right = if b.f.op(c) is .ZeroExtend | .SignExtend { b.f.arg(c, 0) } else { c }
+    if !(b.f.op(left) is .Xor | .Sub) || !(b.f.op(right) is .Xor | .Sub) { return .None }
+    let joins = [merged, zero, a, c]
+    if b.compare_halves(left, right, op, joins, origin) is .Some(id) { return .Some(id) }
+    b.compare_halves(right, left, op, joins, origin)
+}
+
+priv fn Builder.ordered_halves(mut b: Builder, high: ValueId, low: ValueId, tie: ValueId, inclusive: bool, joins: [ValueId], origin: OriginId) -> Option<ValueId> {
     let kind = b.f.op(high)
-    if !(kind is .Less | .SignedLess | .LessEqual | .SignedLessEqual) || !(b.f.op(low) is .Less | .LessEqual) { return .None }
+    let low_kind = b.f.op(low)
+    if !(kind is .Less | .SignedLess | .LessEqual | .SignedLessEqual) || !(low_kind is .Less | .SignedLess | .LessEqual | .SignedLessEqual) { return .None }
     let (a, c) = (b.f.arg(high, 0), b.f.arg(high, 1))
     let pair = (b.f.arg(tie, 0), b.f.arg(tie, 1))
-    if pair != (a, c) && pair != (c, a) { return .None }
     // A logical shift with no narrowing has already cleared the sign.
-    let signed_high = kind is .SignedLess | .SignedLessEqual && b.f.op(a) != .Shr
-    let relation: Op = if !signed_high { b.f.op(low) } else if b.f.op(low) is .Less { .SignedLess } else { .SignedLessEqual }
+    let signed_high = kind is .SignedLess | .SignedLessEqual && b.f.op(a) != .Shr && b.f.op(c) != .Shr
+    let strict = low_kind is .Less | .SignedLess
+    let relation: Op = if signed_high {
+        if strict { .SignedLess } else { .SignedLessEqual }
+    } else if strict { .Less } else { .LessEqual }
+    // The rules turn H <= K into H < K+1 and K <= H into K-1 < H.
+    if inclusive && kind is .Less | .SignedLess {
+        let literal_first = b.f.op(a) is .Constant
+        let (slice, limit) = if literal_first { (c, a) } else { (a, c) }
+        let (first, second) = pair
+        let literal = if first == slice { second } else if second == slice { first } else { return .None }
+        let (bound, target) = (b.f.constant(limit)?, b.f.constant(literal)?)
+        let bytes = b.f.width(slice)
+        if !(bytes is 1 | 2 | 4 | 8) || b.f.width(limit) != bytes || b.f.width(literal) != bytes { return .None }
+        let (left, right) = if literal_first { (bound, target) } else { (target, bound) }
+        if left.wrapping_add(1) & mask_of(bytes) != right || fold(kind, 1, bytes, left, right, 0) != .Some(1) { return .None }
+        let parts = if literal_first { (literal, slice) } else { (slice, literal) }
+        let whole = b.f.join_origins(origin, b.f.values[limit.index].origin)
+        return b.compare_literal_halves(high, low, parts, relation, joins, whole)
+    }
+    if pair != (a, c) && pair != (c, a) { return .None }
     b.compare_halves(high, low, relation, joins, origin)
 }
 
-/// Accept only complementary slices of the very same SSA values. The high
-/// pieces can retain their shift's width if both use the same extension.
+/// Returns the source and the truncation or mask used to extract its low half.
+priv fn low_half(f: Function, low: ValueId, half: u8, signed_test: bool) -> Option<(ValueId, ValueId)> {
+    let width = f.width(low)
+    if f.op(low) is .And {
+        if width != 2 * half { return .None }
+        let (a, c) = (f.arg(low, 0), f.arg(low, 1))
+        let (source, mask) = if f.op(a) is .Constant { (c, a) } else { (a, c) }
+        if f.width(source) != width || f.width(mask) != width || f.constant(mask) != .Some(mask_of(half)) { return .None }
+        return .Some((source, mask))
+    }
+    // Signed comparisons preserve the low half's unsigned order when its sign bit was cleared.
+    let slice = if f.op(low) is .ZeroExtend {
+        if width <= half { return .None }
+        f.arg(low, 0)
+    } else {
+        if signed_test { return .None }
+        low
+    }
+    if f.op(slice) != .Truncate || f.width(slice) != half { return .None }
+    .Some((f.arg(slice, 0), slice))
+}
+
+priv fn Builder.compare_literal_halves(mut b: Builder, high: ValueId, low: ValueId, parts: (ValueId, ValueId), relation: Op, joins: [ValueId], origin: OriginId) -> Option<ValueId> {
+    let (a, c) = parts
+    let (l, r) = (b.f.arg(low, 0), b.f.arg(low, 1))
+    let literal_first = b.f.op(a) is .Constant
+    let (h, k) = if literal_first { (c, a) } else { (a, c) }
+    let low_literal_first = if relation.commutes() { b.f.op(l) is .Constant } else { literal_first }
+    let (lo, lo_literal) = if low_literal_first { (r, l) } else { (l, r) }
+    let (upper, lower) = (b.f.constant(k)?, b.f.constant(lo_literal)?)
+    let shifted = without_truncate(b.f, h)
+    let shift = b.f.op(shifted)
+    if !(shift is .Shr | .Sar) { return .None }
+    let source = b.f.arg(shifted, 0)
+    let width = b.f.width(source)
+    if !(width is 2 | 4 | 8) || b.f.width(shifted) != width { return .None }
+    let half = width / 2
+    let signed_low = b.f.op(low) is .SignedLess | .SignedLessEqual
+    let (low_source, proof) = low_half(b.f, lo, half, signed_low)?
+    if low_source != source { return .None }
+    let count = b.f.arg(shifted, 1)
+    let bits = 8 * half.to_u64()
+    if b.f.constant(count) != .Some(bits) || b.f.width(lo_literal) != b.f.width(lo) || lower > mask_of(half) { return .None }
+    let high_width = if h == shifted { width } else { half }
+    if b.f.width(h) != high_width || b.f.width(k) != high_width { return .None }
+    let high_word = upper & mask_of(half)
+    // A wide shift leaves an extension of the high word. The literal must use the same extension.
+    let extended = if h == shifted && shift is .Sar { signed(high_word, half).to_u64() & mask_of(width) } else { high_word }
+    if upper != extended { return .None }
+    let whole = origin
+    for id in joins { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+    for id in [high, low, h, k, lo, proof, lo_literal, shifted, count] { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+    let literal = b.constant(width, high_word << bits | lower, NOWHERE)
+    let args = if literal_first { [literal, source] } else { [source, literal] }
+    .Some(b.make(relation, 1, args, 0, whole))
+}
+
+/// The high pieces can retain their shift's width if both use the same extension.
 priv fn Builder.compare_halves(mut b: Builder, high: ValueId, low: ValueId, relation: Op, joins: [ValueId], origin: OriginId) -> Option<ValueId> {
     let (h, k) = (b.f.arg(high, 0), b.f.arg(high, 1))
+    if b.f.op(h) is .Constant || b.f.op(k) is .Constant {
+        return b.compare_literal_halves(high, low, (h, k), relation, joins, origin)
+    }
     let (l, r) = (b.f.arg(low, 0), b.f.arg(low, 1))
-    if b.f.op(l) != .Truncate || b.f.op(r) != .Truncate || b.f.op(h) != b.f.op(k) { return .None }
+    if b.f.width(l) != b.f.width(r) || b.f.op(h) != b.f.op(k) || b.f.width(h) != b.f.width(k) { return .None }
     let (first, second) = (without_truncate(b.f, h), without_truncate(b.f, k))
-    let half = b.f.width(l)
-    if b.f.width(r) != half || b.f.op(h) is .Truncate && b.f.width(h) != half { return .None }
+    let width = b.f.width(first)
+    if !(width is 2 | 4 | 8 | 16) { return .None }
+    let half = width / 2
+    if b.f.op(h) is .Truncate && b.f.width(h) != half { return .None }
     for shifted in [first, second] {
-        if !(b.f.op(shifted) is .Shr | .Sar) || b.f.width(shifted) != 2 * half { return .None }
+        if !(b.f.op(shifted) is .Shr | .Sar) || b.f.width(shifted) != width { return .None }
         if b.f.constant(b.f.arg(shifted, 1)) != .Some(8 * half.to_u64()) { return .None }
     }
     let (x, y) = (b.f.arg(first, 0), b.f.arg(second, 0))
-    let sources = (b.f.arg(l, 0), b.f.arg(r, 0))
+    if b.f.width(x) != width || b.f.width(y) != width { return .None }
+    let signed_low = b.f.op(low) is .SignedLess | .SignedLessEqual
+    let (lhs, left_proof) = low_half(b.f, l, half, signed_low)?
+    let (rhs, right_proof) = low_half(b.f, r, half, signed_low)?
+    let sources = (lhs, rhs)
     if sources != (x, y) && !(relation.commutes() && sources == (y, x)) { return .None }
     let whole = origin
     for id in joins { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
-    for id in [high, low, h, k, l, r, first, second] { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+    for id in [high, low, h, k, l, r, first, second, b.f.arg(first, 1), b.f.arg(second, 1)] {
+        whole = b.f.join_origins(whole, b.f.values[id.index].origin)
+    }
+    if left_proof != l { whole = b.f.join_origins(whole, b.f.values[left_proof.index].origin) }
+    if right_proof != r { whole = b.f.join_origins(whole, b.f.values[right_proof.index].origin) }
     .Some(b.make(relation, 1, [x, y], 0, whole))
 }

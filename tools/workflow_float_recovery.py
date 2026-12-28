@@ -196,8 +196,10 @@ def main():
         raise SystemExit("Some sample functions failed export.")
     if whole["source_names"]:
         raise SystemExit("A generic floating-point call remains in recovered source.")
-    if not whole["ir_formats"]["float80"] or not whole["totals"]["symbolic_notices"]:
-        raise SystemExit("Expected x87 widths and explicit numeric-evaluation notices in the sample corpus.")
+    if not whole["ir_formats"]["float80"]:
+        raise SystemExit("Expected x87 widths in the sample corpus.")
+    if whole["totals"]["symbolic_notices"]:
+        raise SystemExit("A supported extended operation still reports missing numeric evaluation.")
 
 
 if __name__ == "__main__":

@@ -17,54 +17,146 @@ priv fn half_flag(f: Function, low: ValueId, extra: ValueId) -> Option<ValueId> 
     if fits { .Some(flag) } else { .None }
 }
 
+priv fn negated_half_flag(mut f: Function, low: ValueId, extra: ValueId, size: u8) -> Option<OriginId> {
+    if f.width(extra) != size { return .None }
+    let (a, c) = (f.arg(extra, 0), f.arg(extra, 1))
+    if f.op(extra) is .Select {
+        let flag = half_flag(f, low, a)?
+        let no = f.arg(extra, 2)
+        if flag != a || f.width(c) != size || f.width(no) != size { return .None }
+        let origin = f.values[flag.index].origin
+        if size <= 8 {
+            if f.constant(c) != .Some(mask_of(size)) || f.constant(no) != .Some(0) { return .None }
+        } else {
+            // The builder leaves constant 128-bit subtractions in the two arms.
+            for (arm, value) in [(c, 1u64), (no, 0u64)] {
+                if f.op(arm) != .Sub { return .None }
+                let (zero, bit) = (f.arg(arm, 0), f.arg(arm, 1))
+                if f.width(zero) != size || f.width(bit) != size || f.constant(zero) != .Some(0) || f.constant(bit) != .Some(value) { return .None }
+                origin = f.join_origins(origin, f.values[zero.index].origin)
+                origin = f.join_origins(origin, f.values[bit.index].origin)
+            }
+        }
+        origin = f.join_origins(origin, f.values[c.index].origin)
+        return .Some(f.join_origins(origin, f.values[no.index].origin))
+    }
+
+    let (literal, value, number) = match f.op(extra) {
+        .Sub => (a, c, 0u64),
+        .Mul if size <= 8 => if f.op(a) is .Constant { (a, c, mask_of(size)) } else { (c, a, mask_of(size)) },
+        _ => return .None,
+    }
+    if f.width(literal) != size || f.width(value) != size || f.constant(literal) != .Some(number) { return .None }
+    let flag = half_flag(f, low, value)?
+    if size != 1 && f.op(value) != .ZeroExtend { return .None }
+    let origin = f.join_origins(f.values[flag.index].origin, f.values[value.index].origin)
+    .Some(f.join_origins(origin, f.values[literal.index].origin))
+}
+
 /// Both signed and unsigned shifts give the same upper half. Any extra
 /// bits disappear when the high result is placed back into the wide word.
 priv fn upper_shift(f: Function, part: ValueId, width: u8) -> Option<ValueId> {
     let shifted = without_truncate(f, part)
     if !(f.op(shifted) is .Shr | .Sar) || f.width(shifted) != width { return .None }
+    if f.width(f.arg(shifted, 0)) != width || f.width(f.arg(shifted, 1)) != width { return .None }
     if f.constant(f.arg(shifted, 1)) != .Some(4 * width.to_u64()) { return .None }
     .Some(shifted)
 }
 
-/// Recover a single arithmetic operation only when the two complementary
-/// slices and the carry or borrow all come from the same two SSA values.
+/// With both low halves zero-extended, a widened sum has an upper half of
+/// 0 or 1. A widened difference has an upper half of 0 or -1, so it is added.
+priv fn half_adjustment(mut f: Function, low: ValueId, extra: ValueId, width: u8, size: u8, add_negative_borrow: bool) -> Option<OriginId> {
+    let kind = f.op(low)
+    if f.width(extra) != size { return .None }
+    if !add_negative_borrow {
+        if half_flag(f, low, extra) is .Some(flag) { return .Some(f.values[flag.index].origin) }
+        if kind is .Sub { return .None }
+    } else if f.op(extra) is .Sub | .Mul | .Select {
+        return negated_half_flag(mut f, low, extra, size)
+    }
+    let shifted = upper_shift(f, extra, width)?
+    let arithmetic = f.arg(shifted, 0)
+    if f.op(arithmetic) != kind || f.width(arithmetic) != width { return .None }
+    let (a, c) = (f.arg(arithmetic, 0), f.arg(arithmetic, 1))
+    if f.op(a) != .ZeroExtend || f.op(c) != .ZeroExtend || f.width(a) != width || f.width(c) != width { return .None }
+    let operands = (f.arg(a, 0), f.arg(c, 0))
+    let (l, r) = (f.arg(low, 0), f.arg(low, 1))
+    if operands != (l, r) && !(kind is .Add && operands == (r, l)) { return .None }
+    let origin = NOWHERE
+    for id in [shifted, f.arg(shifted, 1), arithmetic, a, c] { origin = f.join_origins(origin, f.values[id.index].origin) }
+    .Some(origin)
+}
+
+/// Recover a single operation when both slices and any carry or borrow
+/// come from the same two SSA values.
 priv fn wide_arithmetic(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
     if width < 2 || !(op is .Or | .Add | .Xor) { return .None }
     let (bottom, top) = if b.f.op(args[0]) is .ZeroExtend { (args[0], args[1]) } else { (args[1], args[0]) }
     if b.f.op(bottom) != .ZeroExtend || !(b.f.op(top) is .Shl | .Mul) { return .None }
+    if b.f.width(bottom) != width || b.f.width(top) != width { return .None }
     let low = b.f.arg(bottom, 0)
     let kind = b.f.op(low)
-    if !(kind is .Add | .Sub) || b.f.width(low) * 2 != width { return .None }
+    let half = b.f.width(low)
+    if !(kind is .Add | .Sub | .And | .Or | .Xor) || half * 2 != width { return .None }
     let bits = 4 * width.to_u64()
-    let amount = b.f.constant(b.f.arg(top, 1))?
+    let count = b.f.arg(top, 1)
+    let amount = b.f.constant(count)?
     if b.f.op(top) is .Shl {
         if amount != bits { return .None }
     } else if bits >= 64 || amount != (1u64 << bits) { return .None }
     let extended = b.f.arg(top, 0)
+    if b.f.width(extended) != width || b.f.width(count) != width { return .None }
     let high = if b.f.op(extended) is .ZeroExtend | .SignExtend { b.f.arg(extended, 0) } else { extended }
-    if b.f.op(high) != kind || b.f.width(high) < b.f.width(low) { return .None }
+    let size = b.f.width(high)
+    if size != half && size != width { return .None }
     let (l, r) = (b.f.arg(low, 0), b.f.arg(low, 1))
-    if b.f.op(l) != .Truncate || b.f.op(r) != .Truncate { return .None }
+    if b.f.op(l) != .Truncate || b.f.op(r) != .Truncate || b.f.width(l) != half || b.f.width(r) != half { return .None }
     let (x, y) = (b.f.arg(l, 0), b.f.arg(r, 0))
     if b.f.width(x) != width || b.f.width(y) != width { return .None }
 
-    // (a - b) - c and a - (b + c) have the same three terms. Only
-    // addition also permits a carry in the first position.
-    let (left, right) = (b.f.arg(high, 0), b.f.arg(high, 1))
-    let (pair, first, second, third) = if b.f.op(left) == kind {
-        (left, b.f.arg(left, 0), b.f.arg(left, 1), right)
-    } else if b.f.op(right) is .Add {
-        (right, left, b.f.arg(right, 0), b.f.arg(right, 1))
-    } else { return .None }
-    for (h, k, extra) in [(first, second, third), (first, third, second), (third, second, first)] {
-        if kind is .Sub && h != first { continue }
-        let .Some(flag) = half_flag(b.f, low, extra) else { continue }
+    if kind is .And | .Or | .Xor {
+        // Bitwise operations commute with truncation. The final placement discards any sign fill.
+        let pair = without_truncate(b.f, high)
+        let pair_width = b.f.width(pair)
+        if b.f.op(pair) != kind || (pair != high && (size != half || pair_width != width)) { return .None }
+        let (h, k) = (b.f.arg(pair, 0), b.f.arg(pair, 1))
+        if b.f.width(h) != pair_width || b.f.width(k) != pair_width { return .None }
         let a = upper_shift(b.f, h, width)?
         let c = upper_shift(b.f, k, width)?
         let sources = (b.f.arg(a, 0), b.f.arg(c, 0))
-        if sources != (x, y) && !(kind is .Add && sources == (y, x)) { return .None }
+        if sources != (x, y) && sources != (y, x) { return .None }
         let whole = origin
-        for id in [bottom, top, low, l, r, extended, high, pair, h, k, a, c, extra, flag] {
+        for id in [bottom, top, count, low, l, r, extended, high, pair, h, k, a, b.f.arg(a, 1), c, b.f.arg(c, 1)] {
+            whole = b.f.join_origins(whole, b.f.values[id.index].origin)
+        }
+        return .Some(b.make(kind, width, [x, y], 0, whole))
+    }
+
+    let add_negative_borrow = kind is .Sub && b.f.op(high) is .Add
+    if b.f.op(high) != kind && !add_negative_borrow { return .None }
+    // (a - b) - c and a - (b + c) have the same three terms. A borrow
+    // represented by 0 or -1 is added directly to (a - b).
+    let (left, right) = (b.f.arg(high, 0), b.f.arg(high, 1))
+    let (pair, first, second, third) = if b.f.op(left) == kind &&
+        (!add_negative_borrow || upper_shift(b.f, b.f.arg(left, 0), width).is_some()) {
+        (left, b.f.arg(left, 0), b.f.arg(left, 1), right)
+    } else if add_negative_borrow {
+        if b.f.op(right) != .Sub { return .None }
+        (right, b.f.arg(right, 0), b.f.arg(right, 1), left)
+    } else if b.f.op(right) is .Add {
+        (right, left, b.f.arg(right, 0), b.f.arg(right, 1))
+    } else { return .None }
+    if b.f.width(pair) != size { return .None }
+    for (h, k, extra) in [(first, second, third), (first, third, second), (third, second, first)] {
+        if kind is .Sub && (h != first || add_negative_borrow && k != second) { continue }
+        if b.f.width(h) != size || b.f.width(k) != size { continue }
+        let .Some(a) = upper_shift(b.f, h, width) else { continue }
+        let .Some(c) = upper_shift(b.f, k, width) else { continue }
+        let sources = (b.f.arg(a, 0), b.f.arg(c, 0))
+        if sources != (x, y) && !(kind is .Add && sources == (y, x)) { continue }
+        let .Some(adjustment) = half_adjustment(mut b.f, low, extra, width, size, add_negative_borrow) else { continue }
+        let whole = b.f.join_origins(origin, adjustment)
+        for id in [bottom, top, count, low, l, r, extended, high, pair, h, k, a, b.f.arg(a, 1), c, b.f.arg(c, 1), extra] {
             whole = b.f.join_origins(whole, b.f.values[id.index].origin)
         }
         return .Some(b.make(kind, width, [x, y], 0, whole))
