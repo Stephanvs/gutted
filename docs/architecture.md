@@ -1,6 +1,6 @@
 # How Gutted is built
 
-The [core library](../core) turns program bytes and a journal of edits into answers for the command line. The planned graphical interface and MCP server will use the same requests.
+The [core library](../core) turns program bytes and a journal of edits into answers for the command line and the [native workbench prototype](design/workbench.md). The planned MCP server and any future API can use the same requests.
 
 ## A program is bytes and a stack of layers
 
@@ -70,6 +70,8 @@ A damaged file never stops the library. A loader has no way to fail. It says wha
 
 `Request` has a case for each thing a front end can ask. Blood derives the [command line](cli.md) parser and the JSON representation from it. An answer is a table, a page of text, pseudocode with warnings and links, or a short message.
 
+The [UI design principles](design/workbench-design.md#ui-design-principles) keep command routing, focus, and window placement in the workbench. A module that needs new analysis behavior adds it to the library so every client can use it. A command that only changes the layout stays in the UI.
+
 AI assistants get a journal and a layer of their own. A person sees their suggestions, and accepting one copies it into the person's journal.
 
 ## Packages
@@ -89,5 +91,6 @@ AI assistants get a journal and a layer of their own. A person sees their sugges
 | `gutted` | What front ends use: sessions, requests, answers |
 | `gutted.host` | What all front ends need from the system: project folders, the library folder, threads |
 | `gutted.cli` | The command |
+| `gutted.workbench` | The native layout experiment, window state, and presentation |
 
 Other areas get a package when their work starts. A package may only use the ones that it declares, and the compiler refuses the rest. That lets people work on different areas at the same time.

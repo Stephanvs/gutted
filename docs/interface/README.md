@@ -4,6 +4,8 @@ The interface area covers everything between the analysis results and the person
 
 The full list is in [features.tsv](features.tsv).
 
+The [UI design principles](../design/workbench-design.md#ui-design-principles) cover keyboard access, command registration, reusable components, and the boundary with the functional core. The [native workbench experiment](../design/workbench.md) shares a [command bar](../design/workbench.md#use-the-command-bar) across the main window and floating inspectors. The offline report below remains a separate client.
+
 ## Browse an offline report
 
 These examples use the [unoptimized Linux x86-64 control flow sample](../../samples/bin/linux-x86_64/control_flow-O0). From the repository root, open the sample once and export two functions with their callees.
