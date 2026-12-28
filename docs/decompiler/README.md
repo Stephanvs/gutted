@@ -42,6 +42,12 @@ A declared 64-bit integer occupies `r0:r1`, `r2:r3` or an eight-byte-aligned sta
 
 The [stack selection example](../../tools/roundtrip/rv32_wide.c) can compile to a choice of two addresses followed by a load. Gutted recovers a choice between the two 64-bit arguments when both addresses refer to declared, nonvolatile parameter slots and neither address escapes. The `rv32_wide` suite checks this case.
 
+Two adjacent conditional stores can share one `if`. If their integer conditions are complementary, Gutted can put the stores in separate arms of an `if` and `else`. A changed condition or an intervening memory access keeps the tests separate. The [predication examples](../../tools/roundtrip/predicated.c) use volatile destinations so the order of writes matters. Run `blood run gutted.tools.roundtrip.main -- predicated` to check the return values and destination arrays.
+
+For a declared pointer to a volatile one-, two- or four-byte integer, the A32 checker compares each read and write with the machine execution at every IR stage. It checks the operation, address, width, value and order. This catches a missing read or an overwritten write even when the final contents agree.
+
+The [byte scans](../../tools/roundtrip/i386_scans.c) exercise both A32 calling conventions. When a pretested loop selects a null address for an empty range, Gutted can recover `gutted_strnlen(start, bound)` if it proves the zero-bound path returns zero without reading a byte. The `i386_scans` suite checks lengths and end pointers, including buffers with no terminator inside the bound.
+
 Run `blood run gutted.tools.roundtrip.main -- i386` to compare recovered integer functions with the originals on both A32 variants. The `i386_pointers` and `rv32` suites also exercise A32 memory access, loops and stack arguments.
 
 The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a call can remain unresolved. Fixed signatures currently accept one-, two-, four- and eight-byte integers and 32-bit pointers. Floating-point, aggregate and variadic signatures remain unsupported here.
