@@ -24,6 +24,10 @@
 #define wide_high_half recovered_wide_high_half
 #define wide_stack_five recovered_wide_stack_five
 #define wide_stack_seven recovered_wide_stack_seven
+#define wide_split_low recovered_wide_split_low
+#define wide_split_high recovered_wide_split_high
+#define wide_split_target recovered_wide_split_target
+#define wide_split_forward recovered_wide_split_forward
 #define wide_stack_nine recovered_wide_stack_nine
 #define wide_stack_many recovered_wide_stack_many
 #define wide_rotate_left recovered_wide_rotate_left
@@ -52,6 +56,10 @@
 #undef wide_high_half
 #undef wide_stack_five
 #undef wide_stack_seven
+#undef wide_split_low
+#undef wide_split_high
+#undef wide_split_target
+#undef wide_split_forward
 #undef wide_stack_nine
 #undef wide_stack_many
 #undef wide_rotate_left
@@ -88,6 +96,14 @@ CHECK_SCALAR_SIGNATURE(wide_stack_five, unsigned __int128 (*)(uint64_t, uint64_t
                                                             unsigned __int128, uint64_t));
 CHECK_SCALAR_SIGNATURE(wide_stack_seven, unsigned __int128 (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                                                              uint64_t, uint64_t, unsigned __int128, uint64_t));
+CHECK_SCALAR_SIGNATURE(wide_split_low, uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                      uint64_t, uint64_t, unsigned __int128, uint64_t));
+CHECK_SCALAR_SIGNATURE(wide_split_high, uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                       uint64_t, uint64_t, unsigned __int128, uint64_t));
+CHECK_SCALAR_SIGNATURE(wide_split_target, uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                         uint64_t, uint64_t, unsigned __int128, uint64_t));
+CHECK_SCALAR_SIGNATURE(wide_split_forward, uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                                          uint64_t, uint64_t, unsigned __int128, uint64_t));
 CHECK_SCALAR_SIGNATURE(wide_stack_nine, unsigned __int128 (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                                                             uint64_t, uint64_t, uint64_t, uint64_t,
                                                             unsigned __int128, uint64_t));
@@ -208,6 +224,10 @@ int main(void)
         }
         CHECK(wide_stack_five, slots[0], slots[1], slots[2], slots[3], slots[4], a, right.low);
         CHECK(wide_stack_seven, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], a, right.low);
+        CHECK(wide_split_low, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], a, right.low);
+        CHECK(wide_split_high, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], a, right.low);
+        CHECK(wide_split_target, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], a, right.low);
+        CHECK(wide_split_forward, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], a, right.low);
         CHECK(wide_stack_nine, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7], slots[8],
               a, right.low);
         CHECK(wide_stack_many, pack((struct Halves){slots[0], slots[1]}), pack((struct Halves){slots[2], slots[3]}),

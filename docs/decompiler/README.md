@@ -24,6 +24,16 @@ Open `samples/bin/linux-riscv64/control_flow-O2` and try `gut decompile gcd` or 
 
 For LP64D files, named `float` and `double` arguments use `fa0` through `fa7`. Later floating-point arguments use the remaining integer registers and then the stack. A scalar floating-point result arrives in `fa0`. A single-precision value in a floating-point register has its upper 32 bits set. Variadic calls use the integer convention for unnamed arguments, including a `double` selected by `%f`. Supply a prototype to establish the order of mixed arguments.
 
+### Read 128-bit integers
+
+On System V x86-64, little-endian AAPCS64 and Linux RV64, a fixed declaration can join two registers or an aligned stack slot into one `__int128` or `unsigned __int128` value. Use `gut import types api.h` to supply the declaration. All parameters must have known scalar types. Variadic signatures with 128-bit integers are unsupported.
+
+On RV64 the pair can start in an odd register. When only `a7` is free, the low half arrives in `a7` and the high half at the incoming stack pointer. The next 64-bit argument starts eight bytes above it. With `--variable-locations` the split parameter reads `/* a7:sp+0 */`. A 128-bit result uses `a0` and `a1`.
+
+The decompiler can join carries, shifts, comparisons and conditional moves. For example, a comparison of the high words followed by an unsigned comparison to break a tie can read `return left < right;`. Unrelated halves and conditional writes keep their branches. To compile an export that uses `__int128`, use a Clang target that supports the type and include the [Gutted C header](../../include/gutted.h).
+
+### Read declared types
+
 A declared enum parameter or call result can give a name to an integer comparison or a switch label. Fixed call arguments and direct returns can also use enum names. For example, if `RECORD_IDLE` has value 273, a test of the low byte can read `(uint8_t)value == (uint8_t)RECORD_IDLE`. If two members share that byte, the comparison keeps the number. Each used name has a local definition, and the original numeric value stays in `gut tree`. Gutted requires a declaration from the file, debug information or a user. It skips collisions with local and function names.
 
 Declared `float *` and `double *` types survive calls and returns, even if the body only forwards a pointer. An indexed load through `const float *source` can appear as `source[1]`. An integer test of the same bytes uses `float_bits(source[1])`, so a comparison with zero can distinguish positive and negative zero.

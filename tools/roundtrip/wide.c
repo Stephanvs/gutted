@@ -48,6 +48,38 @@ unsigned __int128 wide_stack_seven(unsigned long long first, unsigned long long 
     return value ^ tail;
 }
 
+unsigned long long wide_split_low(unsigned long long first, unsigned long long second, unsigned long long third,
+                                  unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                  unsigned long long seventh, unsigned __int128 value, unsigned long long tail)
+{
+    return (unsigned long long)value ^ (tail << 1);
+}
+
+unsigned long long wide_split_high(unsigned long long first, unsigned long long second, unsigned long long third,
+                                   unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                   unsigned long long seventh, unsigned __int128 value, unsigned long long tail)
+{
+    return (unsigned long long)(value >> 64) ^ (tail << 1);
+}
+
+__attribute__((noinline))
+unsigned long long wide_split_target(unsigned long long first, unsigned long long second, unsigned long long third,
+                                     unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                     unsigned long long seventh, unsigned __int128 value, unsigned long long tail)
+{
+    unsigned long long low = (unsigned long long)value;
+    unsigned long long high = (unsigned long long)(value >> 64);
+    return (first + second + third + fourth + fifth + sixth)
+           ^ (seventh + (low << 1)) ^ (high + (tail << 1));
+}
+
+unsigned long long wide_split_forward(unsigned long long first, unsigned long long second, unsigned long long third,
+                                      unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                      unsigned long long seventh, unsigned __int128 value, unsigned long long tail)
+{
+    return wide_split_target(first, second, third, fourth, fifth, sixth, seventh, value, tail) ^ tail;
+}
+
 unsigned __int128 wide_stack_nine(unsigned long long first, unsigned long long second, unsigned long long third,
                                  unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
                                  unsigned long long seventh, unsigned long long eighth, unsigned long long ninth,

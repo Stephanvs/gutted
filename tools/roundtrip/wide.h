@@ -26,6 +26,18 @@ unsigned __int128 wide_stack_five(unsigned long long first, unsigned long long s
 unsigned __int128 wide_stack_seven(unsigned long long first, unsigned long long second, unsigned long long third,
                                   unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
                                   unsigned long long seventh, unsigned __int128 value, unsigned long long tail);
+unsigned long long wide_split_low(unsigned long long first, unsigned long long second, unsigned long long third,
+                                  unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                  unsigned long long seventh, unsigned __int128 value, unsigned long long tail);
+unsigned long long wide_split_high(unsigned long long first, unsigned long long second, unsigned long long third,
+                                   unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                   unsigned long long seventh, unsigned __int128 value, unsigned long long tail);
+unsigned long long wide_split_target(unsigned long long first, unsigned long long second, unsigned long long third,
+                                     unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                     unsigned long long seventh, unsigned __int128 value, unsigned long long tail);
+unsigned long long wide_split_forward(unsigned long long first, unsigned long long second, unsigned long long third,
+                                      unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
+                                      unsigned long long seventh, unsigned __int128 value, unsigned long long tail);
 unsigned __int128 wide_stack_nine(unsigned long long first, unsigned long long second, unsigned long long third,
                                  unsigned long long fourth, unsigned long long fifth, unsigned long long sixth,
                                  unsigned long long seventh, unsigned long long eighth, unsigned long long ninth,
