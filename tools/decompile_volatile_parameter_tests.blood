@@ -1,0 +1,132 @@
+namespace gutted.tools.decompile
+
+priv const VOLATILE_PARAMETER_ENTRY: u64 = 0x1000
+
+priv fn volatile_parameter_program(arm: bool, stores: bool, move of: gutted.model.Type) -> gutted.model.Program fails { NotFound } {
+    let bytes: Vec<u8> = if arm {
+        [0x08, 0x00, 0x40, 0xB9, 0x08, 0x00, 0x40, 0xB9] // ldr w8, [x0] twice
+    } else { [0x8B, 0x07, 0x8B, 0x07] } // mov eax, [rdi] twice
+    if arm {
+        if stores { bytes.append_copy([0x01, 0x00, 0x00, 0xB9, 0x02, 0x00, 0x00, 0xB9]) } // str w1, [x0]; str w2, [x0]
+        bytes.append_copy([0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6]) // mov w0, #0; ret
+    } else {
+        if stores { bytes.append_copy([0x89, 0x37, 0x89, 0x17]) } // mov [rdi], esi; mov [rdi], edx
+        bytes.append_copy([0xB8, 0, 0, 0, 0, 0xC3]) // mov eax, 0; ret
+    }
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("file", .Loaded), ("person", .Stated)])
+    let file = program.layer_of("file") ?? fail NotFound {}
+    let person = program.layer_of("person") ?? fail NotFound {}
+    let entry = gutted.model.Address.new(VOLATILE_PARAMETER_ENTRY)
+    let code = gutted.model.Draft.new()
+    code.say(.Region { at: entry, mapped: .{
+        name: ".text", size, access: .{ execute: true }, file_offset: 0, file_size: size
+    } })
+    let _ = program.absorb(file, .Whole, move code)
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "port", of: move of }]
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    if stores {
+        parameters.push(.{ name: "first", of: word.clone() })
+        parameters.push(.{ name: "second", of: word.clone() })
+    }
+    let authored = gutted.model.Draft.new()
+    authored.say(.Prototype { at: entry, prototype: .{ result: move word, parameters: move parameters } })
+    let _ = program.absorb(person, .Whole, move authored)
+    move program
+}
+
+priv fn volatile_parameter_sites(arm: bool, stores: bool) -> Vec<(gutted.ir.Op, u64)> {
+    let width: u64 = if arm { 4 } else { 2 }
+    let start = VOLATILE_PARAMETER_ENTRY
+    let sites: Vec<(gutted.ir.Op, u64)> = [(.Load, start), (.Load, start + width)]
+    if stores {
+        sites.push((.Store, start + 2 * width))
+        sites.push((.Store, start + 3 * width))
+    }
+    move sites
+}
+
+priv fn check_volatile_parameter_ir(d: gutted.decompile.Decompiler, program: gutted.model.Program,
+    sites: [(gutted.ir.Op, u64)], qualified: bool,
+) fails { NotFound } {
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), VOLATILE_PARAMETER_ENTRY, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults() == []
+        let order = f.order()
+        let (_, live) = f.live_values(order)
+        let seen: Vec<(gutted.ir.Op, u64)> = []
+        for block in order {
+            for effect in f.blocks[block.index].effects {
+                let at = f.first_address(f.values[effect.index].origin) ?? 0
+                if !sites.any({ site => site.1 == at }) { continue }
+                let op = f.op(effect)
+                assert op is .Load | .Store
+                assert f.is_volatile(effect) == qualified
+                if qualified { assert live[effect.index] }
+                assert (if op is .Load { f.width(effect) } else { f.width(f.arg(effect, 1)) }) == 4
+                seen.push((op, at))
+            }
+        }
+        assert seen == [site for site in sites if qualified || stage is .Lift || site.0 is .Store]
+    }
+}
+
+priv fn parameter_dereferences(source: gutted.model.Text) -> Vec<gutted.model.Span> {
+    [span for span in source.spans if span.ink == .Punctuation && span.at.is_some() && source.text[span.from..span.to] == "*"]
+}
+
+test "volatile parameters preserve repeated discarded reads and stores in both native C styles" {
+    provide { std.sys.Host } {
+        for (arm, sample) in [(false, "linux-x86_64"), (true, "linux-aarch64")] {
+            let opened = open_program("samples/bin/$sample/control_flow-O2", "")?
+            let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+            for read_only in [false, true] {
+                let word = gutted.model.Type.Integer { size: 4, signed: false }
+                let pointee = if read_only { gutted.model.Type.Const(.Volatile(move word)) } else { gutted.model.Type.Volatile(move word) }
+                let program = volatile_parameter_program(arm, !read_only, .Pointer(move pointee))?
+                let sites = volatile_parameter_sites(arm, !read_only)
+                check_volatile_parameter_ir(d, program, sites, true)?
+                for hide_casts in [false, true] {
+                    d.style.hide_casts = hide_casts
+                    let result = d.pseudocode(mut gutted.model.Lens.new(program), VOLATILE_PARAMETER_ENTRY)
+                    assert result.troubles.is_empty()
+                    let pointer = result.tree.variables[result.tree.parameters[0].index].of
+                    assert pointer.points_to_volatile && pointer.points_to_const == read_only
+                    let text = result.text.text
+                    let signature = text.split("{")[0]
+                    assert signature.contains("volatile ") && signature.contains("const ") == read_only
+                    let dereferences = parameter_dereferences(result.text)
+                    assert [span.at for span in dereferences] == [.Some(gutted.model.Address.new(site.1)) for site in sites]
+                    for span in dereferences {
+                        let rest = text[span.to..].clone()
+                        let lines = rest.split("\n")
+                        let operand = lines[0].trim()
+                        assert operand.starts_with("port") || operand.starts_with("(") && operand.contains("volatile ")
+                    }
+                    let statements = [line.clone() for line in text.lines() if line.contains("*port") || line.contains("*(") && line.contains("port")]
+                    assert [true for line in statements if !line.contains("=") && line.trim().ends_with(";")].len() == 2
+                    assert [true for line in statements if line.contains("=")].len() == (if read_only { 0 } else { 2 })
+                }
+            }
+        }
+    }
+}
+
+test "volatile parameters do not turn accesses through a volatile pointer into volatile pointee accesses" {
+    provide { std.sys.Host } {
+        for (arm, sample) in [(false, "linux-x86_64"), (true, "linux-aarch64")] {
+            let opened = open_program("samples/bin/$sample/control_flow-O2", "")?
+            let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+            let word = gutted.model.Type.Integer { size: 4, signed: false }
+            let program = volatile_parameter_program(arm, true, .Volatile(.Pointer(move word)))?
+            let sites = volatile_parameter_sites(arm, true)
+            check_volatile_parameter_ir(d, program, sites, false)?
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), VOLATILE_PARAMETER_ENTRY)
+            assert result.troubles.is_empty()
+            assert !result.tree.variables[result.tree.parameters[0].index].of.points_to_volatile
+            assert [span.at for span in parameter_dereferences(result.text)] ==
+                [.Some(gutted.model.Address.new(site.1)) for site in sites if site.0 is .Store]
+        }
+    }
+}

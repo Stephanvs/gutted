@@ -118,6 +118,7 @@ priv struct Lifter {
 priv fn lift(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
     jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, mode: LiftMode, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
+    keep_unused_reads: bool,
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
     let listing = list_code(mut lens, p, address, jumps, mode)
     let l = Lifter {
@@ -163,13 +164,47 @@ priv fn lift(
     for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) } }
     close_places(mut l.places, mut l.f)
     if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(register, exits) }
+    mark_volatile_parameters(mut lens, mut l.f, convention)
     if mode is .Decompile {
+        mark_volatile_accesses(mut lens, mut l.f)
+        if keep_unused_reads {
+            l.preserve_data_reads()
+            release_register_restores(mut l)
+        }
         for item in l.listing.instructions { if item.decoded { l.f.instructions.push(item.address) } }
         l.f.instructions.sort()
     }
     troubles.append_cloned(l.listing.troubles)
     let alternatives = float_return_candidates(mut l, mut lens, p, order)
     .Some((move l.f, move alternatives))
+}
+
+/// A return instruction can pop its destination from the stack. The return
+/// statement already represents that read. Keep other loads, including spills.
+priv fn Lifter.preserve_data_reads(mut l: Lifter) {
+    l.f.preserve_reads()
+    for block in 0..l.f.blocks.len() {
+        if !(l.f.blocks[block].end is .Return { .. }) { continue }
+        let count = l.f.blocks[block].effects.len()
+        if count == 0 { continue }
+        let id = l.f.blocks[block].effects[count - 1]
+        if l.f.values[id.index].access != .PreserveRead { continue }
+        let address = l.f.first_address(l.f.values[id.index].origin) ?? continue
+        let entry = l.listing.by_address.lookup(address) ?? continue
+        let decoded = l.listing.instructions[entry]
+        if decoded.first >= decoded.end { continue }
+        let last = l.listing.code.ops[decoded.end - 1]
+        if last.opcode != .Return { continue }
+        let args = l.listing.code.inputs(last)
+        if args.len() != 1 { continue }
+        for i in decoded.first..decoded.end {
+            let op = l.listing.code.ops[i]
+            if op.opcode == .Load && op.output == .Some(args[0]) {
+                l.f.values[id.index].access = .Ordinary
+                break
+            }
+        }
+    }
 }
 
 priv fn Lifter.is_value(l: Lifter, v: gutted.pcode.Varnode) -> bool { l.spaces[v.space.index].kind is .Register | .Unique }
@@ -629,6 +664,41 @@ priv fn ordered_effect(mut f: gutted.ir.Function, block: gutted.ir.BlockId, op: 
     id
 }
 
+/// x86 arithmetic expands the same memory operand once per flag and again
+/// for the result. Those references read a single operand. After a memory
+/// destination is written, its flags describe the word that was just stored.
+priv fn Lifter.repeated_operand(
+    l: Lifter, block: gutted.ir.BlockId, op: gutted.pcode.Op, address: gutted.ir.ValueId,
+) -> Option<gutted.ir.ValueId> {
+    let output = op.output?
+    if !(output.size is 1 | 2 | 4 | 8) || !(l.spaces[output.space.index].kind is .Unique) { return .None }
+    let effects = l.f.blocks[block.index].effects
+    if effects.is_empty() || op.index == 0 { return .None }
+    let prior = effects[effects.len() - 1]
+    let value = l.f.values[prior.index]
+    if !(value.op is .Load | .Store) || l.f.first_address(value.origin) != .Some(op.address.offset) ||
+        l.f.arg(prior, 0) != address { return .None }
+    let source = if value.op == .Store { l.f.arg(prior, 1) } else { prior }
+    if l.f.width(source).to_u32() != output.size { return .None }
+    let input = l.listing.code.inputs(op)
+    if input.len() != 2 { return .None }
+    let instruction = l.listing.instructions[l.listing.by_address.lookup(op.address.offset)?]
+    let i = instruction.first + op.index
+    if i >= instruction.end || l.listing.code.ops[i] != op { return .None }
+    let limit = i - std.num.min(op.index, 32u32)
+    while i > limit {
+        i -= 1
+        let earlier = l.listing.code.ops[i]
+        if !(earlier.opcode is .Load | .Store) { continue }
+        let args = l.listing.code.inputs(earlier)
+        if args.len() < 2 || args[0] != input[0] || args[1] != input[1] { return .None }
+        let same = if earlier.opcode == .Load { earlier.output == .Some(output) }
+            else { args.len() == 3 && args[2] == output }
+        return if same { .Some(source) } else { .None }
+    }
+    .None
+}
+
 /// Operations that mean the same in p-code and here.
 priv const SAME: [(gutted.pcode.Opcode, gutted.ir.Op); 26] = [
     (.IntAdd, .Add), (.IntSub, .Sub), (.IntMult, .Mul), (.IntAnd, .And), (.IntOr, .Or), (.IntXor, .Xor), (.BoolAnd, .And), (.BoolOr, .Or)
@@ -679,7 +749,13 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         .Copy => args[0],
         // This is how code clears a vector register, and what was in it before does not matter.
         .IntXor if inputs[0] == inputs[1] => l.f.push(.Constant, width, [], 0, origin),
-        .Load if size > 0 => load_exact(mut l.f, l.places.big_endian, block, args[0], size, origin),
+        .Load if size > 0 => {
+            if p.id.starts_with("x86:LE:") && l.repeated_operand(block, op, args[0]) is .Some(previous) {
+                previous
+            } else {
+                load_exact(mut l.f, l.places.big_endian, block, args[0], size, origin)
+            }
+        },
         .Load => ordered_effect(mut l.f, block, .Load, width, args, 0, origin),
         .BoolNot => l.f.push(.Eq, 1, [args[0], l.f.push(.Constant, 1, [], 0, origin)], 0, origin),
         .IntNegate => l.f.push(.Sub, width, [l.f.push(.Constant, width, [], 0, origin), args[0]], 0, origin),
