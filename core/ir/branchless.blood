@@ -84,17 +84,29 @@ priv fn Builder.count_endpoint(mut b: Builder, value: ValueId, shift: u64, origi
     .Some(b.make(.Eq, 1, [count, limit], 0, whole))
 }
 
-priv fn masked_choice_flag(mut f: Function, mask: ValueId, width: u8) -> Option<(ValueId, OriginId)> {
+priv fn masked_choice_flag(mut f: Function, mask: ValueId, width: u8) -> Option<(ValueId, OriginId, bool)> {
     let v = f.values[mask.index]
     if v.width != width { return .None }
     let parts = f.args(mask)
     if v.op is .Select && parts.len() == 3 {
         // The builder turns negation of an extended flag into this choice.
         let (when, yes, no) = (parts[0], parts[1], parts[2])
-        if f.width(yes) != width || f.width(no) != width || f.constant(yes) != .Some(mask_of(width)) || f.constant(no) != .Some(0) { return .None }
+        if f.width(yes) != width || f.width(no) != width { return .None }
         if f.width(when) != 1 || !f.is_bool(when) { return .None }
+        let reversed = match (f.constant(yes)?, f.constant(no)?) {
+            (ones, 0) if ones == mask_of(width) => false,
+            (0, ones) if ones == mask_of(width) => true,
+            _ => return .None,
+        }
         let whole = f.join_origins(v.origin, f.values[yes.index].origin)
-        return .Some((when, f.join_origins(whole, f.values[no.index].origin)))
+        return .Some((when, f.join_origins(whole, f.values[no.index].origin), reversed))
+    }
+    if v.op is .SignExtend && parts.len() == 1 {
+        let source = parts[0]
+        let small = f.width(source)
+        if !(small is 1 | 2 | 4) || small >= width { return .None }
+        let (when, inner, reversed) = masked_choice_flag(mut f, source, small)?
+        return .Some((when, f.join_origins(v.origin, inner), reversed))
     }
     if !(v.op is .Sub | .Mul) || parts.len() != 2 { return .None }
     let (source, literal) = if v.op is .Sub || f.op(parts[0]) is .Constant { (parts[1], parts[0]) } else { (parts[0], parts[1]) }
@@ -107,26 +119,46 @@ priv fn masked_choice_flag(mut f: Function, mask: ValueId, width: u8) -> Option<
     if f.width(when) != 1 || !f.is_bool(when) { return .None }
     let whole = f.join_origins(v.origin, f.values[literal.index].origin)
     if source != when { whole = f.join_origins(whole, f.values[source.index].origin) }
-    .Some((when, whole))
+    .Some((when, whole, false))
 }
 
-/// y ^ ((x ^ y) & mask) keeps y at zero and takes x at all ones.
-priv fn masked_choice(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+/// With an all-ones mask, the inverse operation restores the alternate word.
+/// Addition and subtraction here are modulo the lane width.
+priv fn masked_alternate(mut b: Builder, op: Op, base: ValueId, difference: ValueId, width: u8) -> Option<ValueId> {
+    let args = b.f.args(difference)
+    if args.len() != 2 || !args.all({ id => b.f.width(id) == width }) { return .None }
+    let (a, c) = (args[0], args[1])
+    match (op, b.f.op(difference)) {
+        (.Xor, .Xor) => if a == base { .Some(c) } else if c == base { .Some(a) } else { .None },
+        (.Add, .Sub) if c == base => .Some(a),
+        (.Sub, .Sub) if a == base => .Some(c),
+        (.Add, .Add) | (.Sub, .Add) => {
+            // A constant subtrahend is canonicalized as an addition.
+            let (word, literal) = if b.f.op(a) is .Constant { (c, a) } else { (a, c) }
+            let subtracted = 0u64.wrapping_sub(b.f.constant(literal)?) & mask_of(width)
+            if op is .Add && b.f.constant(base) == .Some(subtracted) { return .Some(word) }
+            if op is .Sub && word == base { return .Some(b.constant(width, subtracted, NOWHERE)) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// XOR or a wrapping difference selects the alternate word only with a full mask.
+priv fn masked_choice(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
     if !(width is 1 | 2 | 4 | 8) || b.f.width(args[0]) != width || b.f.width(args[1]) != width { return .None }
     for (no, masked) in [(args[0], args[1]), (args[1], args[0])] {
+        if op is .Sub && no != args[0] { continue }
         if b.f.op(masked) != .And || b.f.args(masked).len() != 2 { continue }
         let (left, right) = (b.f.arg(masked, 0), b.f.arg(masked, 1))
         if b.f.width(left) != width || b.f.width(right) != width { continue }
         for (different, mask) in [(left, right), (right, left)] {
-            if b.f.op(different) != .Xor || b.f.args(different).len() != 2 { continue }
-            let (a, c) = (b.f.arg(different, 0), b.f.arg(different, 1))
-            let yes = if a == no { c } else if c == no { a } else { continue }
-            if b.f.width(yes) != width { continue }
-            let .Some((when, mask_origin)) = masked_choice_flag(mut b.f, mask, width) else { continue }
+            let .Some(yes) = masked_alternate(mut b, op, no, different, width) else { continue }
+            let .Some((when, mask_origin, reversed)) = masked_choice_flag(mut b.f, mask, width) else { continue }
             let whole = b.f.join_origins(origin, mask_origin)
             whole = b.f.join_origins(whole, b.f.values[different.index].origin)
             whole = b.f.join_origins(whole, b.f.values[masked.index].origin)
-            return .Some(b.make(.Select, width, [when, yes, no], 0, whole))
+            return .Some(b.make(.Select, width, if reversed { [when, no, yes] } else { [when, yes, no] }, 0, whole))
         }
     }
     .None
@@ -134,7 +166,7 @@ priv fn masked_choice(mut b: Builder, width: u8, args: [ValueId], origin: Origin
 
 priv fn branchless(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
     if args.len() != 2 { return .None }
-    if op is .Xor { return masked_choice(mut b, width, args, origin) }
+    if op is .Xor | .Add | .Sub { return masked_choice(mut b, op, width, args, origin) }
     if !(op is .Shr | .Sar | .Carry | .Eq | .Ne | .SignedLess | .SignedLessEqual) { return .None }
     let size = b.f.width(args[0])
     if size != b.f.width(args[1]) || size == 0 { return .None }
