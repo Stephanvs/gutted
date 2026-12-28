@@ -22,3 +22,7 @@ void volatile_stores(volatile unsigned *p, unsigned a, unsigned b)
 }
 float scalar_float(const union ScalarBits *p) { return p->sample + 1.0f; }
 unsigned scalar_integer(const union ScalarBits *p) { return p->bits + 3u; }
+double embedded_item_read(const struct RecordGroup *p) { return p->items[1].amount; }
+unsigned char embedded_item_write(struct RecordGroup *p, unsigned char value) { return p->items[1].mark = value; }
+float embedded_union_read(const struct RecordGroup *p) { return p->values[1].sample + 1.0f; }
+unsigned embedded_union_write(struct RecordGroup *p, unsigned value) { return p->values[0].bits = value + 3u; }

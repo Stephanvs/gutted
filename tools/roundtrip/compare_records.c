@@ -16,6 +16,10 @@
 #define volatile_stores recovered_volatile_stores
 #define scalar_float recovered_scalar_float
 #define scalar_integer recovered_scalar_integer
+#define embedded_item_read recovered_embedded_item_read
+#define embedded_item_write recovered_embedded_item_write
+#define embedded_union_read recovered_embedded_union_read
+#define embedded_union_write recovered_embedded_union_write
 #include <recovered.h>
 #undef update_sample
 #undef update_pair
@@ -30,6 +34,10 @@
 #undef volatile_stores
 #undef scalar_float
 #undef scalar_integer
+#undef embedded_item_read
+#undef embedded_item_write
+#undef embedded_union_read
+#undef embedded_union_write
 
 _Static_assert(sizeof(struct Frame) == sizeof(struct struct_Frame), "Frame size");
 _Static_assert(_Alignof(struct Frame) == _Alignof(struct struct_Frame), "Frame alignment");
@@ -47,6 +55,23 @@ _Static_assert(sizeof(union ScalarBits) == sizeof(union union_ScalarBits), "Scal
 _Static_assert(_Alignof(union ScalarBits) == _Alignof(union union_ScalarBits), "ScalarBits alignment");
 _Static_assert(offsetof(union ScalarBits, sample) == offsetof(union union_ScalarBits, sample), "ScalarBits sample");
 _Static_assert(offsetof(union ScalarBits, bits) == offsetof(union union_ScalarBits, bits), "ScalarBits bits");
+_Static_assert(sizeof(struct RecordItem) > offsetof(struct RecordItem, mark) + sizeof(((struct RecordItem *)0)->mark), "RecordItem tail padding");
+_Static_assert(sizeof(struct RecordItem) == sizeof(struct struct_RecordItem), "RecordItem size");
+_Static_assert(_Alignof(struct RecordItem) == _Alignof(struct struct_RecordItem), "RecordItem alignment");
+_Static_assert(offsetof(struct RecordItem, amount) == offsetof(struct struct_RecordItem, amount), "RecordItem amount");
+_Static_assert(offsetof(struct RecordItem, mark) == offsetof(struct struct_RecordItem, mark), "RecordItem mark");
+_Static_assert(sizeof(union RecordValue) == sizeof(union union_RecordValue), "RecordValue size");
+_Static_assert(_Alignof(union RecordValue) == _Alignof(union union_RecordValue), "RecordValue alignment");
+_Static_assert(offsetof(union RecordValue, bits) == offsetof(union union_RecordValue, bits), "RecordValue bits");
+_Static_assert(offsetof(union RecordValue, sample) == offsetof(union union_RecordValue, sample), "RecordValue sample");
+_Static_assert(sizeof(struct RecordGroup) == sizeof(struct struct_RecordGroup), "RecordGroup size");
+_Static_assert(_Alignof(struct RecordGroup) == _Alignof(struct struct_RecordGroup), "RecordGroup alignment");
+_Static_assert(offsetof(struct RecordGroup, tag) == offsetof(struct struct_RecordGroup, tag), "RecordGroup tag");
+_Static_assert(offsetof(struct RecordGroup, items) == offsetof(struct struct_RecordGroup, items), "RecordGroup items");
+_Static_assert(offsetof(struct RecordGroup, values) == offsetof(struct struct_RecordGroup, values), "RecordGroup values");
+_Static_assert(offsetof(struct RecordGroup, tail) == offsetof(struct struct_RecordGroup, tail), "RecordGroup tail");
+_Static_assert(sizeof(((struct RecordGroup *)0)->items) == sizeof(((struct struct_RecordGroup *)0)->items), "RecordGroup item array");
+_Static_assert(sizeof(((struct RecordGroup *)0)->values) == sizeof(((struct struct_RecordGroup *)0)->values), "RecordGroup value array");
 
 static int failed(const char *name, unsigned vector)
 {
@@ -70,8 +95,14 @@ int main(void)
     union ScalarBits scalar;
     union union_ScalarBits recovered_scalar;
     struct { unsigned before; volatile unsigned words[2]; unsigned after; } volatile_data, recovered_volatile_data;
+    struct { uint64_t before; struct RecordGroup group[3]; uint64_t after; } groups;
+    struct { uint64_t before; struct struct_RecordGroup group[3]; uint64_t after; } recovered_groups;
+    _Static_assert(sizeof groups == sizeof recovered_groups, "guarded RecordGroup size");
+    _Static_assert(offsetof(__typeof__(groups), group) == offsetof(__typeof__(recovered_groups), group), "guarded RecordGroup start");
+    _Static_assert(offsetof(__typeof__(groups), after) == offsetof(__typeof__(recovered_groups), after), "guarded RecordGroup end");
     memset(frame, 0x55, sizeof frame);
     memset(choice, 0x55, sizeof choice);
+    memset(&groups, 0x55, sizeof groups);
     for (unsigned i = 0; i < 65536; i++) {
         word = word * UINT64_C(6364136223846793005) + 1;
         uint64_t a = i < sizeof edges / sizeof *edges ? edges[i] : word;
@@ -133,6 +164,26 @@ int main(void)
         recovered_volatile_stores(recovered_volatile_data.words, b, (unsigned)(a >> 32));
         if (memcmp(&volatile_data, &recovered_volatile_data, sizeof volatile_data))
             return failed("volatile_stores", i);
+
+        memcpy(&groups.group[index].items[1].amount, &a, sizeof a);
+        memcpy(&groups.group[index].values[1].sample, &b, sizeof b);
+        memcpy(&recovered_groups, &groups, sizeof groups);
+        if (double_bits(embedded_item_read(&groups.group[index])) !=
+            double_bits(recovered_embedded_item_read(&recovered_groups.group[index])))
+            return failed("embedded_item_read", i);
+        if (float_bits(embedded_union_read(&groups.group[index])) !=
+            float_bits(recovered_embedded_union_read(&recovered_groups.group[index])))
+            return failed("embedded_union_read", i);
+        if (memcmp(&groups, &recovered_groups, sizeof groups))
+            return failed("embedded reads wrote memory", i);
+        if (embedded_item_write(&groups.group[index], (unsigned char)b) !=
+            recovered_embedded_item_write(&recovered_groups.group[index], (unsigned char)b) ||
+            memcmp(&groups, &recovered_groups, sizeof groups))
+            return failed("embedded_item_write", i);
+        if (embedded_union_write(&groups.group[index], b) !=
+            recovered_embedded_union_write(&recovered_groups.group[index], b) ||
+            memcmp(&groups, &recovered_groups, sizeof groups))
+            return failed("embedded_union_write", i);
     }
     puts("65536 record vectors passed");
     return 0;

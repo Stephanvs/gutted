@@ -22,6 +22,21 @@ union ScalarBits {
     unsigned bits;
 };
 
+struct RecordItem {
+    double amount;
+    unsigned char mark;
+};
+union RecordValue {
+    unsigned bits;
+    float sample;
+};
+struct RecordGroup {
+    unsigned char tag;
+    struct RecordItem items[2];
+    union RecordValue values[2];
+    unsigned char tail;
+};
+
 float update_sample(struct Frame *frame);
 double update_pair(struct Frame *frame);
 float from_table(const struct Frame *table, unsigned long long i);
@@ -35,5 +50,9 @@ unsigned volatile_reads(const volatile unsigned *p);
 void volatile_stores(volatile unsigned *p, unsigned a, unsigned b);
 float scalar_float(const union ScalarBits *p);
 unsigned scalar_integer(const union ScalarBits *p);
+double embedded_item_read(const struct RecordGroup *p);
+unsigned char embedded_item_write(struct RecordGroup *p, unsigned char value);
+float embedded_union_read(const struct RecordGroup *p);
+unsigned embedded_union_write(struct RecordGroup *p, unsigned value);
 
 #endif
