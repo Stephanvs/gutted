@@ -42,6 +42,12 @@ struct RecordFlags {
     unsigned tail:19;
 };
 
+struct SignedFlags {
+    unsigned prefix:10;
+    signed int delta:5;
+    unsigned tail:17;
+};
+
 enum RecordMode {
     RECORD_IDLE = 0x111,
     RECORD_ACTIVE = 0x222,
@@ -82,6 +88,9 @@ float indexed_union_read(const struct RecordGroup *p, unsigned index);
 unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned value);
 unsigned read_mode(const struct RecordFlags *p);
 void write_mode(struct RecordFlags *p, unsigned value);
+int read_delta(const struct SignedFlags *p);
+void write_delta(struct SignedFlags *p, int value);
+int adjust_delta(const struct SignedFlags *p, int amount);
 unsigned long long scan_bytes(const char *src);
 unsigned long long scan_report(char *src);
 

@@ -1,0 +1,87 @@
+#include "../../include/gutted.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include "bytes.c"
+
+#define scan_pointer recovered_scan_pointer
+#define fill_bytes recovered_fill_bytes
+#define move_bytes recovered_move_bytes
+#define copy_bytes_forward recovered_copy_bytes_forward
+#include <recovered.h>
+#undef scan_pointer
+#undef fill_bytes
+#undef move_bytes
+#undef copy_bytes_forward
+
+#define MATCHES(name, type) __builtin_types_compatible_p(__typeof__(&recovered_##name), type)
+_Static_assert(MATCHES(scan_pointer, __typeof__(&scan_pointer)) || MATCHES(scan_pointer, uint64_t (*)(const char *)), "scan_pointer signature");
+_Static_assert(MATCHES(fill_bytes, __typeof__(&fill_bytes)) || MATCHES(fill_bytes, void (*)(unsigned char *, uint64_t, unsigned char)), "fill_bytes signature");
+_Static_assert(MATCHES(move_bytes, __typeof__(&move_bytes)), "move_bytes signature");
+_Static_assert(MATCHES(copy_bytes_forward, __typeof__(&copy_bytes_forward)) || MATCHES(copy_bytes_forward, void (*)(char *, const char *, uint64_t)), "copy_bytes_forward signature");
+
+enum { SIZE = 128 };
+
+static void check(const char *name, unsigned vector, const unsigned char *expected, const unsigned char *actual)
+{
+    for (unsigned i = 0; i < SIZE; ++i) {
+        if (expected[i] != actual[i]) {
+            fprintf(stderr, "%s differed on vector %u at byte %u: expected %02x, got %02x\n",
+                    name, vector, i, expected[i], actual[i]);
+            exit(1);
+        }
+    }
+}
+
+static void init(unsigned char *a, unsigned char *b, unsigned char *expected, unsigned vector)
+{
+    for (unsigned i = 0; i < SIZE; ++i)
+        a[i] = b[i] = expected[i] = (unsigned char)(vector * 29u + i * 73u + (vector >> 8));
+}
+
+int main(void)
+{
+    unsigned char a[SIZE], b[SIZE], expected[SIZE], snapshot[32];
+    for (unsigned vector = 0; vector < 65536; ++vector) {
+        unsigned length = vector % 65u;
+        unsigned char byte = (unsigned char)(vector >> 3);
+        init(a, b, expected, vector);
+        for (unsigned i = 0; i < length; ++i)
+            expected[16 + i] = byte;
+        fill_bytes(a + 16, length, byte);
+        recovered_fill_bytes(b + 16, length, byte);
+        check("fill_bytes reference", vector, expected, a);
+        check("fill_bytes recovered", vector, expected, b);
+
+        init(a, b, expected, vector);
+        unsigned delta = (vector >> 1) % 33u;
+        unsigned src = (vector & 1u) ? 16u + delta : 16u;
+        unsigned dst = (vector & 1u) ? 16u : 16u + delta;
+        for (unsigned i = 0; i < 32; ++i)
+            snapshot[i] = expected[src + i];
+        for (unsigned i = 0; i < 32; ++i)
+            expected[dst + i] = snapshot[i];
+        move_bytes((char *)a + dst, (const char *)a + src);
+        recovered_move_bytes((char *)b + dst, (const char *)b + src);
+        check("move_bytes reference", vector, expected, a);
+        check("move_bytes recovered", vector, expected, b);
+
+        init(a, b, expected, vector);
+        for (unsigned i = 0; i < length; ++i)
+            expected[dst + i] = expected[src + i];
+        copy_bytes_forward((char *)a + dst, (const char *)a + src, length);
+        recovered_copy_bytes_forward((char *)b + dst, (const char *)b + src, length);
+        check("copy_bytes_forward reference", vector, expected, a);
+        check("copy_bytes_forward recovered", vector, expected, b);
+
+        init(a, b, expected, vector);
+        for (unsigned i = 0; i < length; ++i)
+            a[16 + i] = b[16 + i] = (unsigned char)(0x80u | ((vector + i) & 0x7fu));
+        a[16 + length] = b[16 + length] = 0;
+        if (scan_pointer((const char *)a + 16) != length || recovered_scan_pointer((const char *)b + 16) != length) {
+            fprintf(stderr, "scan_pointer differed on vector %u (length %u)\n", vector, length);
+            return 1;
+        }
+    }
+    puts("65536 byte vectors passed");
+    return 0;
+}

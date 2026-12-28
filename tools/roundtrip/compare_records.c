@@ -31,6 +31,9 @@
 #define indexed_union_write recovered_indexed_union_write
 #define read_mode recovered_read_mode
 #define write_mode recovered_write_mode
+#define read_delta recovered_read_delta
+#define write_delta recovered_write_delta
+#define adjust_delta recovered_adjust_delta
 #define scan_bytes recovered_scan_bytes
 #define scan_report recovered_scan_report
 #include <recovered.h>
@@ -62,6 +65,9 @@
 #undef indexed_union_write
 #undef read_mode
 #undef write_mode
+#undef read_delta
+#undef write_delta
+#undef adjust_delta
 #undef scan_bytes
 #undef scan_report
 
@@ -102,6 +108,9 @@ _Static_assert(sizeof(enum RecordMode) == 4, "RecordMode ABI width");
 _Static_assert(sizeof(struct RecordFlags) == sizeof(uint32_t), "RecordFlags storage unit");
 _Static_assert(sizeof(struct RecordFlags) == sizeof(struct struct_RecordFlags), "RecordFlags size");
 _Static_assert(_Alignof(struct RecordFlags) == _Alignof(struct struct_RecordFlags), "RecordFlags alignment");
+_Static_assert(sizeof(struct SignedFlags) == sizeof(uint32_t), "SignedFlags storage unit");
+_Static_assert(sizeof(struct SignedFlags) == sizeof(struct struct_SignedFlags), "SignedFlags size");
+_Static_assert(_Alignof(struct SignedFlags) == _Alignof(struct struct_SignedFlags), "SignedFlags alignment");
 
 static int failed(const char *name, unsigned vector)
 {
@@ -258,6 +267,29 @@ int main(void)
         if (memcmp(flags, flag_words, sizeof flags) ||
             memcmp(recovered_flags, flag_words, sizeof recovered_flags))
             return failed("write_mode", i);
+
+        uint32_t signed_words[] = { 0x13579bdfu, b, 0xfdb97531u };
+        struct SignedFlags signed_flags[3];
+        struct struct_SignedFlags recovered_signed_flags[3];
+        memcpy(signed_flags, signed_words, sizeof signed_flags);
+        memcpy(recovered_signed_flags, signed_words, sizeof recovered_signed_flags);
+        unsigned delta_bits = (b >> 10) & 31u;
+        int expected_delta = delta_bits < 16u ? (int)delta_bits : (int)delta_bits - 32;
+        int amount = (int)(i % 201u) - 100;
+        if (read_delta(&signed_flags[1]) != expected_delta ||
+            recovered_read_delta(&recovered_signed_flags[1]) != expected_delta ||
+            adjust_delta(&signed_flags[1], amount) != expected_delta + amount ||
+            recovered_adjust_delta(&recovered_signed_flags[1], amount) != expected_delta + amount ||
+            memcmp(signed_flags, signed_words, sizeof signed_flags) ||
+            memcmp(recovered_signed_flags, signed_words, sizeof recovered_signed_flags))
+            return failed("signed delta reads", i);
+        int delta_value = (int)((a >> 32) & 31u) - 16;
+        write_delta(&signed_flags[1], delta_value);
+        recovered_write_delta(&recovered_signed_flags[1], delta_value);
+        signed_words[1] = (b & ~UINT32_C(0x7c00)) | (((uint32_t)delta_value & 31u) << 10);
+        if (memcmp(signed_flags, signed_words, sizeof signed_flags) ||
+            memcmp(recovered_signed_flags, signed_words, sizeof recovered_signed_flags))
+            return failed("write_delta", i);
 
         memcpy(&groups.group[index].items[1].amount, &a, sizeof a);
         memcpy(&groups.group[index].values[1].sample, &b, sizeof b);
