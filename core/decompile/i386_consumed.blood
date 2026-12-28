@@ -1,0 +1,173 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum I386Word { Absent, Raw, Text }
+
+/// Positive evidence only: a live, full first entry-stack word, with no
+/// other positive entry-stack input. This is not a prototype or arity.
+priv fn one_consumed_i386_word(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> bool {
+    let (live, _) = f.live_values(f.order())
+    let found = false
+    for id in live {
+        if !lens.step() { return false }
+        let value = f.values[id.index]
+        if value.op is .Load && frame_offset(f, f.arg(id, 0)) is .Some(offset) && offset >= 4 { return false }
+        if !(value.op is .Input) { continue }
+        let .Stack(offset) = f.inputs[value.number] else { continue }
+        if offset < 4 { continue }
+        if offset != 4 || value.width != 4 { return false }
+        found = true
+    }
+    found
+}
+
+/// Inspect the callee without following further calls. A format can expose
+/// a use of an incoming word that was dead in the first lift.
+priv fn consumed_i386_word(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    rules: gutted.ir.Rules, target: u64,
+) -> I386Word {
+    let troubles: Vec<Trouble> = []
+    let jumps: Map<u64, Vec<u64>> = Map.new()
+    let extra: Map<u64, VariadicLayout> = Map.new()
+    let resolved: Map<u64, u64> = Map.new()
+    let saved: Vec<i64> = []
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    for pass in 0..2 {
+        let .Some((f, _)) = lift(mut lens, p, abi, target, jumps, extra, .Discover(2048), .None, mut troubles, false, false, resolved) else { return .Absent }
+        if !troubles.is_empty() || lens.is_exhausted() { return .Absent }
+        let .Some(promoted) = stack_stages(move f, abi, rules, mut saved, mut troubles, .Final, mut shown) else { return .Absent }
+        note_missing_code(promoted, mut troubles)
+        if !troubles.is_empty() || lens.is_exhausted() || find_jumps(mut lens, promoted, mut jumps) { return .Absent }
+        if pass == 0 && !promoted.calls.is_empty() {
+            extra = variadic_layouts(mut lens, promoted, abi)
+            if !extra.is_empty() { continue }
+        }
+        if !one_consumed_i386_word(mut lens, promoted) { return .Absent }
+        return if consumes_i386_string_word(mut lens, promoted) { .Text } else { .Raw }
+    }
+    .Absent
+}
+
+/// At most 256 call records and eight callee inspections; duplicated sites are
+/// rejected using sets, and evidence for a target is computed only once.
+priv fn consumed_i386_calls(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    rules: gutted.ir.Rules, f: gutted.ir.Function, resolved: Map<u64, u64>,
+) -> Map<u64, I386Word> {
+    let sites: Map<u64, I386Word> = Map.new()
+    if p.id != I386 || !is_i386_cdecl(abi) || f.calls.is_empty() { return sites }
+    let calls: Vec<gutted.ir.CallSite> = []
+    let seen: Set<u64> = Set.new()
+    let duplicates: Set<u64> = Set.new()
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            if !lens.step() { return Map.new() }
+            let value = f.values[id.index]
+            if !(value.op is .Call) { continue }
+            if calls.len() == 256 { return Map.new() }
+            let site = f.calls[value.number]
+            calls.push(site)
+            if !seen.insert(site.instruction) { let _ = duplicates.insert(site.instruction) }
+        }
+    }
+    let cache: Map<u64, I386Word> = Map.new()
+    let left = 8u64
+    for site in calls {
+        if !lens.step() { return Map.new() }
+        let .Some(target) = site.target else { continue }
+        if site.is_jump || target == f.address || duplicates.contains(site.instruction) || resolved.lookup(site.instruction).is_some() { continue }
+        let at = gutted.model.Address.new(target)
+        if !lens.function_at(at) || prototype_at(mut lens, at).is_some() { continue }
+        let mapped = lens.region_at(at) ?? continue
+        if !mapped.value.access.execute { continue }
+        let found = if cache.lookup(target) is .Some(known) { known } else {
+            if left == 0 { continue }
+            left -= 1
+            let answer = consumed_i386_word(mut lens, p, abi, rules, target)
+            cache.insert(target, answer)
+            answer
+        }
+        if lens.is_exhausted() { return Map.new() }
+        if found != .Absent { sites.insert(site.instruction, found) }
+    }
+    sites
+}
+
+/// Reject cycles, unknowns, ungrounded values, retained frame addresses and
+/// non-parameter register inputs. Every traversed value spends a lens step.
+priv fn proved_i386_word(mut lens: gutted.model.Lens, f: gutted.ir.Function, root: gutted.ir.ValueId) -> bool {
+    let pending: Vec<(gutted.ir.ValueId, bool)> = [(root, false)]
+    let active: Set<gutted.ir.ValueId> = Set.new()
+    let done: Set<gutted.ir.ValueId> = Set.new()
+    while pending.try_pop() is .Some((id, exit)) {
+        if !lens.step() { return false }
+        if exit {
+            let _ = active.remove(id)
+            let _ = done.insert(id)
+            continue
+        }
+        if done.contains(id) { continue }
+        if active.contains(id) { return false }
+        let _ = active.insert(id)
+        let value = f.values[id.index]
+        if value.op is .Unknown | .Named || frame_offset(f, id).is_some() { return false }
+        if f.args(id).is_empty() && !(value.op is .Constant | .Input | .Call) { return false }
+        if value.op is .Input {
+            match f.inputs[value.number] {
+                .Stack(offset) if offset >= 4 => {},
+                .Parameter(_) => {},
+                _ => return false,
+            }
+        }
+        pending.push((id, true))
+        for arg in f.args(id) { pending.push((arg, false)) }
+    }
+    true
+}
+
+/// Fail closed if any site or dependency cannot be proved within the budget.
+priv fn proved_i386_words(mut lens: gutted.model.Lens, f: gutted.ir.Function, sites: Map<u64, I386Word>) -> bool {
+    let seen: Set<u64> = Set.new()
+    let ok = true
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            if !lens.step() { ok = false; break }
+            let value = f.values[id.index]
+            if !(value.op is .Call) { continue }
+            let site = f.calls[value.number]
+            if !sites.contains(site.instruction) { continue }
+            let args = f.args(id)
+            if !seen.insert(site.instruction) || args.len() != 1 || !proved_i386_word(mut lens, f, args[0]) { ok = false; break }
+        }
+        if !ok { break }
+    }
+    if seen.len() != sites.len() { ok = false }
+    ok && !lens.is_exhausted()
+}
+
+/// Try the same caller with the witnessed first argument at each selected site.
+/// The original caller is still available if any of the new reads are unproven.
+priv fn lift_consumed_i386(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, home: Convention, rules: gutted.ir.Rules,
+    address: u64, jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, resolved: Map<u64, u64>,
+    entry: Option<BoundSignature>, sites: Map<u64, I386Word>, stages: Stages, keep_reads: bool, keep_divisions: bool,
+    wide_stack: [WideStack],
+) -> Option<(gutted.ir.Function, Vec<i64>, Vec<Trouble>, Vec<(str, gutted.ir.Function)>)> {
+    if sites.is_empty() || lens.is_exhausted() { return .None }
+    let issues: Vec<Trouble> = []
+    let (lifted, alternatives) = lift(mut lens, p, abi, address, jumps, extra, .Decompile(.None), entry,
+        mut issues, keep_reads, keep_divisions, resolved, sites)?
+    if !alternatives.is_empty() || lens.is_exhausted() { return .None }
+    let slots: Vec<i64> = []
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    let promoted = stack_stages(move lifted, home, rules, mut slots, mut issues, stages, mut shown, false, wide_stack)?
+    if entry is .Some(bound) && bound.arguments.any({ item => item.0 is .Stack(_) }) &&
+        promoted.inputs.any({ input => input is .Stack(_) }) && promoted.values.any({ v => v.access == .PreserveRead }) {
+        mark_volatile_parameters(mut lens, mut promoted, abi)
+    }
+    if !proved_i386_words(mut lens, promoted, sites) { return .None }
+    let check = jumps.clone()
+    if find_jumps(mut lens, promoted, mut check) { return .None }
+    .Some((move promoted, move slots, move issues, move shown))
+}

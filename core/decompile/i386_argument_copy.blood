@@ -74,3 +74,109 @@ priv fn i386_argument_copy_view(
     if !view.faults().is_empty() || view.inputs.any({ input => input is .Stack(offset) && offset < 0 }) { return .None }
     .Some(move view)
 }
+
+/// A split cdecl argument can survive simplification as a multiply by 2^32.
+priv fn i386_double_words(f: gutted.ir.Function, value: gutted.ir.ValueId, uses: [u32]) -> Option<(gutted.ir.ValueId, gutted.ir.ValueId)> {
+    if f.width(value) != 8 || f.op(value) != .Or || uses[value.index] != 1 { return .None }
+    let a = f.arg(value, 0)
+    let b = f.arg(value, 1)
+    for (low, upper) in [(a, b), (b, a)] {
+        if f.op(low) != .ZeroExtend || !(f.op(upper) is .Shl | .Mul) { continue }
+        let scale = if f.op(upper) == .Shl { 32u64 } else { 0x1_0000_0000u64 }
+        if f.constant(f.arg(upper, 1)) != .Some(scale) { continue }
+        let high = f.arg(upper, 0)
+        if f.op(high) != .ZeroExtend || [low, upper, high].any({ id => uses[id.index] != 1 }) { continue }
+        let low = f.arg(low, 0)
+        let high = f.arg(high, 0)
+        if [low, high].all({ id => f.op(id) == .Load && f.width(id) == 4 && uses[id.index] == 1 && !retains_memory_access(f, id) }) {
+            return .Some((low, high))
+        }
+    }
+    .None
+}
+
+/// Every overlapping access must belong to this particular outgoing copy.
+priv fn i386_double_store(
+    f: gutted.ir.Function, call_at: u64, low: gutted.ir.ValueId, high: gutted.ir.ValueId, start: i64,
+) -> Option<gutted.ir.ValueId> {
+    let effects = f.blocks[0].effects.view_of()
+    let before = effects[..call_at]
+    let first_read = std.num.min(before.find_index({ id => id == low })?, before.find_index({ id => id == high })?)
+    let store: Option<u64> = .None
+    for i in 0..effects.len {
+        let id = effects[i]
+        if id == low || id == high { continue }
+        let bytes = memory_access_width(f, id) ?? continue
+        let address = f.arg(id, 0)
+        if f.width(address) != 4 { return .None }
+        let .Some(offset) = frame_offset(f, address) else {
+            if f.op(id) == .Store || f.constant(address).is_none() { return .None }
+            continue
+        }
+        if offset + bytes.to_i64() <= start || offset >= start + 8 { continue }
+        if store.is_some() || i >= first_read || f.op(id) != .Store || offset != start || bytes != 8 || retains_memory_access(f, id) { return .None }
+        store = .Some(i)
+    }
+    let at = store?
+    if before[at + 1..].any({ id => f.op(id) is .Call | .Named }) { return .None }
+    .Some(effects[at])
+}
+
+priv fn i386_double_slot_edited(mut lens: gutted.model.Lens, address: u64, start: i64) -> bool {
+    let function = gutted.model.Address.new(address)
+    for space in ["stack", "frame"] {
+        let local = gutted.model.Local { function, storage: .{ at: gutted.model.Space.of(space).at(start.to_u64()), size: 8 }, set_at: function }
+        if lens.local_name(local).is_some() || lens.local_type(local).is_some() { return true }
+    }
+    lens.was_limited()
+}
+
+/// Show an immediate double when two synthetic reads recover the only use of
+/// a private outgoing eight-byte store. Keep the executable transfers intact.
+priv fn i386_double_argument_copy_view(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, convention: Convention, saved: [i64], rules: gutted.ir.Rules,
+) -> Option<gutted.ir.Function> {
+    if !is_i386_cdecl(convention) || f.blocks.len() != 1 || !f.calls.any({ site => site.double_arguments != 0 }) || !private_spill_frame(f) { return .None }
+    let order = f.order()
+    let (values, _) = f.live_values(order)
+    let objects = shared_objects(f, order, values, saved)
+    let uses = count_uses(f)
+    let view = f.clone()
+    let removed: Set<gutted.ir.ValueId> = Set.new()
+    let effects = f.blocks[0].effects
+    for call_at in 0..effects.len() {
+        let call = effects[call_at]
+        if f.op(call) != .Call { continue }
+        let site = f.calls[f.values[call.index].number]
+        if site.is_jump || site.target.is_none() || site.double_arguments == 0 { continue }
+        for i in 0..f.args(call).len() {
+            if !site.is_double_argument(i) { continue }
+            let arg = f.arg(call, i.to_u32())
+            let (low, high) = i386_double_words(f, arg, uses) ?? continue
+            if ![low, high].all({ id => f.addresses(f.values[id.index].source_origin()) == [site.instruction] }) { continue }
+            let start = frame_offset(f, f.arg(low, 0)) ?? continue
+            if start % 4 != 0 || start > -8 || frame_offset(f, f.arg(high, 0)) != .Some(start + 4) ||
+                saved.any({ offset => offset >= start && offset < start + 8 }) { continue }
+            let object = object_containing(objects, start) ?? continue
+            if objects[object] != (start, start + 8) { continue }
+            let store = i386_double_store(f, call_at, low, high, start) ?? continue
+            if i386_double_slot_edited(mut lens, f.address, start) { continue }
+            let source = f.arg(store, 1)
+            let bits = f.constant(source) ?? {
+                if f.op(source) != .Load || retains_memory_access(f, source) { continue }
+                let address = f.constant(f.arg(source, 0)) ?? continue
+                let scalar = immutable_scalar_value(mut lens, address, 8, false, false, 4) ?? continue
+                scalar.bits
+            }
+            let origin = view.join_origins(f.values[arg.index].origin, f.values[store.index].source_origin())
+            let origin = view.join_origins(origin, f.values[source.index].origin)
+            view.redirect(arg, view.push(.Constant, 8, [], bits, origin))
+            for id in [store, low, high] { let _ = removed.insert(id) }
+        }
+    }
+    if removed.is_empty() || lens.was_limited() { return .None }
+    view.blocks[0].effects.retain { id => !removed.contains(id) }
+    view = view.simplify(rules)
+    if !view.faults().is_empty() { return .None }
+    .Some(move view)
+}
