@@ -52,6 +52,12 @@ The [RV32 examples](../../tools/roundtrip/rv32.c) include a sum over an array, a
 
 Variadic signatures, quad-precision calling conventions and reduced-register RV32E are outside this model. Missing ELF flags also prevent selecting this convention.
 
+### Read 64-bit arithmetic on i386 and RV32
+
+When a declaration identifies both halves of a 64-bit value, Gutted can recover a product, negation, signed or unsigned comparison, and logical shifts with a variable count. It can also follow two carries or borrows in one calculation. For example, the [addition fixture](../../tools/roundtrip/pair_math.c) returns `a + b + (carry & 1)`. The mask shows that only the low bit of the third argument contributes.
+
+Run `blood run gutted.tools.roundtrip.main -- pair_math` to compile the examples for i386, RV32IM and RV32IMAC and compare the recovered C with [independent calculations on smaller words](../../tools/roundtrip/compare_pair_math.c). If the two halves use different sources or the shift counts disagree, the individual operations can remain visible.
+
 ### Linux RV64
 
 Open `samples/bin/linux-riscv64/control_flow-O2` and try `gut decompile gcd` or `gut decompile digits`. The decompiler follows ordinary and compressed instructions. It recognizes returns through `ra`, including a saved link restored from a private stack slot. The first eight integer arguments use `a0` through `a7`. Stack arguments start at the incoming `sp`, even when the function adjusts it before the first load.
