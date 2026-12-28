@@ -108,7 +108,7 @@ def verify_diagnostics(gut):
     exported = {op["value"]["id"]: op for op in function["operations"]}
     warnings = function["warnings"]
     for op, (at, _, _) in expected.items():
-        check.assertIn(int(at, 16), [w["at"] for w in warnings if op in w["what"]])
+        check.assertNotIn(int(at, 16), [w["at"] for w in warnings if op in w["what"]])
     check.assertCountEqual(gut("ir", name)["Ir"]["warnings"], warnings)
     for stage in STAGES:
         ir = gut("ir", name, "--stage", stage)["Ir"]

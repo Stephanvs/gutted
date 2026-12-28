@@ -120,10 +120,9 @@ def windows(gut):
         ("FLOAT_EQUAL", "named", 1, [16, 16], {"inputs": [10, 10], "output": 1}),
         ("FLOAT_LESS", "named", 1, [16, 16], {"inputs": [10, 10], "output": 1}),
     ])
-    warnings = [(w["at"], w["what"]) for w in wide["warnings"]]
-    for site, opcode in [(0x140006936, "FLOAT_ABS"), (0x14000693E, "FLOAT_LESS")]:
-        check.assertEqual(warnings.count((site, f"Extended {opcode} is symbolic. Numeric evaluation is unavailable.")), 1)
-        check.assertFalse(any(f"C has nothing for {opcode}" in text for _, text in warnings))
+    for warning in wide["warnings"]:
+        check.assertNotIn(warning["at"], (0x140006936, 0x14000693E), warning)
+        check.assertNotIn("Numeric evaluation is unavailable.", warning["what"])
     # The source widths of widening conversions must survive independently of the x87 result.
     sources = set()
     for value, args in effects(wide):
@@ -146,7 +145,7 @@ def verify(folder, executable):
         project.mkdir()
         gut("open", ROOT / "samples/bin" / sample)
         inspect(gut)
-    print("Verified scalar floating-point SSA, instruction origins, C output and extended precision fallbacks.")
+    print("Verified scalar floating-point SSA, instruction origins, C output and extended precision widths.")
 
 
 if __name__ == "__main__":
