@@ -58,6 +58,10 @@ When a declaration identifies both halves of a 64-bit value, Gutted can recover 
 
 Run `blood run gutted.tools.roundtrip.main -- pair_math` to compile the examples for i386, RV32IM and RV32IMAC and compare the recovered C with [independent calculations on smaller words](../../tools/roundtrip/compare_pair_math.c). If the two halves use different sources or the shift counts disagree, the individual operations can remain visible.
 
+The [bit operations and comparisons](../../tools/roundtrip/pair_bits.c) show how Gutted recovers arithmetic right shifts, rotations, byte swaps, signed and unsigned minimum and maximum, and comparisons with 64-bit constants. For example, a pair of shifts with a separate path for a count of zero can become `__builtin_rotateleft64(value, count)`. A bounded arithmetic shift retains its `count & 63` even when the machine tests the sign and shifts the complemented value on one path. Run `blood run gutted.tools.roundtrip.main -- pair_bits` to check the output against [word-by-word calculations](../../tools/roundtrip/compare_pair_bits.c).
+
+On i386 a compiler can copy an entire eight-byte argument into a local variable and then read it four bytes at a time. Gutted can trace those reads to the declared argument in the C view. The executable IR keeps the original memory accesses.
+
 ### Linux RV64
 
 Open `samples/bin/linux-riscv64/control_flow-O2` and try `gut decompile gcd` or `gut decompile digits`. The decompiler follows ordinary and compressed instructions. It recognizes returns through `ra`, including a saved link restored from a private stack slot. The first eight integer arguments use `a0` through `a7`. Stack arguments start at the incoming `sp`, even when the function adjusts it before the first load.
