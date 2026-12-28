@@ -58,23 +58,35 @@ priv fn array_alias_element(
     .None
 }
 
-/// Bound the work and the amount of an unfamiliar declaration copied into a single function.
-/// Copy only field names and shallow type references before following any declaration.
-priv fn member_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<(Record, Vec<(u64, gutted.model.Type, bool)>)> {
+priv struct PendingMember { name: str, offset: u64, of: gutted.model.Type, qualified: bool }
+
+priv fn member_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<(Record, bool, Vec<PendingMember>)> {
     let declaration = lens.declaration_view(tag)?
-    let .Struct { size, fields } = declaration.shape else { return .None }
-    if fields.is_empty() || fields.len() > 256 || size > std.i64.MAX.to_u64() || declaration.name.is_empty() || declaration.name.len() > 256 { return .None }
-    let record = Record { name: identifier(declaration.name), size, fields: [], declaration: .Some(tag) }
+    match declaration.shape {
+        .Struct { size, fields } => pending_members(tag, declaration.name, size, fields, false),
+        .Union { size, fields } => pending_members(tag, declaration.name, size, fields, true),
+        _ => .None,
+    }
+}
+
+/// Bound the work and copy only field names and shallow type references
+/// before following any declaration.
+priv fn pending_members(
+    tag: gutted.model.TypeId, label: str, size: u64, fields: [gutted.model.Field], is_union: bool,
+) -> Option<(Record, bool, Vec<PendingMember>)> {
+    if fields.is_empty() || fields.len() > 256 || size > std.i64.MAX.to_u64() || label.is_empty() || label.len() > 256 { return .None }
+    let record = Record { name: identifier(label), size, fields: [], declaration: .Some(tag) }
     let names: Set<str> = Set.new()
-    let types: Vec<(u64, gutted.model.Type, bool)> = []
+    let types: Vec<PendingMember> = []
     for field in fields {
-        if field.bits.is_some() || field.name.is_empty() || field.name.len() > 256 || record.names.contains(field.offset) { return .None }
+        if field.bits.is_some() || field.name.is_empty() || field.name.len() > 256 || is_union && field.offset != 0 { return .None }
+        if !is_union && !types.is_empty() && field.offset <= types[types.len() - 1].offset { return .None }
         let name = identifier(field.name)
         if !names.insert(name.clone()) { return .None }
-        types.push((field.offset, member_element(field.of, mut record, field.offset)?, field.of is .Const(_)))
-        record.names.insert(field.offset, move name)
+        let of = if is_union { scalar_member(field.of)? } else { member_element(field.of, mut record, field.offset)? }
+        types.push(.{ name: move name, offset: field.offset, of: move of, qualified: field.of is .Const(_) })
     }
-    .Some((move record, move types))
+    .Some((move record, is_union, move types))
 }
 
 priv struct PendingLayouts {
@@ -92,21 +104,33 @@ priv fn named_record(
     if defined.lookup(tag) is .Some(layout) { return .Some(layout) }
     if pending.definitions.lookup(tag) is .Some(layout) { return .Some(layout) }
     if pending.active.len() == 8 || pending.active.contains(tag) || pending.remaining == 0 { return .None }
-    let (record, types) = member_layout(mut lens, tag)?
+    let (record, is_union, types) = member_layout(mut lens, tag)?
     if types.len() > pending.remaining { return .None }
     pending.remaining -= types.len()
     pending.active.push(tag)
     let next: u64 = 0
     let alignment: u64 = 1
-    for (offset, field, qualified) in types {
-        let resolved = representation(mut lens, mut aliases, field) ?? field.clone()
+    for field in types {
+        let offset = field.offset
+        let resolved = representation(mut lens, mut aliases, field.of) ?? field.of.clone()
+        if is_union {
+            let of = model_type(scalar_member(resolved)?, 0).ok()?
+            let width = of.size()
+            if width == 0 || width > 8 || record.union_members.contains(width) { return .None }
+            record.union_members.insert(width, UnionMember { name: field.name.clone(), of, read_only: field.qualified || resolved is .Const(_) })
+            record.fields.push((0, of))
+            alignment = std.num.max(alignment, width.to_u64())
+            next = alignment
+            continue
+        }
         if resolved is .Named(name) && !record.arrays.contains(offset) {
-            if array_alias_element(mut lens, name, mut record, offset, qualified) is .Some(element) {
+            if array_alias_element(mut lens, name, mut record, offset, field.qualified) is .Some(element) {
                 resolved = representation(mut lens, mut aliases, element) ?? element
             }
         }
-        let (of, width, align) = if !qualified && !record.arrays.contains(offset) && resolved is .Named(child) {
+        let (of, width, align) = if !field.qualified && !record.arrays.contains(offset) && resolved is .Named(child) {
             let (index, align) = named_record(mut lens, mut aliases, child, mut records, defined, mut pending)?
+            if records[index].is_union() { return .None }
             (CType { base: .Record(index) }, records[index].size, align)
         } else {
             let scalar = model_type(scalar_member(resolved)?, 0).ok()?
@@ -122,6 +146,7 @@ priv fn named_record(
         }
         next = (next + align - 1) / align * align
         if offset != next || next > record.size || width > record.size - next { return .None }
+        record.names.insert(offset, field.name.clone())
         record.fields.push((offset, of))
         next += width
         alignment = std.num.max(alignment, align)
@@ -138,6 +163,7 @@ priv fn named_record(
 priv fn Typing.member_types(t: Typing, f: gutted.ir.Function, record: u32, accesses: [MemoryUse]) -> Option<Map<u32, CType>> {
     let loads: Map<u32, CType> = Map.new()
     for access in accesses {
+        if t.records[record].is_union() && access.size != accesses[0].size { return .None }
         let path = field_path(t.records, record, access.indexing, access.offset, access.size)?
         let leaf = path[path.len() - 1]
         if !access.is_load && leaf.read_only { return .None }
