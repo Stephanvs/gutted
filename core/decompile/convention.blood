@@ -38,8 +38,11 @@ pub struct Convention {
     pub variadic_on_stack: bool = false
     pub long_size: Option<u8> = .None
     pub wide: Option<WideRegisters> = .None
-    /// Validated RV32 ELF with the base ILP32 calling convention and all eight argument registers.
+    /// Validated RV32 ELF with a full-register ILP32 calling convention.
     pub rv32: bool = false
+    /// ABI_FLEN in bytes. Base ILP32 uses zero.
+    pub rv32_float_bytes: Option<u8> = .None
+    rv32_saved_fp: Vec<u64> = []
     /// RV64 widens narrow integers to a word and sign-extends that word to XLEN.
     pub rv64: bool = false
     /// Validated RISC-V ABI_FLEN in bytes. LP64 uses zero. The processor
@@ -58,32 +61,42 @@ pub fn is_i386_cdecl(abi: Convention) -> bool {
 priv fn is_rv32_ilp32(abi: Convention) -> bool {
     if !abi.rv32 || abi.rv64 || abi.word_size != 4 || abi.name != "__stdcall" || abi.long_size != .Some(4) ||
         abi.stack_pointer != 0x2008 || abi.stack_arguments != 0 || abi.popped != 0 || abi.result != 0x2028 ||
-        abi.arguments.len() != 8 || !abi.float_arguments.is_empty() || abi.i386_result_high.is_some() ||
+        abi.arguments.len() != 8 || abi.i386_result_high.is_some() || abi.i386_x87_st0.is_some() ||
         abi.shared_slots || abi.variadic_on_stack || abi.wide.is_some() { return false }
     for i in 0..abi.arguments.len() { if abi.arguments[i] != 0x2028 + i * 4 { return false } }
+    let flen = abi.rv32_float_bytes ?? 0
+    if flen == 0 { return abi.float_arguments.is_empty() }
+    if !(flen is 4 | 8) || abi.float_arguments.len() != 8 { return false }
+    for i in 0..abi.float_arguments.len() { if abi.float_arguments[i] != 0x3050 + i * 8 { return false } }
     true
 }
 
 priv fn uses_float_lane(abi: Convention, width: u8) -> bool {
-    !abi.float_arguments.is_empty() && (!abi.rv64 || width <= (abi.rv64_float_bytes ?? 0))
+    !abi.float_arguments.is_empty() && (!abi.rv32 || width <= (abi.rv32_float_bytes ?? 0)) &&
+        (!abi.rv64 || width <= (abi.rv64_float_bytes ?? 0))
 }
 
 priv fn preserves_register(abi: Convention, offset: u64, size: u32) -> bool {
+    let fp_base = offset & ~7u64
+    if abi.rv32 && abi.rv32_saved_fp.contains(fp_base) {
+        return offset - fp_base + size.to_u64() <= (abi.rv32_float_bytes ?? 0).to_u64()
+    }
     if abi.word_size == 4 {
         let base = offset & ~3u64
         return offset - base + size.to_u64() <= 4 && abi.kept.contains(base)
     }
-    let base = offset & ~7u64
-    abi.kept.contains(base) || offset - base + size.to_u64() <= 4 && abi.rv64_saved_singles.contains(base)
+    abi.kept.contains(fp_base) || offset - fp_base + size.to_u64() <= 4 && abi.rv64_saved_singles.contains(fp_base)
 }
 
-/// A boxed single writes all eight bytes, but a call under LP64F can
-/// invalidate the high half alone. Split before computing any place IDs.
+/// A boxed single writes all eight bytes. Calls under ILP32F or LP64F
+/// can invalidate the high half alone. Split before computing any place IDs.
 priv fn mark_call_clobbers(abi: Convention, mut places: Places) {
     let registers = abi.registers.index
-    if !abi.rv64_saved_singles.is_empty() {
+    let singles = if abi.rv32 && abi.rv32_float_bytes == .Some(4) { abi.rv32_saved_fp.view_of() }
+        else { abi.rv64_saved_singles.view_of() }
+    if !singles.is_empty() {
         for place in move std.mem.take(mut places.ranges) {
-            if place.space == registers && place.size == 8 && abi.rv64_saved_singles.contains(place.offset.to_u64()) {
+            if place.space == registers && place.size == 8 && singles.any({ offset => offset == place.offset.to_u64() }) {
                 places.ranges.push(.{ size: 4, ..place })
                 places.ranges.push(.{ size: 4, offset: place.offset + 4, ..place })
             } else { places.ranges.push(place) }
@@ -173,12 +186,15 @@ priv fn convention_from_library(p: gutted.processors.Processor, abi: gutted.libr
 
 priv const RV32: str = "RISCV:LE:32:default"
 
-/// The processor definition is shared by several ABIs. The ELF flags select ILP32.
+/// The processor definition is shared by several ABIs. The ELF flags select ABI_FLEN.
 priv fn rv32_convention(p: gutted.processors.Processor, abi: gutted.library.Convention) -> Option<Convention> {
     let cpu = abi.machine?
-    // RVC changes instruction encoding. The other flags are outside the base integer ILP32 model.
+    // RVC changes instruction encoding. The next two bits specify the float ABI.
     if cpu.container != .Elf || cpu.number != 243 || cpu.bits != 32 || cpu.big_endian ||
-        cpu.detail & ~1u32 != 0 || p.is_big_endian() { return .None }
+        cpu.detail & ~7u32 != 0 || p.is_big_endian() { return .None }
+    let float_bytes: u8 = match cpu.detail & 6 {
+        0 => 0, 2 => 4, 4 => 8, _ => return .None,
+    }
     let spaces = p.spaces()
     let memory = spaces[p.code_space().index]
     if memory.kind != .Memory || memory.name != "ram" || memory.layout != .Flat ||
@@ -217,10 +233,32 @@ priv fn rv32_convention(p: gutted.processors.Processor, abi: gutted.library.Conv
     for offset in kept { if !abi.preserved.contains(.{ space: registers, offset, size: 4 }) { return .None } }
     if abi.preserved.any({ v => v.space == registers && v.offset >= 0x2000 && v.offset < 0x2080 &&
         (v.size != 4 || !kept.contains(v.offset)) }) { return .None }
+    let float_arguments: Vec<u64> = []
+    let saved_fp: Vec<u64> = []
+    if float_bytes != 0 {
+        if abi.float_arguments.len() != 8 { return .None }
+        for i in 0u64..8 {
+            let offset = 0x3050 + i * 8
+            let expected = gutted.pcode.Varnode { space: registers, offset, size: 8 }
+            if p.register_named("fa$i") != .Some(expected) || abi.float_arguments[i] != expected { return .None }
+            float_arguments.push(offset)
+        }
+        if abi.float_result != .Some(abi.float_arguments[0]) { return .None }
+        for i in 0u64..12 {
+            let offset = (if i < 2 { 0x3040u64 } else { 0x3080 }) + i * 8
+            if !register_is(p, registers, "fs$i", offset) ||
+                !abi.preserved.contains(.{ space: registers, offset, size: 8 }) { return .None }
+            saved_fp.push(offset)
+        }
+        if abi.preserved.any({ v => v.space == registers && v.offset >= 0x3000 && v.offset < 0x3100 &&
+            (v.size != 8 || !saved_fp.contains(v.offset)) }) { return .None }
+        if float_bytes == 8 { kept.append_cloned(saved_fp) }
+    }
     .Some(Convention {
         name: abi.name.clone(), word_size: 4, registers, result: arguments[0], arguments: move arguments,
         stack_pointer: sp.offset, link_register: .Some(link), kept: move kept, popped: 0, stack_arguments: 0,
-        long_size: .Some(4), rv32: true
+        long_size: .Some(4), rv32: true, rv32_float_bytes: .Some(float_bytes),
+        float_arguments: move float_arguments, rv32_saved_fp: move saved_fp
     })
 }
 

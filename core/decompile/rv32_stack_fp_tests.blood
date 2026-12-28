@@ -1,0 +1,104 @@
+namespace gutted.decompile
+
+priv fn rv32_stack_fp_signature(abi: Convention, words: u64 = 9) -> BoundSignature fails { NotFound } {
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "", of: .Float(4) } for _ in 0u64..8]
+    for _ in 0..words { parameters.push(.{ name: "", of: .Integer { size: 4, signed: false } }) }
+    parameters.push(.{ name: "value", of: .Float(8) })
+    bind_signature(abi, .{ result: .Float(8), parameters: move parameters }).ok() ?? fail NotFound {}
+}
+
+priv fn rv32_stack_fp_address(mut f: gutted.ir.Function, sp: gutted.ir.ValueId, offset: u64) -> gutted.ir.ValueId {
+    let delta = f.push(.Constant, 4, [], offset, gutted.ir.NOWHERE)
+    f.push(.Add, 4, [sp, delta], 0, gutted.ir.NOWHERE)
+}
+
+test "RV32 hard-float promotes a stacked double through one whole read or two words" {
+    let rules = gutted.ir.Rules.new(false)?
+    for flen in [4u8, 8] {
+        let abi = rv32_float_binding_abi(flen)
+        let bound = rv32_stack_fp_signature(abi)?
+        assert bound.arguments[17] == (.Stack(8), 8)
+        assert bound.wide_stack == [WideStack { offset: 8, parameter: 17, width: 8 }]
+        for whole in [true, false] {
+            let f = gutted.ir.Function.new(0x20)
+            let sp = f.input(.StackPointer, 4)
+            let origin = f.one_origin(0x20)
+            let address = rv32_stack_fp_address(mut f, sp, 8)
+            let first = f.push(.Load, if whole { 8 } else { 4 }, [address], 0, origin)
+            let effects: Vec<gutted.ir.ValueId> = [first]
+            let result = if whole { first } else {
+                let high_at = rv32_stack_fp_address(mut f, sp, 12)
+                let high = f.push(.Load, 4, [high_at], 0, origin)
+                effects.push(high)
+                let lo = resized(mut f, first, 8, origin)
+                let hi = resized(mut f, high, 8, origin)
+                let shift = f.push(.Constant, 8, [], 32, origin)
+                let upper = f.push(.Shl, 8, [hi, shift], 0, origin)
+                f.push(.Or, 8, [lo, upper], 0, origin)
+            }
+            f.float_result = .Some(8)
+            f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(result) } })
+            let original = f.clone()
+            assert f.faults() == [] && promote_stack(mut f, abi, [0], false, bound.wide_stack)
+            f = f.simplify(rules)
+            assert f.faults() == [] && f.blocks[0].effects.is_empty()
+            assert stack_pair_live_inputs(f) == [(gutted.ir.Input.Parameter(17), 8u8)] && f.float_result == .Some(8)
+            for (stack, bits) in [(0x1000u64, 0x8000_0000_0000_0000u64), (0xffff_fff0, 0x7ff8_abcd_1234_5678)] {
+                let before = gutted.ir.World.new()
+                let after = gutted.ir.World.new()
+                before.store(stack + 8, 8, bits)
+                let expected = gutted.ir.Outcome.Returned(.Some(bits))
+                assert original.run([stack], mut before, 1) == expected
+                assert f.run([stack, bits], mut after, 1) == expected
+            }
+        }
+    }
+}
+
+test "RV32 whole double reads see a promoted word overwrite" {
+    let abi = rv32_float_binding_abi(8)
+    let bound = rv32_stack_fp_signature(abi)?
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let origin = f.one_origin(0x20)
+    let pair = rv32_stack_fp_address(mut f, sp, 8)
+    let upper = rv32_stack_fp_address(mut f, sp, 12)
+    let replacement = f.push(.Constant, 4, [], 0x4009_21fb, origin)
+    let write = f.push(.Store, 0, [upper, replacement], 0, origin)
+    let read = f.push(.Load, 8, [pair], 0, origin)
+    f.blocks.push(.{ effects: [write, read], end: .Return { value: .Some(read) } })
+    assert promote_stack(mut f, abi, [0], false, bound.wide_stack)
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults() == [] && f.blocks[0].effects.is_empty()
+    let world = gutted.ir.World.new()
+    assert f.run([0x1000, 0x89ab_cdef_5444_2d18], mut world, 1) == .Returned(.Some(0x4009_21fb_5444_2d18))
+}
+
+test "RV32 keeps whole reads that lack an ordinary aligned private double slot" {
+    let abi = rv32_float_binding_abi(8)
+    for case in ["split", "unbound", "shifted", "observable", "overlap"] {
+        let bound = rv32_stack_fp_signature(abi, if case == "split" { 7 } else { 9 })?
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let origin = f.one_origin(0x20)
+        let offset: u64 = if case == "split" || case == "unbound" { 0 } else if case == "shifted" { 12 } else { 8 }
+        let address = rv32_stack_fp_address(mut f, sp, offset)
+        let effects: Vec<gutted.ir.ValueId> = []
+        if case == "overlap" {
+            let overlap = rv32_stack_fp_address(mut f, sp, 14)
+            let bits = f.push(.Constant, 4, [], 0x4433_2211, origin)
+            effects.push(f.push(.Store, 0, [overlap, bits], 0, origin))
+        }
+        let read = f.push(.Load, 8, [address], 0, origin)
+        if case == "observable" { f.mark_volatile(read) }
+        effects.push(read)
+        f.blocks.push(.{ effects: effects.clone(), end: .Return { value: .Some(read) } })
+        assert f.faults() == [] && !promote_stack(mut f, abi, [0], false, bound.wide_stack)
+        assert f.blocks[0].effects == effects && f.inputs == [.StackPointer]
+        if case == "overlap" {
+            let world = gutted.ir.World.new()
+            world.store(0xffff_fff8, 8, 0x4009_21fb_5444_2d18)
+            assert f.run([0xffff_fff0], mut world, 1) == .Returned(.Some(0x2211_21fb_5444_2d18))
+        }
+    }
+}

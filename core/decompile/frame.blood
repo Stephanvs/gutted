@@ -29,13 +29,13 @@ priv fn promote_stack(
     let order = f.order()
     let i386_stack: [I386StackArgument] = if convention.rv32 { [] } else { cdecl_stack }
     let spills = if is_i386_cdecl(convention) { i386_wide_spills(f, order) } else { [] }
-    let rv32_stack: [WideStack] = if convention.rv32 && convention.word_size == 4 && convention.stack_arguments == 0 {
-        wide_stack
-    } else { [] }
+    let rv32 = convention.rv32 && convention.word_size == 4 && convention.stack_arguments == 0
+    let rv32_stack: [WideStack] = if rv32 { wide_stack } else { [] }
     if select_stack_pairs(mut f, order, rv32_stack, i386_stack) { return true }
-    let retained = retained_stack_ranges(f, order, i386_stack, spills, rv32_stack)
+    let rv32_spills = if rv32 { rv32_wide_spills(f, order) } else { [] }
+    let retained = retained_stack_ranges(f, order, i386_stack, spills, rv32_stack, rv32_spills)
     if retained == [ALL_STACK_SLOTS] { return false }
-    drop_padding(mut f, convention, order, retained, keep_lanes, i386_stack, spills, rv32_stack)
+    drop_padding(mut f, convention, order, retained, keep_lanes, i386_stack, spills, rv32_stack, rv32_spills)
     let (values, _) = f.live_values(order)
     let objects = frame_objects(f, order, values, saved, retained, i386_stack, rv32_stack)
     let accesses: Vec<(u32, i64, u32)> = []
@@ -129,6 +129,67 @@ priv fn i386_wide_spills(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> V
     reloaded.sort()
     reloaded.dedup()
     reloaded
+}
+
+/// Below an aligned RV32 entry SP, each eight-byte-aligned pair is contiguous
+/// even at address zero. Accept a reload only after all of its words were
+/// written in this block. Store-only slots can be discarded by promotion.
+priv fn rv32_wide_spills(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> Vec<i64> {
+    let pairs: Vec<i64> = []
+    for block in order {
+        for id in f.blocks[block.index].effects {
+            if memory_access_width(f, id) != .Some(8) || retains_memory_access(f, id) { continue }
+            let address = f.arg(id, 0)
+            if f.width(address) != 4 { continue }
+            let offset = frame_offset(f, address) ?? continue
+            if offset <= -8 && offset % 8 == 0 { pairs.push(offset) }
+        }
+    }
+    if pairs.is_empty() || !private_spill_frame(f) { return [] }
+    pairs.sort()
+    pairs.dedup()
+
+    let rejected: Set<i64> = Set.new()
+    for block in order {
+        let written: Map<i64, u8> = Map.new()
+        for id in f.blocks[block.index].effects {
+            let op = f.op(id)
+            if op is .Named { return [] }
+            if op is .Call {
+                let kept: Map<i64, u8> = Map.new()
+                if f.calls.get_view(f.values[id.index].number) is .Some(site) && site.preserved_frame_from is .Some(limit) {
+                    for start in written.keys_view() {
+                        if start >= limit { kept.insert(start, written.lookup(start) ?? 0) }
+                    }
+                }
+                written = move kept
+                continue
+            }
+            let width = memory_access_width(f, id) ?? continue
+            let address = f.arg(id, 0)
+            if f.width(address) != 4 { return [] }
+            // A fixed-address literal is separate from the private frame.
+            if op == .Load && f.constant(address).is_some() && !retains_memory_access(f, id) { continue }
+            let offset = frame_offset(f, address) ?? return []
+            let end = offset + width.to_i64()
+            if end > I386_FRAME_LIMIT { return [] }
+            let at = pairs.view_of().partition_point { start => start + 8 <= offset }
+            for start in pairs.view_of()[at..] {
+                if start >= end { break }
+                let words: u8 = if width == 8 && offset == start { 3 }
+                    else if width == 4 && offset == start { 1 }
+                    else if width == 4 && offset == start + 4 { 2 } else { 0 }
+                let initialized = written.lookup(start) ?? 0
+                if words == 0 || retains_memory_access(f, id) || op is .Load && (initialized & words) != words {
+                    let _ = rejected.insert(start)
+                } else if op is .Store {
+                    written.insert(start, initialized | words)
+                }
+            }
+        }
+    }
+    pairs.retain({ offset => !rejected.contains(offset) })
+    move pairs
 }
 
 /// RV32 passes narrow scalars as extended words on the stack. Seed the
@@ -228,7 +289,7 @@ priv fn retains_memory_access(f: gutted.ir.Function, id: gutted.ir.ValueId) -> b
 /// including direct accesses that overlap them or one another.
 priv fn retained_stack_ranges(
     f: gutted.ir.Function, order: [gutted.ir.BlockId], i386_stack: [I386StackArgument] = [], spills: [i64] = [],
-    rv32_stack: [WideStack] = [],
+    rv32_stack: [WideStack] = [], rv32_spills: [i64] = [],
 ) -> Vec<(i64, i64)> {
     let bounds: Vec<(i64, i64)> = []
     for part in rv32_stack {
@@ -271,8 +332,8 @@ priv fn retained_stack_ranges(
                         }
                     }
                     // An exact pair on the aligned RV32 entry stack cannot cross address zero.
-                    let aligned_pair = width == 8 && offset % 8 == 0 &&
-                        rv32_stack.any({ part => part.offset == offset && part.width == 8 && !part.upper_only })
+                    let aligned_pair = width == 8 && offset % 8 == 0 && (has_wide_spill(rv32_spills, offset) ||
+                        rv32_stack.any({ part => part.offset == offset && part.width == 8 && !part.upper_only }))
                     if !retained && (contiguous || aligned_pair || end <= floor_to(offset, 4) + 4) { continue }
                 }
                 bounds.push((offset, end))
@@ -751,14 +812,14 @@ priv fn incoming_index_limit(f: gutted.ir.Function, positions: [u32], join: u32,
 /// Removes stores of registers that hold nothing to the frame. Compilers push any register to make room.
 priv fn drop_padding(
     mut f: gutted.ir.Function, convention: Convention, order: [gutted.ir.BlockId], retained: [(i64, i64)], keep_lanes: bool,
-    i386_stack: [I386StackArgument], spills: [i64], rv32_stack: [WideStack],
+    i386_stack: [I386StackArgument], spills: [i64], rv32_stack: [WideStack], rv32_spills: [i64],
 ) {
     for block in order {
         let effects = std.mem.take(mut f.blocks[block.index].effects)
         for effect in effects {
             let is_padding = f.op(effect) is .Store && !retains_memory_access(f, effect) &&
                 frame_offset(f, f.arg(effect, 0)) is .Some(offset) &&
-                !has_wide_spill(spills, offset) &&
+                !has_wide_spill(spills, offset) && !has_wide_spill(rv32_spills, floor_to(offset, 8)) &&
                 !i386_stack.any({ part => part.offset <= offset && offset < part.offset + 8 }) &&
                 !rv32_stack.any({ part => part.offset <= offset && offset < wide_stack_end(part) }) &&
                 (retained.is_empty() || slot_of(f, effect, retained).is_some()) &&

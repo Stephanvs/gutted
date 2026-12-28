@@ -1,0 +1,136 @@
+namespace gutted.decompile
+
+priv fn rv32_private_pair_address(mut f: gutted.ir.Function, sp: gutted.ir.ValueId, offset: i64) -> gutted.ir.ValueId {
+    let delta = f.push(.Constant, 4, [], offset.to_u64() & 0xffff_ffff, gutted.ir.NOWHERE)
+    f.push(.Add, 4, [sp, delta], 0, gutted.ir.NOWHERE)
+}
+
+test "RV32 private aligned double saves disappear when only the return restore read them" {
+    let abi = rv32_float_binding_abi(8)
+    abi.rv32_saved_fp = [0x3040]
+    let rules = gutted.ir.Rules.new(false)?
+    for (width, math) in [(4u8, gutted.ir.Op.FloatSub), (8, .FloatAdd)] {
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let fs0 = f.input(.Register(0x3040), 8)
+        let bias = f.input(.Register(0x3060), width)
+        let slot = rv32_private_pair_address(mut f, sp, -16)
+        let save = f.push(.Store, 0, [slot, fs0], 0, f.one_origin(0x20))
+        f.calls.push(.{ target: .Some(0x1000), instruction: 0x24 })
+        let call = f.push(.Call, width, [], 0, f.one_origin(0x24))
+        let result = f.push(math, width, [call, bias], 0, f.one_origin(0x28))
+        let restore = f.push(.Load, 8, [slot], 0, f.one_origin(0x2c))
+        f.blocks.push(.{ effects: [save, call, result, restore], end: .Return { value: .Some(result) } })
+        f = f.simplify(rules)
+        assert [f.op(id) for id in f.blocks[0].effects] == [gutted.ir.Op.Store, .Call, math]
+        assert promote_stack(mut f, abi, [0])
+        f = f.simplify(rules)
+        assert f.faults() == [] && [f.op(id) for id in f.blocks[0].effects] == [gutted.ir.Op.Call, math]
+    }
+}
+
+test "RV32 retains double spills with unproven initialization or overlapping evidence" {
+    let abi = rv32_float_binding_abi(4)
+    for reason in ["missing high", "early word", "volatile word", "escape", "shifted", "call between", "unknown", "wrap"] {
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let base: i64 = if reason == "wrap" { -4 } else { -16 }
+        let slot = rv32_private_pair_address(mut f, sp, base)
+        let high = rv32_private_pair_address(mut f, sp, base + 4)
+        let origin = f.one_origin(0x20)
+        let whole = f.push(.Constant, 8, [], 0x89ab_cdef_1234_5678, origin)
+        let word = f.push(.Constant, 4, [], 0x4455_6677, origin)
+        let write = f.push(.Store, 0, [slot, if reason == "missing high" { word } else { whole }], 0, origin)
+        let effects: Vec<gutted.ir.ValueId> = []
+        if reason == "early word" { effects.push(f.push(.Load, 4, [high], 0, origin)) }
+        effects.push(write)
+        if reason == "volatile word" {
+            let part = f.push(.Store, 0, [high, word], 0, f.one_origin(0x24))
+            f.mark_volatile(part)
+            effects.push(part)
+        } else if reason == "escape" || reason == "call between" {
+            f.calls.push(.{ target: .Some(0x1000), instruction: 0x24 })
+            let args: Vec<gutted.ir.ValueId> = if reason == "escape" { [high] } else { [] }
+            effects.push(f.push(.Call, 0, args, 0, f.one_origin(0x24)))
+        } else if reason == "shifted" || reason == "unknown" || reason == "wrap" {
+            let at = if reason == "shifted" { rv32_private_pair_address(mut f, sp, base + 6) }
+                else if reason == "unknown" { f.input(.Register(0x201c), 4) } else { high }
+            effects.push(f.push(.Store, 0, [at, word], 0, f.one_origin(0x24)))
+        }
+        let read = f.push(.Load, 8, [slot], 0, f.one_origin(0x28))
+        effects.push(read)
+        f.blocks.push(.{ effects: effects.clone(), end: .Return { value: .Some(read) } })
+        assert f.faults() == [] && !promote_stack(mut f, abi, [0])
+        assert f.blocks[0].effects == effects
+        if reason == "wrap" {
+            let world = gutted.ir.World.new()
+            assert f.run([0], mut world, 1) == .Returned(.Some(0x89ab_cdef_1234_5678))
+            assert world.load(0, 4) == 0x4455_6677
+        }
+    }
+}
+
+test "RV32 reads both initialized stack words and later extracts a whole spill by words" {
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let source = f.input(.Parameter(0), 8)
+    let slot = rv32_private_pair_address(mut f, sp, -16)
+    let high_at = rv32_private_pair_address(mut f, sp, -12)
+    let origin = f.one_origin(0x20)
+    let shift = f.push(.Constant, 8, [], 32, origin)
+    let upper = f.push(.Shr, 8, [source, shift], 0, origin)
+    let lo = f.push(.Truncate, 4, [source], 0, origin)
+    let hi = f.push(.Truncate, 4, [upper], 0, origin)
+    let save_lo = f.push(.Store, 0, [slot, lo], 0, origin)
+    let save_hi = f.push(.Store, 0, [high_at, hi], 0, origin)
+    let old = f.push(.Load, 8, [slot], 0, origin)
+    let result = f.push(.FloatNegate, 8, [old], 0, origin)
+    let save = f.push(.Store, 0, [slot, result], 0, origin)
+    let read_lo = f.push(.Load, 4, [slot], 0, origin)
+    let read_hi = f.push(.Load, 4, [high_at], 0, origin)
+    let bottom = resized(mut f, read_lo, 8, origin)
+    let top = resized(mut f, read_hi, 8, origin)
+    let shifted = f.push(.Shl, 8, [top, shift], 0, origin)
+    let returned = f.push(.Or, 8, [bottom, shifted], 0, origin)
+    f.blocks.push(.{ effects: [save_lo, save_hi, old, result, save, read_lo, read_hi], end: .Return { value: .Some(returned) } })
+    let original = f.clone()
+    assert f.faults() == [] && promote_stack(mut f, rv32_float_binding_abi(4), [0])
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults() == [] && f.blocks[0].effects.len() == 1
+    let negate = f.blocks[0].effects[0]
+    assert f.op(negate) == .FloatNegate && f.op(f.arg(negate, 0)) == .Input
+    assert f.blocks[0].end == .Return { value: .Some(negate) }
+    for stack in [0x1000u64, 0] {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        let inputs = [stack, 0x4009_21fb_5444_2d18u64]
+        let expected = gutted.ir.Outcome.Returned(.Some(0xc009_21fb_5444_2d18))
+        assert original.run(inputs, mut before, 1) == expected
+        assert f.run(inputs, mut after, 1) == expected
+    }
+}
+
+test "RV32 keeps double spills across a verified call only above its outgoing words" {
+    let abi = rv32_float_binding_abi(4)
+    for (first, safe) in [(-16i64, true), (-24, true), (-12, false), (-8, false)] {
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let value = f.input(.Parameter(0), 8)
+        let slot = rv32_private_pair_address(mut f, sp, -16)
+        let store = f.push(.Store, 0, [slot, value], 0, f.one_origin(0x20))
+        f.calls.push(.{ target: .Some(0x1000), instruction: 0x24, preserved_frame_from: .Some(first) })
+        let call = f.push(.Call, 0, [], 0, f.one_origin(0x24))
+        let load = f.push(.Load, 8, [slot], 0, f.one_origin(0x28))
+        f.blocks.push(.{ effects: [store, call, load], end: .Return { value: .Some(load) } })
+        assert f.faults().is_empty() && promote_stack(mut f, abi, [0]) == safe
+        if safe {
+            f = f.simplify(gutted.ir.Rules.new(false)?)
+            assert f.faults().is_empty() && f.blocks[0].effects.len() == 1
+            assert f.op(f.blocks[0].effects[0]) == .Call
+            let .Return { value: .Some(result) } = f.blocks[0].end else { fail NotFound {} }
+            assert f.op(result) == .Input && f.inputs[f.values[result.index].number] == .Parameter(0)
+        } else {
+            assert f.blocks[0].effects == [store, call, load]
+        }
+    }
+}

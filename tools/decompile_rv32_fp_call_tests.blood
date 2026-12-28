@@ -1,0 +1,194 @@
+namespace gutted.tools.decompile
+
+priv const RV32_FP_CALL_ENTRY: u64 = 0x1000
+priv const RV32_FP_CALL_TARGET: u64 = 0x1040
+
+priv fn rv32_fp_call_program(caller: [u32], callee: [u32], name: str, move known: gutted.model.Prototype) -> gutted.model.Program {
+    let words = caller.to_vec()
+    while 4 * words.len() < RV32_FP_CALL_TARGET - RV32_FP_CALL_ENTRY { words.push(0) }
+    for word in callee { words.push(word) }
+    let bytes: Vec<u8> = []
+    for word in words { for byte in 0u32..4 { bytes.push((word >> (8 * byte)).to_u8()) } }
+    let entry = gutted.model.Address.new(RV32_FP_CALL_ENTRY)
+    let target = gutted.model.Address.new(RV32_FP_CALL_TARGET)
+    code_fragment(move bytes, [
+        .Function(entry), .Prototype { at: entry, prototype: known.clone() },
+        .Function(target), .Name { at: target, name: .{ text: name.clone(), role: .Function } },
+        .Prototype { at: target, prototype: move known },
+    ])
+}
+
+priv fn rv32_fp_typed_call(
+    d: gutted.decompile.Decompiler, program: gutted.model.Program, site: u64, tail: bool, result: u8, arguments: [u8],
+) -> (gutted.ir.Function, gutted.ir.ValueId) fails { NotFound } {
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), RV32_FP_CALL_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+    assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+    let call = register_call_instruction(f, site) ?? fail NotFound {}
+    assert f.calls[0].target == .Some(RV32_FP_CALL_TARGET) && f.calls[0].is_jump == tail
+    assert !f.instructions.contains(RV32_FP_CALL_TARGET) && f.float_result == .Some(result)
+    assert f.width(call) == result && [f.width(arg) for arg in f.args(call)] == arguments.to_vec()
+    (move f, call)
+}
+
+priv fn rv32_fp_call_run(f: gutted.ir.Function, bindings: [(gutted.ir.Input, u64)], widths: [u8], expected: [u64]) -> (gutted.ir.Outcome, u64) {
+    let inputs = [if input is .StackPointer { 0x8000u64 }
+        else if bindings.find_index({ binding => binding.0 == input }) is .Some(i) { bindings[i].1 }
+        else { 0u64 } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.counted.insert(RV32_FP_CALL_TARGET, widths.to_vec())
+    let result = f.run(inputs, mut world, 32)
+    assert world.calls.len() == 1 && world.calls[0].arguments == expected.to_vec()
+    (result, world.calls[0].answer)
+}
+
+priv fn rv32_fp_machine_call(
+    p: gutted.processors.Processor, program: gutted.model.Program, registers: [(str, u64)],
+    split: bool = false, stack_high: u64 = 0,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    let bytes: [u8; 128] = [0; 128]
+    let lens = gutted.model.Lens.new(program)
+    let length = lens.read(gutted.model.Address.new(RV32_FP_CALL_ENTRY), mut bytes[..])
+    e.state.write(.{ space: ram, offset: RV32_FP_CALL_ENTRY, size: length.to_u32() }, bytes[..length])?
+    let ra = p.register_named("ra") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let s0 = p.register_named("s0") ?? fail NotFound {}
+    e.state.set(ra, 0x2000)?
+    e.state.set(sp, 0x8000)?
+    e.state.set(s0, 0xabcd)?
+    if split { e.state.set(.{ space: ram, offset: 0x8000, size: 4 }, stack_high)? }
+    for (name, bits) in registers { e.state.set(p.register_named(name) ?? fail NotFound {}, bits)? }
+    e.jump(p, RV32_FP_CALL_ENTRY)
+    e.finish_at(0x2000)
+    assert e.run(p, 32) == .Finished
+    assert e.state.get(sp) == .Some(0x8000) && e.state.get(s0) == .Some(0xabcd)
+    if !split { return e.state.get(p.register_named("fa0") ?? fail NotFound {}) ?? fail NotFound {} }
+    let low = e.state.get(p.register_named("a0") ?? fail NotFound {}) ?? fail NotFound {}
+    let high = e.state.get(p.register_named("a1") ?? fail NotFound {}) ?? fail NotFound {}
+    low | (high << 32)
+}
+
+priv fn rv32_fp_call_source(
+    answer: gutted.decompile.Decompiled, name: str, result: u8, parameters: [gutted.decompile.CType],
+) {
+    let of = gutted.decompile.CType.floating(result)
+    assert answer.troubles.is_empty() && answer.tree.result == of
+    assert [answer.tree.variables[id.index].of for id in answer.tree.parameters] == parameters.to_vec()
+    assert answer.tree.expressions.any({ expression =>
+        expression.form is .Call { name: called, at: .Some(target), arguments } && called == name && target == RV32_FP_CALL_TARGET &&
+        expression.of == of && [answer.tree.type_of(arg) for arg in arguments] == parameters.to_vec()
+    })
+}
+
+test "RV32 direct typed calls forward fa0 and use the returned floating lane" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("RISCV:LE:32:default")?
+        for (flags, width, negate, add) in [
+            (2u32, 4u8, 0x20a5_1553u32, 0x00a5_0553u32),
+            (4, 4, 0x20a5_1553, 0x00a5_0553),
+            (4, 8, 0x22a5_1553, 0x02a5_0553),
+        ] {
+            let d = rv32_machine_decompiler(p, flags)?
+            let program = rv32_fp_call_program([
+                0xff01_0113, 0x0081_2623, 0x0000_8413, // allocate 16 bytes, save s0, copy ra into s0
+                0x0340_00ef, negate,                 // jal ra,0x1040; fneg.s/d fa0,fa0
+                0x0004_0093, 0x00c1_2403, 0x0101_0113, 0x0000_8067, // restore ra/s0 and return
+            ], [add, 0x0000_8067], "rv32_fp_scale", .{ result: .Float(width), parameters: [
+                .{ name: "value", of: .Float(width) },
+            ] })
+            let (f, call) = rv32_fp_typed_call(d, program, 0x100c, false, width, [width])?
+            let fa0 = gutted.ir.Input.Register(d.convention.float_arguments[0])
+            let arg = f.arg(call, 0)
+            assert f.op(arg) == .Input && f.inputs[f.values[arg.index].number] == fa0
+            let sign = gutted.ir.sign_of(width)
+            let one = if width == 4 { 0x3f80_0000u64 } else { 0x3ff0_0000_0000_0000u64 }
+            for value in [one, sign] {
+                let (outcome, answer) = rv32_fp_call_run(f, [(fa0, value)], [width], [value])
+                assert outcome == .Returned(.Some((answer & gutted.ir.mask_of(width)) ^ sign))
+            }
+            let box = if width == 4 { 0xffff_ffff_0000_0000u64 } else { 0u64 }
+            let negative_two = if width == 4 { 0xc000_0000u64 } else { 0xc000_0000_0000_0000u64 }
+            assert rv32_fp_machine_call(p, program, [("fa0", box | one)])? == (box | negative_two)
+            assert rv32_fp_machine_call(p, program, [("fa0", box | sign)])? == box
+            let answer = d.pseudocode(mut gutted.model.Lens.new(program), RV32_FP_CALL_ENTRY)
+            rv32_fp_call_source(answer, "rv32_fp_scale", width, [gutted.decompile.CType.floating(width)])
+            assert answer.text.text.contains("rv32_fp_scale(value)")
+        }
+    } }
+}
+
+test "RV32 typed tail calls forward a ninth single through a0 after fa0 to fa7" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("RISCV:LE:32:default")?
+        for flags in [2u32, 4] {
+            let d = rv32_machine_decompiler(p, flags)?
+            let program = rv32_fp_call_program([0x0400_006f], [
+                0xf005_0553, 0x00a5_0553, 0x0000_8067, // fmv.w.x fa0,a0; fadd.s fa0,fa0,fa0; ret
+            ], "rv32_fp_twice_ninth", .{ result: .Float(4), parameters: [
+                .{ name: "value$i", of: .Float(4) } for i in 0u64..9
+            ] })
+            let values = [0x3f80_0000u64, 0x4000_0000, 0x4040_0000, 0x4080_0000,
+                0x40a0_0000, 0x40c0_0000, 0x40e0_0000, 0x4100_0000, 0xc020_0000]
+            let widths = [4u8 for _ in values]
+            let (f, call) = rv32_fp_typed_call(d, program, RV32_FP_CALL_ENTRY, true, 4, widths)?
+            let bindings: Vec<(gutted.ir.Input, u64)> = []
+            for i in 0u64..9 {
+                let input = gutted.ir.Input.Register(if i == 8 { d.convention.arguments[0] } else { d.convention.float_arguments[i] })
+                let arg = f.arg(call, i.to_u32())
+                assert f.op(arg) == .Input && f.inputs[f.values[arg.index].number] == input
+                bindings.push((input, values[i]))
+            }
+            let (outcome, result) = rv32_fp_call_run(f, bindings, widths, values)
+            assert outcome == .Returned(.Some(result & 0xffff_ffff))
+            let registers: Vec<(str, u64)> = [("fa$i", values[i] | 0xffff_ffff_0000_0000) for i in 0u64..8]
+            registers.push(("a0", values[8]))
+            assert rv32_fp_machine_call(p, program, registers)? == 0xffff_ffff_c0a0_0000
+            let answer = d.pseudocode(mut gutted.model.Lens.new(program), RV32_FP_CALL_ENTRY)
+            let singles = [gutted.decompile.CType.floating(4) for _ in values]
+            rv32_fp_call_source(answer, "rv32_fp_twice_ninth", 4, singles)
+            assert answer.text.text.contains("return rv32_fp_twice_ninth(value0, value1, value2, value3, value4, value5, value6, value7, value8);")
+        }
+    } }
+}
+
+test "RV32 direct call forwards one double from a7 and SP or fa0 and returns both words" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("RISCV:LE:32:default")?
+        for flags in [0u32, 2, 4] {
+            let d = rv32_machine_decompiler(p, flags)?
+            let split = flags != 4
+            let caller: Vec<u32> = [0xff01_0113, 0x0081_2623, 0x0000_8413] // save s0; mv s0,ra
+            if split { caller.append_copy([0x0101_2283, 0x0051_2023]) } // lw t0,16(sp); sw t0,0(sp)
+            let site = RV32_FP_CALL_ENTRY + 4 * caller.len()
+            caller.push(if split { 0x02c0_00ef } else { 0x0340_00ef }) // jal ra,0x1040
+            caller.append_copy([0x0004_0093, 0x00c1_2403, 0x0101_0113, 0x0000_8067])
+            // Return the declared double through a0:a1 or fa0.
+            let callee: Vec<u32> = if split { [0x0008_8513, 0x0001_2583, 0x0000_8067] } else { [0x0000_8067] }
+            let parameters: Vec<gutted.model.Parameter> = [.{ name: "word$i", of: .Integer { size: 4, signed: false } } for i in 0u64..7]
+            parameters.push(.{ name: "wide", of: .Float(8) })
+            let program = rv32_fp_call_program(caller, callee, "rv32_fp_keep_double", .{ result: .Float(8), parameters: move parameters })
+            let widths: [u8; 8] = [4, 4, 4, 4, 4, 4, 4, 8]
+            let (f, _) = rv32_fp_typed_call(d, program, site, false, 8, widths)?
+            let wide: gutted.ir.Input = if split { .Parameter(7) } else { .Register(d.convention.float_arguments[0]) }
+            assert f.inputs.contains(wide)
+            for value in [0x3ff8_abcd_1234_5678u64, 0xc004_0000_fedc_ba98] {
+                let bindings: Vec<(gutted.ir.Input, u64)> = [(.Register(d.convention.arguments[i]), 13 + i) for i in 0u64..7]
+                bindings.push((wide, value))
+                let expected = [binding.1 for binding in bindings]
+                let (outcome, result) = rv32_fp_call_run(f, bindings, widths, expected)
+                assert outcome == .Returned(.Some(result))
+                let registers: Vec<(str, u64)> = [("a$i", 13 + i) for i in 0u64..7]
+                if split { registers.push(("a7", value & 0xffff_ffff)) }
+                else { registers.push(("fa0", value)) }
+                assert rv32_fp_machine_call(p, program, registers, split, value >> 32)? == value
+            }
+            let answer = d.pseudocode(mut gutted.model.Lens.new(program), RV32_FP_CALL_ENTRY)
+            let types: Vec<gutted.decompile.CType> = [gutted.decompile.CType.integer(4, false) for _ in 0u64..7]
+            types.push(gutted.decompile.CType.floating(8))
+            rv32_fp_call_source(answer, "rv32_fp_keep_double", 8, types)
+            assert answer.text.text.contains("rv32_fp_keep_double(word0, word1, word2, word3, word4, word5, word6, wide)")
+        }
+    } }
+}

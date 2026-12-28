@@ -21,6 +21,7 @@ priv struct Listing {
 priv struct Decoded {
     address: u64
     decoded: bool = false
+    length: u32 = 0
     first: u32 = 0
     end: u32 = 0
     fusion: Option<ScalarFusion> = .None
@@ -102,7 +103,7 @@ priv fn list_code(
             scalar_fusion(p, mut instruction, bytes[..count], listing.code, first)
         } else { .None }
         listing.by_address.insert(at, listing.instructions.len().to_u32())
-        listing.instructions.push(Decoded { address: at, decoded: true, first, end: listing.code.ops.len().to_u32(), next: flow.next, fusion })
+        listing.instructions.push(Decoded { address: at, decoded: true, length: instruction.length(), first, end: listing.code.ops.len().to_u32(), next: flow.next, fusion })
         for target in targets {
             if flow.kind is .Jump | .ConditionalJump && !mode.is_elsewhere(mut lens, address, target.offset) { open.push(target.offset) }
         }
@@ -207,6 +208,8 @@ priv struct Lifter {
     integer_result_width: Option<u8> = .None
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
+    /// Entry SP for each direct RV32 call, before any register clobbers.
+    call_stacks: Map<u64, gutted.ir.ValueId> = Map.new()
     consumed: Map<u64, I386Word> = Map.new()
     spaces: Vec<gutted.pcode.Space>
 }
@@ -218,6 +221,42 @@ priv fn lift(
     keep_unused_reads: bool, keep_unused_divisions: bool, calls: Map<u64, u64>, consumed: Map<u64, I386Word> = Map.new(),
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
     let listing = list_code(mut lens, p, address, jumps, calls, mode)
+    let (l, link, order, exits) = lift_registers(mut lens, p, convention, address, move listing, extra, entry, mut troubles, consumed)?
+    let stack_width = convention.word_size
+    let outside = if convention.rv32 && entry is .Some(bound) {
+        argument_pointer_accesses(mut lens, l.f, bound, stack_width)
+    } else { Set.new() }
+    mark_volatile_parameters(mut lens, mut l.f, convention, outside)
+    if mode is .Decompile(_) { mark_volatile_accesses(mut lens, mut l.f) }
+    if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(mut lens, p, register, exits, outside) }
+    if mode is .Decompile(_) {
+        if keep_unused_reads {
+            l.preserve_data_reads()
+            release_register_restores(mut l)
+        }
+        if keep_unused_divisions && p.id.starts_with("x86:LE:") && l.f.values.any({ v => v.op.is_division() }) {
+            // A write to EAX still carries the old upper bits of RAX before
+            // the next zero extension. Those bits do not consume the quotient.
+            let reachable = l.f.order()
+            let (values, _) = l.f.live_values(reachable)
+            let used = seen_bits(l.f, reachable, values)
+            l.f.preserve_divisions(used)
+        }
+        for item in l.listing.instructions { if item.decoded { l.f.instructions.push(item.address) } }
+        l.f.instructions.sort()
+    }
+    troubles.append_cloned(l.listing.troubles)
+    let alternatives = float_return_candidates(mut l, mut lens, p, order)
+    .Some((move l.f, move alternatives))
+}
+
+/// Build the register state without assuming whether a deferred exit returns.
+/// The same state lets a bounded inspection of a local callee check its final SP.
+priv fn lift_registers(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
+    move listing: Listing, extra: Map<u64, VariadicLayout>, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
+    consumed: Map<u64, I386Word> = Map.new(),
+) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
         convention: convention.clone(), spaces: p.spaces().to_vec(), extra: extra.clone(), consumed: consumed.clone()
@@ -266,8 +305,9 @@ priv fn lift(
             let extension = signature.extensions.lookup(i) ?? continue
             let (.Register(offset), width) = signature.arguments[i] else { continue }
             let value = l.f.input(.Register(offset), width)
-            let full = extended_register(mut l.f, value, extension, stack_width, gutted.ir.NOWHERE)
-            write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, offset.to_i64(), stack_width.to_u32(), full, gutted.ir.NOWHERE)
+            let lane = extended_lane_width(extension, stack_width)
+            let full = extended_register(mut l.f, value, extension, lane, gutted.ir.NOWHERE)
+            write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, offset.to_i64(), lane.to_u32(), full, gutted.ir.NOWHERE)
         }
     }
     if entry is .Some(signature) && !signature.high.is_empty() {
@@ -295,31 +335,7 @@ priv fn lift(
     let exits: Vec<IndirectExit> = []
     for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) } }
     close_places(mut l.places, mut l.f)
-    let outside = if convention.rv32 && entry is .Some(bound) {
-        argument_pointer_stores(mut lens, l.f, bound, stack_width)
-    } else { Set.new() }
-    if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(register, exits, outside) }
-    mark_volatile_parameters(mut lens, mut l.f, convention, outside)
-    if mode is .Decompile(_) {
-        mark_volatile_accesses(mut lens, mut l.f)
-        if keep_unused_reads {
-            l.preserve_data_reads()
-            release_register_restores(mut l)
-        }
-        if keep_unused_divisions && p.id.starts_with("x86:LE:") && l.f.values.any({ v => v.op.is_division() }) {
-            // A write to EAX still carries the old upper bits of RAX before
-            // the next zero extension. Those bits do not consume the quotient.
-            let reachable = l.f.order()
-            let (values, _) = l.f.live_values(reachable)
-            let used = seen_bits(l.f, reachable, values)
-            l.f.preserve_divisions(used)
-        }
-        for item in l.listing.instructions { if item.decoded { l.f.instructions.push(item.address) } }
-        l.f.instructions.sort()
-    }
-    troubles.append_cloned(l.listing.troubles)
-    let alternatives = float_return_candidates(mut l, mut lens, p, order)
-    .Some((move l.f, move alternatives))
+    .Some((move l, link, move order, move exits))
 }
 
 /// A return instruction can pop its destination from the stack. The return
@@ -670,7 +686,13 @@ priv fn reaching_link_save(
             budget -= 1
             next -= 1
             let effect = body.effects[next]
-            if f.op(effect) is .Call | .Named { return .None }
+            if f.op(effect) is .Named { return .None }
+            if f.op(effect) is .Call {
+                let site = f.calls.get_view(f.values[effect.index].number)?
+                let first = site.preserved_frame_from?
+                if slot < first { return .None }
+                continue
+            }
             if f.op(effect) != .Store || outside.contains(effect) { continue }
             let .At(start) = offsets[f.arg(effect, 0).index] else { return .None }
             let size = f.width(f.arg(effect, 1)).to_i64()
@@ -697,6 +719,7 @@ priv fn reloaded_links(
     let wanted: Set<gutted.ir.ValueId> = Set.new()
     for load in loads { if offsets[f.arg(load, 0).index] is .At(slot) && slot <= -width.to_i64() { let _ = wanted.insert(load) } }
     if wanted.is_empty() || !private_link_slot(f, offsets, roots) { return move reloaded }
+    let volatile_ranges = register_restore_volatile_ranges(f, f.order(), offsets, outside) ?? return move reloaded
     let pairs: Vec<(gutted.ir.ValueId, gutted.ir.ValueId)> = []
     let budget = 4 * (f.values.len() + f.blocks.len())
     for index in 0..f.blocks.len().to_u32() {
@@ -706,7 +729,12 @@ priv fn reloaded_links(
             let load = effects[at]
             if !wanted.contains(load) { continue }
             let .At(slot) = offsets[f.arg(load, 0).index] else { continue }
-            if reaching_link_save(f, offsets, block, at, slot, width, mut budget, outside) is .Some(save) { pairs.push((load, f.arg(save, 1))) }
+            if width == 4 && slot % 4 != 0 { continue }
+            let first = volatile_ranges.view_of().partition_point { range => range.1 <= slot }
+            if first < volatile_ranges.len() && volatile_ranges[first].0 < slot + width.to_i64() { continue }
+            if reaching_link_save(f, offsets, block, at, slot, width, mut budget, outside) is .Some(save) {
+                pairs.push((load, f.arg(save, 1)))
+            }
         }
     }
     if pairs.is_empty() { return move reloaded }
@@ -718,12 +746,16 @@ priv fn reloaded_links(
 }
 
 /// Leaving blocks have no successors, so a deferred tail call cannot clobber any other block's registers.
-priv fn Lifter.finish_indirect_exits(mut l: Lifter, register: u64, exits: [IndirectExit], outside: Set<gutted.ir.ValueId>) {
+priv fn Lifter.finish_indirect_exits(
+    mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, register: u64, exits: [IndirectExit], outside: Set<gutted.ir.ValueId>,
+) {
     let roots = [exit.target for exit in exits]
     let riscv = l.convention.rv32 || l.convention.rv64
     let width = if l.convention.rv32 { 4u8 } else { 8 }
     let (proven, loads) = incoming_links(l.f, register, roots, Set.new(), riscv, width)
-    if l.f.calls.is_empty() && !loads.is_empty() {
+    if !loads.is_empty() && (l.f.calls.is_empty() || l.convention.rv32) {
+        let safe_above = rv32_call_limits(mut lens, p, l)
+        for i in safe_above.keys_view() { l.f.calls[i].preserved_frame_from = safe_above.lookup(i) }
         let reloaded = reloaded_links(l.f, register, roots, loads, riscv, width, outside)
         if !reloaded.is_empty() {
             let (checked, _) = incoming_links(l.f, register, roots, reloaded, riscv, width)
@@ -1090,14 +1122,19 @@ priv fn signature_accesses(abi: Convention, bound: BoundSignature, mut accesses:
         if bound.high.lookup(i) is .Some(high) {
             accesses.push((registers, offset.to_i64(), word))
             if high is .Register(upper) { accesses.push((registers, upper.to_i64(), word)) }
-        } else { accesses.push((registers, offset.to_i64(), if bound.extensions.contains(i) { word } else { width.to_u32() })) }
+        } else {
+            let lane = if bound.extensions.lookup(i) is .Some(extension) { extended_lane_width(extension, abi.word_size) } else { width }
+            accesses.push((registers, offset.to_i64(), lane.to_u32()))
+        }
     }
     if bound.result_high is .Some(high) {
         accesses.push((registers, bound.result.to_i64(), word))
         accesses.push((registers, high.to_i64(), word))
     } else if bound.width != 0 {
-        let size = if bound.x87_result.is_some() { 10 } else if bound.result_extension.is_some() { word } else { bound.width.to_u32() }
-        accesses.push((registers, bound.result.to_i64(), size))
+        let lane = if bound.x87_result.is_some() { 10 }
+            else if bound.result_extension is .Some(extension) { extended_lane_width(extension, abi.word_size) }
+            else { bound.width }
+        accesses.push((registers, bound.result.to_i64(), lane.to_u32()))
     }
 }
 
@@ -1244,6 +1281,9 @@ priv fn Lifter.call(
             args.push(read_place(mut l.places, mut l.f, block, registers, register.to_i64(), place.size, origin))
         }
     }
+    if l.convention.rv32 && !is_last && !is_open && target.is_some() && !l.listing.calls.contains(instruction) {
+        l.call_stacks.insert(l.f.calls.len(), stack)
+    }
     l.f.calls.push(gutted.ir.CallSite { target, instruction, is_jump: is_last, double_arguments, witnessed_text_word, x87_result })
     let call = ordered_effect(mut l.f, block, .Call, result, args, l.f.calls.len() - 1, origin)
     l.places.called[block.index] = true
@@ -1253,8 +1293,9 @@ priv fn Lifter.call(
     } else if x87_result.is_some() {
         write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), 10, call, origin)
     } else if extension is .Some(kind) {
-        let value = extended_register(mut l.f, call, kind, word_size, origin)
-        write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), word_size.to_u32(), value, origin)
+        let lane = extended_lane_width(kind, word_size)
+        let value = extended_register(mut l.f, call, kind, lane, origin)
+        write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), lane.to_u32(), value, origin)
     } else if result > 0 {
         let register = result_register.to_i64()
         let place = l.places.ranges[find_place(l.places, registers, register)]
