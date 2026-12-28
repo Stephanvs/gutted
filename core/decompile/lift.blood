@@ -12,6 +12,8 @@ priv struct Listing {
     by_address: Map<u64, u32>
     /// Where indirect jumps go, by the address of the jump.
     jumps: Map<u64, Vec<u64>>
+    /// Calls whose pointer simplified to a known entry in a previous lift.
+    calls: Map<u64, u64>
     troubles: Vec<Trouble>
 }
 
@@ -38,8 +40,10 @@ priv const MOST_INSTRUCTIONS: u64 = 200_000
 priv enum LiftMode { Discover(u64), Decompile }
 
 /// Decodes everything that control can reach from `address`, without the functions that it calls.
-priv fn list_code(mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, jumps: Map<u64, Vec<u64>>, mode: LiftMode) -> Listing {
-    let listing = Listing { mode, code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), jumps: jumps.clone(), troubles: [] }
+priv fn list_code(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, jumps: Map<u64, Vec<u64>>, calls: Map<u64, u64>, mode: LiftMode,
+) -> Listing {
+    let listing = Listing { mode, code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), jumps: jumps.clone(), calls: calls.clone(), troubles: [] }
     let limit = if mode is .Discover(maximum) { std.num.min(maximum, MOST_INSTRUCTIONS) } else { MOST_INSTRUCTIONS }
     let open: Vec<u64> = [address]
     let instruction = gutted.processors.Instruction.new()
@@ -74,9 +78,18 @@ priv fn list_code(mut lens: gutted.model.Lens, p: gutted.processors.Processor, a
         }
         if jumps.get_view(at) is .Some(known) { for to in known.view_of() { open.push(to) } }
         if flow.kind is .Call && targets.len() == 1 && never_returns(mut lens, targets[0].offset) { continue }
+        if flow.kind is .ComputedCall && calls.lookup(at) is .Some(target) && never_returns(mut lens, target) { continue }
         if flow.next is .Some(next) { open.push(next) }
     }
     listing
+}
+
+priv fn Listing.call_target(listing: Listing, op: gutted.pcode.Op) -> Option<u64> {
+    match op.opcode {
+        .Call => .Some(listing.code.inputs(op)[0].offset),
+        .CallIndirect => listing.calls.lookup(op.address.offset),
+        _ => .None,
+    }
 }
 
 /// Like a prototype, an explicit answer on the stub takes precedence over its target.
@@ -118,9 +131,9 @@ priv struct Lifter {
 priv fn lift(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
     jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, mode: LiftMode, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
-    keep_unused_reads: bool, keep_unused_divisions: bool,
+    keep_unused_reads: bool, keep_unused_divisions: bool, calls: Map<u64, u64>,
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
-    let listing = list_code(mut lens, p, address, jumps, mode)
+    let listing = list_code(mut lens, p, address, jumps, calls, mode)
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
         convention: convention.clone(), spaces: p.spaces().to_vec(), extra: extra.clone()
@@ -319,7 +332,7 @@ priv fn Lifter.walk(l: Lifter, block: gutted.ir.BlockId, mut ops: Vec<(u32, u32)
                 .BranchIndirect => return if l.jump_points(at.instruction).is_empty() { .Leaves { op: index, returns: true } } else { .Switches { instruction: at.instruction, op: index } },
                 _ => ops.push((at.instruction, index)),
             }
-            if op.opcode is .Call && never_returns(mut lens, l.listing.code.inputs(op)[0].offset) { return .NeverReturns }
+            if l.listing.call_target(op) is .Some(target) && never_returns(mut lens, target) { return .NeverReturns }
         }
         let .Some(next) = l.after(at.instruction, at.operation) else { return .Missing(decoded.next ?? decoded.address) }
         if l.blocks.contains(next) { return .Goes(next) }
@@ -718,8 +731,8 @@ priv const SAME: [(gutted.pcode.Opcode, gutted.ir.Op); 26] = [
 
 priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, op: gutted.pcode.Op, origin: gutted.ir.OriginId) {
     let inputs = l.listing.code.inputs(op).to_vec()
-    if op.opcode is .Call {
-        l.call(block, .Some(inputs[0].offset), .None, op.address.offset, false, origin)
+    if l.listing.call_target(op) is .Some(target) {
+        l.call(block, .Some(target), .None, op.address.offset, false, origin)
         return
     }
     let widest: u32 = if op.output is .Some(output) { output.size } else { 0 }
@@ -842,9 +855,14 @@ priv fn Lifter.call_sizes(
         if way is .Leaves { op, .. } { ops.push((0, op)) }
         for (_, index) in ops {
             let op = l.listing.code.ops[index]
-            if op.opcode is .CallIndirect | .BranchIndirect { untyped = true }
-            if !(op.opcode is .Call | .Branch) && !(op.opcode is .BranchIf && way is .Leaves { op: tail, .. } && tail == index) { continue }
-            let target = gutted.model.Address.new(l.listing.code.inputs(op)[0].offset)
+            let target = if l.listing.call_target(op) is .Some(to) {
+                gutted.model.Address.new(to)
+            } else if op.opcode is .Branch || op.opcode is .BranchIf && way is .Leaves { op: tail, .. } && tail == index {
+                gutted.model.Address.new(l.listing.code.inputs(op)[0].offset)
+            } else {
+                if op.opcode is .CallIndirect | .BranchIndirect { untyped = true }
+                continue
+            }
             // Different calls to the same target can read different registers.
             if l.extra.get_view(op.address.offset) is .Some(layout) {
                 for (input, width) in layout.arguments {
