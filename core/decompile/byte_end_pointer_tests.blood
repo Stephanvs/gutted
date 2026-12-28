@@ -1,0 +1,178 @@
+namespace gutted.decompile
+
+test "pre-incremented pointer strlen returns the tested byte address" {
+    let rules = gutted.ir.Rules.none()
+    for subtraction in [true, false] {
+        let (f, base) = pointer_strlen_fixture(false)
+        let cursor = f.blocks[1].phis[0]
+        let step = f.arg(cursor, 1)
+        let displacement = if subtraction { 1u64 } else { std.u64.MAX }
+        let offset = f.push(.Constant, 8, [], displacement, gutted.ir.NOWHERE)
+        let initial = f.push(if subtraction { .Sub } else { .Add }, 8, [base, offset], 0, f.one_origin(0xfc))
+        f.set_args(cursor, [initial, step])
+        f.set_args(f.blocks[1].effects[0], [step])
+        f.blocks[2].effects.clear()
+        f.blocks[2].end = .Return { value: .Some(step) }
+        assert f.faults() == []
+
+        let view = strlen_view(f, rules, inline_strlen_bases(base)) ?? fail NotFound {}
+        assert view.faults() == [] && simple_loops(view).is_empty()
+        let order = view.order()
+        let done = view.blocks[order[order.len() - 1].index]
+        let .Return { value: .Some(end) } = done.end else { fail NotFound {} }
+        assert done.effects.len() == 1
+        let length = done.effects[0]
+        assert view.op(length) == .Named && view.names[view.values[length.index].number] == "__builtin_strlen"
+        assert other_addend(view, end, length) == .Some(view.arg(length, 0))
+        assert view.addresses(view.values[length.index].origin).contains(0xfcu64)
+
+        for n in [0u64, 1, 4] {
+            let world = gutted.ir.World.new()
+            for offset in 0..n { world.write(0x200 + offset, 0x81) }
+            assert f.run([0x200], mut world, 32) == .Returned(.Some(0x200 + n))
+            assert world.calls.is_empty()
+        }
+
+        let report = f.push(.Constant, 8, [], 0x300, gutted.ir.NOWHERE)
+        let previous = f.push(.Store, 0, [report, cursor], 0, gutted.ir.NOWHERE)
+        f.blocks[2].effects = [previous]
+        assert f.faults() == [] && strlen_view(f, rules, inline_strlen_bases(base)).is_none()
+    }
+}
+
+@derive(Copy)
+priv enum BoundedAddressTest { Index, Distance, Absolute }
+
+priv fn bounded_address_fixture(
+    relation: BoundedAddressTest, posttested: bool, comparison: gutted.ir.Op, stride: u64 = 1,
+) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x100)
+    let base = f.input(.Parameter(0), 8)
+    let limit = f.input(.Parameter(1), 8)
+    let zero = f.push(.Constant, 8, [], 0, gutted.ir.NOWHERE)
+    let unit = f.push(.Constant, 8, [], stride, gutted.ir.NOWHERE)
+    let start = if relation is .Index { zero } else { base }
+    let counter = f.push(.Phi, 8, [start, start], 0, f.one_origin(0x104))
+    let step = f.push(.Add, 8, [counter, unit], 0, f.one_origin(0x114))
+    f.set_args(counter, [start, step])
+    let address = if relation is .Index { f.push(.Add, 8, [base, counter], 0, f.one_origin(0x108)) } else { counter }
+    let byte = f.push(.Load, 1, [address], 0, f.one_origin(0x10c))
+    let cap_address = f.push(.Add, 8, [base, limit], 0, f.one_origin(0x118))
+    let tested = if posttested { step } else { counter }
+    let left = if relation is .Distance { f.push(.Sub, 8, [tested, base], 0, f.one_origin(0x11c)) } else { tested }
+    let right = if relation is .Absolute { cap_address } else { limit }
+    let predicate = f.push(comparison, 1, [left, right], 0, f.one_origin(0x120))
+    let nonempty = f.push(.Ne, 1, [limit, zero], 0, f.one_origin(0x100))
+    let head = gutted.ir.BlockId { index: 1 }
+    let body = gutted.ir.BlockId { index: 2 }
+    let nul = gutted.ir.BlockId { index: 3 }
+    let cap = gutted.ir.BlockId { index: 4 }
+    let empty = gutted.ir.BlockId { index: 5 }
+    if posttested {
+        f.blocks.push(.{ end: .Branch { condition: nonempty, yes: head, no: empty } })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY, body], phis: [counter], effects: [byte],
+            end: .Branch { condition: byte, yes: body, no: nul }, end_origin: f.one_origin(0x110) })
+        f.blocks.push(.{ before: [head], end: .Branch { condition: predicate, yes: head, no: cap }, end_origin: f.one_origin(0x124) })
+        f.blocks.push(.{ before: [head], end: .Return { value: .Some(address) } })
+        f.blocks.push(.{ before: [body], end: .Return { value: .Some(cap_address) } })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(base) } })
+    } else {
+        f.blocks.push(.{ end: .Jump(head) })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY, body], phis: [counter],
+            end: .Branch { condition: predicate, yes: body, no: cap }, end_origin: f.one_origin(0x124) })
+        f.blocks.push(.{ before: [head], effects: [byte], end: .Branch { condition: byte, yes: head, no: nul },
+            end_origin: f.one_origin(0x110) })
+        f.blocks.push(.{ before: [body], end: .Return { value: .Some(address) } })
+        f.blocks.push(.{ before: [head], end: .Return { value: .Some(cap_address) } })
+    }
+    assert f.faults() == []
+    (move f, base)
+}
+
+test "bounded end pointer recovery preserves the zero-bound return and the byte limit" {
+    let rules = gutted.ir.Rules.none()
+    for (relation, posttested, comparison) in [
+        (BoundedAddressTest.Index, false, gutted.ir.Op.Less), (.Distance, false, .Less), (.Absolute, false, .Ne),
+        (.Index, true, .Less), (.Distance, true, .Less), (.Absolute, true, .Ne),
+    ] {
+        let (f, base) = bounded_address_fixture(relation, posttested, comparison)
+        let view = strnlen_view(f, rules, bounded_string_bases(base)) ?? fail NotFound {}
+        assert view.faults() == [] && simple_loops(view).is_empty()
+        let effects: Vec<gutted.ir.ValueId> = []
+        for block in view.order() { effects.append_copy(view.blocks[block.index].effects) }
+        assert effects.len() == 1 && view.op(effects[0]) == .Named
+        let call = view.values[effects[0].index]
+        assert view.names[call.number] == "gutted_strnlen"
+        for at in [0x104u64, 0x10c, 0x110, 0x114, 0x120, 0x124] { assert view.addresses(call.origin).contains(at) }
+
+        for source in [0u64, 0x200] {
+            let empty = gutted.ir.World.new()
+            empty.counted.insert(call.number, [8, 8])
+            assert view.run([source, 0], mut empty, 24) == .Returned(.Some(source))
+            assert empty.calls.is_empty()
+        }
+
+        let rendered = gutted.ir.World.new()
+        rendered.counted.insert(call.number, [8, 8])
+        let outcome = view.run([0x200, 3], mut rendered, 24)
+        assert rendered.calls.len() == 1 && rendered.calls[0].arguments == [0x200, 3]
+        assert outcome == .Returned(.Some(0x200u64.wrapping_add(rendered.calls[0].answer)))
+
+        for (limit, nul, offset, reads) in [(0u64, 2u64, 0u64, 0u64), (5, 0, 0, 1), (5, 2, 2, 3), (2, 3, 2, 2)] {
+            let original = gutted.ir.World.new()
+            for at in 0u64..5 { original.write(0x200 + at, if at == nul { 0 } else { 0x81 }) }
+            original.trace_limit = 16
+            assert f.run([0x200, limit], mut original, 32) == .Returned(.Some(0x200 + offset))
+            assert original.calls.is_empty()
+            assert [event.address for event in original.trace if event.op == .Load] == [0x200 + at for at in 0u64..reads]
+        }
+    }
+}
+
+test "bounded end pointer recovery rejects absolute ordering and mismatched exits" {
+    let rules = gutted.ir.Rules.none()
+    let (wrapped, wrapped_base) = bounded_address_fixture(.Absolute, false, .Less)
+    assert strnlen_view(wrapped, rules, bounded_string_bases(wrapped_base)).is_none()
+    let (signed, signed_base) = bounded_address_fixture(.Distance, false, .SignedLess)
+    assert strnlen_view(signed, rules, bounded_string_bases(signed_base)).is_none()
+    let (wide, wide_base) = bounded_address_fixture(.Distance, false, .Less, 2)
+    assert strnlen_view(wide, rules, bounded_string_bases(wide_base)).is_none()
+
+    for posttested in [false, true] {
+        let (f, base) = bounded_address_fixture(.Distance, posttested, .Less)
+        let bases = bounded_string_bases(base)
+        let capped = f.blocks[4].end
+        f.blocks[4].end = .Return { value: .Some(base) }
+        assert f.faults() == [] && strnlen_view(f, rules, bases).is_none()
+        f.blocks[4].end = capped
+
+        let read = if posttested { 1u32 } else { 2u32 }
+        let load = f.blocks[read].effects[0]
+        f.preserve_reads()
+        assert strnlen_view(f, rules, bases).is_none()
+        f.mark_volatile(load)
+        assert strnlen_view(f, rules, bases).is_none()
+    }
+}
+
+test "bounded end pointer recovery proves all incoming addresses at a shared return" {
+    let rules = gutted.ir.Rules.none()
+    let (f, base) = bounded_address_fixture(.Index, true, .Less)
+    let done = gutted.ir.BlockId { index: 6 }
+    let args: Vec<gutted.ir.ValueId> = []
+    for index in 3u32..6 {
+        let .Return { value: .Some(id) } = f.blocks[index].end else { fail NotFound {} }
+        args.push(id)
+        f.blocks[index].end = .Jump(done)
+    }
+    let result = f.push(.Phi, 8, args, 0, gutted.ir.NOWHERE)
+    f.blocks.push(.{ before: [gutted.ir.BlockId { index: i } for i in 3u32..6], phis: [result], end: .Return { value: .Some(result) } })
+    assert f.faults() == []
+    let bases = bounded_string_bases(base)
+    let view = strnlen_view(f, rules, bases) ?? fail NotFound {}
+    assert view.faults() == [] && simple_loops(view).is_empty()
+
+    let address = f.arg(result, 0)
+    f.set_args(result, [address, address, base])
+    assert f.faults() == [] && strnlen_view(f, rules, bases).is_none()
+}

@@ -88,6 +88,8 @@ A guarded byte-fill loop can become `__builtin_memset(dst, byte, count)`, whethe
 
 A scan that advances a pointer or index until it reaches a zero byte can become `__builtin_strlen(src)`. A scan that also checks a byte limit can become `gutted_strnlen(src, limit)`. This helper in the [C header](../../include/gutted.h) returns the smaller of the limit and the number of bytes before the terminator. It reads nothing when the limit is zero. Gutted keeps volatile reads and loops with additional effects visible. `gut ir NAME` retains the original memory operations.
 
+When the function returns the address it stopped at, the C output can show `src + __builtin_strlen(src)` or `src + gutted_strnlen(src, limit)`. The bounded form returns `src` directly for a zero limit, without reading a byte or adding an offset. A count that includes the terminator keeps the extra `+ 1`. The [byte scan fixtures](../../tools/roundtrip/bytes.c) exercise all three forms.
+
 Use `gut list strings --recovered` to include narrow strings assembled by stores. A recovered row links to the instruction that completed the string. `--function NAME` limits the listing to one function and `--callees` includes its local callees.
 
 Typed boolean constants print as `true` and `false` in the default number style.
