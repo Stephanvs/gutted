@@ -186,6 +186,15 @@ priv fn lift(
     l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
     for place in mut l.places.ranges { place.lost = place.space == registers && !l.convention.kept.contains((place.offset - place.offset % 8).to_u64()) }
     write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), 8, stack_pointer, origin)
+    if entry is .Some(signature) && !signature.extensions.is_empty() {
+        for i in 0..signature.arguments.len() {
+            let extension = signature.extensions.lookup(i) ?? continue
+            let (.Register(offset), width) = signature.arguments[i] else { continue }
+            let value = l.f.input(.Register(offset), width)
+            let full = extended_register(mut l.f, value, extension, gutted.ir.NOWHERE)
+            write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, offset.to_i64(), 8, full, gutted.ir.NOWHERE)
+        }
+    }
     if entry is .Some(signature) && !signature.high.is_empty() {
         for i in 0..signature.arguments.len() {
             let .Some(high) = signature.high.lookup(i) else { continue }
@@ -194,7 +203,9 @@ priv fn lift(
             l.write_pair(gutted.ir.ENTRY, low, high, value, gutted.ir.NOWHERE)
         }
     }
-    let link: Option<u64> = if p.id.starts_with("AARCH64:LE:64:") && p.register_named("x30") is .Some(reg) && reg.space == l.convention.registers {
+    let link_name = if convention.rv64 { "ra" } else { "x30" }
+    let link: Option<u64> = if (convention.rv64 || p.id.starts_with("AARCH64:LE:64:")) &&
+        p.register_named(link_name) is .Some(reg) && reg.space == l.convention.registers && reg.size == 8 {
         .Some(reg.offset)
     } else { .None }
     let exits: Vec<IndirectExit> = []
@@ -423,6 +434,7 @@ priv struct IndirectExit {
 /// Find the copies and phis reachable from each branch target before checking their sources.
 priv fn incoming_links(
     f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], reloaded: Set<gutted.ir.ValueId>,
+    rv64: bool,
 ) -> (Set<gutted.ir.ValueId>, Vec<gutted.ir.ValueId>) {
     let open = roots.to_vec()
     let seen: Set<gutted.ir.ValueId> = Set.new()
@@ -440,8 +452,10 @@ priv fn incoming_links(
                 continue
             },
             .Phi => args,
-            .Or if f.constant(args[0]) == .Some(0) => args[1..],
-            .Or | .Shl | .Shr if f.constant(args[1]) == .Some(0) => args[..1],
+            .Or | .Add if f.constant(args[0]) == .Some(0) => args[1..],
+            .Or | .Shl | .Shr | .Add if f.constant(args[1]) == .Some(0) => args[..1],
+            .And if rv64 && rv64_link_mask(f, args[0]) => args[1..],
+            .And if rv64 && rv64_link_mask(f, args[1]) => args[..1],
             _ => continue,
         }
         for source in sources {
@@ -583,6 +597,7 @@ priv fn reaching_link_save(
 
 priv fn reloaded_links(
     f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], loads: [gutted.ir.ValueId],
+    rv64: bool,
 ) -> Set<gutted.ir.ValueId> {
     let reloaded: Set<gutted.ir.ValueId> = Set.new()
     let offsets = lift_stack_addresses(f)
@@ -604,7 +619,7 @@ priv fn reloaded_links(
     if pairs.is_empty() { return move reloaded }
     // The store must get the incoming link through registers alone.
     let sources = [pair.1 for pair in pairs]
-    let (saved, _) = incoming_links(f, register, sources, Set.new())
+    let (saved, _) = incoming_links(f, register, sources, Set.new(), rv64)
     for (load, source) in pairs { if saved.contains(source) { let _ = reloaded.insert(load) } }
     move reloaded
 }
@@ -612,11 +627,11 @@ priv fn reloaded_links(
 /// Leaving blocks have no successors, so a deferred tail call cannot clobber any other block's registers.
 priv fn Lifter.finish_indirect_exits(mut l: Lifter, register: u64, exits: [IndirectExit]) {
     let roots = [exit.target for exit in exits]
-    let (proven, loads) = incoming_links(l.f, register, roots, Set.new())
+    let (proven, loads) = incoming_links(l.f, register, roots, Set.new(), l.convention.rv64)
     if l.f.calls.is_empty() && !loads.is_empty() {
-        let reloaded = reloaded_links(l.f, register, roots, loads)
+        let reloaded = reloaded_links(l.f, register, roots, loads, l.convention.rv64)
         if !reloaded.is_empty() {
-            let (checked, _) = incoming_links(l.f, register, roots, reloaded)
+            let (checked, _) = incoming_links(l.f, register, roots, reloaded, l.convention.rv64)
             if roots.all({ id => checked.contains(id) }) { proven = move checked }
         }
     }
@@ -894,12 +909,14 @@ priv fn signature_accesses(registers: u32, bound: BoundSignature, mut accesses: 
         if bound.high.lookup(i) is .Some(high) {
             accesses.push((registers, offset.to_i64(), 8))
             accesses.push((registers, high.to_i64(), 8))
-        } else { accesses.push((registers, offset.to_i64(), width.to_u32())) }
+        } else { accesses.push((registers, offset.to_i64(), if bound.extensions.contains(i) { 8 } else { width.to_u32() })) }
     }
     if bound.result_high is .Some(high) {
         accesses.push((registers, bound.result.to_i64(), 8))
         accesses.push((registers, high.to_i64(), 8))
-    } else if bound.width != 0 { accesses.push((registers, bound.result.to_i64(), bound.width.to_u32())) }
+    } else if bound.width != 0 {
+        accesses.push((registers, bound.result.to_i64(), if bound.result_extension.is_some() { 8 } else { bound.width.to_u32() }))
+    }
 }
 
 /// Validate only reachable calls, before any prototype can size a register or a stack load.
@@ -982,12 +999,14 @@ priv fn Lifter.call(
     let result: u8 = 8
     let result_register = l.convention.result
     let result_high: Option<u64> = .None
+    let extension: Option<RegisterExtension> = .None
     let is_open = true
     let double_arguments = 0u64
     if target is .Some(to) && l.callees.lookup(to) is .Some(bound) {
         result = bound.width
         result_register = bound.result
         result_high = bound.result_high
+        extension = bound.result_extension
         is_open = bound.variadic && !l.convention.variadic_on_stack
         l.read_arguments(mut args, bound.arguments, block, stack, origin, bound.high)
         if bound.variadic && l.extra.get_view(instruction) is .Some(layout) {
@@ -1010,6 +1029,9 @@ priv fn Lifter.call(
     for index in 0..l.places.ranges.len().to_u32() { if l.places.ranges[index].lost { let _ = l.places.ends.remove((block.index, index)) } }
     if result_high is .Some(high) {
         l.write_pair(block, result_register, high, call, origin)
+    } else if extension is .Some(kind) {
+        let value = extended_register(mut l.f, call, kind, origin)
+        write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), 8, value, origin)
     } else if result > 0 {
         let register = result_register.to_i64()
         let place = l.places.ranges[find_place(l.places, registers, register)]

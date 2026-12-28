@@ -1,0 +1,129 @@
+namespace gutted.tools.decompile
+
+priv fn rv64_word_leaf(
+    d: gutted.decompile.Decompiler, move bytes: Vec<u8>, move prototype: gutted.model.Prototype,
+) -> (gutted.decompile.Decompiled, gutted.ir.Function) fails { NotFound } {
+    let program = code_fragment(move bytes, [
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: prototype.clone() },
+    ])
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+    assert troubles.is_empty() && f.faults() == []
+    let answer = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+    assert answer.troubles.is_empty()
+    assert answer.tree.recovered_prototype().ok() == .Some(prototype)
+    (move answer, move f)
+}
+
+priv fn rv64_word_run(f: gutted.ir.Function, abi: gutted.decompile.Convention, first: u64, second: u64 = 0) -> gutted.ir.Outcome {
+    let world = gutted.ir.World.new()
+    gutted.tools.decompile_check.run_stage(f, abi, [first, second, 0, 0, 0, 0, 0, 0], mut world)
+}
+
+priv fn rv64_word_widen(bits: u64, from: gutted.decompile.CType) -> u64 {
+    if from.is_signed() { gutted.ir.signed(bits, from.size()).to_u64() } else { bits }
+}
+
+/// Interpret the casts and logical shift in a rendered scalar expression.
+priv fn rv64_word_expression(tree: gutted.decompile.Tree, id: gutted.decompile.ExpressionId, argument: u64) -> Option<u64> {
+    let expression = tree.expressions[id.index]
+    let value = match expression.form {
+        .Number(bits) => bits,
+        .Variable(variable) if variable == tree.parameters[0] => argument,
+        .Cast(inner) => rv64_word_widen(rv64_word_expression(tree, inner, argument)?, tree.type_of(inner)),
+        .Binary { operator: .ShiftRight, left, right } => {
+            let from = tree.type_of(left)
+            let width = std.num.max(from.size(), 4u8)
+            let op: gutted.ir.Op = if from.is_signed() || from.size() < 4 { .Sar } else { .Shr }
+            let source = rv64_word_widen(rv64_word_expression(tree, left, argument)?, from)
+            let count = rv64_word_expression(tree, right, argument)?
+            if count >= 8 * width.to_u64() { return .None }
+            gutted.ir.fold(op, width, width, source, count, 0)?
+        },
+        _ => return .None,
+    }
+    .Some(value & gutted.ir.mask_of(expression.of.size()))
+}
+
+priv fn rv64_word_c_result(tree: gutted.decompile.Tree, argument: u64) -> Option<u64> {
+    for statement in tree.body {
+        if tree.statements[statement.index] is .Return(.Some(value)) {
+            let result = rv64_word_widen(rv64_word_expression(tree, value, argument)?, tree.type_of(value))
+            return .Some(result & gutted.ir.mask_of(tree.result.size()))
+        }
+    }
+    .None
+}
+
+test "rv64 word unsigned input exposes the replicated physical bit 31" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-riscv64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        // srli a0, a0, 32; ret.
+        let (answer, f) = rv64_word_leaf(d, [0x13, 0x55, 0x05, 0x02, 0x67, 0x80, 0x00, 0x00], .{
+            result: .Integer { size: 8, signed: false },
+            parameters: [.{ name: "value", of: .Integer { size: 4, signed: false } }],
+        })?
+        let body = answer.text.text.find("return ") ?? fail NotFound {}
+        assert answer.text.text[body..].contains("value")
+        for (input, upper) in [
+            (0u64, 0u64), (1, 0), (0x7fff_ffff, 0), (0x8000_0000, 0xffff_ffff),
+            (0x9000_0001, 0xffff_ffff), (0xffff_ffff, 0xffff_ffff),
+        ] {
+            assert rv64_word_c_result(answer.tree, input) == .Some(upper)
+            assert rv64_word_run(f, d.convention, input) == .Returned(.Some(upper))
+        }
+    }
+}
+
+test "rv64 word signed input compares with a full-width argument" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-riscv64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for order in [false, true] {
+            let bytes: Vec<u8> = if order {
+                [0x33, 0x25, 0xb5, 0x00, 0x67, 0x80, 0x00, 0x00] // slt a0, a0, a1; ret
+            } else {
+                [0x33, 0x45, 0xb5, 0x00, 0x13, 0x35, 0x15, 0x00, 0x67, 0x80, 0x00, 0x00] // xor a0, a0, a1; seqz a0, a0; ret
+            }
+            let (_, f) = rv64_word_leaf(d, move bytes, .{
+                result: .Integer { size: 8, signed: false },
+                parameters: [
+                    .{ name: "word", of: .Integer { size: 4, signed: true } },
+                    .{ name: "wide", of: .Integer { size: 8, signed: true } },
+                ],
+            })?
+            for (word, wide) in [
+                (0u64, 0u64), (42, 42), (0x7fff_ffff, 0x8000_0000), (0x8000_0000, 0),
+                (0x8000_0000, 0x8000_0000), (0x8000_0000, 0xffff_ffff_8000_0000),
+                (0xffff_ffff, 0xffff_ffff_ffff_ffff), (0xffff_ffff, 0x0000_0000_ffff_ffff),
+            ] {
+                let signed = word.to_u32().to_i32().to_i64()
+                let yes = if order { signed < wide.to_i64() } else { signed == wide.to_i64() }
+                assert rv64_word_run(f, d.convention, word, wide) == .Returned(.Some(if yes { 1 } else { 0 }))
+            }
+        }
+    }
+}
+
+test "rv64 word widening uses the declaration before extending to XLEN" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-riscv64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for (size, signed, high_bit, expected) in [
+            (4u8, true, 0x8000_0000u64, 0xffff_ffff_8000_0000u64),
+            (1, true, 0x80, 0xffff_ffff_ffff_ff80),
+            (1, false, 0x80, 0x80),
+        ] {
+            // ret alone exposes the full incoming register.
+            let (answer, f) = rv64_word_leaf(d, [0x67, 0x80, 0x00, 0x00], .{
+                result: .Integer { size: 8, signed },
+                parameters: [.{ name: "value", of: .Integer { size, signed } }],
+            })?
+            for (input, widened) in [(0u64, 0u64), (high_bit - 1, high_bit - 1), (high_bit, expected)] {
+                assert rv64_word_c_result(answer.tree, input) == .Some(widened)
+                assert rv64_word_run(f, d.convention, input) == .Returned(.Some(widened))
+            }
+        }
+    }
+}
