@@ -1,0 +1,113 @@
+namespace gutted.decompile
+
+priv const MOST_SPILL_DISTANCE: i64 = 65_536
+priv const MOST_SPILL_PROOF_STEPS: u64 = 16_384
+priv const MOST_VOLATILE_SPILLS: u64 = 64
+priv const MOST_VOLATILE_RELOADS: u64 = 256
+
+@derive(Copy, Eq)
+priv struct VolatileSpillRange { start: i64, end: i64 }
+
+@derive(Copy)
+priv struct VolatileSpill {
+    range: VolatileSpillRange
+    kind: VolatileAddressKind
+}
+
+priv struct VolatileSpills {
+    slots: Vec<VolatileSpill> = []
+    reloads: Map<gutted.ir.ValueId, VolatileAddressKind> = Map.new()
+}
+
+/// A stack address passed elsewhere might later modify any nearby slot.
+priv fn private_spill_frame(f: gutted.ir.Function) -> bool {
+    let left = MOST_SPILL_PROOF_STEPS
+    for block in f.blocks {
+        for id in block.effects {
+            if left == 0 { return false }
+            left -= 1
+            let args = f.args(id)
+            if f.op(id) is .Store && args.len() == 2 {
+                if !without_frame_address(f, args[1], mut left, 0) { return false }
+            } else if f.op(id) is .Call | .Named {
+                for arg in args { if !without_frame_address(f, arg, mut left, 0) { return false } }
+            }
+        }
+        if block.end is .Return { value: .Some(id) } && !without_frame_address(f, id, mut left, 0) { return false }
+    }
+    true
+}
+
+priv fn without_frame_address(f: gutted.ir.Function, id: gutted.ir.ValueId, mut left: u64, depth: u64) -> bool {
+    if left == 0 || depth >= MOST_ADDRESS_PARTS { return false }
+    left -= 1
+    let value = f.settled(id)
+    if is_stack_pointer(f, value) { return false }
+    // Any frame address entering memory or an opaque operation is checked at that effect.
+    if f.op(value) is .Load | .Call | .Named { return true }
+    for arg in f.args(value) { if !without_frame_address(f, arg, mut left, depth + 1) { return false } }
+    true
+}
+
+/// Before simplification, a frame pointer can be several constant adjustments from entry SP.
+priv fn volatile_spill_offset(f: gutted.ir.Function, id: gutted.ir.ValueId, mut left: u64) -> Option<i64> {
+    if left == 0 { return .None }
+    left -= 1
+    let value = f.settled(id)
+    if f.width(value) != 8 { return .None }
+    if is_stack_pointer(f, value) { return .Some(0) }
+    let op = f.op(value)
+    let args = f.args(value)
+    if !(op is .Add | .Sub) || args.len() != 2 || f.width(f.settled(args[0])) != 8 || f.width(f.settled(args[1])) != 8 { return .None }
+    let (base, delta) = stack_adjustment(f, value) ?? {
+        if volatile_address(f, args[1], mut left) is .Some(bits) {
+            (args[0], if op is .Sub { 0u64.wrapping_sub(bits).to_i64() } else { bits.to_i64() })
+        } else {
+            if op is .Sub { return .None }
+            (args[1], volatile_address(f, args[0], mut left)?.to_i64())
+        }
+    }
+    if delta < -MOST_SPILL_DISTANCE || delta > MOST_SPILL_DISTANCE { return .None }
+    let offset = volatile_spill_offset(f, base, mut left)? + delta
+    if offset < -MOST_SPILL_DISTANCE || offset > MOST_SPILL_DISTANCE { return .None }
+    .Some(offset)
+}
+
+priv fn volatile_spill_range(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<VolatileSpillRange> {
+    let args = f.args(id)
+    if args.len() != (if f.op(id) is .Load { 1 } else { 2 }) { return .None }
+    let width = if f.op(id) is .Load { f.width(id) } else { f.width(f.settled(args[1])) }
+    if !(width is 1 | 2 | 4 | 8 | 16) { return .None }
+    let left = MOST_ADDRESS_PARTS
+    let start = volatile_spill_offset(f, args[0], mut left)?
+    let end = start + width.to_i64()
+    if end > 0 { return .None }
+    .Some(VolatileSpillRange { start, end })
+}
+
+priv fn overlaps_spill(a: VolatileSpillRange, b: VolatileSpillRange) -> bool { a.start < b.end && b.start < a.end }
+
+/// Each block starts with no reaching stores. A load keeps its proof as an SSA value.
+priv fn trace_volatile_spill(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, inputs: [Option<VolatileAddressKind>], mut spills: VolatileSpills,
+) {
+    match f.op(id) {
+        .Call | .Named => spills.slots.clear(),
+        .Store => {
+            let .Some(range) = volatile_spill_range(f, id) else { spills.slots.clear(); return }
+            let partial = spills.slots.any({ slot => overlaps_spill(slot.range, range) && slot.range != range })
+            spills.slots.retain({ slot => !overlaps_spill(slot.range, range) })
+            if partial || retains_memory_access(f, id) || spills.slots.len() >= MOST_VOLATILE_SPILLS { return }
+            let left = MOST_ADDRESS_PARTS
+            if volatile_parameter_address(f, f.arg(id, 1), inputs, spills.reloads, mut left) is .Some(kind) {
+                spills.slots.push(VolatileSpill { range, kind })
+            }
+        },
+        .Load => {
+            if spills.slots.is_empty() || retains_memory_access(f, id) || spills.reloads.len() >= MOST_VOLATILE_RELOADS { return }
+            let range = volatile_spill_range(f, id) ?? return
+            if spills.slots.find_index({ slot => slot.range == range }) is .Some(i) { spills.reloads.insert(id, spills.slots[i].kind) }
+        },
+        _ => {},
+    }
+}
