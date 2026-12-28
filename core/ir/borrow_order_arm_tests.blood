@@ -1,0 +1,115 @@
+namespace gutted.ir
+
+@derive(Copy, Eq)
+priv enum ArmUnsignedBorrowForm { Exact, OtherLow, SwappedLow, NarrowLow, SignedLow, StrictLow, WrongShift, OtherDifference }
+
+priv fn arm_unsigned_borrow(mut f: Function, x: ValueId, y: ValueId, op: Op, swap: bool, form: ArmUnsignedBorrowForm) -> ValueId {
+    let (h, l) = order_slices(mut f, x, .Shr, true, 10)
+    let (k, r) = order_slices(mut f, y, if swap { .Sar } else { .Shr }, true, 20)
+    for (word, at) in [(h, 13u64), (k, 23)] {
+        let distance = f.arg(f.arg(word, 0), 1)
+        f.values[distance.index].origin = f.one_origin(at)
+    }
+    let h = if form is .WrongShift {
+        let distance = f.push(.Constant, 8, [], 31, NOWHERE)
+        let shifted = f.push(.Shr, 8, [x, distance], 0, NOWHERE)
+        f.push(.Truncate, 4, [shifted], 0, NOWHERE)
+    } else { h }
+    let (l, r) = if form is .OtherLow {
+        let other = f.input(.Parameter(2), 8)
+        (l, f.push(.Truncate, 4, [other], 0, NOWHERE))
+    } else if form is .NarrowLow {
+        (f.push(.Truncate, 2, [x], 0, NOWHERE), f.push(.Truncate, 2, [y], 0, NOWHERE))
+    } else { (l, r) }
+    let low_kind: Op = match form {
+        .SignedLow => .SignedLessEqual,
+        .StrictLow => .Less,
+        _ => .LessEqual,
+    }
+    let low = f.push(low_kind, 1, if form is .SwappedLow { [l, r] } else { [r, l] }, 0, f.one_origin(30))
+    let no_borrow = f.push(.ZeroExtend, 4, [low], 0, f.one_origin(31))
+    let difference = f.push(.Sub, 4, if form is .OtherDifference { [h, h] } else { [h, k] }, 0, f.one_origin(32))
+    let dual = op is .And
+    let kind: Op = if dual { .LessEqual } else { .Less }
+    let high = f.push(kind, 1, if dual { [h, k] } else { [k, h] }, 0, f.one_origin(33))
+    let step = f.push(kind, 1, if dual { [no_borrow, difference] } else { [difference, no_borrow] }, 0, f.one_origin(34))
+    f.push(op, 1, if swap { [step, high] } else { [high, step] }, 0, f.one_origin(35))
+}
+
+test "ARM unsigned borrow chains recover full comparisons and both extrema" {
+    let rules = Rules.new(true)?
+    let values = [0u64, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000, 0x1_0000_0001, 0x1_ffff_ffff,
+        0x2_0000_0000, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, std.u64.MAX]
+    for (op, minimum, reverse, swap) in [
+        (Op.And, Option<bool>.None, false, false), (.And, .None, true, true),
+        (.And, .Some(true), false, true), (.And, .Some(false), true, false),
+        (.Or, .Some(true), false, true), (.Or, .Some(false), true, false),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 8)
+        let y = f.input(.Parameter(1), 8)
+        let (left, right) = if reverse { (y, x) } else { (x, y) }
+        let guard = arm_unsigned_borrow(mut f, left, right, op, swap, .Exact)
+        let result = if minimum is .Some(is_minimum) {
+            let arms = if is_minimum == (op is .And) { [guard, left, right] } else { [guard, right, left] }
+            f.push(.Select, 8, arms, 0, f.one_origin(40))
+        } else { f.push(.ZeroExtend, 4, [guard], 0, f.one_origin(40)) }
+        f.blocks.push(.{ end: .Return { value: .Some(result) } })
+
+        let expected_op: Op = if op is .And { .Less } else { .LessEqual }
+        let expected_args = if op is .And { [left, right] } else { [right, left] }
+        let origins = [10u64, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35]
+        let b = Builder.adopt(f.clone(), rules)
+        let direct = b.make(op, 1, f.args(guard), 0, f.values[guard.index].origin)
+        assert b.f.op(direct) == expected_op && b.f.args(direct).eq(expected_args)
+        assert b.f.addresses(b.f.values[direct.index].origin) == origins
+
+        let compact = f.clone().simplify(rules)
+        let returned = result_of(compact)?
+        assert compact.op(returned) == (if minimum.is_some() { .Select } else { .ZeroExtend })
+        assert compact.width(returned) == (if minimum.is_some() { 8 } else { 4 }) && compact.values.len() == 4
+        let condition = compact.arg(returned, 0)
+        assert compact.op(condition) == expected_op && compact.width(condition) == 1
+        assert [compact.width(arg) for arg in compact.args(condition)] == [8, 8]
+        assert compact.addresses(compact.values[condition.index].origin) == origins
+        assert compact.addresses(compact.values[returned.index].origin) == [40]
+        assert f.faults() == [] && compact.faults() == []
+        let world = World.new()
+        for a in values {
+            for c in values {
+                let expected = if minimum is .Some(is_minimum) {
+                    if is_minimum { std.num.min(a, c) } else { std.num.max(a, c) }
+                } else { bit(if reverse { c < a } else { a < c }) }
+                assert f.run([a, c], mut world, 1) == .Returned(.Some(expected))
+                assert compact.run([a, c], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+test "ARM unsigned borrow chains reject incompatible flags and partial or unrelated slices" {
+    let rules = Rules.new(true)?
+    for (form, a, c, other) in [
+        (ArmUnsignedBorrowForm.OtherLow, 0u64, 1u64, 0u64),
+        (.SwappedLow, 0, 1, 0), (.NarrowLow, 0x1_0000, 1, 0),
+        (.SignedLow, 0x8000_0000, 0, 0), (.StrictLow, 0, 0, 0),
+        (.WrongShift, 0x8000_0000, 0x1_0000_0000, 0), (.OtherDifference, 0, 0x1_0000_0000, 0),
+    ] {
+        for op in [Op.And, .Or] {
+            let f = Function.new(0)
+            let x = f.input(.Parameter(0), 8)
+            let y = f.input(.Parameter(1), 8)
+            let original = arm_unsigned_borrow(mut f, x, y, op, false, form)
+            f.blocks.push(.{ end: .Return { value: .Some(original) } })
+            let b = Builder.adopt(f.clone(), rules)
+            assert borrow_order(mut b, op, 1, f.args(original), f.values[original.index].origin).is_none()
+            let compact = f.clone().simplify(rules)
+            assert f.faults() == [] && compact.faults() == []
+            let world = World.new()
+            let inputs = [a, c, other]
+            let expected = bit(if op is .And { a >= c } else { c > a })
+            assert f.run(inputs, mut world, 1) == .Returned(.Some(expected))
+            assert compact.run(inputs, mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}

@@ -1,0 +1,127 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv enum ArmSignedBorrow {
+    Exact, SwapAddends, OtherHigh, OtherBorrow, SubtractBorrow, ReverseSubtraction,
+}
+
+priv fn regroup_arm_signed_borrow(mut f: Function, predicate: ValueId, form: ArmSignedBorrow) -> ValueId {
+    let (a, c) = (f.arg(predicate, 0), f.arg(predicate, 1))
+    let sign_first = f.op(a) is .SignedLess
+    let (sign, overflow) = if sign_first { (a, c) } else { (c, a) }
+    let (adjusted, zero) = (f.arg(sign, 0), f.arg(sign, 1))
+    let (difference, borrow) = (f.arg(adjusted, 0), f.arg(adjusted, 1))
+    let (h, k) = (f.arg(difference, 0), f.arg(difference, 1))
+    let high = if form is .OtherHigh { h } else { k }
+    let bit = if form is .OtherBorrow { zero } else { borrow }
+    let addends = if form is .SwapAddends { [bit, high] } else { [high, bit] }
+    let sum = f.push(if form is .SubtractBorrow { .Sub } else { .Add }, 4, addends, 0, f.one_origin(41))
+    let operands = if form is .ReverseSubtraction { [sum, h] } else { [h, sum] }
+    let wrapped = f.push(.Sub, 4, operands, 0, f.values[adjusted.index].origin)
+    let negative = f.push(.SignedLess, 1, [wrapped, zero], 0, f.values[sign.index].origin)
+    let args = if sign_first { [negative, overflow] } else { [overflow, negative] }
+    f.push(f.op(predicate), 1, args, 0, f.values[predicate.index].origin)
+}
+
+test "ARM split signed comparisons recover predicates and both extrema" {
+    let rules = Rules.new(true)?
+    let min = sign_of(8)
+    let samples = [0u64, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000,
+        0x7fff_ffff_0000_0000, min - 1, min, min + 1, min + 0xffff_ffff,
+        0xffff_ffff_0000_0000, 0xffff_ffff_0000_0001, std.u64.MAX]
+    for (op, extremum, maximum, swapped) in [(Op.Ne, false, false, false),
+        (.Xor, false, false, true), (.Eq, true, false, false), (.Eq, true, true, true),
+        (.Ne, true, false, true), (.Ne, true, true, false)] {
+        let f = Function.new(0)
+        let a = f.input(.Parameter(0), 8)
+        let c = f.input(.Parameter(1), 8)
+        let (x, y) = if maximum { (c, a) } else { (a, c) }
+        let sequential = compare_by_borrow(mut f, x, y, op, (swapped, !swapped), .Exact)
+        let predicate = regroup_arm_signed_borrow(mut f, sequential, if swapped { .SwapAddends } else { .Exact })
+        let (left, right) = if op is .Eq { (y, x) } else { (x, y) }
+        let returned = if extremum {
+            let arms = if maximum { [predicate, right, left] } else { [predicate, left, right] }
+            f.push(.Select, 8, arms, 0, f.one_origin(42))
+        } else { f.push(.ZeroExtend, 4, [predicate], 0, f.one_origin(42)) }
+        f.blocks.push(.{ end: .Return { value: .Some(returned) } })
+
+        let relation: Op = if op is .Eq { .SignedLessEqual } else { .SignedLess }
+        let origins = [10u64, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 41]
+        let b = Builder.adopt(f.clone(), rules)
+        let recovered = borrow_order(mut b, op, 1, f.args(predicate), f.values[predicate.index].origin) ?? fail NotFound {}
+        assert b.f.op(recovered) == relation && b.f.args(recovered).eq([left, right])
+        assert b.f.addresses(b.f.values[recovered.index].origin) == origins
+
+        let simplified = f.clone().simplify(rules)
+        assert f.faults() == [] && simplified.faults() == []
+        let result = result_of(simplified)?
+        assert simplified.op(result) == (if extremum { Op.Select } else { Op.ZeroExtend })
+        let flag = simplified.arg(result, 0)
+        assert simplified.op(flag) == relation && simplified.values.len() == 4
+        assert simplified.args(flag).all({ id => simplified.op(id) == .Input && simplified.width(id) == 8 })
+        assert simplified.addresses(simplified.values[flag.index].origin) == origins
+
+        let world = World.new()
+        // The pair 0x7fff_ffff_0000_0000 and 0xffff_ffff_0000_0001 sets both overflows.
+        for a in samples {
+            for c in samples {
+                let smaller = a.to_i64() < c.to_i64()
+                let expected = if extremum { if smaller != maximum { a } else { c } } else { bit(smaller) }
+                assert f.run([a, c], mut world, 1) == .Returned(.Some(expected))
+                assert simplified.run([a, c], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+test "ARM split signed literal comparison recovers INT64_MIN plus one" {
+    let rules = Rules.new(true)?
+    let threshold = sign_of(8) + 1
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 8)
+    let sequential = word_literal_borrow(mut f, x, x, .Ne, .Exact, threshold, true)
+    let predicate = regroup_arm_signed_borrow(mut f, sequential, .Exact)
+    f.blocks.push(.{ end: .Return { value: .Some(predicate) } })
+
+    let optimized = f.clone().simplify(rules)
+    assert f.faults() == [] && optimized.faults() == []
+    let flag = result_of(optimized)?
+    assert optimized.op(flag) == .SignedLess && optimized.width(flag) == 1 && optimized.values.len() == 3
+    assert optimized.constant(optimized.arg(flag, 0)) == .Some(threshold)
+    assert optimized.op(optimized.arg(flag, 1)) == .Input && optimized.width(optimized.arg(flag, 1)) == 8
+    let origins = [10u64, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24, 25, 30, 41]
+    assert optimized.addresses(optimized.values[flag.index].origin) == origins
+    let world = World.new()
+    for value in [threshold - 1, threshold, threshold + 1, threshold + 0x1_0000_0000,
+        0x7fff_ffff_ffff_ffff, 0, std.u64.MAX] {
+        let expected = bit(threshold.to_i64() < value.to_i64())
+        assert f.run([value], mut world, 1) == .Returned(.Some(expected))
+        assert optimized.run([value], mut world, 1) == .Returned(.Some(expected))
+    }
+}
+
+test "ARM split signed comparisons reject unrelated subtractands and borrow flags" {
+    let rules = Rules.new(true)?
+    for (regroup, source, a, c) in [
+        (ArmSignedBorrow.OtherHigh, BorrowOrderForm.Exact, 0u64, 0x1_0000_0000u64),
+        (.OtherBorrow, .Exact, 0, 1), (.SubtractBorrow, .Exact, 0, 1),
+        (.ReverseSubtraction, .Exact, 0, 0x1_0000_0000), (.Exact, .OtherLow, 0, 1),
+        (.Exact, .SignedLow, 0x8000_0000, 0), (.Exact, .OrOverflow, 0x7fff_ffff_0000_0000, 0xffff_ffff_0000_0001),
+    ] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 8)
+        let y = f.input(.Parameter(1), 8)
+        let sequential = compare_by_borrow(mut f, x, y, .Ne, (false, false), source)
+        let predicate = regroup_arm_signed_borrow(mut f, sequential, regroup)
+        f.blocks.push(.{ end: .Return { value: .Some(predicate) } })
+
+        let b = Builder.adopt(f.clone(), rules)
+        assert borrow_order(mut b, .Ne, 1, f.args(predicate), f.values[predicate.index].origin).is_none()
+        let optimized = f.clone().simplify(rules)
+        assert f.faults() == [] && optimized.faults() == []
+        let world = World.new()
+        let .Returned(.Some(before)) = f.run([a, c, 0], mut world, 1) else { fail NotFound {} }
+        assert before != bit(a.to_i64() < c.to_i64())
+        assert optimized.run([a, c, 0], mut world, 1) == .Returned(.Some(before))
+    }
+}
