@@ -34,7 +34,9 @@ Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
 ### Linux RV32
 
-Gutted recognizes little-endian ELF32 programs that use the RISC-V ILP32 integer calling convention. It follows ordinary and compressed instructions. A fixed declaration can contain integers up to four bytes and 32-bit pointers. The first eight arguments arrive in `a0` through `a7`, the ninth at `sp+0` and the tenth at `sp+4`. Offsets refer to the stack pointer on entry, before the function allocates locals. Use `--variable-locations` to see these places beside the parameter names.
+Gutted recognizes little-endian ELF32 programs that use the RISC-V ILP32 integer calling convention. It follows ordinary and compressed instructions. A fixed declaration can contain integers up to eight bytes and 32-bit pointers. The first eight argument words arrive in `a0` through `a7`, the ninth at `sp+0` and the tenth at `sp+4`. Offsets refer to the stack pointer on entry, before the function allocates locals. Use `--variable-locations` to see these places beside the parameter names.
+
+A 64-bit integer occupies two words, low word first. For example, a 64-bit argument after seven 32-bit arguments uses `a7:sp+0`. The next word is at `sp+4`. A 64-bit argument passed entirely on the stack starts at an eight-byte boundary. A 64-bit result uses `a0:a1`. Run `blood run gutted.tools.roundtrip.main -- rv32_wide` to check the [split and stacked examples](../../tools/roundtrip/rv32_wide.c).
 
 The [RV32 examples](../../tools/roundtrip/rv32.c) include a sum over an array, a pointer return and a ten-argument function. Run `blood run gutted.tools.roundtrip.main -- rv32` to compare the recovered C with the originals. The decompiler can recognize a return after the function saves and reloads `ra`. If a write may have changed the saved address, the jump can remain indirect.
 

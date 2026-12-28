@@ -93,7 +93,7 @@ pub fn pick_arguments(subject: Subject, seed: u64, i386: bool = false, rv32: boo
             } else if i386 && i386_float(of) {
                 let value = ((number % 257).to_f64() - 128.0) / 4.0
                 number = if of.size() == 4 { value.to_f32().to_bits().to_u64() } else { value.to_bits() }
-            } else if i386 && i386_integer(of) && of.size() == 8 {
+            } else if of.size() == 8 && (i386 && i386_integer(of) || rv32 && rv32_integer(of)) {
                 // Exercise both halves even when pick_number selected a small integer.
                 number = number & 0xFFFF_FFFF | (next_random(mut state) << 32)
             } else if of == gutted.decompile.BOOL {
@@ -102,7 +102,9 @@ pub fn pick_arguments(subject: Subject, seed: u64, i386: bool = false, rv32: boo
                 number = if of.is_signed() { gutted.ir.signed(number, of.size()).to_u64() } else { number & gutted.ir.mask_of(of.size()) }
             }
         }
-        if rv32 && at < subject.parameters.len() { number = rv32_word(number, subject.parameters[at]) }
+        if rv32 && at < subject.parameters.len() && subject.parameters[at].size() != 8 {
+            number = rv32_word(number, subject.parameters[at])
+        }
         arguments.push(number)
     }
     arguments
@@ -186,16 +188,36 @@ priv fn rv32_word(bits: u64, of: gutted.decompile.CType) -> u64 {
 }
 
 priv fn rv32_argument(arguments: [u64], parameters: [gutted.decompile.CType], at: u64) -> u64 {
-    if at < parameters.len() { rv32_word(arguments[at], parameters[at]) } else { arguments[at] & 0xFFFF_FFFF }
+    if at >= parameters.len() { return arguments[at] & 0xFFFF_FFFF }
+    let of = parameters[at]
+    if of.size() == 8 { arguments[at] } else { rv32_word(arguments[at], of) }
 }
 
-/// Fixed integer arguments beyond a7 occupy four-byte words from entry SP+0.
-priv fn rv32_stack(arguments: [u64], parameters: [gutted.decompile.CType]) -> Option<Vec<(u64, u64)>> {
+/// A named pair can start in an odd register. Only a pair passed entirely
+/// on the stack needs eight-byte alignment. Each low word comes first.
+priv fn rv32_arguments(arguments: [u64], parameters: [gutted.decompile.CType]) -> Option<(Vec<u64>, Vec<(u64, u64)>)> {
     if arguments.len() < parameters.len() || parameters.any({ of => !rv32_integer(of) }) { return .None }
+    let registers: Vec<u64> = []
     let slots: Vec<(u64, u64)> = []
-    if parameters.len() <= 8 { return .Some(move slots) }
-    for i in 8u64..parameters.len() { slots.push((STACK + 4 * (i - 8), rv32_argument(arguments, parameters, i))) }
-    .Some(move slots)
+    let address = STACK
+    for i in 0..parameters.len() {
+        let pair = parameters[i].size() == 8
+        let words = if pair { 2u64 } else { 1 }
+        if pair && registers.len() == 8 { address = (address + 7) & ~7u64 }
+        let value = rv32_argument(arguments, parameters, i)
+        for part in 0..words {
+            let bits = (value >> (32 * part)) & 0xFFFF_FFFF
+            if registers.len() < 8 { registers.push(bits) } else {
+                slots.push((address, bits))
+                address += 4
+            }
+        }
+    }
+    for extra in arguments[parameters.len()..] {
+        if registers.len() == 8 { break }
+        registers.push(extra & 0xFFFF_FFFF)
+    }
+    .Some((move registers, move slots))
 }
 
 /// i386 cdecl gives each supported scalar one or two consecutive four-byte words.
@@ -273,14 +295,16 @@ priv fn run_machine_value(
 ) -> Option<gutted.ir.Word> fails { gutted.emulate.MemoryFull } {
     let rv32 = validated_rv32(p, m.convention)
     if m.convention.rv32 && !rv32 { return .None }
-    if rv32 && (x87_result || !(result_width is 1 | 2 | 4)) { return .None }
+    if rv32 && (x87_result || !(result_width is 1 | 2 | 4 | 8)) { return .None }
     if (!rv32 && arguments.len() < m.convention.arguments.len()) || arguments.len() < parameters.len() { return .None }
+    let rv32_layout: (Vec<u64>, Vec<(u64, u64)>) = if rv32 { rv32_arguments(arguments, parameters) ?? return .None } else { ([], []) }
+    let (rv32_registers, rv32_slots) = move rv32_layout
     let i386 = gutted.decompile.is_i386_cdecl(m.convention)
     if !m.e.go_back(p, m.ready) { return .None }
     m.is_outside = false
     for at in 0..m.convention.arguments.len() {
         let offset = m.convention.arguments[at]
-        let value = if at >= arguments.len() { leftover(offset) } else if rv32 { rv32_argument(arguments, parameters, at) } else { arguments[at] }
+        let value = if rv32 { rv32_registers.get_cloned(at) ?? leftover(offset) } else { arguments[at] }
         m.e.state.set(in_register(m.convention, offset), value)?
     }
     let stack = if i386 { I386_STACK } else { STACK }
@@ -289,9 +313,8 @@ priv fn run_machine_value(
     if i386 {
         let slots = i386_stack_slots(m.convention.stack_arguments, arguments, parameters) ?? return .None
         for (place, width, bits) in slots { m.e.state.set(in_memory(p, place, width.to_u32()), bits)? }
-    } else if rv32 {
-        let slots = rv32_stack(arguments, parameters) ?? return .None
-        for (place, bits) in slots { m.e.state.set(in_memory(p, place, 4), bits)? }
+    } else {
+        for (place, bits) in rv32_slots { m.e.state.set(in_memory(p, place, 4), bits)? }
     }
     for buffer in 0..BUFFER_COUNT {
         for at in 0..64u64 {
@@ -321,8 +344,9 @@ priv fn run_machine_value(
                     return .Some(.{ low, high })
                 }
                 let low = m.e.state.get(in_register(m.convention, m.convention.result)) ?? return .None
-                if i386 && result_width == 8 {
-                    let high = in_register(m.convention, m.convention.i386_result_high ?? return .None)
+                if result_width == 8 && (i386 || rv32) {
+                    let upper_register = if rv32 { m.convention.arguments[1] } else { m.convention.i386_result_high ?? return .None }
+                    let high = in_register(m.convention, upper_register)
                     let upper = m.e.state.get(high) ?? return .None
                     return .Some(.{ low: (upper << 32) | (low & 0xFFFF_FFFF) })
                 }
@@ -385,14 +409,15 @@ priv fn stage_inputs(
     parameters: [gutted.decompile.CType],
 ) -> Option<Vec<u64>> {
     let i386 = gutted.decompile.is_i386_cdecl(c)
+    let rv32_layout: (Vec<u64>, Vec<(u64, u64)>) = if c.rv32 { rv32_arguments(arguments, parameters) ?? return .None } else { ([], []) }
+    let (rv32_registers, rv32_slots) = move rv32_layout
     let stack = if i386 { I386_STACK } else { STACK }
     if !c.rv32 { world.store(stack, c.word_size, if c.popped > 0 { RETURN_TO } else { 0 }) }
     if i386 {
         let slots = i386_stack_slots(c.stack_arguments, arguments, parameters) ?? return .None
         for (place, width, bits) in slots { world.store(place, width, bits) }
-    } else if c.rv32 {
-        let slots = rv32_stack(arguments, parameters) ?? return .None
-        for (place, bits) in slots { world.store(place, 4, bits) }
+    } else {
+        for (place, bits) in rv32_slots { world.store(place, 4, bits) }
     }
     // A logical input can have several uses of different widths. Read the widest
     // slot once and let the interpreter clip narrower uses.
@@ -411,8 +436,8 @@ priv fn stage_inputs(
             .StackPointer => stack,
             .Register(offset) => if c.rv32 && c.link_register == .Some(offset) { RETURN_TO }
             else if c.arguments.find_index({ a => a == offset }) is .Some(at) {
-                if at >= arguments.len() { if c.rv32 { leftover(offset) } else { return .None } }
-                else if c.rv32 { rv32_argument(arguments, parameters, at) } else { arguments[at] }
+                if c.rv32 { rv32_registers.get_cloned(at) ?? leftover(offset) }
+                else if at < arguments.len() { arguments[at] } else { return .None }
             } else { leftover(offset) },
             .Stack(offset) => world.load(stack.wrapping_add(offset.to_u64()), widths[inputs.len()]),
         }
@@ -494,13 +519,13 @@ priv fn world_for(blank: gutted.ir.World, subject: Subject, tree: gutted.decompi
 }
 
 priv fn rv32_integer(of: gutted.decompile.CType) -> bool {
-    of.stars == 0 && (of.base is .Integer { .. } | .Character | .Bool) && (of.size() is 1 | 2 | 4)
+    of.stars == 0 && (of.base is .Integer { .. } | .Character | .Bool) && (of.size() is 1 | 2 | 4 | 8)
 }
 
 priv fn rv32_checker_issue(subject: Subject, result: gutted.decompile.CType, writes_c: bool) -> Option<str> {
     if writes_c { return .Some("C output is unsupported by the RV32 checker") }
     if !rv32_integer(result) || subject.parameters.len() > 16 || subject.parameters.any({ of => !rv32_integer(of) }) {
-        return .Some("the RV32 checker supports up to 16 1-, 2-, or 4-byte integer parameters and an integer result")
+        return .Some("the RV32 checker supports up to 16 parameters and a result, all 1-, 2-, 4-, or 8-byte integers")
     }
     if subject.stages.any({ stage => !stage.1.calls.is_empty() }) { return .Some("the RV32 checker supports only leaf functions") }
     .None
@@ -590,8 +615,8 @@ pub fn check_function(
     checked.good = [(stage.0.clone(), 0) for stage in subject.stages]
     // The first stages do not know yet how much of the register is the result.
     if subject.stages.is_empty() { return checked }
-    // Use the declaration on i386: a wrongly truncated final stage must not
-    // make us ignore the high half of an EDX:EAX result.
+    // Use the declared ILP32 result size so that a truncated stage cannot
+    // hide a mismatch in the upper result word.
     let mask = if x87 { 0u64 } else if i386 || rv32 { gutted.ir.mask_of(result.tree.result.size()) }
         else { result_mask(subject.stages[subject.stages.len() - 1].1) }
     for case in 0..cases {
@@ -600,7 +625,7 @@ pub fn check_function(
         let start = world.clone()
         let .Some(expected) = run_machine_value(mut m, p, address, given, mut world, subject.parameters, result.tree.result.size(), x87)? else { continue }
         checked.ran += 1
-        if rv32 && rv32_word(expected.low, result.tree.result) != (expected.low & 0xFFFF_FFFF) {
+        if rv32 && result.tree.result.size() < 4 && rv32_word(expected.low, result.tree.result) != expected.low {
             if checked.first_wrong.is_empty() { checked.first_wrong = "case $case: physical return ${expected.low} is not extended according to the declared type" }
             continue
         }
