@@ -101,7 +101,7 @@ priv fn Expresser.advance(mut e: Expresser, pointer: ExpressionId, bytes: u64, o
         let count = (bytes.to_i64() / size.to_i64()).to_u64()
         return e.sum(pointer, count, of, origin)
     }
-    let bytewise = CType.integer(1, false).pointer_with_size(of.size())
+    let bytewise = offset_pointer_type(CType.integer(1, false), of.size(), of)
     let start = e.convert(pointer, bytewise)
     let there = e.sum(start, bytes, bytewise, origin)
     e.convert(there, of)
@@ -280,6 +280,36 @@ priv fn guarded_shift(f: gutted.ir.Function, id: gutted.ir.ValueId) -> bool {
     bits >= 8 || 1u32 << bits > 8 * f.width(id).to_u32()
 }
 
+/// A count masked to six bits preserves those bits across an unsigned byte cast.
+priv fn Expresser.byte_count_operand(e: Expresser, id: ExpressionId) -> ExpressionId {
+    let count = id
+    while e.tree.expressions[count.index].form is .Cast(inner) {
+        let before = e.tree.type_of(inner)
+        if e.tree.type_of(count) != CType.integer(1, false) || before.is_pointer() ||
+            !(before.base is .Integer { .. }) { break }
+        let origin = e.tree.expressions[count.index].origin
+        if origin != NO_NUMBER && origin != e.tree.expressions[inner.index].origin { break }
+        count = inner
+    }
+    count
+}
+
+/// A 64-bit shift accepts a count of any integer type in C.
+priv fn Expresser.masked_byte_shift_count(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    if f.width(id) != 8 || f.op(id) != .ZeroExtend || e.plan.is_named[id.index] || e.origin(id) != NO_NUMBER { return .None }
+    let mask = f.arg(id, 0)
+    if f.width(mask) != 1 || f.op(mask) != .And || e.plan.is_named[mask.index] ||
+        f.constant(f.arg(mask, 1)) != .Some(63) { return .None }
+    let count = e.read_arg(mask, 0)
+    count = e.byte_count_operand(count)
+    let of = e.tree.type_of(count)
+    if of.is_pointer() || !(of.base is .Integer { .. }) { return .None }
+    let integer = CType.integer(4, true)
+    let bits = e.convert(e.read_arg(mask, 1), integer)
+    .Some(e.binary(.BitAnd, count, bits, if of.size() < 4 { integer } else { of }, e.origin(mask)))
+}
+
 priv fn Expresser.shift(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId {
     let v = e.plan.f.values[id.index]
     let bits = 8 * v.width.to_u64()
@@ -302,7 +332,9 @@ priv fn Expresser.shift(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId
     } else {
         left = e.shift_operand(left, of, v.origin)
     }
-    let count = if amount is .Some(n) { e.number(std.num.min(n, bits - 1), integer) } else { e.read_arg(id, 1) }
+    let count = if amount is .Some(n) { e.number(std.num.min(n, bits - 1), integer) } else {
+        e.masked_byte_shift_count(e.plan.f.arg(id, 1)) ?? e.read_arg(id, 1)
+    }
     if e.tree.type_of(count).is_pointer() { count = e.convert(count, unsigned) }
     let valid: Option<ExpressionId> = .None
     if guarded_shift(e.plan.f, id) {
@@ -497,7 +529,14 @@ priv fn Expresser.bit_builtin(mut e: Expresser, id: gutted.ir.ValueId, found: Bi
             return e.tree.express(.Call { name, at: .None, arguments: [value] }, of, origin)
         },
         .Fixed(n) => e.number(n, CType.integer(4, true)),
-        .Variable(amount) => e.convert(e.read(amount), if width == 16 { CType.integer(4, false) } else { of }),
+        .Variable(amount) => {
+            let count = e.read(amount)
+            let arg_type = e.tree.type_of(count)
+            if width == 8 && e.plan.f.width(amount) == 1 && !arg_type.is_pointer() && arg_type.base is .Integer { .. } {
+                // The builtin converts its count and uses only the low six bits.
+                e.byte_count_operand(count)
+            } else { e.convert(count, if width == 16 { CType.integer(4, false) } else { of }) }
+        },
     }
     let name = if width == 16 { if found.left { "rotl_u128" } else { "rotr_u128" } }
         else if found.left { "__builtin_rotateleft$bits" } else { "__builtin_rotateright$bits" }
@@ -563,7 +602,8 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         },
         .Input | .Phi | .Unknown | .Store => e.tree.express(.Call { name: "unknown", at: .None, arguments: [] }, unsigned, origin),
         .Add | .Sub => {
-            if v.width == e.typing.pointer_size && v.op is .Add && e.pointer_sum(id) is .Some(sum) { return sum }
+            if v.width == e.typing.pointer_size && (v.op is .Add || is_byte_subtraction(e.plan.f, e.typing, id)) &&
+                e.pointer_sum(id) is .Some(sum) { return sum }
             let right = e.plan.f.arg(id, 1)
             if v.op is .Add && v.width >= 4 && v.width <= 8 && e.plan.f.constant(right) is .Some(number) {
                 let left = e.as_integer(e.read_arg(id, 0), v.width)
@@ -876,6 +916,59 @@ priv fn Expresser.base_of(mut e: Expresser, base: gutted.ir.ValueId, access: Acc
     e.convert(pointer, of.qualified(declared.points_to_const && access is .Read))
 }
 
+/// Retype the immediate pointee, as when changing a word pointer to a byte pointer.
+priv fn offset_pointer_type(of: CType, size: u8, base: CType) -> CType {
+    let pointer = of.pointer_with_size(size)
+    let same_level = pointer.stars == 1 && base.stars == 1
+    CType { points_to_const: same_level && base.points_to_const, points_to_volatile: same_level && base.points_to_volatile, ..pointer }
+}
+
+/// The printed index must come from integer operands. Inferred scalar width
+/// alone leaves an untyped input ambiguous.
+priv fn qualified_offset_index(f: gutted.ir.Function, typing: Typing, value: gutted.ir.ValueId, mut left: u64) -> bool {
+    if left == 0 { return false }
+    left -= 1
+    let id = f.settled(value)
+    let op = f.op(id)
+    if op is .Constant { return true }
+    let declared = if op == .Input { typing.parameter_types.lookup(id) } else { typing.facts[typing.find(id)].declared }
+    if declared is .Some(of) && (of.is_pointer() || of.is_float()) { return false }
+    if op is .Input {
+        return declared is .Some(of) && (of.base is .Integer { .. } | .Character | .Bool)
+    }
+    let args = f.args(id)
+    let parts = if op == .Phi { args } else if op == .Select && args.len() == 3 { args[1..] }
+        else if address_arity(op) == .Some(args.len()) { args } else { return false }
+    if parts.is_empty() { return false }
+    for part in parts { if !qualified_offset_index(f, typing, part, mut left) { return false } }
+    true
+}
+
+/// The selected base supplies qualifiers only when the reach has no other
+/// pointer term and its named base does not merge unrelated values.
+priv fn Expresser.offset_base_type(e: Expresser, reach: Reach, base: CType) -> CType {
+    if !base.points_to_const && !base.points_to_volatile { return base }
+    let unqualified = CType { points_to_const: false, points_to_volatile: false, ..base }
+    let f = e.plan.f
+    let left = MOST_ADDRESS_PARTS
+    for part in reach.indexes {
+        if !qualified_offset_index(f, e.typing, part.0, mut left) { return unqualified }
+    }
+    let source = reach.base ?? return unqualified
+    for _ in 0..MOST_ADDRESS_PARTS {
+        let id = f.settled(source)
+        let op = f.op(id)
+        if !(op is .Phi | .Select) { return base }
+        let args = f.args(id)
+        let arms = if op == .Phi { args } else if args.len() == 3 { args[1..] } else { return unqualified }
+        if arms.is_empty() { return unqualified }
+        let first = f.settled(arms[0])
+        if first == id || arms[1..].any({ arm => f.settled(arm) != first }) { return unqualified }
+        source = first
+    }
+    unqualified
+}
+
 /// A volatile access has its own pointer type and width even if other uses
 /// of the same address have a different type. Qualify the storage, never a
 /// pointee of a pointer value stored there.
@@ -947,12 +1040,14 @@ pub fn Expresser.place_at(mut e: Expresser, address: gutted.ir.ValueId, width: u
     }
     let size = width.to_i64()
     let element = to.target()
-    let typed_pointer = of.pointer_with_size(pointer_size).qualified(to.points_to_const)
     if e.is_even_reach(reach, width) {
+        let typed_pointer = of.pointer_with_size(pointer_size).qualified(to.points_to_const)
         let typed = if element.size() == width { pointer } else { e.convert(pointer, typed_pointer) }
         return e.element(typed, reach, size, origin)
     }
-    let bytewise = e.convert(pointer, CType.integer(1, false).pointer_with_size(pointer_size).qualified(to.points_to_const))
+    let base_type = e.offset_base_type(reach, to)
+    let typed_pointer = offset_pointer_type(of, pointer_size, base_type)
+    let bytewise = e.convert(pointer, offset_pointer_type(CType.integer(1, false), pointer_size, base_type))
     let there = e.element_address(bytewise, reach, 1, origin)
     e.tree.express(.Follow(e.convert(there, typed_pointer)), of, origin)
 }
@@ -1000,6 +1095,9 @@ priv fn Expresser.index_of(mut e: Expresser, reach: Reach, size: i64, origin: gu
 
 priv fn Expresser.element(mut e: Expresser, pointer: ExpressionId, reach: Reach, size: i64, origin: gutted.ir.OriginId) -> ExpressionId {
     let of = e.tree.type_of(pointer).target()
+    if size == 1 && reach.offset == 0 && reach.indexes.len() == 1 && reach.indexes[0].1 == std.u64.MAX {
+        return e.tree.express(.Follow(e.element_address(pointer, reach, size, origin)), of, origin)
+    }
     let index = e.index_of(reach, size, origin)
     if e.tree.expressions[pointer.index].form is .AddressOf(whole) && index.is_none() { return whole }
     let is_array = if e.tree.expressions[pointer.index].form is .Variable(variable) { e.tree.variables[variable.index].count.is_some() } else { false }
@@ -1010,9 +1108,22 @@ priv fn Expresser.element(mut e: Expresser, pointer: ExpressionId, reach: Reach,
 
 priv fn Expresser.element_address(mut e: Expresser, pointer: ExpressionId, reach: Reach, size: i64, origin: gutted.ir.OriginId) -> ExpressionId {
     let of = e.tree.type_of(pointer)
+    if size == 1 && reach.offset == 0 && reach.indexes.len() == 1 && reach.indexes[0].1 == std.u64.MAX {
+        let count = e.as_integer(e.read(reach.indexes[0].0), of.size())
+        return e.binary(.Subtract, pointer, count, of, origin)
+    }
     let .Some(index) = e.index_of(reach, size, origin) else { return pointer }
     if e.tree.expressions[index.index].form is .Number(number) { return e.sum(pointer, number, of, origin) }
     e.binary(.Add, pointer, index, of, origin)
+}
+
+/// A machine subtraction counts bytes. Use pointer subtraction only if
+/// the right side is a proven integer, never for a difference of pointers.
+priv fn is_byte_subtraction(f: gutted.ir.Function, typing: Typing, id: gutted.ir.ValueId) -> bool {
+    let of = typing.parameter_types.lookup(f.arg(id, 0)) ?? return false
+    if of.stars != 1 || of.size() != f.width(id) { return false }
+    let left = MOST_ADDRESS_PARTS
+    qualified_offset_index(f, typing, f.arg(id, 1), mut left)
 }
 
 /// A pointer plus something, if one side is a pointer.
@@ -1032,9 +1143,10 @@ priv fn Expresser.pointer_sum(mut e: Expresser, id: gutted.ir.ValueId) -> Option
     if !of.is_pointer() { return .None }
     let size = of.target().size().to_i64()
     if e.is_even_reach(reach, of.target().size()) { return .Some(e.element_address(pointer, reach, size, origin)) }
-    let bytewise = e.convert(pointer, CType.integer(1, false).pointer_with_size(of.size()).qualified(of.points_to_const))
+    let base_type = e.offset_base_type(reach, of)
+    let bytewise = e.convert(pointer, offset_pointer_type(CType.integer(1, false), of.size(), base_type))
     let there = e.element_address(bytewise, reach, 1, origin)
-    .Some(if size == 0 && of.base is .Record(_) { there } else { e.convert(there, of) })
+    .Some(if size == 0 && of.base is .Record(_) { there } else { e.convert(there, base_type) })
 }
 
 /// The sum as integers.
