@@ -90,7 +90,7 @@ pub fn pick_arguments(subject: Subject, seed: u64, i386: bool = false, rv32: boo
             if of.is_pointer() {
                 let text = if of.target().size() == 1 { 1u64 } else { 0 }
                 number = BUFFERS + (at % 4 * 2 + text) * BUFFER
-            } else if i386 && i386_float(of) {
+            } else if (i386 || rv32) && i386_float(of) {
                 let value = ((number % 257).to_f64() - 128.0) / 4.0
                 number = if of.size() == 4 { value.to_f32().to_bits().to_u64() } else { value.to_bits() }
             } else if of.size() == 8 && (i386 && i386_integer(of) || rv32 && rv32_integer(of)) {
@@ -102,7 +102,7 @@ pub fn pick_arguments(subject: Subject, seed: u64, i386: bool = false, rv32: boo
                 number = if of.is_signed() { gutted.ir.signed(number, of.size()).to_u64() } else { number & gutted.ir.mask_of(of.size()) }
             }
         }
-        if rv32 && at < subject.parameters.len() && subject.parameters[at].size() != 8 {
+        if rv32 && at < subject.parameters.len() && !subject.parameters[at].is_float() && subject.parameters[at].size() != 8 {
             number = rv32_word(number, subject.parameters[at])
         }
         arguments.push(number)
@@ -156,6 +156,8 @@ pub struct Machine {
     link: Option<gutted.pcode.Varnode>
     /// Whether the last run read memory that has no content.
     is_outside: bool = false
+    /// A completed leaf violated a checked floating ABI preservation rule.
+    abi_problem: str = ""
 }
 
 priv fn in_memory(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: p.code_space(), size, offset } }
@@ -166,7 +168,10 @@ priv fn in_register(c: gutted.decompile.Convention, offset: u64) -> gutted.pcode
 priv fn validated_rv32(p: gutted.processors.Processor, c: gutted.decompile.Convention) -> bool {
     if !c.rv32 || c.rv64 || c.word_size != 4 || p.id != "RISCV:LE:32:default" || p.is_big_endian() ||
         c.popped != 0 || c.stack_arguments != 0 || c.long_size != .Some(4) || c.shared_slots ||
-        c.variadic_on_stack || !c.float_arguments.is_empty() || c.wide.is_some() || c.arguments.len() != 8 { return false }
+        c.variadic_on_stack || c.wide.is_some() || c.arguments.len() != 8 { return false }
+    let flen = c.rv32_float_bytes ?? return false
+    if !(flen is 0 | 4 | 8) || (flen == 0 && !c.float_arguments.is_empty()) ||
+        (flen != 0 && c.float_arguments.len() != 8) { return false }
     let sp = p.register_named("sp") ?? return false
     let link = p.register_named("ra") ?? return false
     if sp.space != c.registers || sp.size != 4 || sp.offset != c.stack_pointer || link.space != c.registers ||
@@ -175,6 +180,16 @@ priv fn validated_rv32(p: gutted.processors.Processor, c: gutted.decompile.Conve
         let register = p.register_named("a$i") ?? return false
         if register.space != c.registers || register.size != 4 || register.offset != c.arguments[i] { return false }
     }
+    if flen != 0 {
+        for i in 0u64..8 {
+            let lane = p.register_named("fa$i") ?? return false
+            if lane.space != c.registers || lane.size != 8 || lane.offset != c.float_arguments[i] || lane.offset != 0x3050 + 8 * i { return false }
+        }
+        for i in 0u64..12 {
+            let lane = p.register_named("fs$i") ?? return false
+            if lane.space != c.registers || lane.size != 8 || lane.offset != rv32_saved_offset(i) { return false }
+        }
+    }
     c.result == c.arguments[0]
 }
 
@@ -182,7 +197,9 @@ priv fn validated_rv32(p: gutted.processors.Processor, c: gutted.decompile.Conve
 priv fn rv32_word(bits: u64, of: gutted.decompile.CType) -> u64 {
     if of.stars == 0 && of.base is .Bool { return bits & 1 }
     if of.size() is 1 | 2 {
-        return (if of.is_signed() { gutted.ir.signed(bits, of.size()).to_u64() } else { bits & gutted.ir.mask_of(of.size()) }) & 0xFFFF_FFFF
+        // Plain char is unsigned on RISC-V. Explicit signed char is an integer.
+        let signed = of.stars == 0 && of.base is .Integer { signed: true, .. }
+        return (if signed { gutted.ir.signed(bits, of.size()).to_u64() } else { bits & gutted.ir.mask_of(of.size()) }) & 0xFFFF_FFFF
     }
     bits & 0xFFFF_FFFF
 }
@@ -193,31 +210,56 @@ priv fn rv32_argument(arguments: [u64], parameters: [gutted.decompile.CType], at
     if of.size() == 8 { arguments[at] } else { rv32_word(arguments[at], of) }
 }
 
-/// A named pair can start in an odd register. Only a pair passed entirely
-/// on the stack needs eight-byte alignment. Each low word comes first.
 priv fn rv32_arguments(arguments: [u64], parameters: [gutted.decompile.CType]) -> Option<(Vec<u64>, Vec<(u64, u64)>)> {
-    if arguments.len() < parameters.len() || parameters.any({ of => !rv32_integer(of) }) { return .None }
-    let registers: Vec<u64> = []
+    let (registers, _, slots) = rv32_abi_arguments(arguments, parameters, 0)?
+    .Some((move registers, move slots))
+}
+
+/// A physical FP register is eight bytes; singles are NaN-boxed.
+priv fn rv32_lane(bits: u64, width: u8) -> u64 {
+    if width == 4 { 0xFFFF_FFFF_0000_0000 | (bits & 0xFFFF_FFFF) } else { bits }
+}
+priv fn rv32_result_boxed(bits: u64) -> bool { bits >> 32 == 0xFFFF_FFFF }
+
+priv fn rv32_saved_offset(i: u64) -> u64 { (if i < 2 { 0x3040u64 } else { 0x3080 }) + 8 * i }
+priv fn rv32_saved_initial(i: u64) -> u64 { 0xFFFF_FFFF_3F80_0000 | i }
+priv fn rv32_saved_ok(flen: u8, before: u64, after: u64) -> bool {
+    if flen == 4 { before & 0xFFFF_FFFF == after & 0xFFFF_FFFF } else { before == after }
+}
+
+/// The FP bank is separate. An argument without a suitable FP lane
+/// follows the integer register and stack rules.
+priv fn rv32_abi_arguments(
+    arguments: [u64], parameters: [gutted.decompile.CType], flen: u8,
+) -> Option<(Vec<u64>, Vec<(u64, u8)>, Vec<(u64, u64)>)> {
+    if !(flen is 0 | 4 | 8) || arguments.len() < parameters.len() || parameters.any({ of => !rv32_parameter(of) }) { return .None }
+    let integers: Vec<u64> = []
+    let floating: Vec<(u64, u8)> = []
     let slots: Vec<(u64, u64)> = []
     let address = STACK
     for i in 0..parameters.len() {
-        let pair = parameters[i].size() == 8
+        let of = parameters[i]
+        if of.is_float() && of.size() <= flen && floating.len() < 8 {
+            floating.push((arguments[i], of.size()))
+            continue
+        }
+        let pair = of.size() == 8
         let words = if pair { 2u64 } else { 1 }
-        if pair && registers.len() == 8 { address = (address + 7) & ~7u64 }
+        if pair && integers.len() == 8 { address = (address + 7) & ~7u64 }
         let value = rv32_argument(arguments, parameters, i)
         for part in 0..words {
             let bits = (value >> (32 * part)) & 0xFFFF_FFFF
-            if registers.len() < 8 { registers.push(bits) } else {
+            if integers.len() < 8 { integers.push(bits) } else {
                 slots.push((address, bits))
                 address += 4
             }
         }
     }
     for extra in arguments[parameters.len()..] {
-        if registers.len() == 8 { break }
-        registers.push(extra & 0xFFFF_FFFF)
+        if integers.len() == 8 { break }
+        integers.push(extra & 0xFFFF_FFFF)
     }
-    .Some((move registers, move slots))
+    .Some((move integers, move floating, move slots))
 }
 
 /// i386 cdecl gives each supported scalar one or two consecutive four-byte words.
@@ -271,6 +313,11 @@ pub fn Machine.new(p: gutted.processors.Processor, move convention: gutted.decom
             if p.register_named("ST$at") is .Some(register) { e.state.set(register, 0)? }
         }
     }
+    if validated_rv32(p, convention) && (convention.rv32_float_bytes ?? 0) != 0 {
+        for i in 0u64..12 {
+            if p.register_named("fs$i") is .Some(lane) { e.state.set(lane, rv32_saved_initial(i))? }
+        }
+    }
     e.finish_at(RETURN_TO)
     let link: Option<gutted.pcode.Varnode> = if convention.rv32 {
         if validated_rv32(p, convention) && convention.link_register is .Some(offset) { .Some(in_register(convention, offset)) } else { .None }
@@ -283,22 +330,26 @@ pub fn Machine.new(p: gutted.processors.Processor, move convention: gutted.decom
 /// code does not end, or does something that no emulator can run.
 pub fn Machine.run(
     mut m: Machine, p: gutted.processors.Processor, address: u64, arguments: [u64], mut world: gutted.ir.World,
-    parameters: [gutted.decompile.CType] = [], result_width: u8 = 4,
+    parameters: [gutted.decompile.CType] = [], result_width: u8 = 4, result_float: bool = false,
 ) -> Option<u64> fails { gutted.emulate.MemoryFull } {
-    let value = run_machine_value(mut m, p, address, arguments, mut world, parameters, result_width, false)? ?? return .None
+    let value = run_machine_value(mut m, p, address, arguments, mut world, parameters, result_width, false, result_float)? ?? return .None
     .Some(value.low)
 }
 
 priv fn run_machine_value(
     mut m: Machine, p: gutted.processors.Processor, address: u64, arguments: [u64], mut world: gutted.ir.World,
-    parameters: [gutted.decompile.CType], result_width: u8, x87_result: bool,
+    parameters: [gutted.decompile.CType], result_width: u8, x87_result: bool, result_float: bool = false,
 ) -> Option<gutted.ir.Word> fails { gutted.emulate.MemoryFull } {
+    m.abi_problem = ""
     let rv32 = validated_rv32(p, m.convention)
     if m.convention.rv32 && !rv32 { return .None }
     if rv32 && (x87_result || !(result_width is 1 | 2 | 4 | 8)) { return .None }
+    if rv32 && result_float && !(result_width is 4 | 8) { return .None }
     if (!rv32 && arguments.len() < m.convention.arguments.len()) || arguments.len() < parameters.len() { return .None }
-    let rv32_layout: (Vec<u64>, Vec<(u64, u64)>) = if rv32 { rv32_arguments(arguments, parameters) ?? return .None } else { ([], []) }
-    let (rv32_registers, rv32_slots) = move rv32_layout
+    let rv32_layout: (Vec<u64>, Vec<(u64, u8)>, Vec<(u64, u64)>) = if rv32 {
+        rv32_abi_arguments(arguments, parameters, m.convention.rv32_float_bytes ?? return .None) ?? return .None
+    } else { ([], [], []) }
+    let (rv32_registers, rv32_float_registers, rv32_slots) = move rv32_layout
     let i386 = gutted.decompile.is_i386_cdecl(m.convention)
     if !m.e.go_back(p, m.ready) { return .None }
     m.is_outside = false
@@ -306,6 +357,11 @@ priv fn run_machine_value(
         let offset = m.convention.arguments[at]
         let value = if rv32 { rv32_registers.get_cloned(at) ?? leftover(offset) } else { arguments[at] }
         m.e.state.set(in_register(m.convention, offset), value)?
+    }
+    for i in 0..rv32_float_registers.len() {
+        let (bits, width) = rv32_float_registers[i]
+        let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: m.convention.float_arguments[i], size: 8 }
+        m.e.state.set(lane, rv32_lane(bits, width))?
     }
     let stack = if i386 { I386_STACK } else { STACK }
     m.e.state.set(in_register(m.convention, m.convention.stack_pointer), stack)?
@@ -326,6 +382,32 @@ priv fn run_machine_value(
     for _ in 0..500 {
         match m.e.run(p, MOST_STEPS) {
             .Finished => {
+                if rv32 {
+                    // The convention constructor validates preserved GPRs. The
+                    // machine initialized them to these deterministic values.
+                    for offset in m.convention.kept {
+                        if offset == m.convention.stack_pointer || offset < 0x2000 || offset >= 0x2080 { continue }
+                        if m.e.state.get(in_register(m.convention, offset)) != .Some(leftover(offset) & 0xFFFF_FFFF) {
+                            m.abi_problem = "an RV32 saved integer register was not preserved"
+                            return .None
+                        }
+                    }
+                }
+                if rv32 && m.e.state.get(in_register(m.convention, m.convention.stack_pointer)) != .Some(STACK) {
+                    m.abi_problem = "the RV32 leaf did not restore its entry stack pointer"
+                    return .None
+                }
+                if rv32 && (m.convention.rv32_float_bytes ?? 0) != 0 {
+                    let flen = m.convention.rv32_float_bytes ?? 0
+                    for i in 0u64..12 {
+                        let lane = p.register_named("fs$i") ?? return .None
+                        let after = m.e.state.get(lane) ?? return .None
+                        if !rv32_saved_ok(flen, rv32_saved_initial(i), after) {
+                            m.abi_problem = "a saved floating-point register was not preserved"
+                            return .None
+                        }
+                    }
+                }
                 for buffer in 0..BUFFER_COUNT {
                     for at in 0..64u64 {
                         let place = BUFFERS + buffer * BUFFER + 4 * at
@@ -342,6 +424,10 @@ priv fn run_machine_value(
                     for i in 0u64..8 { low |= bytes[i].to_u64() << (8 * i) }
                     let high = bytes[8].to_u64() | bytes[9].to_u64() << 8
                     return .Some(.{ low, high })
+                }
+                if rv32 && result_float && result_width <= (m.convention.rv32_float_bytes ?? 0) {
+                    let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: m.convention.float_arguments[0], size: 8 }
+                    return .Some(.{ low: m.e.state.get(lane) ?? return .None })
                 }
                 let low = m.e.state.get(in_register(m.convention, m.convention.result)) ?? return .None
                 if result_width == 8 && (i386 || rv32) {
@@ -409,8 +495,10 @@ priv fn stage_inputs(
     parameters: [gutted.decompile.CType],
 ) -> Option<Vec<u64>> {
     let i386 = gutted.decompile.is_i386_cdecl(c)
-    let rv32_layout: (Vec<u64>, Vec<(u64, u64)>) = if c.rv32 { rv32_arguments(arguments, parameters) ?? return .None } else { ([], []) }
-    let (rv32_registers, rv32_slots) = move rv32_layout
+    let rv32_layout: (Vec<u64>, Vec<(u64, u8)>, Vec<(u64, u64)>) = if c.rv32 {
+        rv32_abi_arguments(arguments, parameters, c.rv32_float_bytes ?? return .None) ?? return .None
+    } else { ([], [], []) }
+    let (rv32_registers, rv32_float_registers, rv32_slots) = move rv32_layout
     let stack = if i386 { I386_STACK } else { STACK }
     if !c.rv32 { world.store(stack, c.word_size, if c.popped > 0 { RETURN_TO } else { 0 }) }
     if i386 {
@@ -435,7 +523,13 @@ priv fn stage_inputs(
             } else { return .None },
             .StackPointer => stack,
             .Register(offset) => if c.rv32 && c.link_register == .Some(offset) { RETURN_TO }
-            else if c.arguments.find_index({ a => a == offset }) is .Some(at) {
+            else if c.rv32 && c.float_arguments.find_index({ a => a == offset }) is .Some(at) {
+                if rv32_float_registers.get_cloned(at) is .Some((bits, _)) { bits } else { leftover(offset) }
+            } else if c.rv32 && c.float_arguments.find_index({ a => a + 4 == offset }) is .Some(at) {
+                if rv32_float_registers.get_cloned(at) is .Some((bits, width)) { rv32_lane(bits, width) >> 32 } else { leftover(offset) }
+            } else if c.rv32 && (c.rv32_float_bytes ?? 0) != 0 && rv32_saved_input(offset).is_some() {
+                rv32_saved_input(offset) ?? 0
+            } else if c.arguments.find_index({ a => a == offset }) is .Some(at) {
                 if c.rv32 { rv32_registers.get_cloned(at) ?? leftover(offset) }
                 else if at < arguments.len() { arguments[at] } else { return .None }
             } else { leftover(offset) },
@@ -522,10 +616,21 @@ priv fn rv32_integer(of: gutted.decompile.CType) -> bool {
     of.stars == 0 && (of.base is .Integer { .. } | .Character | .Bool) && (of.size() is 1 | 2 | 4 | 8)
 }
 
-priv fn rv32_checker_issue(subject: Subject, result: gutted.decompile.CType, writes_c: bool) -> Option<str> {
+priv fn rv32_saved_input(offset: u64) -> Option<u64> {
+    for i in 0u64..12 {
+        let first = rv32_saved_offset(i)
+        if offset >= first && offset < first + 8 { return .Some(rv32_saved_initial(i) >> (8 * (offset - first))) }
+    }
+    .None
+}
+
+priv fn rv32_parameter(of: gutted.decompile.CType) -> bool { rv32_integer(of) || i386_float(of) }
+
+priv fn rv32_checker_issue(subject: Subject, result: gutted.decompile.CType, writes_c: bool, flen: u8 = 0) -> Option<str> {
     if writes_c { return .Some("C output is unsupported by the RV32 checker") }
-    if !rv32_integer(result) || subject.parameters.len() > 16 || subject.parameters.any({ of => !rv32_integer(of) }) {
-        return .Some("the RV32 checker supports up to 16 parameters and a result, all 1-, 2-, 4-, or 8-byte integers")
+    if !(flen is 0 | 4 | 8) { return .Some("the RV32 floating ABI width is unsupported") }
+    if !rv32_parameter(result) || subject.parameters.len() > 16 || subject.parameters.any({ of => !rv32_parameter(of) }) {
+        return .Some("the RV32 checker supports up to 16 integer or 4/8-byte floating parameters and scalar results")
     }
     if subject.stages.any({ stage => !stage.1.calls.is_empty() }) { return .Some("the RV32 checker supports only leaf functions") }
     .None
@@ -579,7 +684,7 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: "the RV32 checker requires a declared nonvariadic prototype" })
             return checked
         }
-        if rv32_checker_issue(subject, result.tree.result, writes_c) is .Some(what) {
+        if rv32_checker_issue(subject, result.tree.result, writes_c, decompiler.convention.rv32_float_bytes ?? 0) is .Some(what) {
             checked.troubles.push(.{ at: address, what: move what })
             return checked
         }
@@ -623,9 +728,18 @@ pub fn check_function(
         let given = pick_arguments(subject, case, i386, rv32)
         let (world, _) = world_for(blank, subject, result.tree, case)
         let start = world.clone()
-        let .Some(expected) = run_machine_value(mut m, p, address, given, mut world, subject.parameters, result.tree.result.size(), x87)? else { continue }
+        let observed = run_machine_value(mut m, p, address, given, mut world, subject.parameters, result.tree.result.size(), x87, rv32 && result.tree.result.is_float())?
+        let .Some(expected) = observed else {
+            if !m.abi_problem.is_empty() && checked.troubles.is_empty() { checked.troubles.push(.{ at: address, what: m.abi_problem.clone() }) }
+            continue
+        }
         checked.ran += 1
-        if rv32 && result.tree.result.size() < 4 && rv32_word(expected.low, result.tree.result) != expected.low {
+        if rv32 && (m.convention.rv32_float_bytes ?? 0) >= 4 && result.tree.result.is_float() &&
+            result.tree.result.size() == 4 && !rv32_result_boxed(expected.low) {
+            if checked.first_wrong.is_empty() { checked.first_wrong = "case $case: the physical float result is not NaN-boxed" }
+            continue
+        }
+        if rv32 && !result.tree.result.is_float() && result.tree.result.size() < 4 && rv32_word(expected.low, result.tree.result) != expected.low {
             if checked.first_wrong.is_empty() { checked.first_wrong = "case $case: physical return ${expected.low} is not extended according to the declared type" }
             continue
         }

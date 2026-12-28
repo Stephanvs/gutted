@@ -16,7 +16,7 @@ In the control flow sample, run `gut rename-local gcd b divisor` and decompile `
 
 Use `gut comment gcd "Greatest common divisor" --position header` to annotate the function. [Positioned comments](../disassembly/README.md#annotate-a-program) follow the function entry and the instructions behind expressions and branches. When simplification removes an instruction's last statement, the comment appears once before the function's closing brace. It keeps its original address and position. Use `gut remove comment ADDRESS --position before` to remove a `before` note there. Only decoded instruction starts in this function qualify for this fallback.
 
-The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64, little-endian AArch64 and Linux RV64 with the LP64, LP64F or LP64D ABI. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
+The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64, little-endian AArch64 and Linux RISC-V with the ILP32, ILP32F, ILP32D, LP64, LP64F or LP64D ABI. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
 ### Linux i386
 
@@ -34,13 +34,23 @@ Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
 ### Linux RV32
 
-Gutted recognizes little-endian ELF32 programs that use the RISC-V ILP32 integer calling convention. It follows ordinary and compressed instructions. A fixed declaration can contain integers up to eight bytes and 32-bit pointers. The first eight argument words arrive in `a0` through `a7`, the ninth at `sp+0` and the tenth at `sp+4`. Offsets refer to the stack pointer on entry, before the function allocates locals. Use `--variable-locations` to see these places beside the parameter names.
+Gutted recognizes little-endian ELF32 programs that use the RISC-V ILP32, ILP32F or ILP32D calling convention. It follows ordinary and compressed instructions. A fixed declaration can contain integers up to eight bytes, 32-bit pointers, `float` and `double`. The first eight argument words arrive in `a0` through `a7`, the ninth at `sp+0` and the tenth at `sp+4`. Offsets refer to the stack pointer on entry, before the function allocates locals. Use `--variable-locations` to see these places beside the parameter names.
 
 A 64-bit integer occupies two words, low word first. For example, a 64-bit argument after seven 32-bit arguments uses `a7:sp+0`. The next word is at `sp+4`. A 64-bit argument passed entirely on the stack starts at an eight-byte boundary. A 64-bit result uses `a0:a1`. Run `blood run gutted.tools.roundtrip.main -- rv32_wide` to check the [split and stacked examples](../../tools/roundtrip/rv32_wide.c).
 
-The [RV32 examples](../../tools/roundtrip/rv32.c) include a sum over an array, a pointer return and a ten-argument function. Run `blood run gutted.tools.roundtrip.main -- rv32` to compare the recovered C with the originals. The decompiler can recognize a return after the function saves and reloads `ra`. If a write may have changed the saved address, the jump can remain indirect.
+The ELF flags select the calling convention. A floating-point instruction alone cannot tell you where a function takes an argument. For example, a function that subtracts two doubles can use the same instruction under all three conventions.
 
-Variadic signatures, floating-point arguments and results, and reduced-register RV32E are outside this model. Missing ELF flags also prevent selecting this convention.
+| ABI | Named `float` | Named `double` | `float` result | `double` result |
+|---|---|---|---|---|
+| ILP32 | One integer word | Two integer words | `a0` | `a0:a1` |
+| ILP32F | `fa0`–`fa7` | Two integer words | `fa0` | `a0:a1` |
+| ILP32D | `fa0`–`fa7` | `fa0`–`fa7` | `fa0` | `fa0` |
+
+On ILP32D, both precisions share the eight floating-point registers. When those registers fill up, later floating-point arguments use integer words. A double passed this way follows the same pair and stack rules as a 64-bit integer. The [split-double example](../../tools/roundtrip/rv32_fp_a7_split.c) shows how the same double after seven integers occupies `a7:sp+0` under ILP32 and ILP32F and `fa0` under ILP32D.
+
+The [RV32 examples](../../tools/roundtrip/rv32.c) include a sum over an array, a pointer return and a ten-argument function. Run `blood run gutted.tools.roundtrip.main -- rv32` to compare the recovered C with the originals. The decompiler can recognize a return after the function saves and reloads `ra`. It can also follow that save across a direct call to a small local function when the callee restores the stack and saved registers and keeps its writes below the caller's frame. If a write may have changed the saved address, the jump can remain indirect.
+
+Variadic signatures, quad-precision calling conventions and reduced-register RV32E are outside this model. Missing ELF flags also prevent selecting this convention.
 
 ### Linux RV64
 

@@ -1,0 +1,208 @@
+namespace gutted.tools.decompile_check
+
+priv fn rv32_fp_check_program(move code: Vec<u8>, move prototype: gutted.model.Prototype) -> gutted.model.Program fails { NotFound } {
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    let draft = gutted.model.Draft.new()
+    let at = gutted.model.Address.new(0x1000)
+    draft.say(.Region { at, mapped: .{ name: "code", size, access: .{ read: true, execute: true }, file_offset: 0, file_size: size } })
+    draft.say(.Prototype { at, prototype: move prototype })
+    let layer = program.layer_of("file") ?? fail NotFound {}
+    let _ = program.absorb(layer, .Whole, move draft)
+    move program
+}
+
+test "RV32 checker compares floating results from the integer and FP banks as raw bits" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        for (flags, width, value, physical) in [
+            (0u32, 4u8, 0x8000_0000u64, 0x8000_0000u64),
+            (1, 4, 0x7fc0_1234, 0x7fc0_1234),
+            (0, 8, 0x7ff8_abcd_1234_5678, 0x7ff8_abcd_1234_5678),
+            (2, 4, 0x8000_0000, 0xffff_ffff_8000_0000),
+            (4, 4, 0x7fc0_1234, 0xffff_ffff_7fc0_1234),
+            (2, 8, 0x4009_21fb_5444_2d18, 0x4009_21fb_5444_2d18), // F falls back to a0:a1
+            (4, 8, 0x4009_21fb_5444_2d18, 0x4009_21fb_5444_2d18), // D uses fa0
+        ] {
+            let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 243, detail: flags }
+            let choice = cpu.choose() ?? fail NotFound {}
+            let p = gutted.library.open_processor(choice.language)?
+            let spec = gutted.library.open_convention(p, choice.compiler, .Some(cpu)) ?? fail NotFound {}
+            let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+            assert validated_rv32(p, d.convention)
+            let program = rv32_fp_check_program([0x67, 0x80, 0, 0], .{
+                result: .Float(width), parameters: [.{ name: "value", of: .Float(width) }],
+            })?
+            let types = [gutted.decompile.CType.floating(width)]
+            let image = image_of(program)?
+            let machine = Machine.new(p, d.convention.clone(), image)?
+            assert machine.run(p, 0x1000, [value], mut gutted.ir.World.new(), types, width, true)? == .Some(physical)
+            let stages: Vec<(str, gutted.ir.Function)> = []
+            let result = d.decompile(mut gutted.model.Lens.new(program), 0x1000, { name, f => stages.push((name.clone(), f.clone())) })
+            assert result.troubles.is_empty() && !stages.is_empty()
+            for (_, stage) in stages {
+                assert run_stage(stage, d.convention, [value], mut gutted.ir.World.new(), types) == .Returned(.Some(value))
+            }
+            let harness = Harness.new()
+            let checked = check_function(p, mut d, program, image, 0x1000, "identity", 8, mut harness, false)?
+            assert checked.ran == 8 && checked.is_right() && checked.good.all({ stage => stage.1 == 8 })
+        }
+    } }
+}
+
+test "RV32 checker places the ninth float in the integer bank after eight FP lanes" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        for flags in [2u32, 4] {
+            let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 243, detail: flags }
+            let choice = cpu.choose() ?? fail NotFound {}
+            let p = gutted.library.open_processor(choice.language)?
+            let spec = gutted.library.open_convention(p, choice.compiler, .Some(cpu)) ?? fail NotFound {}
+            let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+            let params: Vec<gutted.model.Parameter> = [.{ name: "value$i", of: .Float(4) } for i in 0u64..9]
+            // Return a0 as an integer, exposing the ninth float's bits.
+            let program = rv32_fp_check_program([0x67, 0x80, 0, 0], .{
+                result: .Integer { size: 4, signed: false }, parameters: move params,
+            })?
+            let types = [gutted.decompile.CType.floating(4) for _ in 0u64..9]
+            let given = [0x3f80_0000u64, 0x4000_0000, 0x4040_0000, 0x4080_0000,
+                0x40a0_0000, 0x40c0_0000, 0x40e0_0000, 0x4100_0000, 0x3fa0_0000]
+            let (gprs, fprs, stack) = rv32_abi_arguments(given, types, d.convention.rv32_float_bytes ?? fail NotFound {}) ?? fail NotFound {}
+            assert gprs == [0x3fa0_0000] && fprs.len() == 8 && stack.is_empty()
+            assert rv32_lane(fprs[0].0, fprs[0].1) == 0xffff_ffff_3f80_0000
+            let image = image_of(program)?
+            let machine = Machine.new(p, d.convention.clone(), image)?
+            assert machine.run(p, 0x1000, given, mut gutted.ir.World.new(), types)? == .Some(0x3fa0_0000)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty()
+            assert run_stage(f, d.convention, given, mut gutted.ir.World.new(), types) == .Returned(.Some(0x3fa0_0000))
+        }
+    } }
+}
+
+test "RV32 ILP32 and ILP32F checker pass a double across a7 and SP or on the stack" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("RISCV:LE:32:default")?
+        for (detail, prefix) in [(0u32, 7u64), (0, 8), (2, 7), (2, 8)] {
+            let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 243, detail }
+            let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+            let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+            let word = gutted.model.Type.Integer { size: 4, signed: false }
+            let params: Vec<gutted.model.Parameter> = [.{ name: "word$i", of: word.clone() } for i in 0..prefix]
+            params.push(.{ name: "value", of: .Float(8) })
+            let code: Vec<u8> = if prefix == 7 {
+                [0x13, 0x85, 0x08, 0x00, // mv a0,a7
+                 0x83, 0x25, 0x01, 0x00, // lw a1,0(sp)
+                 0x67, 0x80, 0, 0]
+            } else {
+                [0x03, 0x25, 0x01, 0x00, // lw a0,0(sp)
+                 0x83, 0x25, 0x41, 0x00, // lw a1,4(sp)
+                 0x67, 0x80, 0, 0]
+            }
+            let program = rv32_fp_check_program(move code, .{ result: .Float(8), parameters: move params })?
+            let types = [gutted.decompile.CType.integer(4, false) for _ in 0..prefix]
+            types.push(gutted.decompile.CType.floating(8))
+            let given: Vec<u64> = [0 for _ in 0..prefix]
+            let bits: u64 = 0x4009_21fb_5444_2d18
+            given.push(bits)
+            let (gprs, fprs, slots) = rv32_abi_arguments(given, types, d.convention.rv32_float_bytes ?? fail NotFound {}) ?? fail NotFound {}
+            assert fprs.is_empty() && gprs.len() == 8
+            if prefix == 7 { assert gprs[7] == 0x5444_2d18 && slots == [(STACK, 0x4009_21fbu64)] }
+            else { assert slots == [(STACK, 0x5444_2d18u64), (STACK + 4, 0x4009_21fb)] }
+            let image = image_of(program)?
+            let machine = Machine.new(p, d.convention.clone(), image)?
+            assert machine.run(p, 0x1000, given, mut gutted.ir.World.new(), types, 8, true)? == .Some(bits)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty()
+            assert run_stage(f, d.convention, given, mut gutted.ir.World.new(), types) == .Returned(.Some(bits))
+        }
+    } }
+}
+
+test "RV32 checker preserves single saved lanes and detects clobbers" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let before: u64 = 0xffff_ffff_3f80_0000
+        let changed_high: u64 = 0x1234_5678_3f80_0000
+        assert rv32_saved_ok(4, before, changed_high) && !rv32_saved_ok(8, before, changed_high)
+        assert !rv32_saved_ok(4, before, 0xffff_ffff_3f80_0001)
+        assert rv32_result_boxed(rv32_lane(0x8000_0000, 4)) && !rv32_result_boxed(0x3f80_0000)
+        for flags in [2u32, 4] {
+            let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 243, detail: flags }
+            let choice = cpu.choose() ?? fail NotFound {}
+            let p = gutted.library.open_processor(choice.language)?
+            let spec = gutted.library.open_convention(p, choice.compiler, .Some(cpu)) ?? fail NotFound {}
+            let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+            let types = [gutted.decompile.CType.floating(4)]
+            // Save and restore fs0 as a single; return fa0 unchanged.
+            let code: Vec<u8> = [0x13, 0x01, 0x01, 0xff, 0x27, 0x20, 0x81, 0x00,
+                0x07, 0x24, 0x01, 0x00, 0x13, 0x01, 0x01, 0x01, 0x67, 0x80, 0, 0]
+            let program = rv32_fp_check_program(move code, .{ result: .Float(4), parameters: [.{ name: "value", of: .Float(4) }] })?
+            let machine = Machine.new(p, d.convention.clone(), image_of(program)?)?
+            assert machine.run(p, 0x1000, [0x3f80_0000], mut gutted.ir.World.new(), types, 4, true)? == .Some(before)
+            // fmv.w.x fs0, zero; ret: the preserved low single is changed.
+            let bad = Machine.new(p, d.convention.clone(), [(0x1000u64, [0x53u8, 0x04, 0x00, 0xf0, 0x67, 0x80, 0, 0])])?
+            assert bad.run(p, 0x1000, [0x3f80_0000], mut gutted.ir.World.new(), types, 4, true)?.is_none()
+            assert bad.abi_problem.contains("not preserved")
+        }
+    } }
+}
+
+test "RV32 ILP32F spills a ninth single to a four-byte stack slot" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 243, detail: 2 }
+        let choice = cpu.choose() ?? fail NotFound {}
+        let p = gutted.library.open_processor(choice.language)?
+        let spec = gutted.library.open_convention(p, choice.compiler, .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let params: Vec<gutted.model.Parameter> = [.{ name: "double$i", of: .Float(8) } for i in 0u64..4]
+        for i in 0u64..9 { params.push(.{ name: "single$i", of: .Float(4) }) }
+        // Four doubles occupy a0:a7, eight singles occupy fa0:fa7, and the ninth is at SP+0.
+        let program = rv32_fp_check_program([0x03, 0x25, 0x01, 0x00, 0x67, 0x80, 0, 0], .{
+            result: .Integer { size: 4, signed: false }, parameters: move params,
+        })?
+        let types = [gutted.decompile.CType.floating(8) for _ in 0u64..4]
+        for _ in 0u64..9 { types.push(gutted.decompile.CType.floating(4)) }
+        let given: Vec<u64> = [0x3ff0_0000_0000_0000 for _ in 0u64..4]
+        for _ in 0u64..8 { given.push(0x3f80_0000) }
+        given.push(0xc020_0000)
+        let (gprs, fprs, slots) = rv32_abi_arguments(given, types, d.convention.rv32_float_bytes ?? fail NotFound {}) ?? fail NotFound {}
+        assert gprs.len() == 8 && fprs.len() == 8 && slots == [(STACK, 0xc020_0000u64)]
+        let image = image_of(program)?
+        let machine = Machine.new(p, d.convention.clone(), image)?
+        assert machine.run(p, 0x1000, given, mut gutted.ir.World.new(), types)? == .Some(0xc020_0000)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty()
+        assert run_stage(f, d.convention, given, mut gutted.ir.World.new(), types) == .Returned(.Some(0xc020_0000))
+    } }
+}
+
+test "RV32 floating checker refuses unmodelled signatures and detects an unboxed single" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let single = gutted.decompile.CType.floating(4)
+        let subject = Subject { address: 0, stages: [], parameters: [single] }
+        assert rv32_checker_issue(subject, single, false, 4).is_none()
+        assert rv32_checker_issue(subject, single, false, 0).is_none()
+        assert rv32_abi_arguments([0], [single], 16).is_none()
+        assert rv32_checker_issue(subject, single, true, 4).is_some()
+        assert rv32_checker_issue(subject, gutted.decompile.CType.floating(10), false, 8).is_some()
+        assert rv32_checker_issue(Subject { address: 0, stages: [], parameters: [single.pointer()] }, single, false, 8).is_some()
+        let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 243, detail: 2 }
+        let choice = cpu.choose() ?? fail NotFound {}
+        let p = gutted.library.open_processor(choice.language)?
+        let spec = gutted.library.open_convention(p, choice.compiler, .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        // Write the fallback double from a0:a1 to the stack and load it as a full fa0 lane.
+        // Its high bits are not all ones, although the declared result is float.
+        let code: Vec<u8> = [0x13, 0x01, 0x01, 0xff, 0x23, 0x20, 0xa1, 0x00,
+            0x23, 0x22, 0xb1, 0x00, 0x07, 0x35, 0x01, 0x00,
+            0x13, 0x01, 0x01, 0x01, 0x67, 0x80, 0, 0]
+        let program = rv32_fp_check_program(move code, .{
+            result: .Float(4), parameters: [.{ name: "wide", of: .Float(8) }],
+        })?
+        let machine = Machine.new(p, d.convention.clone(), image_of(program)?)?
+        let physical = machine.run(p, 0x1000, [0x4000_0000_3f80_0000], mut gutted.ir.World.new(),
+            [gutted.decompile.CType.floating(8)], 4, true)? ?? fail NotFound {}
+        assert physical == 0x4000_0000_3f80_0000 && !rv32_result_boxed(physical)
+    } }
+}
