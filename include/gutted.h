@@ -15,6 +15,17 @@ _Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&
 _Static_assert(DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 &&
                sizeof(double) == sizeof(uint64_t), "expected binary64 double");
 
+/* Compiler runtime comparisons encode less, equal and greater as 0, 1 and 2. */
+static inline int32_t compare_i64(int64_t left, int64_t right)
+{
+    return left < right ? 0 : left > right ? 2 : 1;
+}
+
+static inline int32_t compare_u64(uint64_t left, uint64_t right)
+{
+    return left < right ? 0 : left > right ? 2 : 1;
+}
+
 static inline uint32_t float_bits(float value)
 {
     uint32_t bits;
