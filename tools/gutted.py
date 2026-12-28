@@ -1543,6 +1543,53 @@ class Gutted(CliClient):
             ),
         )
 
+    def ir_slice(
+        self,
+        place: str,
+        value: str,
+        *,
+        forward: bool = False,
+        depth: int | None = None,
+        stage: str | None = None,
+        keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
+    ) -> JsonValue:
+        (
+            'Trace live IR values back to their inputs or forward to their uses\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'value\n'
+            '    Value ID from gut ir (v12 or 12)\n'
+            'forward\n'
+            '    Follow uses and exits instead of inputs\n'
+            'depth\n'
+            '    Maximum number of edges from the root (0 to 256)\n'
+            "    CLI default is '64'.\n"
+            'stage\n'
+            '    Use the same stage as gut ir (default lift, optimized for export ir)\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused'
+        )
+        return self._invoke(
+            'ir-slice',
+            positionals=(
+                ('place', 'str', place),
+                ('value', 'str', value),
+            ),
+            options=(
+                ('forward', 'bool', forward),
+                ('depth', 'u64', depth),
+                ('stage', 'gutted.decompile.IrStage', stage),
+                ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
+            ),
+        )
+
     def ir_block(
         self,
         place: str,
