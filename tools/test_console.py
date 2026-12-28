@@ -137,7 +137,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("decompile", result.stdout)
         self.assertIn("Print a function as C-like pseudocode", result.stdout)
-        self.assertIn("A function name or an address in the function", result.stdout)
+        self.assertIn("A function name or an address\n", result.stdout)
+        self.assertIn("Start exactly here, even outside a known function", result.stdout)
 
         result = self.invoke("", "--help-method", "__class__")
         self.assertNotEqual(result.returncode, 0, result.stdout)
