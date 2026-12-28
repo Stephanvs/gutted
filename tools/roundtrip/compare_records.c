@@ -20,6 +20,13 @@
 #define embedded_item_write recovered_embedded_item_write
 #define embedded_union_read recovered_embedded_union_read
 #define embedded_union_write recovered_embedded_union_write
+#define enum_exact recovered_enum_exact
+#define enum_low_unique recovered_enum_low_unique
+#define enum_low_ambiguous recovered_enum_low_ambiguous
+#define indexed_item_read recovered_indexed_item_read
+#define indexed_item_write recovered_indexed_item_write
+#define indexed_union_read recovered_indexed_union_read
+#define indexed_union_write recovered_indexed_union_write
 #include <recovered.h>
 #undef update_sample
 #undef update_pair
@@ -38,6 +45,13 @@
 #undef embedded_item_write
 #undef embedded_union_read
 #undef embedded_union_write
+#undef enum_exact
+#undef enum_low_unique
+#undef enum_low_ambiguous
+#undef indexed_item_read
+#undef indexed_item_write
+#undef indexed_union_read
+#undef indexed_union_write
 
 _Static_assert(sizeof(struct Frame) == sizeof(struct struct_Frame), "Frame size");
 _Static_assert(_Alignof(struct Frame) == _Alignof(struct struct_Frame), "Frame alignment");
@@ -72,6 +86,7 @@ _Static_assert(offsetof(struct RecordGroup, values) == offsetof(struct struct_Re
 _Static_assert(offsetof(struct RecordGroup, tail) == offsetof(struct struct_RecordGroup, tail), "RecordGroup tail");
 _Static_assert(sizeof(((struct RecordGroup *)0)->items) == sizeof(((struct struct_RecordGroup *)0)->items), "RecordGroup item array");
 _Static_assert(sizeof(((struct RecordGroup *)0)->values) == sizeof(((struct struct_RecordGroup *)0)->values), "RecordGroup value array");
+_Static_assert(sizeof(enum RecordMode) == 4, "RecordMode ABI width");
 
 static int failed(const char *name, unsigned vector)
 {
@@ -184,6 +199,43 @@ int main(void)
             recovered_embedded_union_write(&recovered_groups.group[index], b) ||
             memcmp(&groups, &recovered_groups, sizeof groups))
             return failed("embedded_union_write", i);
+
+        /* All selected integers fit the enum's required range, including unnamed values. */
+        static const unsigned enum_edges[] = { RECORD_IDLE, RECORD_ACTIVE, RECORD_ALT, 0x11, 0x122, 0, 0x3ff };
+        unsigned enum_bits = i < sizeof enum_edges / sizeof *enum_edges ? enum_edges[i] : b & 0x3ffu;
+        enum RecordMode mode = (enum RecordMode)enum_bits;
+        if (enum_exact(mode) != recovered_enum_exact(enum_bits))
+            return failed("enum_exact", i);
+        if (enum_low_unique(mode) != recovered_enum_low_unique(enum_bits))
+            return failed("enum_low_unique", i);
+        if (enum_low_ambiguous(mode) != recovered_enum_low_ambiguous(enum_bits))
+            return failed("enum_low_ambiguous", i);
+
+        uint64_t other_a = ~a;
+        uint32_t other_b = ~b;
+        memcpy(&groups.group[index].items[0].amount, &a, sizeof a);
+        memcpy(&groups.group[index].items[1].amount, &other_a, sizeof other_a);
+        memcpy(&groups.group[index].values[0].sample, &b, sizeof b);
+        memcpy(&groups.group[index].values[1].sample, &other_b, sizeof other_b);
+        for (unsigned slot = 0; slot < 2; slot++) {
+            memcpy(&recovered_groups, &groups, sizeof groups);
+            if (double_bits(indexed_item_read(&groups.group[index], slot)) !=
+                double_bits(recovered_indexed_item_read(&recovered_groups.group[index], slot)))
+                return failed("indexed_item_read", i);
+            if (float_bits(indexed_union_read(&groups.group[index], slot)) !=
+                float_bits(recovered_indexed_union_read(&recovered_groups.group[index], slot)))
+                return failed("indexed_union_read", i);
+            if (memcmp(&groups, &recovered_groups, sizeof groups))
+                return failed("indexed reads wrote memory", i);
+            if (indexed_item_write(&groups.group[index], slot, (unsigned char)b) !=
+                recovered_indexed_item_write(&recovered_groups.group[index], slot, (unsigned char)b) ||
+                memcmp(&groups, &recovered_groups, sizeof groups))
+                return failed("indexed_item_write", i);
+            if (indexed_union_write(&groups.group[index], slot, b) !=
+                recovered_indexed_union_write(&recovered_groups.group[index], slot, b) ||
+                memcmp(&groups, &recovered_groups, sizeof groups))
+                return failed("indexed_union_write", i);
+        }
     }
     puts("65536 record vectors passed");
     return 0;
