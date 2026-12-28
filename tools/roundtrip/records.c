@@ -1,0 +1,15 @@
+#include "records.h"
+
+float update_sample(struct Frame *frame) { return frame->samples[1] = frame->samples[0] + 1.0f; }
+double update_pair(struct Frame *frame) { return frame->pair[1] = frame->pair[0] + 2.0; }
+float from_table(const struct Frame *table, unsigned long long i) { return table[i].samples[1]; }
+unsigned read_bits(const struct Frame *frame)
+{
+    union { float sample; unsigned bits; } s = {frame->samples[1]};
+    return s.bits ^ 0x1234;
+}
+double raise_measure(union Choice *p) { return p->measure += 1.0; }
+Small widen_small(const union Choice *p) { return p->small; }
+char read_letter(const union Choice *p) { return p->letter; }
+double choose_measure(const union Choice *items, unsigned long long i) { return items[i].measure; }
+unsigned short copy_small(union Choice *to, const union Choice *from) { return to->small = from->small; }
