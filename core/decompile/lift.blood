@@ -135,6 +135,8 @@ priv struct Lifter {
     tails: Map<u32, Point> = Map.new()
     points: Vec<Point>
     convention: Convention
+    /// Only a validated wide result reads the second return register.
+    result_high: Option<u64> = .None
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
     spaces: Vec<gutted.pcode.Space>
@@ -169,6 +171,7 @@ priv fn lift(
     l.call_sizes(order, mut lens, mut accesses, mut troubles)?
     if entry is .Some(signature) {
         signature_accesses(l.convention.registers.index, signature, mut accesses)
+        l.result_high = signature.result_high
         if signature.result != l.convention.result { l.f.float_result = .Some(signature.width) }
     }
     for op in l.listing.code.ops {
@@ -183,6 +186,14 @@ priv fn lift(
     l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
     for place in mut l.places.ranges { place.lost = place.space == registers && !l.convention.kept.contains((place.offset - place.offset % 8).to_u64()) }
     write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), 8, stack_pointer, origin)
+    if entry is .Some(signature) && !signature.high.is_empty() {
+        for i in 0..signature.arguments.len() {
+            let .Some(high) = signature.high.lookup(i) else { continue }
+            let (.Register(low), _) = signature.arguments[i] else { continue }
+            let value = l.f.input(.Parameter(i.to_u32()), 16)
+            l.write_pair(gutted.ir.ENTRY, low, high, value, gutted.ir.NOWHERE)
+        }
+    }
     let link: Option<u64> = if p.id.starts_with("AARCH64:LE:64:") && p.register_named("x30") is .Some(reg) && reg.space == l.convention.registers {
         .Some(reg.offset)
     } else { .None }
@@ -664,6 +675,11 @@ priv fn Lifter.fill(
 }
 
 priv fn Lifter.read_return(mut l: Lifter, block: gutted.ir.BlockId) {
+    if l.result_high is .Some(high) {
+        let value = l.read_pair(block, l.convention.result, high, gutted.ir.NOWHERE)
+        l.f.blocks[block.index].end = .Return { value: .Some(value) }
+        return
+    }
     let registers = l.convention.registers.index
     let (offset, width) = if l.f.float_result is .Some(size) {
         (l.convention.float_arguments[0].to_i64(), size.to_u32())
@@ -673,6 +689,30 @@ priv fn Lifter.read_return(mut l: Lifter, block: gutted.ir.BlockId) {
     }
     let value = read_place(mut l.places, mut l.f, block, registers, offset, width, gutted.ir.NOWHERE)
     l.f.blocks[block.index].end = .Return { value: .Some(value) }
+}
+
+/// ABI register order is independent of the offsets in the processor's register space.
+priv fn Lifter.read_pair(
+    mut l: Lifter, block: gutted.ir.BlockId, low: u64, high: u64, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let registers = l.convention.registers.index
+    let lo = read_place(mut l.places, mut l.f, block, registers, low.to_i64(), 8, origin)
+    let hi = read_place(mut l.places, mut l.f, block, registers, high.to_i64(), 8, origin)
+    let shift = l.f.push(.Constant, 16, [], 64, origin)
+    let upper = l.f.push(.Shl, 16, [resized(mut l.f, hi, 16, origin), shift], 0, origin)
+    l.f.push(.Or, 16, [resized(mut l.f, lo, 16, origin), upper], 0, origin)
+}
+
+priv fn Lifter.write_pair(
+    mut l: Lifter, block: gutted.ir.BlockId, low: u64, high: u64, value: gutted.ir.ValueId, origin: gutted.ir.OriginId,
+) {
+    let registers = l.convention.registers.index
+    let shift = l.f.push(.Constant, 16, [], 64, origin)
+    let upper = l.f.push(.Shr, 16, [value, shift], 0, origin)
+    let lo = resized(mut l.f, value, 8, origin)
+    let hi = resized(mut l.f, upper, 8, origin)
+    write_place(mut l.places, mut l.f, block, registers, low.to_i64(), 8, lo, origin)
+    write_place(mut l.places, mut l.f, block, registers, high.to_i64(), 8, hi, origin)
 }
 
 priv fn Lifter.read(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Varnode, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
@@ -849,10 +889,17 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
 /// A scalar can be forwarded without a read or copied in smaller pieces.
 /// Include the entire declared lane before forming the physical register places.
 priv fn signature_accesses(registers: u32, bound: BoundSignature, mut accesses: Vec<(u32, i64, u32)>) {
-    for (input, width) in bound.arguments {
-        if input is .Register(offset) { accesses.push((registers, offset.to_i64(), width.to_u32())) }
+    for i in 0..bound.arguments.len() {
+        let (.Register(offset), width) = bound.arguments[i] else { continue }
+        if bound.high.lookup(i) is .Some(high) {
+            accesses.push((registers, offset.to_i64(), 8))
+            accesses.push((registers, high.to_i64(), 8))
+        } else { accesses.push((registers, offset.to_i64(), width.to_u32())) }
     }
-    if bound.width != 0 { accesses.push((registers, bound.result.to_i64(), bound.width.to_u32())) }
+    if bound.result_high is .Some(high) {
+        accesses.push((registers, bound.result.to_i64(), 8))
+        accesses.push((registers, high.to_i64(), 8))
+    } else if bound.width != 0 { accesses.push((registers, bound.result.to_i64(), bound.width.to_u32())) }
 }
 
 /// Validate only reachable calls, before any prototype can size a register or a stack load.
@@ -908,10 +955,13 @@ priv fn Lifter.call_sizes(
 priv fn Lifter.read_arguments(
     mut l: Lifter, mut args: Vec<gutted.ir.ValueId>, locations: [(gutted.ir.Input, u8)],
     block: gutted.ir.BlockId, stack: gutted.ir.ValueId, origin: gutted.ir.OriginId,
+    paired: Map<u64, u64> = Map.new(),
 ) {
-    for (input, size) in locations {
+    for i in 0..locations.len() {
+        let (input, size) = locations[i]
         if input is .Register(offset) {
-            args.push(read_place(mut l.places, mut l.f, block, l.convention.registers.index, offset.to_i64(), size.to_u32(), origin))
+            if paired.lookup(i) is .Some(high) { args.push(l.read_pair(block, offset, high, origin)) }
+            else { args.push(read_place(mut l.places, mut l.f, block, l.convention.registers.index, offset.to_i64(), size.to_u32(), origin)) }
         } else if input is .Stack(offset) {
             // Both jumps and calls see the callee's entry stack pointer here.
             let address = l.f.push(.Add, 8, [stack, l.f.push(.Constant, 8, [], offset.to_u64(), origin)], 0, origin)
@@ -931,13 +981,15 @@ priv fn Lifter.call(
     let stack = read_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), 8, origin)
     let result: u8 = 8
     let result_register = l.convention.result
+    let result_high: Option<u64> = .None
     let is_open = true
     let double_arguments = 0u64
     if target is .Some(to) && l.callees.lookup(to) is .Some(bound) {
         result = bound.width
         result_register = bound.result
+        result_high = bound.result_high
         is_open = bound.variadic && !l.convention.variadic_on_stack
-        l.read_arguments(mut args, bound.arguments, block, stack, origin)
+        l.read_arguments(mut args, bound.arguments, block, stack, origin, bound.high)
         if bound.variadic && l.extra.get_view(instruction) is .Some(layout) {
             is_open = false
             double_arguments = layout.double_arguments
@@ -956,7 +1008,9 @@ priv fn Lifter.call(
     let call = ordered_effect(mut l.f, block, .Call, result, args, l.f.calls.len() - 1, origin)
     l.places.called[block.index] = true
     for index in 0..l.places.ranges.len().to_u32() { if l.places.ranges[index].lost { let _ = l.places.ends.remove((block.index, index)) } }
-    if result > 0 {
+    if result_high is .Some(high) {
+        l.write_pair(block, result_register, high, call, origin)
+    } else if result > 0 {
         let register = result_register.to_i64()
         let place = l.places.ranges[find_place(l.places, registers, register)]
         let size = std.num.min(result.to_u32(), place.size)
