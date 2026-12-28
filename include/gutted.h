@@ -10,6 +10,15 @@
 #include <stdint.h>
 #include <string.h>
 
+/* A zero bound performs no read, even when the pointer is null. */
+static inline uint64_t gutted_strnlen(const char *text, uint64_t limit)
+{
+    uint64_t length = 0;
+    while (length < limit && text[length] != '\0')
+        ++length;
+    return length;
+}
+
 _Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&
                sizeof(float) == sizeof(uint32_t), "expected binary32 float");
 _Static_assert(DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024 &&

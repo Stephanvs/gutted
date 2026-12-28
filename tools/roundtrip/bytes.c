@@ -8,6 +8,14 @@ unsigned long long scan_pointer(const char *start)
     return (unsigned long long)(end - start);
 }
 
+unsigned long long scan_bounded(const char *start, unsigned long long bound)
+{
+    unsigned long long length = 0;
+    while (length < bound && start[length] != '\0')
+        ++length;
+    return length;
+}
+
 void fill_bytes(unsigned char *dst, unsigned long long count, unsigned char byte)
 {
 #ifdef __clang__

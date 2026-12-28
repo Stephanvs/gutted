@@ -4,17 +4,20 @@
 #include "bytes.c"
 
 #define scan_pointer recovered_scan_pointer
+#define scan_bounded recovered_scan_bounded
 #define fill_bytes recovered_fill_bytes
 #define move_bytes recovered_move_bytes
 #define copy_bytes_forward recovered_copy_bytes_forward
 #include <recovered.h>
 #undef scan_pointer
+#undef scan_bounded
 #undef fill_bytes
 #undef move_bytes
 #undef copy_bytes_forward
 
 #define MATCHES(name, type) __builtin_types_compatible_p(__typeof__(&recovered_##name), type)
 _Static_assert(MATCHES(scan_pointer, __typeof__(&scan_pointer)) || MATCHES(scan_pointer, uint64_t (*)(const char *)), "scan_pointer signature");
+_Static_assert(MATCHES(scan_bounded, __typeof__(&scan_bounded)) || MATCHES(scan_bounded, uint64_t (*)(const char *, uint64_t)), "scan_bounded signature");
 _Static_assert(MATCHES(fill_bytes, __typeof__(&fill_bytes)) || MATCHES(fill_bytes, void (*)(unsigned char *, uint64_t, unsigned char)), "fill_bytes signature");
 _Static_assert(MATCHES(move_bytes, __typeof__(&move_bytes)), "move_bytes signature");
 _Static_assert(MATCHES(copy_bytes_forward, __typeof__(&copy_bytes_forward)) || MATCHES(copy_bytes_forward, void (*)(char *, const char *, uint64_t)), "copy_bytes_forward signature");
@@ -81,6 +84,26 @@ int main(void)
             fprintf(stderr, "scan_pointer differed on vector %u (length %u)\n", vector, length);
             return 1;
         }
+    }
+    for (unsigned bound = 0; bound <= 65; ++bound) {
+        for (unsigned nul = 0; nul <= bound; ++nul) {
+            for (unsigned i = 0; i < SIZE; ++i)
+                a[i] = (unsigned char)(0x80u | (i & 0x7fu));
+            a[nul] = 0;
+            unsigned long long original = scan_bounded((const char *)a, bound);
+            unsigned long long recovered = recovered_scan_bounded((const char *)a, bound);
+            unsigned expected_length = nul < bound ? nul : bound;
+            if (original != expected_length || recovered != original) {
+                fprintf(stderr, "scan_bounded differed at bound %u, NUL %u: expected %u, original %llu, recovered %llu\n",
+                        bound, nul, expected_length, original, recovered);
+                return 1;
+            }
+        }
+    }
+    if (scan_bounded((const char *)a + SIZE, 0) != 0 ||
+        recovered_scan_bounded((const char *)a + SIZE, 0) != 0) {
+        fputs("scan_bounded read past a zero bound\n", stderr);
+        return 1;
     }
     puts("65536 byte vectors passed");
     return 0;

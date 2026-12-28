@@ -1,0 +1,189 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct BoundedStringLoop {
+    head: gutted.ir.BlockId
+    body: gutted.ir.BlockId
+    back: gutted.ir.BlockId
+    nul: gutted.ir.BlockId
+    counter: gutted.ir.ValueId
+    step: gutted.ir.ValueId
+    load: gutted.ir.ValueId
+    base: gutted.ir.ValueId
+    limit: gutted.ir.ValueId
+    /// With a pre-test, the header checks the bound before the body reads a byte.
+    capped: Option<gutted.ir.BlockId> = .None
+}
+
+/// Only the rendering copy uses the helper. It checks the bound before the first read.
+priv fn strnlen_view(
+    f: gutted.ir.Function, rules: gutted.ir.Rules, bases: Set<gutted.ir.ValueId>,
+) -> Option<gutted.ir.Function> {
+    if bases.is_empty() { return .None }
+    let uses = count_uses(f)
+    let home = homes(f)
+    let scans: Vec<BoundedStringLoop> = []
+    for candidate in simple_loops(f) {
+        if bounded_string_loop(f, candidate, bases, uses, home) is .Some(scan) { scans.push(scan) }
+    }
+    if scans.is_empty() { return .None }
+
+    let source = f.clone()
+    for scan in scans {
+        let origin = source.values[scan.load.index].source_origin()
+        for id in [scan.counter, scan.step, source.arg(scan.load, 0)] {
+            origin = source.join_origins(origin, source.values[id.index].origin)
+        }
+        for block in [scan.head, scan.body] {
+            origin = source.join_origins(origin, source.blocks[block.index].end_origin)
+            if source.blocks[block.index].end is .Branch { condition, .. } {
+                origin = source.join_origins(origin, source.values[condition.index].origin)
+            }
+        }
+        let name = source.names.len()
+        source.names.push("gutted_strnlen")
+        let length = source.push(.Named, 8, [scan.base, scan.limit], name, origin)
+        if scan.capped is .Some(exit) {
+            source.blocks[scan.head.index].end = .Jump(scan.body)
+            source.drop_edge(scan.head, exit)
+            source.blocks[scan.body.index].effects = [length]
+            source.blocks[scan.body.index].end = .Jump(scan.nul)
+            if scan.back != scan.body { source.drop_edge(scan.body, scan.back) }
+        } else {
+            source.blocks[scan.head.index].effects = [length]
+            source.blocks[scan.head.index].end = .Jump(scan.nul)
+            source.drop_edge(scan.head, scan.body)
+        }
+        source.drop_edge(scan.back, scan.head)
+        source.blocks[scan.head.index].phis.clear()
+        source.redirect(scan.counter, length)
+    }
+    source = source.simplify(rules)
+    split_edges(mut source)
+    if !source.faults().is_empty() { return .None }
+    .Some(move source)
+}
+
+priv fn bounded_string_loop(
+    f: gutted.ir.Function, candidate: SimpleLoop, bases: Set<gutted.ir.ValueId>, uses: [u32], home: [u32],
+) -> Option<BoundedStringLoop> {
+    let (head, back) = (candidate.head, candidate.latch)
+    let read = f.blocks[head.index]
+    if read.effects.is_empty() { return pretested_string_loop(f, candidate, bases, uses, home) }
+    if head == back || read.phis.len() != 1 || read.effects.len() != 1 { return .None }
+
+    let counter = read.phis[0]
+    let start = f.arg(counter, candidate.in_edge)
+    let step = f.arg(counter, candidate.back_edge)
+    let stride = other_addend(f, step, counter)?
+    if f.width(counter) != 8 || f.constant(start) != .Some(0) || f.constant(stride) != .Some(1) { return .None }
+
+    let load = read.effects[0]
+    if f.op(load) != .Load || f.width(load) != 1 || f.values[load.index].access != .Ordinary || uses[load.index] != 1 { return .None }
+    let base = other_addend(f, f.arg(load, 0), counter)?
+    if f.op(base) != .Input || f.width(base) != 8 || !bases.contains(base) { return .None }
+    let .Branch { condition, yes, no } = read.end else { return .None }
+    let (body, nul) = if nonzero_byte_test(f, condition, load, uses)? { (yes, no) } else { (no, yes) }
+    if body == head || nul == head || nul == body || nul == back { return .None }
+    let check = f.blocks[body.index]
+    if check.before != [head] || !check.phis.is_empty() || !check.effects.is_empty() { return .None }
+
+    if back != body && is_passage(f, back, body) != .Some(head) { return .None }
+    let repeat = if back == body { head } else { back }
+    let (predicate, again, capped) = byte_branch(f, body, repeat)?
+    if capped == head || capped == body || capped == back { return .None }
+    let limit = byte_loop_bound(f, predicate, step, again)?
+    if f.width(limit) != 8 || !is_fixed(f, [head.index, body.index, back.index], home, limit) { return .None }
+
+    let (guard, _) = nonempty_byte_guard(f, candidate, limit)?
+    let first = if guard == candidate.entry { head } else { candidate.entry }
+    let (_, _, empty) = byte_branch(f, guard, first)?
+
+    if !bounded_string_exits(f, (head, nul), (body, capped), (guard, empty), counter, step, limit, uses) { return .None }
+    .Some(BoundedStringLoop { head, body, back, nul, counter, step, load, base, limit })
+}
+
+/// Loop rotation can move the bound to the header and split the two returns.
+/// The extra phi, when present, is zero on entry and the bound on every backedge.
+priv fn pretested_string_loop(
+    f: gutted.ir.Function, candidate: SimpleLoop, bases: Set<gutted.ir.ValueId>, uses: [u32], home: [u32],
+) -> Option<BoundedStringLoop> {
+    let (head, back) = (candidate.head, candidate.latch)
+    let header = f.blocks[head.index]
+    if head == back || !(header.phis.len() is 1 | 2) { return .None }
+    let .Branch { condition: predicate, yes, no } = header.end else { return .None }
+    let (body, capped, again) = if f.blocks[yes.index].effects.len() == 1 { (yes, no, true) } else { (no, yes, false) }
+    let read = f.blocks[body.index]
+    if read.before != [head] || !read.phis.is_empty() || read.effects.len() != 1 { return .None }
+    let load = read.effects[0]
+    if f.op(load) != .Load || f.width(load) != 1 || f.values[load.index].access != .Ordinary || uses[load.index] != 1 { return .None }
+    let repeat = if body == back { head } else if is_passage(f, back, body) == .Some(head) { back } else { return .None }
+    let (condition, nonzero, nul) = byte_branch(f, body, repeat)?
+    if nonzero_byte_test(f, condition, load, uses)? != nonzero { return .None }
+    let counter = scan_return(f, body, nul)?
+    let result = scan_return(f, head, capped)?
+    if !header.phis.contains(counter) || f.width(counter) != 8 || f.constant(f.arg(counter, candidate.in_edge)) != .Some(0) { return .None }
+    let step = f.arg(counter, candidate.back_edge)
+    if f.constant(other_addend(f, step, counter)?) != .Some(1) { return .None }
+    let base = other_addend(f, f.arg(load, 0), counter)?
+    if f.op(base) != .Input || f.width(base) != 8 || !bases.contains(base) { return .None }
+    let limit = byte_loop_bound(f, predicate, counter, again)?
+    if f.width(limit) != 8 || !is_fixed(f, [head.index, body.index, back.index], home, limit) { return .None }
+    if header.phis.len() == 2 {
+        if result == counter || !header.phis.contains(result) || uses[result.index] != 1 ||
+            f.constant(f.arg(result, candidate.in_edge)) != .Some(0) || f.arg(result, candidate.back_edge) != limit { return .None }
+    } else if result != counter && result != limit { return .None }
+    .Some(BoundedStringLoop { head, body, back, nul, counter, step, load, base, limit, capped: .Some(capped) })
+}
+
+priv fn scan_return(f: gutted.ir.Function, from: gutted.ir.BlockId, to: gutted.ir.BlockId) -> Option<gutted.ir.ValueId> {
+    let block = f.blocks[to.index]
+    if block.before != [from] || !block.phis.is_empty() || !block.effects.is_empty() { return .None }
+    let .Return { value } = block.end else { return .None }
+    value
+}
+
+/// Follow a critical edge to the block that receives its phi arguments.
+priv fn bounded_string_edge(f: gutted.ir.Function, edge: (gutted.ir.BlockId, gutted.ir.BlockId)) -> (gutted.ir.BlockId, gutted.ir.BlockId) {
+    let (from, to) = edge
+    if is_passage(f, to, from) is .Some(join) { (to, join) } else { edge }
+}
+
+priv fn bounded_string_exits(
+    f: gutted.ir.Function, nul: (gutted.ir.BlockId, gutted.ir.BlockId),
+    capped: (gutted.ir.BlockId, gutted.ir.BlockId), empty: (gutted.ir.BlockId, gutted.ir.BlockId),
+    counter: gutted.ir.ValueId, step: gutted.ir.ValueId, limit: gutted.ir.ValueId, uses: [u32],
+) -> bool {
+    let (nul_edge, done) = bounded_string_edge(f, nul)
+    let (cap_edge, cap_done) = bounded_string_edge(f, capped)
+    let (empty_edge, empty_done) = bounded_string_edge(f, empty)
+    let counter_uses: u32 = 2
+    let step_uses: u32 = 2
+    if done == cap_done && done == empty_done {
+        if nul_edge == cap_edge || nul_edge == empty_edge || cap_edge == empty_edge { return false }
+        let (a, b, c) = (edge_of(f, done, nul_edge), edge_of(f, done, cap_edge), edge_of(f, done, empty_edge))
+        let found = false
+        for phi in f.blocks[done.index].phis {
+            let (on_nul, on_cap, on_empty) = (f.arg(phi, a), f.arg(phi, b), f.arg(phi, c))
+            if on_nul == counter {
+                if !(on_cap == step || on_cap == limit) || f.constant(on_empty) != .Some(0) { return false }
+                found = true
+                counter_uses += 1
+                if on_cap == step { step_uses += 1 }
+            } else if on_nul != on_cap { return false }
+        }
+        if !found { return false }
+    } else {
+        for (from, to, expected) in [(nul_edge, done, counter), (cap_edge, cap_done, step), (empty_edge, empty_done, limit)] {
+            let block = f.blocks[to.index]
+            if block.before != [from] || !block.phis.is_empty() || !block.effects.is_empty() { return false }
+            let .Return { value: .Some(id) } = block.end else { return false }
+            if expected == limit {
+                if f.constant(id) != .Some(0) { return false }
+            } else if id != expected && !(expected == step && id == limit) { return false }
+            if id == counter { counter_uses += 1 }
+            if id == step { step_uses += 1 }
+        }
+    }
+    uses[counter.index] == counter_uses && uses[step.index] == step_uses
+}

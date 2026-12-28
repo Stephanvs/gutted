@@ -95,6 +95,38 @@ test "inline memset guards a byte fill and forwards the completed count" {
     }
 }
 
+test "inline memset distinguishes a pointer end from the byte count" {
+    let rules = gutted.ir.Rules.none()
+    for reason in ["valid", "wrong base", "ordered", "wrong address"] {
+        let (f, base) = inline_memset_fixture(.{ comparison: if reason == "ordered" { .Less } else { .Ne } })
+        let counter = f.blocks[1].phis[0]
+        let step = f.arg(counter, 1)
+        f.set_args(counter, [base, step])
+        let .Branch { condition, .. } = f.blocks[1].end else { fail NotFound {} }
+        let count = f.arg(condition, 1)
+        let end = f.push(.Add, 8, [count, if reason == "wrong base" { count } else { base }], 0, f.one_origin(0x102))
+        f.set_args(condition, [end, counter])
+        let store = f.blocks[2].effects[0]
+        let byte = f.arg(store, 1)
+        f.set_args(store, [if reason == "wrong address" { step } else { counter }, byte])
+        assert f.faults() == []
+        let recovered = memset_view(f, rules, inline_memset_destinations(base))
+        if reason != "valid" { assert recovered.is_none(); continue }
+        let view = recovered ?? fail NotFound {}
+        assert view.faults() == [] && simple_loops(view).is_empty()
+        let call = view.values.find_index({ v => v.op == .Named }) ?? fail NotFound {}
+        assert view.addresses(view.values[call].origin).contains(0x102)
+        for n in [0u64, 1, 4] {
+            let rendered = gutted.ir.World.new()
+            rendered.counted.insert(view.values[call].number, [8, 1, 8])
+            assert view.run([0x200, 0x55, n], mut rendered, 8) == .Returned(.Some(0x200 + n))
+            assert rendered.load(0x300, 8) == 0x200 + n
+            if n == 0 { assert rendered.calls.is_empty() }
+            else { assert rendered.calls.len() == 1 && rendered.calls[0].arguments == [0x200, 0x55, n] }
+        }
+    }
+}
+
 test "inline memset retains the values on an independent edge to the exit" {
     let (f, base) = inline_memset_fixture()
     let take_loop = f.input(.Parameter(3), 1)
@@ -167,6 +199,128 @@ test "inline memset refuses ambiguous stores, live effects, and side exits" {
                 f.blocks[2].end = .Branch { condition: leave, yes: exit, no: head }
                 f.blocks[exit.index].before.push(.{ index: 2 })
             },
+        }
+        assert f.faults() == [] && memset_view(f, rules, inline_memset_destinations(base)).is_none()
+    }
+}
+
+priv struct GuardedFillCase {
+    guard: gutted.ir.Op = .Ne
+    loop_check: gutted.ir.Op = .Ne
+    split_entry: bool = false
+    split_back: bool = false
+    separate_check: bool = false
+}
+
+priv fn guarded_fill_fixture(example: GuardedFillCase = .{}) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x100)
+    let base = f.input(.Parameter(0), 8)
+    let byte = f.input(.Parameter(1), 1)
+    let count = f.input(.Parameter(2), 8)
+    let zero = f.push(.Constant, 8, [], 0, f.one_origin(0x104))
+    let one = f.push(.Constant, 8, [], 1, f.one_origin(0x110))
+    let index = f.push(.Phi, 8, [zero, zero], 0, f.one_origin(0x108))
+    let next = f.push(.Add, 8, [index, one], 0, f.one_origin(0x114))
+    f.set_args(index, [zero, next])
+    let address = f.push(.Add, 8, [base, index], 0, f.one_origin(0x118))
+    let store = f.push(.Store, 0, [address, byte], 0, f.one_origin(0x11c))
+    let first = f.push(example.guard, 1, if example.guard is .Less { [zero, count] } else { [count, zero] }, 0, f.one_origin(0x100))
+    let again = f.push(example.loop_check, 1, [next, count], 0, f.one_origin(0x120))
+
+    let head = gutted.ir.BlockId { index: if example.split_entry { 2 } else { 1 } }
+    let entry = if example.split_entry { gutted.ir.BlockId { index: 1 } } else { gutted.ir.ENTRY }
+    let branch = gutted.ir.BlockId { index: if example.separate_check { head.index + 1 } else { head.index } }
+    let back = gutted.ir.BlockId { index: if example.split_back { branch.index + 1 } else { branch.index } }
+    let exit = gutted.ir.BlockId { index: back.index + 1 }
+    let taken = if example.split_entry { entry } else { head }
+    let repeat = if example.split_back { back } else { head }
+    let (enter_yes, enter_no) = if example.guard is .Eq { (exit, taken) } else { (taken, exit) }
+    let (loop_yes, loop_no) = if example.loop_check is .Eq { (exit, repeat) } else { (repeat, exit) }
+    let end: gutted.ir.End = .Branch { condition: again, yes: loop_yes, no: loop_no }
+    f.blocks.push(.{ end: .Branch { condition: first, yes: enter_yes, no: enter_no }, end_origin: f.one_origin(0x102) })
+    if example.split_entry { f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(head) }) }
+    f.blocks.push(.{ before: [entry, back], phis: [index], effects: [store], end: if example.separate_check { .Jump(branch) } else { end },
+        end_origin: f.one_origin(if example.separate_check { 0x122 } else { 0x124 }) })
+    if example.separate_check { f.blocks.push(.{ before: [head], end, end_origin: f.one_origin(0x124) }) }
+    if example.split_back { f.blocks.push(.{ before: [branch], end: .Jump(head), end_origin: f.one_origin(0x126) }) }
+
+    let last = f.push(.Phi, 8, [zero, index], 0, f.one_origin(0x128))
+    let final_count = f.push(.Phi, 8, [zero, next], 0, f.one_origin(0x12c))
+    let report = f.push(.Constant, 8, [], 0x300, gutted.ir.NOWHERE)
+    let log = f.push(.Store, 0, [report, last], 0, f.one_origin(0x130))
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, branch], phis: [last, final_count], effects: [log],
+        end: .Return { value: .Some(final_count) } })
+    assert f.faults() == []
+    (move f, base)
+}
+
+test "inline memset recognizes guarded post-increment loops and both final indices" {
+    let rules = gutted.ir.Rules.none()
+    for example in [
+        GuardedFillCase {},
+        .{ guard: .Eq, loop_check: .Less, split_back: true },
+        .{ guard: .Less, loop_check: .Eq, split_entry: true, separate_check: true },
+        .{ split_entry: true, split_back: true, separate_check: true },
+    ] {
+        let (f, base) = guarded_fill_fixture(example)
+        let view = memset_view(f, rules, inline_memset_destinations(base)) ?? fail NotFound {}
+        assert view.faults() == [] && simple_loops(view).is_empty()
+        let call = view.values.find_index({ v => v.op is .Named }) ?? fail NotFound {}
+        let v = view.values[call]
+        assert view.names[v.number] == "__builtin_memset" && v.width == 0
+        let origins = view.addresses(v.origin)
+        for at in [0x100u64, 0x102, 0x104, 0x108, 0x110, 0x114, 0x118, 0x11c, 0x120, 0x124] {
+            assert origins.contains(at)
+        }
+        for count in [0u64, 1, 4, std.u64.MAX] {
+            let destination = if count == 0 { 0u64 } else { 0x200 }
+            let last = if count == 0 { 0u64 } else { count - 1 }
+            if count < 5 {
+                let original = gutted.ir.World.new()
+                assert f.run([destination, 0x8e, count], mut original, 32) == .Returned(.Some(count))
+                assert original.load(0x300, 8) == last
+                for at in 0..count { assert original.read(destination + at) == 0x8e }
+                assert original.read(destination + count) == 0
+            }
+            let rendered = gutted.ir.World.new()
+            rendered.counted.insert(v.number, [8, 1, 8])
+            assert view.run([destination, 0x8e, count], mut rendered, 32) == .Returned(.Some(count))
+            assert rendered.load(0x300, 8) == last
+            if count == 0 { assert rendered.calls.is_empty() }
+            else { assert rendered.calls.len() == 1 && rendered.calls[0].arguments == [destination, 0x8e, count] }
+        }
+    }
+}
+
+test "inline memset requires a matching zero preguard and post-increment test" {
+    let rules = gutted.ir.Rules.none()
+    for reason in ["unguarded", "wrong bound", "wrong zero", "reversed guard", "test before increment", "extra store", "volatile"] {
+        let (f, base) = guarded_fill_fixture()
+        let .Branch { condition: guard, yes: head, no: exit } = f.blocks[0].end else { fail NotFound {} }
+        let .Branch { condition: after, .. } = f.blocks[head.index].end else { fail NotFound {} }
+        let index = f.blocks[head.index].phis[0]
+        let store = f.blocks[head.index].effects[0]
+        match reason {
+            "unguarded" => {
+                f.blocks[0].end = .Jump(head)
+                f.drop_edge(gutted.ir.ENTRY, exit)
+            },
+            "wrong bound" => {
+                let other = f.input(.Parameter(3), 8)
+                f.set_args(guard, [other, f.arg(guard, 1)])
+            },
+            "wrong zero" => {
+                let two = f.push(.Constant, 8, [], 2, gutted.ir.NOWHERE)
+                f.set_args(guard, [f.arg(guard, 0), two])
+            },
+            "reversed guard" => f.blocks[0].end = .Branch { condition: guard, yes: exit, no: head },
+            "test before increment" => f.set_args(after, [index, f.arg(after, 1)]),
+            "extra store" => {
+                let args = f.args(store).to_vec()
+                let extra = f.push(.Store, 0, args, 0, gutted.ir.NOWHERE)
+                f.blocks[head.index].effects.push(extra)
+            },
+            _ => f.mark_volatile(store),
         }
         assert f.faults() == [] && memset_view(f, rules, inline_memset_destinations(base)).is_none()
     }

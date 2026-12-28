@@ -76,7 +76,9 @@ The compiler can write the tail first, copy 16 bytes at once from read-only data
 
 Repeated bytes can appear as a single fill. For example, four 16-byte stores of zero can become `__builtin_memset(buf, 0, 64)`. The stores must cover a continuous range starting at the buffer's first byte. A shared vector stays visible if any other statement uses it. When a repeated prefix belongs to a complete string such as `"AAAA"`, Gutted prints the string copy. A stack fill can combine stores of different widths and stop before a different field value. The later writes keep their order.
 
-A guarded byte-fill loop can become `__builtin_memset(dst, byte, count)`. The zero-count guard stays in the output. A scan that advances a pointer or index until it reaches a zero byte can become `__builtin_strlen(src)`. If the code loads an entire range before writing it to a destination, the decompiler can print `__builtin_memmove(dst, src, 16)`. Interleaved copies stay explicit when overlap could change the result. `gut ir NAME` retains the memory operations.
+A guarded byte-fill loop can become `__builtin_memset(dst, byte, count)`, whether it advances an index or a pointer. The zero-count guard stays in the output. If the code loads an entire range before writing it to a destination, the decompiler can print `__builtin_memmove(dst, src, 16)`. Interleaved copies stay explicit when overlap could change the result.
+
+A scan that advances a pointer or index until it reaches a zero byte can become `__builtin_strlen(src)`. A scan that also checks a byte limit can become `gutted_strnlen(src, limit)`. This helper in the [C header](../../include/gutted.h) returns the smaller of the limit and the number of bytes before the terminator. It reads nothing when the limit is zero. Gutted keeps volatile reads and loops with additional effects visible. `gut ir NAME` retains the original memory operations.
 
 Use `gut list strings --recovered` to include narrow strings assembled by stores. A recovered row links to the instruction that completed the string. `--function NAME` limits the listing to one function and `--callees` includes its local callees.
 
