@@ -27,6 +27,10 @@ gut graph callers gcd --format json
 gut graph neighborhood copy_twice --depth 2 --format svg > calls.svg
 gut decompile gcd
 gut decompile gcd --literal 1=hex
+gut decompile copy_twice --string-limit 2
+gut decompile 0x401000 --entry
+gut decompile 0x401000 --size 128 --suggest-names --variable-locations
+gut list strings --recovered --function main
 gut tree gcd
 gut calls snprintf
 gut diagnose gcd
@@ -79,7 +83,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `open FILE` | Make a project, load the file and analyze it | [loading](loading/README.md) |
 | `overview` | Summarize the file, address range, processor and analysis results | [loading](loading/README.md#inspect-a-project) |
 | `memory-map` | Read each range's permissions, file offset and byte counts | [memory map](loading/README.md#read-the-memory-map) |
-| `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems | [symbols](symbols/README.md), [search](search/README.md) |
+| `list KIND` | List functions, strings, imports, exports, regions, symbols, types or problems. Use `list strings --recovered` to include strings assembled by decompiled functions. | [symbols](symbols/README.md), [search](search/README.md) |
 | `strings-report` | Write complete quoted string definitions and their total to standard output | [string report](search/README.md#save-a-string-report) |
 | `symbols` | Filter and sort primary names and aliases by origin, kind and reference count | [symbol table](symbols/README.md#browse-the-symbol-table) |
 | `source-files`, `source-lines PATH FIRST [--through LAST]` | List recorded source paths and find the code ranges for one or more lines | [debug information](symbols/README.md#use-debug-information) |
@@ -93,7 +97,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `show PLACE` | Say what is known at a place, and who says it | [disassembly](disassembly/README.md) |
 | `dump PLACE` | Show bytes as numbers and text | [program and file bytes](#inspect-program-and-file-bytes) |
 | `disassemble PLACE` | Print instructions and data with optional [address and byte formats](disassembly/README.md#format-a-listing) | [disassembly](disassembly/README.md) |
-| `decompile FUNCTION [--argument-names] [--keep-unused-reads] [--keep-unused-divisions]` | Print pseudocode with optional argument labels and layout options | [decompiler](decompiler/README.md#format-pseudocode) |
+| `decompile PLACE [--entry] [--size N] [--argument-names] [--suggest-names] [--variable-locations] [--string-limit N] [--keep-unused-reads] [--keep-unused-divisions]` | Print pseudocode for a known function or an exact address, with optional variable names, storage locations and layout options | [decompiler](decompiler/README.md#format-pseudocode) |
 | `tree FUNCTION` | Read typed statements and expressions with variable IDs and instruction origins | [syntax trees](decompiler/README.md#inspect-a-syntax-tree) |
 | `calls FUNCTION [--argument-names]` | List direct calls with their recovered arguments | [call expressions](decompiler/README.md#inspect-calls-and-recovery-quality) |
 | `diagnose [FUNCTION] [--problems]` | Compare instruction counts with source size and inspect warnings | [diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) |
@@ -265,7 +269,12 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `edit-enum NAME ACTION...` | [Edit named enum constants](types/README.md#read-an-enum-value) in one ordered, undoable batch |
 | `combine-enums TAG NAME NAME ...` | [Create a new enum](types/README.md#combine-enums) from the constants of two or more existing enums |
 | `import symbols`, `show type`, `disassemble --source` | Read [debug information](symbols/README.md#use-debug-information) and inspect types and source locations |
-| `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64 and AArch64 |
+| `decompile`, `tree` | Recover [C-like pseudocode](decompiler/README.md) or inspect its typed syntax tree on x86-64, AArch64 and Linux RV64 |
+| `decompile --entry`, `decompile --size N` | Start at the exact address, even outside a known function. `--size` implies `--entry` and accepts 1–65,536 bytes. Without `--size`, decode up to 65,536 file-backed executable bytes, stopping at the mapping's end. |
+| `list strings --recovered` | Include strings assembled by stores in decompiled functions. Use `--function` to select a function and `--callees` to include its local callees. |
+| `--suggest-names` | Suggest names for recovered variables in `decompile`, `export c` and `export html`. |
+| `--variable-locations` | Annotate recovered variables with their storage locations in `decompile`, `export c` and `export html`. |
+| `--string-limit N` | [Limit displayed strings](decompiler/README.md#format-pseudocode) to 1–4,096 Unicode characters in `decompile` and `export html`. The syntax tree retains the full text. |
 | `--keep-unused-reads` | [Keep discarded data reads](decompiler/README.md#keep-memory-reads-visible) in decompiled C, IR inspection and C, HTML or IR exports. |
 | `--keep-unused-divisions` | [Keep discarded x86 divisions that could divide by zero](decompiler/README.md#keep-divisions-that-could-fault) in the same source and IR views. |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
