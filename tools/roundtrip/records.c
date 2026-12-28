@@ -38,6 +38,9 @@ unsigned indexed_union_write(struct RecordGroup *p, unsigned index, unsigned val
 unsigned read_mode(const struct RecordFlags *p) { return p->mode; }
 void write_mode(struct RecordFlags *p, unsigned value) { p->mode = value; }
 
+void clear_delta(struct SignedFlags *p) { p->delta = 0; }
+void set_delta_minus_one(struct SignedFlags *p) { p->delta = -1; }
+void set_delta_minus_thirteen(struct SignedFlags *p) { p->delta = -13; }
 int read_delta(const struct SignedFlags *p) { return p->delta; }
 void write_delta(struct SignedFlags *p, int value) { p->delta = value; }
 int adjust_delta(const struct SignedFlags *p, int amount) { return p->delta + amount; }

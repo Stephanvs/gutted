@@ -31,6 +31,9 @@
 #define indexed_union_write recovered_indexed_union_write
 #define read_mode recovered_read_mode
 #define write_mode recovered_write_mode
+#define clear_delta recovered_clear_delta
+#define set_delta_minus_one recovered_set_delta_minus_one
+#define set_delta_minus_thirteen recovered_set_delta_minus_thirteen
 #define read_delta recovered_read_delta
 #define write_delta recovered_write_delta
 #define adjust_delta recovered_adjust_delta
@@ -65,6 +68,9 @@
 #undef indexed_union_write
 #undef read_mode
 #undef write_mode
+#undef clear_delta
+#undef set_delta_minus_one
+#undef set_delta_minus_thirteen
 #undef read_delta
 #undef write_delta
 #undef adjust_delta
@@ -290,6 +296,25 @@ int main(void)
         if (memcmp(signed_flags, signed_words, sizeof signed_flags) ||
             memcmp(recovered_signed_flags, signed_words, sizeof recovered_signed_flags))
             return failed("write_delta", i);
+
+        void (*const stores[])(struct SignedFlags *) = {
+            clear_delta, set_delta_minus_one, set_delta_minus_thirteen
+        };
+        void (*const recovered_stores[])(struct struct_SignedFlags *) = {
+            recovered_clear_delta, recovered_set_delta_minus_one, recovered_set_delta_minus_thirteen
+        };
+        static const uint32_t store_bits[] = { 0u, 31u, 19u };
+        for (unsigned slot = 0; slot < sizeof store_bits / sizeof *store_bits; ++slot) {
+            signed_words[1] = b;
+            memcpy(signed_flags, signed_words, sizeof signed_flags);
+            memcpy(recovered_signed_flags, signed_words, sizeof recovered_signed_flags);
+            stores[slot](&signed_flags[1]);
+            recovered_stores[slot](&recovered_signed_flags[1]);
+            signed_words[1] = (b & ~UINT32_C(0x7c00)) | (store_bits[slot] << 10);
+            if (memcmp(signed_flags, signed_words, sizeof signed_flags) ||
+                memcmp(recovered_signed_flags, signed_words, sizeof recovered_signed_flags))
+                return failed("constant delta store", i);
+        }
 
         memcpy(&groups.group[index].items[1].amount, &a, sizeof a);
         memcpy(&groups.group[index].values[1].sample, &b, sizeof b);
