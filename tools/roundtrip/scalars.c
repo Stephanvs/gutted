@@ -89,3 +89,33 @@ EXAMPLE double scalar_stack_double(int a, int b, int c, int d, int e, int f, int
 {
     return (ninth - x0) + (x1 - x2) + (x3 - x4) + (x5 - x6) + x7 + (a - b) + (c - d) + (e - f) + (g - h);
 }
+
+EXAMPLE float alpha(int a, float x, int b, int c, int d, int e, int f, int g, int h, float y)
+{
+    return x + y + (float)(a - b + c - d + e - f + g - h);
+}
+
+EXAMPLE double beta(int a, double x, int b, int c, int d, int e, int f, int g, int h, double y)
+{
+    return x - y + (double)(a - b + c - d + e - f + g - h);
+}
+
+EXAMPLE float scalar_call_alpha(int a, int b, int c, int d, int e, int f, int g, int h, float x, float y)
+{
+    return alpha(a, x, b, c, d, e, f, g, h, y) + 1.0f;
+}
+
+EXAMPLE double scalar_call_beta(int a, int b, int c, int d, int e, int f, int g, int h, double x, double y)
+{
+    return beta(a, x, b, c, d, e, f, g, h, y) + 1.0;
+}
+
+EXAMPLE float scalar_keep_single(float left, float right, float bias)
+{
+    return scalar_float_add(left, right) - bias;
+}
+
+EXAMPLE double scalar_keep_double(double left, double right, double bias)
+{
+    return scalar_double_difference(left, right) + bias;
+}

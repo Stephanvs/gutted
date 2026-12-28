@@ -5,7 +5,7 @@ Gutted is a reverse engineering toolkit written in [Blood](https://github.com/an
 The goal is to do everything that Ghidra and IDA Pro do. That means loading any executable, disassembling it, finding its functions and data types, and turning the machine code back into code that a person can read.
 
 > [!NOTE]
-> Gutted is under development. The command loads ELF, PE and Mach-O programs, finds functions and prints disassembly. The [decompiler](docs/decompiler/README.md) handles integers, pointers and [scalar floating-point arithmetic](docs/decompiler/README.md#read-floating-point-arithmetic) on x86-64, AArch64 and Linux RV64 (LP64D). Check unfamiliar results against the instructions. The [feature scoreboard](docs/features.md) tracks coverage.
+> Gutted is under development. The command loads ELF, PE and Mach-O programs, finds functions and prints disassembly. The [decompiler](docs/decompiler/README.md) handles integers, pointers and [scalar floating-point arithmetic](docs/decompiler/README.md#read-floating-point-arithmetic) on x86-64, AArch64 and Linux RV64 (LP64, LP64F and LP64D). Check unfamiliar results against the instructions. The [feature scoreboard](docs/features.md) tracks coverage.
 
 ## Try it
 
@@ -212,7 +212,7 @@ The runner checks the exported data against JSON, then replaces the module's two
 
 For a new module, use `--overlay-new NAME` with its matching `tools/report_NAME.py`. The module must be absent from the base revision. The runner inserts its CSS at the end of the style sheet and its JavaScript just before report startup. Combine this with `--overlay commands` to exercise a new command while another contributor works on the shared export file. Report data and Blood logic changes require a rebuild. Always register the module in `core/requests/report/export.blood` and run the integrated checks on the rebuilt CLI before shipping.
 
-To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. This extra check needs Clang with x86-64, AArch64 and RISC-V support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
+To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. To rerun one suite, append `-- scalars`, `-- records` or another fixture name. This extra check needs Clang with x86-64, AArch64 and RISC-V support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
 
 Run `python tools/check_optimized.py PATH_TO_GUT` with Clang on your path to recompile the optimized x86-64 and AArch64 `main` functions. This checks their output and return values using the sample's original C helpers and lookup tables.
 

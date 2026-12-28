@@ -60,6 +60,8 @@ int main(void)
         CHECK_DOUBLE(scalar_double_difference, x, y);
         CHECK_DOUBLE(scalar_double_product, x, y);
         CHECK_DOUBLE(scalar_double_quotient, x, (double)divisor);
+        CHECK_FLOAT(scalar_keep_single, a, b, divisor);
+        CHECK_DOUBLE(scalar_keep_double, x, y, doubles[2]);
 
         uint32_t word = (next_sample() & UINT32_C(0x7fffffff)) | ((sample & 1u) << 31);
         uint32_t nonnegative = (uint32_t)(integers[3] + 1024);
@@ -79,11 +81,36 @@ int main(void)
         CHECK_FLOAT(scalar_read_float, single_buffer, index);
         CHECK_DOUBLE(scalar_read_double, index, double_buffer);
 
+        CHECK_FLOAT(alpha, integers[0], a, integers[1], integers[2], integers[3],
+                    integers[4], integers[5], integers[6], integers[7], b);
+        CHECK_DOUBLE(beta, integers[0], x, integers[1], integers[2], integers[3],
+                     integers[4], integers[5], integers[6], integers[7], y);
+        CHECK_FLOAT(scalar_call_alpha, integers[0], integers[1], integers[2], integers[3],
+                    integers[4], integers[5], integers[6], integers[7], a, b);
+        CHECK_DOUBLE(scalar_call_beta, integers[0], integers[1], integers[2], integers[3],
+                     integers[4], integers[5], integers[6], integers[7], x, y);
         CHECK_DOUBLE(scalar_nine_doubles, doubles[0], doubles[1], doubles[2], doubles[3],
                      doubles[4], doubles[5], doubles[6], doubles[7], doubles[8]);
         CHECK_DOUBLE(scalar_stack_double, integers[0], integers[1], integers[2], integers[3],
                      integers[4], integers[5], integers[6], integers[7], doubles[0], doubles[1],
                      doubles[2], doubles[3], doubles[4], doubles[5], doubles[6], doubles[7], doubles[8]);
+    }
+    /* Exercise finite edge values without integer overflow or exceptional results. */
+    static const float float_edges[] = {0.0f, -0.0f, 0x1p-126f, -0x1p-126f,
+                                        0x1p-149f, -0x1p-149f, 0x1p20f, -0x1p20f};
+    static const double double_edges[] = {0.0, -0.0, 0x1p-1022, -0x1p-1022,
+                                          0x1p-1074, -0x1p-1074, 0x1p40, -0x1p40};
+    for (unsigned sample = 0; sample < sizeof float_edges / sizeof *float_edges; ++sample) {
+        float a = float_edges[sample];
+        float b = float_edges[(sample + 1u) % (sizeof float_edges / sizeof *float_edges)];
+        double x = double_edges[sample];
+        double y = double_edges[(sample + 1u) % (sizeof double_edges / sizeof *double_edges)];
+        CHECK_FLOAT(scalar_keep_single, a, b, -a);
+        CHECK_DOUBLE(scalar_keep_double, x, y, -x);
+        CHECK_FLOAT(alpha, 1, a, 2, 3, 4, 5, 6, 7, 8, b);
+        CHECK_DOUBLE(beta, 1, x, 2, 3, 4, 5, 6, 7, 8, y);
+        CHECK_FLOAT(scalar_call_alpha, 1, 2, 3, 4, 5, 6, 7, 8, a, b);
+        CHECK_DOUBLE(scalar_call_beta, 1, 2, 3, 4, 5, 6, 7, 8, x, y);
     }
     printf("%u comparisons passed\n", comparisons);
     return 0;

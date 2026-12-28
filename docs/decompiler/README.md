@@ -16,13 +16,21 @@ In the control flow sample, run `gut rename-local gcd b divisor` and decompile `
 
 Use `gut comment gcd "Greatest common divisor" --position header` to annotate the function. [Positioned comments](../disassembly/README.md#annotate-a-program) follow the function entry and the instructions behind expressions and branches. When simplification removes an instruction's last statement, the comment appears once before the function's closing brace. It keeps its original address and position. Use `gut remove comment ADDRESS --position before` to remove a `before` note there. Only decoded instruction starts in this function qualify for this fallback.
 
-The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64, little-endian AArch64 and Linux RV64 with the LP64D ABI. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
+The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64, little-endian AArch64 and Linux RV64 with the LP64, LP64F or LP64D ABI. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
 ### Linux RV64
 
 Open `samples/bin/linux-riscv64/control_flow-O2` and try `gut decompile gcd` or `gut decompile digits`. The decompiler follows ordinary and compressed instructions. It recognizes returns through `ra`, including a saved link restored from a private stack slot. The first eight integer arguments use `a0` through `a7`. Stack arguments start at the incoming `sp`, even when the function adjusts it before the first load.
 
-For LP64D files, named `float` and `double` arguments use `fa0` through `fa7`. Later floating-point arguments use the remaining integer registers and then the stack. A scalar floating-point result arrives in `fa0`. A single-precision value in a floating-point register has its upper 32 bits set. Variadic calls use the integer convention for unnamed arguments, including a `double` selected by `%f`. Supply a prototype to establish the order of mixed arguments.
+The ELF flags tell Gutted where to look for declared floating-point values. Supply a prototype to establish the order of mixed arguments.
+
+| ABI | Named `float` | Named `double` | `float` result | `double` result |
+|---|---|---|---|---|
+| LP64 | Integer slots | Integer slots | `a0` | `a0` |
+| LP64F | `fa0`–`fa7` | Integer slots | `fa0` | `a0` |
+| LP64D | `fa0`–`fa7` | `fa0`–`fa7` | `fa0` | `fa0` |
+
+Both precisions share the floating-point registers on LP64D. Once those registers fill up, later arguments use the remaining integer registers and then the stack. A single-precision value in a floating-point register has its upper 32 bits set. Unnamed variadic arguments always use integer slots, including a `double` selected by `%f`. Gutted does not bind floating-point signatures for the quad-precision ABI.
 
 ### Read 128-bit integers
 
@@ -117,7 +125,7 @@ A BSD or Darwin prototype for `printf_l`, `fprintf_l`, `sprintf_l` or `snprintf_
 
 With a numbered format such as `%3$*1$s %2$d`, the first argument supplies the width, the second the number and the third the string. Repeated positions refer to the same argument. Mixed numbering, gaps, conflicting types, `long double` conversions such as `%Lf`, missing register values and runtime formats can leave the call incomplete.
 
-The decompiler refuses known signatures with unsupported values, including extended floating-point values, variadic signatures with floating-point parameters or results outside RV64 LP64D, and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+The decompiler refuses known signatures with unsupported values, including extended floating-point values, variadic signatures with floating-point parameters or results outside the supported RV64 ABIs, and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
 
 ## Read floating-point arithmetic
 
