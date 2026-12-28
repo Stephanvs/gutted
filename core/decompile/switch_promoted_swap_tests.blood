@@ -1,0 +1,128 @@
+namespace gutted.decompile
+
+priv fn promoted_swap_table(from: u8, width: u8, signed: bool) -> (gutted.ir.Function, gutted.ir.ValueId) fails { NotFound } {
+    let f = swapped_child_table(width, signed, .Complete)?
+    let wide_input = f.input(.Parameter(0), width)
+    let selector = f.input(.Parameter(0), from)
+    f.values[selector.index].origin = f.one_origin(63)
+    let extension: gutted.ir.Op = if signed { .SignExtend } else { .ZeroExtend }
+    let promoted = f.push(extension, width, [selector], 0, f.one_origin(65))
+    for i in 0..f.values.len() {
+        let value = gutted.ir.ValueId { index: i.to_u32() }
+        if f.op(value) is .And && f.arg(value, 0) == wide_input { f.set_args(value, [promoted, f.arg(value, 1)]) }
+    }
+    let half = gutted.ir.sign_of(from)
+    let last = gutted.ir.mask_of(from)
+    let bounds = if signed { [half, 0, half - 1] } else { [half - 1, half, last] }
+    let blocks = [0u32, 3, 4]
+    for i in 0..blocks.len() {
+        let condition = f.blocks[blocks[i]].end.reads() ?? fail NotFound {}
+        let limit = f.push(.Constant, from, [], bounds[i], gutted.ir.NOWHERE)
+        f.set_args(condition, if signed && i == 0 { [limit, selector] } else { [selector, limit] })
+    }
+    let labels: [u64; 4] = [0, 1, half - 2, half - 1]
+    for i in 0..labels.len() {
+        let label = labels[i] | if signed { half } else { 0 }
+        let extended = gutted.ir.fold(extension, width, from, label, 0, 0) ?? fail NotFound {}
+        f.tables[0].values[i] = switch_swap_value(width, extended)
+    }
+    let fallback = f.input(.Parameter(1), 1)
+    f.set_args(f.blocks[9].phis[0], [fallback, fallback])
+    (move f, promoted)
+}
+
+test "promoted swap restores original selectors and retains shared phi and fallback values" {
+    let rules = gutted.ir.Rules.new(false)?
+    for (from, width, signed) in [(1u8, 2u8, false), (1, 4, false), (1, 8, true), (2, 4, false), (2, 8, true)] {
+        let (original, _) = promoted_swap_table(from, width, signed)?
+        // The extra comparison case shares a target with the table but supplies a different phi value.
+        let shared = gutted.ir.BlockId { index: 5 }
+        let branch = gutted.ir.BlockId { index: 3 }
+        let table_value = original.blocks[shared.index].end.reads() ?? fail NotFound {}
+        let branch_value = original.blocks[7].end.reads() ?? fail NotFound {}
+        let .Branch { condition, no, .. } = original.blocks[branch.index].end else { fail NotFound {} }
+        original.blocks[branch.index].end = .Branch { condition, yes: shared, no }
+        original.blocks[7].before.clear()
+        original.blocks[shared.index].before.push(branch)
+        let phi = original.push(.Phi, 1, [table_value, branch_value], 0, gutted.ir.NOWHERE)
+        original.blocks[shared.index].phis = [phi]
+        original.blocks[shared.index].end = .Return { value: .Some(phi) }
+        assert original.faults() == []
+
+        let joined = original.clone()
+        comparison_switches(mut joined)
+        assert joined.faults() == []
+        let .Branch { condition: split, .. } = original.blocks[0].end else { fail NotFound {} }
+        let .Switch { index, other, .. } = joined.blocks[0].end else { fail NotFound {} }
+        assert index == original.arg(split, if signed { 1 } else { 0 }) && other.index == 9
+        let origins: Vec<u64> = [63, 64, 65, 68, 76, 80]
+        for address in 100..100 + 4 * width.to_u64() { origins.push(address) }
+        for i in 1..width.to_u64() { origins.push(150 + i) }
+        assert joined.addresses(joined.blocks[0].end_origin) == origins
+
+        joined = joined.simplify(rules)
+        assert joined.faults() == []
+        let .Switch { index, table, other } = joined.blocks[0].end else { fail NotFound {} }
+        let cases = joined.tables[table]
+        assert joined.width(index) == from && cases.targets[0] == cases.targets[1] && !cases.targets.contains(other)
+        assert joined.addresses(joined.blocks[0].end_origin) == origins
+        let half = gutted.ir.sign_of(from)
+        let last = gutted.ir.mask_of(from)
+        let expected: Vec<u64> = if signed { [half, half + 1, last, 0, half - 1] } else { [0, 1, half - 1, half, last] }
+        assert cases.values == expected
+        let inputs: Vec<u64> = if from == 1 { [n for n in 0u64..256] }
+            else { [0, 1, 2, half - 2, half - 1, half, half + 1, last - 1, last] }
+        for n in inputs {
+            let before = gutted.ir.World.new()
+            let after = gutted.ir.World.new()
+            let result: u64 = match expected.find_index({ label => label == n }) {
+                .Some(0) | .Some(1) => 1,
+                .Some(i) => i,
+                .None => 17,
+            }
+            assert original.run([n, 17], mut before, 8) == .Returned(.Some(result))
+            assert joined.run([n, 17], mut after, 8) == .Returned(.Some(result))
+        }
+    }
+}
+
+test "promoted swap rejects keys that fail re-extension" {
+    for (signed, outside_width) in [(false, false), (true, false), (false, true)] {
+        let (f, _) = promoted_swap_table(1, 4, signed)?
+        if outside_width {
+            f.tables[0].values[2] |= 0x1_0000_0000
+        } else {
+            // The low byte would pass the guard, but the bits above it disagree with the extension.
+            let invalid: u64 = if signed { 0x80 } else { 0x100 }
+            f.tables[0].values[0] = switch_swap_value(4, invalid)
+        }
+        check_swap_preserved(f)
+    }
+}
+
+test "promoted swap rejects truncation a different selector and conflicting default phis" {
+    for reason in ["truncate", "different selector", "default phi"] {
+        let (f, promoted) = promoted_swap_table(2, 4, false)?
+        match reason {
+            "truncate" => {
+                let selector = f.arg(promoted, 0)
+                let narrow = f.push(.Truncate, 1, [selector], 0, gutted.ir.NOWHERE)
+                f.set_args(promoted, [narrow])
+                for i in 0..f.tables[0].values.len() {
+                    let narrow_value = switch_swap_value(4, f.tables[0].values[i]) & 255
+                    f.tables[0].values[i] = switch_swap_value(4, narrow_value)
+                }
+            },
+            "different selector" => {
+                let other = f.input(.Parameter(2), 2)
+                f.set_args(promoted, [other])
+            },
+            _ => {
+                let phi = f.blocks[9].phis[0]
+                let zero = f.push(.Constant, 1, [], 0, gutted.ir.NOWHERE)
+                f.set_args(phi, [zero, f.arg(phi, 1)])
+            },
+        }
+        check_swap_preserved(f)
+    }
+}
