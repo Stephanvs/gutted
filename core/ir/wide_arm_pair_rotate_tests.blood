@@ -1,0 +1,161 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv enum ArmPairRotateCase { Exact, ZeroMask, ZeroSource, ReverseCount, Cutoff, MixedSpill, ArmEffect }
+
+priv fn pack_arm_pair_rotate(mut f: Function, low: ValueId, high: ValueId) -> ValueId {
+    let low = f.push(.ZeroExtend, 8, [low], 0, NOWHERE)
+    let high = f.push(.ZeroExtend, 8, [high], 0, NOWHERE)
+    let scale = f.push(.Constant, 8, [], 0x1_0000_0000, NOWHERE)
+    let placed = f.push(.Mul, 8, [high, scale], 0, NOWHERE)
+    f.push(.Or, 8, [low, placed], 0, f.one_origin(0x60))
+}
+
+/// The ARM -O0 capture returns a packed pair of phis. At -O2 it returns a
+/// single phi of the packed active value and the untouched source.
+priv fn arm_pair_rotate_fixture(direction: Op, wide_phi: bool, form: ArmPairRotateCase) -> Function {
+    let f = Function.new(0)
+    let source = f.input(.Parameter(0), 8)
+    let byte = f.input(.Parameter(1), 1)
+    let other = f.input(.Parameter(2), 8)
+    let lo = f.push(.Truncate, 4, [source], 0, f.one_origin(0x10))
+    let extract = f.push(.Constant, 8, [], 32, NOWHERE)
+    let upper = f.push(.Shr, 8, [source, extract], 0, NOWHERE)
+    let hi = f.push(.Truncate, 4, [upper], 0, f.one_origin(0x14))
+    let other_lo = f.push(.Truncate, 4, [other], 0, NOWHERE)
+    let other_upper = f.push(.Shr, 8, [other, extract], 0, NOWHERE)
+    let other_hi = f.push(.Truncate, 4, [other_upper], 0, NOWHERE)
+    let at_most_63 = f.push(.Constant, 1, [], 63, NOWHERE)
+    let masked = f.push(.And, 1, [byte, at_most_63], 0, f.one_origin(0x18))
+    let at_most_31 = f.push(.Constant, 1, [], 31, NOWHERE)
+    let tested = if form is .ZeroMask { f.push(.And, 1, [byte, at_most_31], 0, NOWHERE) } else { masked }
+    let byte_zero = f.push(.Constant, 1, [], 0, NOWHERE)
+    let nonzero = f.push(if wide_phi { .Ne } else { .Eq }, 1, [tested, byte_zero], 0, f.one_origin(0x20))
+    let limb = f.push(.Constant, 1, [], 32, NOWHERE)
+    let pair = f.push(.Constant, 1, [], if form is .ReverseCount { 63 } else { 64 }, NOWHERE)
+    let bias = f.push(.Constant, 1, [], 0xe0, NOWHERE)
+    let opposite_byte = f.push(.Sub, 1, [pair, masked], 0, NOWHERE)
+    let forward_large_byte = f.push(.Add, 1, [masked, bias], 0, NOWHERE)
+    let reverse_large_byte = f.push(.Sub, 1, [limb, masked], 0, NOWHERE)
+    let forward = f.push(.ZeroExtend, 4, [masked], 0, NOWHERE)
+    let opposite = f.push(.ZeroExtend, 4, [opposite_byte], 0, NOWHERE)
+    let forward_large = f.push(.ZeroExtend, 4, [forward_large_byte], 0, NOWHERE)
+    let reverse_large = f.push(.ZeroExtend, 4, [reverse_large_byte], 0, NOWHERE)
+    let zero = f.push(.Constant, 4, [], 0, NOWHERE)
+
+    let body = BlockId { index: 1 }
+    f.blocks.push(.{})
+    f.blocks.push(.{ before: [ENTRY] })
+    let crossed: Vec<ValueId> = []
+    let uncrossed: Vec<ValueId> = []
+    let next = body
+    for reverse in [wide_phi, !wide_phi] {
+        let kind = if reverse { if direction is .Shl { Op.Shr } else { Op.Shl } } else { direction }
+        let spill_kind = if kind is .Shl { Op.Shr } else { Op.Shl }
+        let (from, neighbor, other_from) = if kind is .Shl { (lo, hi, other_lo) } else { (hi, lo, other_hi) }
+        let (direct, cross, large) = if reverse { (opposite, forward_large, reverse_large) }
+            else { (forward, reverse_large, forward_large) }
+        let cutoff = if reverse && form is .Cutoff { f.push(.Constant, 1, [], 33, NOWHERE) } else { limb }
+        let flag = f.push(.Less, 1, if reverse { [cutoff, masked] } else { [masked, cutoff] }, 0, f.one_origin(if reverse { 0x24 } else { 0x28 }))
+        let near = f.push(kind, 4, [neighbor, direct], 0, NOWHERE)
+        let spill_from = if reverse && form is .MixedSpill { other_from } else { from }
+        let spill = f.push(spill_kind, 4, [spill_from, cross], 0, NOWHERE)
+        let small_word = f.push(.Or, 4, [near, spill], 0, NOWHERE)
+        let large_word = f.push(kind, 4, [from, large], 0, NOWHERE)
+        let same_lane = f.push(kind, 4, [from, direct], 0, NOWHERE)
+        let gate = f.push(.Select, 4, [flag, same_lane, zero], 0, f.one_origin(if reverse { 0x2c } else { 0x30 }))
+        let address = if reverse { 0x50u64 } else { 0x40u64 }
+        let (join, phi, passage) = rotate_pair_triangle(mut f, next, flag, small_word, large_word, wide_phi, address)
+        f.blocks[passage.index].end_origin = f.one_origin(address + 2)
+        if reverse && form is .ArmEffect {
+            let at = f.push(.Constant, 4, [], 128, NOWHERE)
+            let stamp = f.push(.Constant, 4, [], 0xcafe_beef, NOWHERE)
+            let store = f.push(.Store, 0, [at, stamp], 0, f.one_origin(0x54))
+            f.mark_volatile(store)
+            f.blocks[passage.index].effects.push(store)
+        }
+        next = join
+        crossed.push(phi)
+        uncrossed.push(gate)
+    }
+
+    let left = if (direction is .Shl) != wide_phi { 0u64 } else { 1u64 }
+    let right = 1 - left
+    let low = f.push(.Or, 4, [crossed[right], uncrossed[left]], 0, NOWHERE)
+    let high = f.push(.Or, 4, [uncrossed[right], crossed[left]], 0, NOWHERE)
+    let join = BlockId { index: f.blocks.len().to_u32() }
+    let (yes, no) = if wide_phi { (body, join) } else { (join, body) }
+    f.blocks[0].end = .Branch { condition: nonzero, yes, no }
+    f.blocks[0].end_origin = f.one_origin(0x34)
+    f.blocks[next.index].end = .Jump(join)
+    f.blocks[next.index].end_origin = f.one_origin(0x38)
+    if wide_phi {
+        let active = pack_arm_pair_rotate(mut f, low, high)
+        let untouched = if form is .ZeroSource { other } else { source }
+        let result = f.push(.Phi, 8, [active, untouched], 0, f.one_origin(0x64))
+        f.blocks.push(.{ before: [next, ENTRY], phis: [result], end: .Return { value: .Some(result) } })
+    } else {
+        let untouched_hi = if form is .ZeroSource { other_hi } else { hi }
+        let low_phi = f.push(.Phi, 4, [lo, low], 0, f.one_origin(0x64))
+        let high_phi = f.push(.Phi, 4, [untouched_hi, high], 0, f.one_origin(0x68))
+        let result = pack_arm_pair_rotate(mut f, low_phi, high_phi)
+        f.blocks.push(.{ before: [ENTRY, next], phis: [low_phi, high_phi], end: .Return { value: .Some(result) } })
+    }
+    move f
+}
+
+test "wide IR recovers ARM variable left and right rotates from both captured return forms" {
+    let rules = Rules.new(true)?
+    for direction in [Op.Shl, .Shr] {
+        for wide_phi in [false, true] {
+            let f = arm_pair_rotate_fixture(direction, wide_phi, .Exact)
+            let reduced = f.clone().simplify(rules)
+            assert f.faults().is_empty() && reduced.faults().is_empty() && reduced.blocks.len() == 1
+            let result = result_of(reduced)?
+            assert reduced.op(result) == .Or && reduced.width(result) == 8
+            let (a, c) = (reduced.arg(result, 0), reduced.arg(result, 1))
+            let (direct, reverse) = if reduced.op(a) == direction { (a, c) } else { (c, a) }
+            assert reduced.op(direct) == direction && reduced.op(reverse) == (if direction is .Shl { .Shr } else { .Shl })
+            assert reduced.width(direct) == 8 && reduced.width(reverse) == 8
+            let origins = reduced.addresses(reduced.values[result.index].origin)
+            assert [0x10u64, 0x14, 0x18, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x40, 0x41, 0x42,
+                0x50, 0x51, 0x52, 0x60, 0x64].all({ at => origins.contains(at) })
+            if !wide_phi { assert origins.contains(0x68) }
+            let world = World.new()
+            for source in [0u64, 1, 0x8000_0000, 0x1_0000_0000, 0x8123_4567_89ab_cdef, std.u64.MAX] {
+                for count in 0u64..128 {
+                    let expected = Outcome.Returned(.Some(expected_pair_rotate(source, count, direction is .Shl)))
+                    let inputs = [source, count, 0]
+                    assert f.run(inputs, mut world, 8) == expected
+                    assert reduced.run(inputs, mut world, 1) == expected
+                }
+            }
+        }
+    }
+}
+
+test "wide IR keeps altered ARM rotate guards sources distances and observable arms" {
+    let rules = Rules.new(true)?
+    for direction in [Op.Shl, .Shr] {
+        for wide_phi in [false, true] {
+            for form in [ArmPairRotateCase.ZeroMask, .ZeroSource, .ReverseCount, .Cutoff, .MixedSpill, .ArmEffect] {
+                let f = arm_pair_rotate_fixture(direction, wide_phi, form)
+                let reduced = f.clone().simplify(rules)
+                assert f.faults().is_empty() && reduced.faults().is_empty() && reduced.blocks[0].end is .Branch { .. }
+                let witnessed = false
+                for count in [0u64, 1, 15, 31, 32, 33, 63, 64, 127, 255] {
+                    let before = World.new()
+                    let after = World.new()
+                    before.trace_limit = 2
+                    after.trace_limit = 2
+                    let inputs = [0x8123_4567_89ab_cdefu64, count, 0xa579_be03_9abc_def0]
+                    let actual = f.run(inputs, mut before, 8)
+                    let ideal = Outcome.Returned(.Some(expected_pair_rotate(inputs[0], count, direction is .Shl)))
+                    assert reduced.run(inputs, mut after, 8) == actual && after.trace == before.trace
+                    if actual != ideal || before.load(128, 4) == 0xcafe_beef { witnessed = true }
+                }
+                assert witnessed
+            }
+        }
+    }
+}

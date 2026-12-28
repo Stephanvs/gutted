@@ -1,0 +1,122 @@
+namespace gutted.ir
+
+/// A byte masked to six bits. A reverse count represents 64 minus that
+/// byte and requires the caller to have established a nonzero count.
+@derive(Copy)
+priv struct ArmPairCount { masked: ValueId, reverse: bool = false }
+
+@derive(Copy, Eq)
+priv enum ArmPairDistance { Direct, Spill, Large }
+
+/// The returned boolean is the predicate value that selects the small arm.
+priv fn arm_pair_count_test(f: Function, flag: ValueId, count: ArmPairCount) -> Option<bool> {
+    if !(f.op(flag) is .Less | .SignedLess) || pair_shift_mask(f, count.masked, 1, 63).is_none() { return .None }
+    let (a, c) = (pair_shift_arg(f, flag, 0), pair_shift_arg(f, flag, 1))
+    let (word, limit) = if count.reverse { (c, a) } else { (a, c) }
+    if word == count.masked && f.constant(limit) == .Some(32) { .Some(true) } else { .None }
+}
+
+priv fn arm_pair_forward_test(f: Function, flag: ValueId) -> Option<ArmPairCount> {
+    if !(f.op(flag) is .Less | .SignedLess) { return .None }
+    let count = ArmPairCount { masked: pair_shift_arg(f, flag, 0) }
+    let _ = arm_pair_count_test(f, flag, count)?
+    .Some(count)
+}
+
+/// ARM register shifts take the low byte. Byte arithmetic and zero extension
+/// must stay in the proof so overshifts cannot masquerade as masked counts.
+priv fn arm_pair_distance(f: Function, id: ValueId, count: ArmPairCount, distance: ArmPairDistance) -> bool {
+    let byte = pair_shift_extended(f, id, 4, 1) ?? return false
+    let n = count.masked
+    if distance == .Direct && !count.reverse { return byte == n }
+    let subtract_limb = if count.reverse { distance == .Spill } else { distance == .Large }
+    if subtract_limb {
+        return pair_constant_operand(f, byte, .Add, 0xe0) == .Some(n) ||
+            f.op(byte) is .Sub && pair_shift_arg(f, byte, 0) == n && f.constant(pair_shift_arg(f, byte, 1)) == .Some(32)
+    }
+    let base = if distance is .Direct { 64u64 } else { 32u64 }
+    f.op(byte) is .Sub && f.constant(pair_shift_arg(f, byte, 0)) == .Some(base) && pair_shift_arg(f, byte, 1) == n
+}
+
+priv fn arm_pair_select_arms(f: Function, id: ValueId, count: ArmPairCount) -> Option<(ValueId, ValueId)> {
+    let lane = pair_shift_extended(f, id, 8, 4) ?? id
+    if f.op(lane) != .Select || !(f.width(lane) is 4 | 8) { return .None }
+    let flag = pair_shift_arg(f, lane, 0)
+    let on_yes = arm_pair_count_test(f, flag, count)?
+    let (yes, no) = (pair_shift_arg(f, lane, 1), pair_shift_arg(f, lane, 2))
+    let (small, large) = if on_yes { (yes, no) } else { (no, yes) }
+    if f.width(lane) == 4 { return .Some((small, large)) }
+    let small = pair_shift_extended(f, small, 8, 4)?
+    if f.constant(large) == .Some(0) { return .Some((small, large)) }
+    .Some((small, pair_shift_extended(f, large, 8, 4)?))
+}
+
+priv fn arm_pair_crossed_words(f: Function, op: Op, count: ArmPairCount, crossed: (ValueId, ValueId)) -> Option<(ValueId, ValueId)> {
+    let (small, large) = crossed
+    if !(op is .Shl | .Shr | .Sar) || f.op(small) != .Or || f.width(small) != 4 ||
+        f.op(large) != op || f.width(large) != 4 || !arm_pair_distance(f, pair_shift_arg(f, large, 1), count, .Large) { return .None }
+    let from = pair_shift_arg(f, large, 0)
+    let (advance, carry) = if op == .Shl { (Op.Shl, Op.Shr) } else { (Op.Shr, Op.Shl) }
+    let (a, c) = (pair_shift_arg(f, small, 0), pair_shift_arg(f, small, 1))
+    for (near, spill) in [(a, c), (c, a)] {
+        if f.op(near) != advance || f.op(spill) != carry || pair_shift_arg(f, spill, 0) != from ||
+            !arm_pair_distance(f, pair_shift_arg(f, near, 1), count, .Direct) ||
+            !arm_pair_distance(f, pair_shift_arg(f, spill, 1), count, .Spill) { continue }
+        let other = pair_shift_arg(f, near, 0)
+        return .Some(if op == .Shl { (from, other) } else { (other, from) })
+    }
+    .None
+}
+
+priv fn arm_pair_uncrossed(f: Function, op: Op, words: (ValueId, ValueId),
+    count: ArmPairCount, arms: (ValueId, ValueId)) -> bool {
+    let (lo, hi) = words
+    let (small, large) = arms
+    let from = if op == .Shl { lo } else { hi }
+    if f.op(small) != op || f.width(small) != 4 || pair_shift_arg(f, small, 0) != from ||
+        !arm_pair_distance(f, pair_shift_arg(f, small, 1), count, .Direct) { return false }
+    if op != .Sar { return f.constant(large) == .Some(0) }
+
+    let (sign, word, width) = if f.op(large) is .Truncate && f.width(large) == 4 {
+        let source = pair_shift_source(f, lo, hi) ?? return false
+        (pair_shift_arg(f, large, 0), source, 8u8)
+    } else { (large, hi, 4u8) }
+    let step = split_shift_step(f, sign, width) ?? return false
+    step.op == .Sar && f.settled(step.input) == word && step.count == 8 * width.to_u64() - 1
+}
+
+/// Prove one whole shift of complementary limbs. Choices are ordered
+/// (small, large) after the caller checks their actual control-flow edges.
+priv fn arm_pair_shift_lanes(f: Function, op: Op, words: (ValueId, ValueId), count: ArmPairCount,
+    crossed: (ValueId, ValueId), uncrossed: (ValueId, ValueId)) -> bool {
+    pair_shift_mask(f, count.masked, 1, 63).is_some() &&
+        arm_pair_crossed_words(f, op, count, crossed) == .Some(words) &&
+        arm_pair_uncrossed(f, op, words, count, uncrossed)
+}
+
+/// The unoptimized signed shift uses this shift on each side of its sign test.
+priv fn arm_pair_shr_path_words(f: Function, flag: ValueId,
+    crossed: (ValueId, ValueId), gate: ValueId) -> Option<(ValueId, ValueId)> {
+    let count = arm_pair_forward_test(f, flag)?
+    let uncrossed = arm_pair_select_arms(f, gate, count)?
+    let words = arm_pair_crossed_words(f, .Shr, count, crossed)?
+    if arm_pair_uncrossed(f, .Shr, words, count, uncrossed) { .Some(words) } else { .None }
+}
+
+priv fn match_arm_pair_shift_return(f: Function, low: ValueId, high: ValueId, join: BlockId,
+    flag: ValueId, on_yes: u32, on_no: u32) -> Option<(Op, ValueId, ValueId)> {
+    let count = arm_pair_forward_test(f, flag)?
+    let raw = pair_shift_mask(f, count.masked, 1, 63)?
+    let top = pair_shift_high_placement(f, high)?
+    let (phi, gate, is_left) = if pair_shift_extended(f, low, 8, 4) is .Some(word) && f.op(word) is .Phi {
+        (word, top, false)
+    } else { (pair_shift_extended(f, top, 8, 4)?, low, true) }
+    if f.op(phi) != .Phi || f.args(phi).len() != 2 || !f.blocks[join.index].phis.contains(phi) { return .None }
+    let crossed = (pair_shift_arg(f, phi, on_yes), pair_shift_arg(f, phi, on_no))
+    let op = f.op(crossed.1)
+    if is_left != (op == .Shl) { return .None }
+    let uncrossed = arm_pair_select_arms(f, gate, count)?
+    let words = arm_pair_crossed_words(f, op, count, crossed)?
+    if !arm_pair_uncrossed(f, op, words, count, uncrossed) { return .None }
+    .Some((op, pair_shift_source(f, words.0, words.1)?, raw))
+}
