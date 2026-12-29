@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 20 | 5 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 21 | 5 |
 | [x86-64 instructions](#x86-64-instructions) | 5 | 4 |
-| [Linux x86-64](#linux-x86-64) | 14 | 1 |
+| [Linux x86-64](#linux-x86-64) | 16 | 2 |
 | [Windows x64](#windows-x64) | 6 | 3 |
 | [Intel macOS](#intel-macos) | 4 | 0 |
 | [ARM64 instructions](#arm64-instructions) | 5 | 2 |
@@ -50,6 +50,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [loops](features.tsv#L175) | [Renders a jump from a switch to the bottom test as continue](../../core/decompile/loop_foot_continue_tests.blood#L49) | The target immediately precedes the do-while condition |
 | [loops](features.tsv#L175) | **Refused** [Keeps a jump that must run a final store before the loop test](../../core/decompile/loop_foot_continue_tests.blood#L65) | Volatile store in the loop |
 | [parameter-recovery](features.tsv#L150) | [Tracks a live incoming value through a phi without a printed entry read](../../core/decompile/source_parameters_tests.blood#L33) | Retained source and IR |
+| [type-propagation](features.tsv#L118) | [Checks the offset, width and index expression before sharing memory type evidence](../../core/decompile/memory_type_propagation_tests.blood#L62) | Multiple independent indices remain unresolved |
 
 ## x86-64 instructions
 
@@ -98,6 +99,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [choose-union-field](features.tsv#L132) | [Changes one union read while retaining the selected literal and its instruction](../../tools/decompile_source_union_tests.blood#L102) | Store changes remain unavailable with a numbered literal |
 | [unused-arguments](features.tsv#L156) | [Distinguishes unused integer arguments from live reads without removing positions](../../tools/decompile_source_parameter_use_tests.blood#L41) | Small declared leaf with register operands |
 | [unused-arguments](features.tsv#L156) | **Refused** [Leaves unproved arguments unknown when the saved instruction context disagrees](../../tools/decompile_source_parameter_use_tests.blood#L163) | Stored x86 decode context |
+| [type-propagation](features.tsv#L118) | [Keeps a signed call argument separate from an unsigned load at the next offset](../../core/decompile/memory_type_propagation_tests.blood#L33) | Includes a same-offset control |
+| [bitfields](features.tsv#L133) | [Names a full unsigned field after zero-extending a byte or halfword](../../tools/decompile_full_bitfield_tests.blood#L39) | Declared field at a fixed offset |
+| [bitfields](features.tsv#L133) | [Names a full signed field after extending it to a 32-bit or 64-bit result](../../tools/decompile_signed_whole_field_tests.blood#L41) | Declared signed byte and halfword |
+| [bitfields](features.tsv#L133) | **Refused** [Keeps the underlying read when its sign or width disagrees with the declaration](../../tools/decompile_signed_whole_field_tests.blood#L72) | Also checks volatile and untrusted input |
 
 ## Windows x64
 
