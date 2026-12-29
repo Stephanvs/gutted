@@ -20,6 +20,19 @@ priv fn comparison_for(mask: u8) -> Option<(gutted.ir.Op, bool, bool)> {
     }
 }
 
+priv fn comparison_predicate(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<(gutted.ir.Op, u8)> {
+    let op = f.op(id)
+    if op.float_predicate() {
+        let bytes = f.width(f.arg(id, 0))
+        return if bytes is 4 | 8 { .Some((op, bytes)) } else { .None }
+    }
+    let op = f.extended_float(id)?
+    if !op.float_predicate() { return .None }
+    let widths = f.float_widths.get_view(f.values[id.index].number)?
+    if widths.output != 1 || !widths.inputs.all({ width => width == 10 }) { return .None }
+    .Some((op, 10))
+}
+
 priv struct TruthTable {
     masks: Map<gutted.ir.ValueId, u8> = Map.new()
     values: Vec<gutted.ir.ValueId> = []
@@ -66,16 +79,16 @@ priv fn same_return(f: gutted.ir.Function, a: gutted.ir.BlockId, b: gutted.ir.Bl
     other.effects.is_empty() && other.phis.is_empty() && other.end is .Return && other.end == f.blocks[a.index].end
 }
 
-priv fn flag_flow(f: gutted.ir.Function, head: gutted.ir.BlockId, first: u64, mut table: TruthTable) -> Option<FlagFlow> {
+priv fn flag_flow(f: gutted.ir.Function, head: gutted.ir.BlockId, first: u64, width: u8, mut table: TruthTable) -> Option<FlagFlow> {
     let block = f.blocks[head.index]
     let effects = block.effects.view_of()
     if first + 2 > effects.len() { return .None }
     let x = effects[first]
     let y = effects[first + 1]
-    if f.op(x) != .FloatIsNan || f.op(y) != .FloatIsNan { return .None }
+    if comparison_predicate(f, y) != .Some((.FloatIsNan, width)) { return .None }
     let a = f.arg(x, 0)
     let b = f.arg(y, 0)
-    if a == b || !(f.width(a) is 4 | 8) || f.width(a) != f.width(b) { return .None }
+    if a == b || f.width(a) != f.width(b) { return .None }
     let at = f.first_address(f.values[x.index].origin)?
     table.add(x, 8 | 32)
     table.add(y, 16 | 32)
@@ -108,8 +121,8 @@ priv fn flag_flow(f: gutted.ir.Function, head: gutted.ir.BlockId, first: u64, mu
         predicates = [effects[first + 2], effects[first + 3]]
     }
     for id in predicates {
-        let op = f.op(id)
-        if !(op is .FloatEqual | .FloatLess | .FloatLessEqual) { return .None }
+        let (op, bytes) = comparison_predicate(f, id)?
+        if bytes != width || !(op is .FloatEqual | .FloatLess | .FloatLessEqual) { return .None }
         let reverse = f.arg(id, 0) == b && f.arg(id, 1) == a
         if !reverse && (f.arg(id, 0) != a || f.arg(id, 1) != b) { return .None }
         let less: u8 = if reverse { 4 } else { 1 }
@@ -173,7 +186,7 @@ priv fn FlagUses.result(uses: FlagUses, f: gutted.ir.Function, head: gutted.ir.B
 /// Work on a private copy after the final IR observer has run. The new
 /// comparison occupies the original instruction's place in the effect list.
 priv fn comparison_view(f: gutted.ir.Function, rules: gutted.ir.Rules) -> Option<gutted.ir.Function> {
-    if !f.values.any({ v => v.op == .FloatIsNan }) { return .None }
+    if !f.values.any({ v => v.op == .FloatIsNan }) && !f.names.any({ name => name == "FLOAT_NAN" }) { return .None }
     let uses = FlagUses { ends: Vec.filled(f.values.len(), 0) }
     for i in 0..f.values.len().to_u32() {
         let id = gutted.ir.ValueId { index: i }
@@ -186,9 +199,11 @@ priv fn comparison_view(f: gutted.ir.Function, rules: gutted.ir.Rules) -> Option
         let block = f.blocks[head.index]
         for first in 0..block.effects.len() {
             let x = block.effects[first]
-            if f.op(x) != .FloatIsNan || removed.contains(x) { continue }
+            if removed.contains(x) { continue }
+            let .Some((kind, width)) = comparison_predicate(f, x) else { continue }
+            if kind != .FloatIsNan { continue }
             let table = TruthTable {}
-            let .Some(flow) = flag_flow(f, head, first, mut table) else { continue }
+            let .Some(flow) = flag_flow(f, head, first, width, mut table) else { continue }
             let .Some((root, mask)) = uses.result(f, head, flow, mut table) else { continue }
             let .Some((op, reverse, negate)) = comparison_for(mask) else { continue }
             let a = f.arg(x, 0)
@@ -196,7 +211,7 @@ priv fn comparison_view(f: gutted.ir.Function, rules: gutted.ir.Rules) -> Option
             let origin = gutted.ir.NOWHERE
             for id in table.values {
                 origin = out.join_origins(origin, f.values[id.index].origin)
-                if f.op(id).float_predicate() { let _ = removed.insert(id) }
+                if comparison_predicate(f, id).is_some() { let _ = removed.insert(id) }
             }
             if !(flow is .Linear) && block.end is .Branch { yes, no, .. } {
                 origin = out.join_origins(origin, block.end_origin)
@@ -208,7 +223,15 @@ priv fn comparison_view(f: gutted.ir.Function, rules: gutted.ir.Rules) -> Option
                     out.blocks[join.index].phis.clear()
                 }
             }
-            let compare = out.push(op, 1, if reverse { [b, a] } else { [a, b] }, 0, origin)
+            let operands = if reverse { [b, a] } else { [a, b] }
+            let compare = if width == 10 {
+                // The operands occupy 16-byte IR slots with 80-bit precision.
+                let opcode = op.float_opcode()?
+                let number = out.names.len()
+                out.names.push(opcode.name())
+                out.float_widths.insert(number, .{ inputs: [10, 10], output: 1 })
+                out.push(.Named, 1, operands, number, origin)
+            } else { out.push(op, 1, operands, 0, origin) }
             out.blocks[head.index].effects[first] = compare
             let result = if negate {
                 let zero = out.push(.Constant, 1, [], 0, origin)
