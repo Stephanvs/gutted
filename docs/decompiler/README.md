@@ -24,7 +24,7 @@ In the [Windows ARM64 example](../../samples/bin/windows-aarch64/control_flow-O2
 
 Fixed scalar signatures use separate banks for integer and floating-point values. Windows ARM64 passes its first eight integers and pointers in x0 through x7 and its first eight floating-point values in the low lanes of v0 through v7. A Windows `long` occupies four bytes. The first spilled argument starts at the entry stack pointer. The Windows compiler specification accepts `__stdcall` as an alias for `__cdecl`. Gutted declines declared variadic signatures and hybrid ARM64EC or ARM64X layouts.
 
-On Apple Silicon, spilled fixed arguments follow their natural alignment. Consecutive byte arguments can occupy adjoining bytes on the stack. Linux and Windows use eight-byte slots for these arguments. [Inspect their locations](../types/README.md#inspect-parameter-locations) with `gut argument-storage`.
+On Apple Silicon, signed and unsigned byte and halfword arguments in registers extend to 32 bits. The same rule applies to returned values. Plain `char` uses sign extension. Spilled fixed arguments follow their natural alignment, so consecutive bytes can occupy adjoining stack addresses. Linux and Windows use eight-byte slots for these arguments. [Inspect their locations](../types/README.md#inspect-parameter-locations) with `gut argument-storage`.
 
 ### Linux i386
 
@@ -665,6 +665,8 @@ Use fixed integer or pointer arguments that each fit one register and an integer
 | System V x86-64 on Linux and Intel macOS | RDI, RSI, RDX, RCX, R8, R9 |
 | [Windows x64](../../core/decompile/call_type_windows_tests.blood) | RCX, RDX, R8, R9 |
 | [Linux ARM64](../../core/decompile/call_type_aarch64_linux_tests.blood) with little-endian LP64 ELF | x0 through x7 |
+| [Apple Silicon](../../core/requests/retype_call_arm64_apple_tests.blood) with a 64-bit ARM Mach-O file | x0 through x7 |
+| [Windows ARM64](../../core/requests/retype_call_aarch64_windows_tests.blood) with a native ARM64 PE file | x0 through x7 |
 
 Indirect calls and tail jumps do not use this override. A conflicting convention, split value, stack argument, floating-point type or variadic signature makes the edit fail. If such a declaration already exists in the project, Gutted reports a warning and uses the ordinary binding.
 
