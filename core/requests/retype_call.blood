@@ -1,0 +1,132 @@
+namespace gutted
+
+priv struct CallEditCapture {
+    render: gutted.decompile.SourceRenderId
+    revision: gutted.model.Revision
+    state: str
+}
+
+priv fn call_edit_state(session: Session) -> str {
+    let key = std.hash.Blake3.new()
+    key.update(std.hash.blake3(session.program.file))
+    key.update(std.hash.blake3(session.saved.journal))
+    key.update(std.hash.blake3(session.saved.suggestions))
+    key.update(std.hash.blake3(session.symbol_key))
+    std.enc.hex_str(key.finish())
+}
+
+priv fn call_edit_token(state: str, role: Role, site: gutted.decompile.SourceCallSite) -> str {
+    let key = std.hash.Blake3.new()
+    key.update("gutted.call-type:v1")
+    key.update(state)
+    key.update(if role == .Person { "person" } else { "assistant" })
+    key.update(std.json.encode(site.key))
+    key.update(std.json.encode(site.target))
+    let digest = std.enc.hex_str(key.finish()[..16])
+    "${site.key.caller.offset()}.${site.key.instruction.offset()}.${site.target.offset()}.$digest"
+}
+
+priv fn stale_call_selection() -> Refusal {
+    Refusal.bad_input("The call selection does not match the current project or editor role.",
+        "Render the caller again and select the call to edit.")
+}
+
+/// Issue a ticket for the direct call selected in an editable source capture.
+pub fn Session.call_type_selection(
+    session: Session, report: SourceRenderReport, selected: gutted.decompile.SourceSelection, role: Role,
+) -> str fails { Refusal } {
+    let .Some(capture) = report.call_edits else {
+        fail Refusal.bad_input("The source capture does not support editing calls.", "Render with editable_calls enabled.")
+    }
+    if capture.render != report.view.id() || capture.revision != session.program.revision() || capture.state != call_edit_state(session) {
+        fail stale_call_selection()
+    }
+    let site = report.view.call_site(selected) catch { _ => fail stale_call_selection() }
+    let .Some(call) = site else {
+        fail Refusal.bad_input("The selected token is not an editable direct call.", "Select the callee name in the caller's source.")
+    }
+    call_edit_token(capture.state, role, call)
+}
+
+priv fn select_call(
+    session: Session, role: Role, place: str, instruction: str,
+) -> Reply needs { gutted.analysis.Monitor } fails { Refusal } {
+    let address = session.place(instruction)?
+    let report = session.source_render(place, .{ editable_calls: true })?
+    let .Some(selected) = report.view.select_call(address) else {
+        fail Refusal.bad_input("There is no editable direct call at $address in ${session.name_of(report.at)}.",
+            "Use the address of a direct call instruction shown by 'gut calls'.")
+    }
+    let ticket = session.call_type_selection(report, selected, role)?
+    check_source_render_cancelled()?
+    Reply { answer: .Page(cell(ticket, .Text, .None)) }
+}
+
+priv fn read_call_selection(
+    session: Session, role: Role, selection: str,
+) -> gutted.decompile.SourceCallSite needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_source_render_cancelled()?
+    // Three decimal 64-bit addresses, three dots, and a 32-digit state digest.
+    if selection.len() > 95 { fail stale_call_selection() }
+    let parts = selection.split(".")
+    if parts.len() != 4 || parts[3].len() != 32 { fail stale_call_selection() }
+    let addresses: Vec<gutted.model.Address> = []
+    for i in 0u64..3 {
+        let word = std.num.parse_u64(parts[i]) catch { _ => fail stale_call_selection() }
+        addresses.push(gutted.model.Address.new(word))
+    }
+    let site = gutted.decompile.SourceCallSite {
+        key: .{ caller: addresses[0], instruction: addresses[1] }, target: addresses[2]
+    }
+    if selection != call_edit_token(call_edit_state(session), role, site) { fail stale_call_selection() }
+    if function_containing(session, site.key.caller)? != site.key.caller { fail stale_call_selection() }
+    site
+}
+
+priv fn validate_selected_call(
+    session: Session, site: gutted.decompile.SourceCallSite, move signature: Option<gutted.model.Prototype>,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_for(processor, session.knowledge.convention, site.key.caller)?
+    let lens = gutted.model.Lens.new(session.program)
+    let checked = engine.validate_call_type(mut lens, site, move signature)
+    check_source_render_cancelled()?
+    if checked is .Err(reason) { fail Refusal.bad_input("Cannot retype call at ${site.key.instruction}. $reason", "") }
+}
+
+priv fn clear_call_type(
+    mut session: Session, author: Asker, selection: str,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let site = read_call_selection(session, author.role, selection)?
+    let slot = gutted.model.Slot.CallType(site.key)
+    let prior = journal_of(session, author.role).words_about { key => key == slot }
+    if !prior.any({ edit => edit is .Say(.CallType { .. }) }) {
+        fail Refusal.bad_input("This editor has no signature override at ${site.key.instruction}.", "")
+    }
+    validate_selected_call(session, site, .None)?
+    let label = "Withdrew the signature override at ${site.key.instruction} in ${session.name_of(site.key.caller)}."
+    change(mut session, author, label, [.Withdraw(slot)])
+}
+
+priv fn retype_call(
+    mut session: Session, author: Asker, selection: str, text: str, resumes: bool,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let site = read_call_selection(session, author.role, selection)?
+    let caller = site.key.caller
+    let header = gutted.types.read_type(session.target, text, known_types(session.program))
+    if !header.problems.is_empty() || header.symbols.len() != 1 {
+        fail Refusal.bad_input("Expected one C function prototype.${diagnostics(header)}", "")
+    }
+    if !header.declarations.is_empty() {
+        fail Refusal.bad_input("A call signature cannot define project types.", "Define any new types separately before editing the call.")
+    }
+    let symbol = header.symbols[0]
+    let .Function(prototype) = symbol.of else { fail Refusal.bad_input("Expected a C function prototype.", "") }
+    if resumes && symbol.never_returns {
+        fail Refusal.bad_input("The declaration says the call never returns.", "Remove --returns or the non-returning qualifier.")
+    }
+    validate_selected_call(session, site, .Some(prototype.clone()))?
+    let returns: Option<bool> = if symbol.never_returns { .Some(false) } else if resumes { .Some(true) } else { .None }
+    let label = "Retyped the call at ${site.key.instruction} in ${session.name_of(caller)} as ${text.trim()}."
+    change(mut session, author, label, [.Say(.CallType { call: site.key, override: .{ target: site.target, prototype: prototype.clone(), returns } })])
+}

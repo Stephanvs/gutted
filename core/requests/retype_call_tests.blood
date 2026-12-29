@@ -1,0 +1,166 @@
+namespace gutted
+
+priv fn editable_call_session(saved: Option<Saved> = .None) -> Session
+    needs { gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let file = tiny()
+    // The first and second calls at 0x100a and 0x1019 both target 0x1040.
+    let code: Vec<u8> = [
+        0xbf, 1, 0, 0, 0, 0xbe, 2, 0, 0, 0, 0xe8, 0x31, 0, 0, 0,
+        0xbf, 3, 0, 0, 0, 0xbe, 4, 0, 0, 0, 0xe8, 0x22, 0, 0, 0, 0xc3,
+    ]
+    file.append_copy(code)
+    file.append_copy(Vec.filled(0x40 - code.len(), 0xccu8))
+    file.append_copy([0x89, 0xf8, 0xc3])
+    let caller = at(0x1000)
+    let worker = at(0x1040)
+    let number = gutted.model.Type.Integer { size: 4, signed: true }
+    let journal = journal_with([
+        .Say(.Region { at: caller, mapped: .{ name: ".text", access: .{ execute: true }, size: 0x43, file_offset: 64, file_size: 0x43 } }),
+        .Say(.Function(caller)),
+        .Say(.Name { at: caller, name: .{ text: "caller" } }),
+        .Say(.Body { part: .{ at: caller, function: caller }, size: code.len().to_u32() }),
+        .Say(.Function(worker)),
+        .Say(.Name { at: worker, name: .{ text: "worker" } }),
+        .Say(.Body { part: .{ at: worker, function: worker }, size: 3 }),
+        .Say(.Prototype { at: worker, prototype: .{ result: number.clone(), parameters: [.{ name: "ordinary", of: move number }] } }),
+    ])
+    let current = if saved is .Some(previous) { previous.clone() } else { Saved { journal: move journal } }
+    let session = Session.open(move file, current)?
+    let _ = session.analyze()
+    session
+}
+
+priv fn first_call_token(report: SourceRenderReport) -> gutted.decompile.SourceSelection fails { NotFound } {
+    let text = report.view.text()
+    let index = text.spans.find_index({ span =>
+        span.ink == .Name && span.at == .Some(at(0x100a)) && text.text[span.from..span.to] == "worker"
+    }) ?? fail NotFound {}
+    report.view.select(text.spans[index].from) ?? fail NotFound {}
+}
+
+test "session retypes only the selected call and replays its journal through undo and retry" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = editable_call_session()?
+        let selected_call = gutted.model.CallTypeKey { caller: at(0x1000), instruction: at(0x100a) }
+        let other_call = gutted.model.CallTypeKey { caller: selected_call.caller, instruction: at(0x1019) }
+        let report = session.source_render("caller", .{ editable_calls: true })?
+        let selection = session.call_type_selection(report, first_call_token(report)?, .Person)?
+        let request = cli.parse<Request>(["retype-call", selection.clone(), "void worker(int left, int right)"])?
+        let same = std.json.decode<Request>(std.json.encode(request))?
+        assert std.json.encode(request) == std.json.encode(same)
+        let edit = asker("call type")
+        let reply = session.ask(same, edit)?
+        assert !reply.additions.journal.is_empty() && reply.additions.suggestions.is_empty()
+        assert session.program.call_type_at(selected_call) is .Some(known) && known.value.target == at(0x1040) &&
+            known.value.prototype.result is .Void && known.value.prototype.parameters.len() == 2
+        assert session.program.call_type_at(other_call).is_none()
+        assert session.program.prototype_at(at(0x1040)) is .Some(global) && global.value.parameters.len() == 1
+        let updated = session.source_render("caller", .{ argument_names: true })?
+        assert updated.view.text().text.contains("/* left */ 1, /* right */ 2")
+        assert updated.view.text().text.contains("worker(/* ordinary */ 3)")
+
+        assert session.ask(request, edit)?.additions == Saved {}
+        assert (try session.ask(.RetypeCall { selection: selection.clone(), text: "int worker(void)" }, edit)).err() is .Some(why) &&
+            why.reason == .BadInput
+        let reopened = editable_call_session(.Some(session.saved.clone()))?
+        let retry = reopened.ask(request, edit)?
+        assert retry.answer == reply.answer && retry.additions == Saved {}
+        assert reopened.program.call_type_at(selected_call).is_some()
+        let _ = reopened.ask(.Undo, asker("undo call type"))?
+        assert reopened.program.call_type_at(selected_call).is_none()
+        let _ = reopened.ask(.Redo, asker("redo call type"))?
+        assert reopened.program.call_type_at(selected_call).is_some()
+    } }
+}
+
+test "call selection follows the rendered instruction and a clear reveals a weaker signature" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = editable_call_session()?
+        let key = gutted.model.CallTypeKey { caller: at(0x1000), instruction: at(0x100a) }
+        let select = cli.parse<Request>(["select-call", "caller", "0x100a"])?
+        let initial = session.ask(select, assistant("select first"))?
+        assert initial.additions == Saved {}
+        let ticket = initial.answer.to_text().trim()
+        let suggest = Request.RetypeCall { selection: ticket.clone(), text: "int worker(unsigned candidate)" }
+        let _ = session.ask(suggest, assistant("proposal"))?
+        let second = session.ask(select, asker("select for editor"))?
+        let selected = second.answer.to_text().trim()
+        let no_entry = Request.ClearCallType { selection: selected.clone() }
+        assert (try session.ask(no_entry, asker("nothing to clear"))).err() is .Some(why) && why.reason == .BadInput
+        let replace = cli.parse<Request>(["retype-call", selected.clone(), "void worker(int left, int right)", "--returns"])?
+        let _ = session.ask(replace, asker("set two"))?
+        assert session.program.call_type_at(key) is .Some(known) && known.value.returns == .Some(true) &&
+            known.value.prototype.parameters.len() == 2
+        let third = session.ask(select, asker("select again"))?
+        let clear = cli.parse<Request>(["clear-call-type", third.answer.to_text().trim()])?
+        let from_json = std.json.decode<Request>(std.json.encode(clear))?
+        let removed = session.ask(from_json, asker("restore"))?
+        assert !removed.additions.journal.is_empty() && session.program.call_type_at(key) is .Some(known) &&
+            known.value.prototype.parameters.len() == 1 && known.value.prototype.parameters[0].name == "candidate"
+        assert session.ask(clear, asker("restore"))?.additions == Saved {}
+        let _ = session.ask(.Undo, asker("undo clear"))?
+        assert session.program.call_type_at(key) is .Some(known) && known.value.prototype.parameters.len() == 2
+    } }
+}
+
+test "call selection refuses off-site addresses and inconsistent return behavior without recording an edit" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = editable_call_session()?
+        let saved = session.saved.clone()
+        for at in ["0x1000", "0x100b", "0x1040"] {
+            let bad = Request.SelectCall { place: "caller", instruction: at.clone() }
+            assert (try session.ask(bad, asker("wrong site"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        let select = Request.SelectCall { place: "caller", instruction: "0x100a" }
+        let selected = session.ask(select, asker("call ticket"))?.answer.to_text()
+        let selection = selected.trim()
+        for ticket in ["0$selection", "$selection.", "0.0.0.00000000000000000000000000000000"] {
+            let edit = Request.RetypeCall { selection: ticket.clone(), text: "void worker(void)" }
+            assert (try session.ask(edit, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        let edit = Request.RetypeCall { selection: selection.clone(), text: "_Noreturn void worker(void)", returns: true }
+        assert (try session.ask(edit, asker("conflict"))).err() is .Some(why) && why.reason == .BadInput
+        assert session.saved == saved
+        let _ = session.ask(.RetypeCall { selection, text: "_Noreturn void worker(void)" }, asker("stop"))?
+        let known = session.program.call_type_at(.{ caller: at(0x1000), instruction: at(0x100a) }) ?? fail NotFound {}
+        assert known.value.returns == .Some(false)
+        let later = Request.SelectCall { place: "caller", instruction: "0x1019" }
+        assert (try session.ask(later, asker("unreachable"))).err() is .Some(why) && why.reason == .BadInput
+    } }
+}
+
+test "session call edits reject stale, substituted and unsupported selections" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = editable_call_session()?
+        let report = session.source_render("caller", .{ editable_calls: true })?
+        let selected = first_call_token(report)?
+        let selection = session.call_type_selection(report, selected, .Assistant)?
+        let valid = Request.RetypeCall { selection: selection.clone(), text: "void worker(int left, int right)" }
+        let before = session.saved.clone()
+        let revision = session.program.revision()
+        let fresh = session.source_render("caller", .{ editable_calls: true })?
+        assert (try session.call_type_selection(fresh, selected, .Person)).err() is .Some(why) && why.reason == .BadInput
+        let ordinary = session.source_render("caller")?
+        assert (try session.call_type_selection(ordinary, first_call_token(ordinary)?, .Person)).err() is .Some(why) && why.reason == .BadInput
+        std.mem.swap(mut report.view, mut fresh.view)
+        assert (try session.call_type_selection(report, first_call_token(report)?, .Person)).err() is .Some(why) && why.reason == .BadInput
+        std.mem.swap(mut report.view, mut fresh.view)
+
+        assert (try session.ask(valid, asker("wrong role"))).err() is .Some(why) && why.reason == .BadInput
+        let invalid = Request.RetypeCall { selection: "{}", text: "void worker(void)" }
+        assert (try session.ask(invalid, asker("invalid ticket"))).err() is .Some(why) && why.reason == .BadInput
+        provide { Monitor.Stopping } {
+            assert (try session.ask(valid, assistant("cancel call type"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        let reject = assistant("wrong prototype")
+        for text in ["int object", "void worker(int x, ...)", "float worker(int x)"] {
+            let request = Request.RetypeCall { selection: selection.clone(), text: text.clone() }
+            assert (try session.ask(request, reject)).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert session.saved == before && session.program.revision() == revision && !session.has_request(reject)
+        let suggestion = session.ask(valid, assistant("suggest call type"))?
+        assert suggestion.additions.journal.is_empty() && !suggestion.additions.suggestions.is_empty()
+        assert (try session.call_type_selection(report, selected, .Person)).err() is .Some(why) && why.reason == .BadInput
+        assert (try session.ask(valid, assistant("stale edit"))).err() is .Some(why) && why.reason == .BadInput
+    } }
+}

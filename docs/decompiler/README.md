@@ -609,7 +609,23 @@ The call reads `gcd(/* dividend */ v2, /* divisor */ 84)`. Each label in the JSO
 
 The option uses named parameters of direct calls, including declarations found through stubs. It skips unnamed parameters, variadic extras and indirect calls. Names over 256 bytes are omitted and each function has a 1 MiB limit for labels. Run `python tools/check_argument_names.py PATH_TO_GUT` to compare all three outputs on x86-64 and AArch64.
 
-## Override one direct call in Blood
+## Override one direct call
+
+Use the call instruction address from `gut calls`. On the [Intel macOS control-flow sample](../../samples/bin/macos-x86_64/control_flow-O2), `copy_twice` calls the same allocation stub at `0x100001673` and `0x10000168b`. This example changes the parameter label on the first call, inspects the result and clears the override.
+
+```sh
+ticket=$(gut select-call _copy_twice 0x100001673)
+gut retype-call "$ticket" "void *malloc(unsigned long request_bytes)"
+gut decompile _copy_twice --argument-names
+ticket=$(gut select-call _copy_twice 0x100001673)
+gut clear-call-type "$ticket"
+```
+
+Select the call again after any edit. The ticket identifies the caller, instruction, decoded destination, project inputs and editor role. Use `--suggest` consistently to edit the suggestions journal. Clearing withdraws your own entry, so a weaker declaration can become visible again. Both changes support undo and redo. Use `_Noreturn` on a declaration that stops execution, or `--returns` to restore fall-through at a call to a function marked as non-returning.
+
+In Blood, pass `editable_calls: true` to [`Session.source_render`](../../core/requests/source_render.blood). Select a byte in the function name with `report.view.select` or pass the instruction address to `report.view.select_call`. Use [`Session.call_type_selection`](../../core/requests/retype_call.blood) to get the ticket for `Request.RetypeCall` or `Request.ClearCallType`. The [loaded samples](../../tools/decompile_sysv64_loaded_override_tests.blood) show how to read the selected site and check that other calls kept their signatures.
+
+### Store a call override in the model
 
 Two calls to the same function can need different signatures. In the [System V example](../../core/decompile/call_type_tests.blood), the call at `0x100a` supplies two integers and ignores the result. The call at `0x1019` keeps the original one-argument declaration. With argument labels enabled the first call reads `((void (*)(int, int))&worker)(/* left */ 1, /* right */ 2)`.
 

@@ -3652,3 +3652,62 @@ class Gutted(CliClient):
                 ('untag', 'bool', untag),
             ),
         )
+
+    def select_call(self, place: str, instruction: str) -> JsonValue:
+        (
+            "Select a direct call by its instruction in the caller's pseudocode\n"
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    Function containing the call\n'
+            'instruction\n'
+            '    Address of the call instruction'
+        )
+        return self._invoke(
+            'select-call',
+            positionals=(
+                ('place', 'str', place),
+                ('instruction', 'str', instruction),
+            ),
+        )
+
+    def retype_call(self, selection: str, text: str, *, returns: bool = False) -> JsonValue:
+        (
+            'Change the C signature of one selected direct call\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'selection\n'
+            "    Selection ticket from the caller's source render\n"
+            'text\n'
+            '    C function prototype for this call\n'
+            'returns\n'
+            '    Explicitly resume execution after a call marked as non-returning'
+        )
+        return self._invoke(
+            'retype-call',
+            positionals=(
+                ('selection', 'str', selection),
+                ('text', 'str', text),
+            ),
+            options=(
+                ('returns', 'bool', returns),
+            ),
+        )
+
+    def clear_call_type(self, selection: str) -> JsonValue:
+        (
+            "Withdraw this editor's signature override for one direct call\n"
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'selection\n'
+            "    Selection ticket from the caller's source render"
+        )
+        return self._invoke(
+            'clear-call-type',
+            positionals=(
+                ('selection', 'str', selection),
+            ),
+        )
