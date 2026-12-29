@@ -1,0 +1,132 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum SplitCopyCase {
+    Exact, Reverse, SeparatePointers, DifferentArrays, Overlap, SameRange, BeyondBound, PartialElement,
+    VolatileRead, VolatileWrite, Retained, Interrupted, Shared, LoadedAddress, ConstObject, BigEndian, NoByteOperations, PreserveEffects,
+}
+
+priv fn split_copy_example(example: SplitCopyCase, width: u8, enabled: bool)
+    -> (Tree, gutted.model.Text, gutted.ir.Function, Vec<gutted.ir.ValueId>) {
+    let f = gutted.ir.Function.new(64)
+    let base = f.input(.Register(0x38), 8)
+    let name = type_named("CopyPacket")
+    let object = if example is .ConstObject { gutted.model.Type.Const(name.clone()) } else { name.clone() }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "batch", of: .Pointer(move object) }]
+    let other = if example is .SeparatePointers {
+        parameters.push(.{ name: "other", of: .Pointer(move name) })
+        f.input(.Register(0x30), 8)
+    } else { base }
+    let from = address_in_frame(mut f, base, if example is .Reverse { 24 } else { 4 })
+    let destination: i64 = match example {
+        .Reverse | .SameRange => 4,
+        .Overlap => 8,
+        .BeyondBound => 40,
+        .PartialElement => 25,
+        .DifferentArrays => 44,
+        _ => 24,
+    }
+    let to = address_in_frame(mut f, other, destination)
+    let effects: Vec<gutted.ir.ValueId> = []
+    if example is .LoadedAddress {
+        let input = f.input(.Register(0x30), 8)
+        parameters.push(.{ name: "displacement", of: .Pointer(.Integer { size: 8, signed: false }) })
+        let displacement = f.push(.Load, 8, [input], 0, f.one_origin(64))
+        effects.push(displacement)
+        to = f.push(.Add, 8, [to, displacement], 0, gutted.ir.NOWHERE)
+    }
+    let load = f.push(.Load, width, [from], 0, f.one_origin(65))
+    if example is .VolatileRead { f.mark_volatile(load) }
+    if example is .Retained { f.values[load.index].access = .PreserveRead }
+    effects.push(load)
+    if example is .Interrupted {
+        let origin = f.one_origin(66)
+        let other = f.literal(4, 17, origin)
+        effects.push(f.push(.Store, 0, [from, other], 0, origin))
+    }
+    let store = f.push(.Store, 0, [to, load], 0, f.one_origin(67))
+    if example is .VolatileWrite { f.mark_volatile(store) }
+    effects.push(store)
+    if example is .Shared {
+        let extra = address_in_frame(mut f, base, 44)
+        effects.push(f.push(.Store, 0, [extra, load], 0, f.one_origin(68)))
+    }
+    f.blocks.push(.{ effects: effects.clone(), end: .Return { value: .None } })
+    assert f.faults() == []
+
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    says(mut program, "debug", 1, [
+        .Type(.{ name: "CopyPacket", shape: .Struct { size: 88, fields: [
+            .{ name: "prefix", offset: 0, of: word.clone() },
+            .{ name: "words", offset: 4, of: .Array { of: word.clone(), count: 10 } },
+            .{ name: "backup", offset: 44, of: .Array { of: word.clone(), count: 10 } },
+            .{ name: "suffix", offset: 84, of: move word },
+        ] } }),
+        .Prototype { at: at(64), prototype: .{ result: .Void, parameters: move parameters } },
+    ])
+    let options = OptimizationSwitches { split_combined_copies: enabled, substitute_byte_operations: !(example is .NoByteOperations) }
+    let lens = gutted.model.Lens.new(program)
+    let (tree, source) = make_tree(mut lens, combined_test_abi(), false, [], move f, false, example is .BigEndian,
+        InputLayout {}, false, .None, options, example is .PreserveEffects)
+    let listing = tree.write_c(source)
+    assert source.blocks[0].effects == effects
+    (move tree, move listing, move source, move effects)
+}
+
+test "opt-in split array copies preserve disjoint bytes with one base evaluation" {
+    for (example, first, last) in [(SplitCopyCase.Exact, 0u64, 5u64), (.Reverse, 5, 0)] {
+        for width in [8u8, 16] {
+            let (_, normal, _, _) = split_copy_example(example, width, false)
+            assert normal.text.count("__builtin_memmove(") == 1
+            let (tree, listing, source, effects) = split_copy_example(example, width, true)
+            assert !listing.text.contains("__builtin_memmove(") && listing.text.count(" = batch;") == 1
+            assert listing.text.count("batch") == 2
+            assert effects.len() == 2 && source.op(effects[0]) == .Load && source.width(effects[0]) == width
+            assert source.op(effects[1]) == .Store && source.arg(effects[1], 1) == effects[0]
+            let read = source.values[effects[0].index].effect_origin
+            let write = source.values[effects[1].index].effect_origin
+            let world = gutted.ir.World.new()
+            let preview = gutted.ir.World.new()
+            let address = 0x100u64
+            for byte in 0u64..88 {
+                world.write(address + byte, byte.to_u8())
+                preview.write(address + byte, byte.to_u8())
+            }
+            let count = 0u64
+            for statement in tree.body {
+                let .Assign { to, value } = tree.statements[statement.index] else { continue }
+                let .Index { base: dst, index: di } = tree.expressions[to.index].form else { continue }
+                let .Index { base: src, index: si } = tree.expressions[value.index].form else { fail NotFound {} }
+                let .Number(to_index) = tree.expressions[di.index].form else { fail NotFound {} }
+                let .Number(from_index) = tree.expressions[si.index].form else { fail NotFound {} }
+                assert to_index == last + count && from_index == first + count
+                assert tree.type_of(to) == CType.integer(4, false) && tree.type_of(value) == tree.type_of(to)
+                assert tree.expressions[dst.index].origin == write && tree.expressions[to.index].origin == write
+                assert tree.expressions[src.index].origin == read && tree.expressions[value.index].origin == read
+                let bits = preview.load(address + 4 + 4 * from_index, 4)
+                preview.store(address + 4 + 4 * to_index, 4, bits)
+                count += 1
+            }
+            assert count == width.to_u64() / 4
+            assert source.run([address], mut world, 1) == .Returned(.None)
+            for byte in 0u64..88 { assert world.read(address + byte) == preview.read(address + byte) }
+        }
+    }
+}
+
+test "opt-in split array copies fall back for aliasing and ambiguous effects" {
+    for example in [SplitCopyCase.SeparatePointers, .DifferentArrays, .Overlap, .SameRange, .BeyondBound, .PartialElement,
+        .VolatileRead, .VolatileWrite, .Retained, .Interrupted, .Shared, .LoadedAddress, .ConstObject, .BigEndian, .NoByteOperations, .PreserveEffects] {
+        let (_, normal, _, _) = split_copy_example(example, 8, false)
+        let (_, enabled, source, effects) = split_copy_example(example, 8, true)
+        assert enabled.text == normal.text
+        if example is .SeparatePointers | .DifferentArrays { assert enabled.text.count("__builtin_memmove(") == 1 }
+        let first = effects[0]
+        assert source.op(first) == .Load && source.width(first) == 8
+        if example is .Retained { assert source.values[first.index].access == .PreserveRead }
+        if example is .VolatileRead { assert source.is_volatile(first) }
+        if example is .VolatileWrite { assert source.is_volatile(effects[1]) }
+        if example is .LoadedAddress { assert effects.len() == 3 && source.op(effects[1]) == .Load && source.op(effects[2]) == .Store }
+    }
+}

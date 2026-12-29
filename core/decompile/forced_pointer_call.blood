@@ -1,0 +1,121 @@
+namespace gutted.decompile
+
+priv struct ForcedPointerCall {
+    instruction: u64
+    parameter: u64
+    input: gutted.ir.Input
+    bound: BoundSignature
+}
+
+/// A copy of the input has the same SSA value. A join, a load, a resize and
+/// an address calculation need other evidence and cannot force a signature.
+priv fn direct_pointer_input(f: gutted.ir.Function, id: gutted.ir.ValueId, width: u8) -> Option<gutted.ir.Input> {
+    let v = f.values[id.index]
+    if v.op != .Input || v.width != width { return .None }
+    let input = f.inputs[v.number]
+    if input is .Register(_) { .Some(input) } else { .None }
+}
+
+priv fn forced_pointer_prototype(known: gutted.model.Prototype, parameter: u64) -> Option<gutted.model.Prototype> {
+    let item = known.parameters.get_view(parameter)?
+    let .Pointer(.Function(prototype)) = item.of else { return .None }
+    .Some(prototype.clone())
+}
+
+priv fn forced_pointer_display(
+    mut lens: gutted.model.Lens, caller: u64, instruction: u64, parameter: u64, width: u8,
+) -> Option<CallDisplay> {
+    let (entry, strength) = lens.prototype_declaration_at(gutted.model.Address.new(caller))?
+    if !authoritative_declaration(strength) { return .None }
+    let declared = forced_pointer_prototype(entry, parameter)?
+    let known = resolve_prototype(mut lens, move declared, true)
+    .Some(CallDisplay {
+        key: call_type_key(caller, instruction), strength,
+        result: signature_type(known.result, width),
+        parameters: [signature_type(item.of, width) for item in known.parameters],
+    })
+}
+
+priv fn unique_indirect_effect(f: gutted.ir.Function, instruction: u64) -> Option<gutted.ir.ValueId> {
+    let row: Option<u64> = .None
+    for i in 0..f.calls.len() {
+        let site = f.calls[i]
+        if site.instruction != instruction { continue }
+        if row.is_some() || site.target.is_some() || site.is_jump || site.overridden { return .None }
+        row = .Some(i)
+    }
+    let index = row?
+    let found: Option<gutted.ir.ValueId> = .None
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            let v = f.values[id.index]
+            if v.op != .Call || v.number != index { continue }
+            if found.is_some() || v.count == 0 { return .None }
+            found = .Some(id)
+        }
+    }
+    found
+}
+
+/// An original x86-64 register CALL must have exactly one indirect call in
+/// its decoded semantics. No guessed, edited or relocated destination is used.
+priv fn forced_pointer_instruction(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, caller: u64, listing: Listing, site: u64,
+) -> bool {
+    let decoded = listing.by_address.lookup(site) ?? return false
+    let ins = listing.instructions[decoded]
+    let length = ins.length.to_u64()
+    let at = gutted.model.Address.new(site)
+    let owner = gutted.model.Address.new(caller)
+    if !ins.decoded || !(length is 2 | 3) || site > std.u64.MAX - length ||
+        ins.next != .Some(site + length) || ins.first >= ins.end || ins.tail.is_some() { return false }
+    if !lens.given_function_at(owner) || !lens.mode_agrees(at, "longMode", 1) ||
+        lens.call_type_at(call_type_key(caller, site)).is_some() ||
+        lens.links_from(at).any({ link => link.1 is .Call | .Jump }) ||
+        !unused_leaf_executable(mut lens, p, at, length, owner, true) { return false }
+    let bytes: [u8; 3] = [0; 3]
+    if lens.read(at, mut bytes[..length]) != length ||
+        length == 3 && !(bytes[0] is 0x40 | 0x41 | 0x48 | 0x49) ||
+        bytes[length - 2] != 0xff || bytes[length - 1] & 0xf8 != 0xd0 { return false }
+    for i in ins.first..(ins.end - 1) {
+        if listing.code.ops[i].opcode is .Call | .CallIndirect | .Branch | .BranchIf | .BranchIndirect | .Return { return false }
+    }
+    let call = listing.code.ops[ins.end - 1]
+    let args = listing.code.inputs(call)
+    call.address.offset == site && call.address.space == p.code_space() && call.opcode == .CallIndirect &&
+        call.output.is_none() && args.len() == 1 && args[0].size == 8
+}
+
+priv fn lift_forced_pointer_call(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, f: gutted.ir.Function,
+    move listing: Listing, extra: Map<u64, VariadicLayout>, entry: Option<BoundSignature>, consumed: Map<u64, I386Word>,
+    instruction: u64,
+) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
+    let layout = entry?
+    if layout.variadic || has_wide_parameters(layout) || !f.unmodeled.is_empty() || !f.faults().is_empty() { return .None }
+    let call = unique_indirect_effect(f, instruction)?
+    let input = direct_pointer_input(f, f.arg(call, 0), abi.word_size)?
+    let parameter = layout.arguments.find_index({ slot => slot == (input, abi.word_size) })?
+    let (known, strength) = lens.prototype_declaration_at(gutted.model.Address.new(f.address))?
+    if !authoritative_declaration(strength) || known.variadic || known.parameters.len() != layout.arguments.len() ||
+        !known.convention.trim().is_empty() && known.convention != abi.name { return .None }
+    let prototype = forced_pointer_prototype(known, parameter)?
+    let declared = resolve_prototype(mut lens, move prototype, true)
+    let bound = bind_call_type(abi, declared).ok()?
+    if uses_stack_arguments(bound) || !forced_pointer_instruction(mut lens, p, f.address, listing, instruction) { return .None }
+    let issues: Vec<Trouble> = []
+    let forced = ForcedPointerCall { instruction, parameter, input, bound: bound.clone() }
+    let next = lift_registers(mut lens, p, abi, f.address, move listing, extra, entry, mut issues, consumed, false, .Some(forced))?
+    let typed = next.0.f
+    if lens.is_exhausted() || !issues.is_empty() || !typed.unmodeled.is_empty() || !typed.faults().is_empty() { return .None }
+    let effect = unique_indirect_effect(typed, instruction)?
+    let site = typed.calls[typed.values[effect.index].number]
+    let actuals = typed.args(effect)
+    if site.forced_parameter != .Some(parameter) || typed.width(effect) != bound.width ||
+        actuals.len() != 1 + bound.arguments.len() || direct_pointer_input(typed, actuals[0], abi.word_size) != .Some(input) { return .None }
+    for i in 0..bound.arguments.len() {
+        let arg = actuals[i + 1]
+        if typed.width(arg) != bound.arguments[i].1 || typed.op(arg) == .Unknown { return .None }
+    }
+    .Some(move next)
+}

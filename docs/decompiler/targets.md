@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 48 | 39 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 48 | 40 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 13 |
-| [Linux x86-64](#linux-x86-64) | 23 | 17 |
+| [Linux x86-64](#linux-x86-64) | 24 | 18 |
 | [Windows x64](#windows-x64) | 10 | 14 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
 | [ARM64 instructions](#arm64-instructions) | 9 | 13 |
@@ -132,6 +132,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [quick-rename](features.tsv#L112) | **Refused** [Declines conflicting or colliding suggestions and stale selections](../../core/decompile/source_quick_name_tests.blood#L68) | Unique recovered local only |
 | [rename-field](features.tsv#L115) | [Updates the same member in a linked global address](../../core/decompile/source_field_tests.blood#L93) | One declaration in the retained render |
 | [quick-rename](features.tsv#L112) | **Refused** [Prevents a suggested local name from hiding a linked global](../../core/decompile/source_quick_name_tests.blood#L57) | Global array name visible in the function |
+| [split-combined-elements](features.tsv#L135) | [Shows disjoint array copies as assignments after one base evaluation](../../core/decompile/split_array_copy_tests.blood#L77) | Optional C view within one declared array |
+| [split-combined-elements](features.tsv#L135) | **Refused** [Keeps copies intact when aliasing or intervening effects are uncertain](../../core/decompile/split_array_copy_tests.blood#L118) | Disjoint element copy proof |
 
 ## x86-64 instructions
 
@@ -259,6 +261,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [string-casts](features.tsv#L148) | [Links a typed literal to both its instruction and its data address](../../tools/decompile_string_cast_tests.blood#L3) | Read-only byte pointer at a fixed call |
 | [variadic-arguments](features.tsv#L154) | [Recovers checked obstack printf arguments when required proofs hold](../../tools/decompile_sysv_obstack_format_tests.blood#L38) | Validated System V glibc import and fixed prefix |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Requires the documented fixed obstack printf prefix](../../core/decompile/obstack_format_tests.blood#L12) | Exact struct obstack destination type |
+| [force-call-type](features.tsv#L161) | [Uses the declared callback signature at a selected indirect register call](../../tools/decompile_forced_pointer_call_tests.blood#L60) | Fixed scalar System V x64 register arguments |
+| [force-call-type](features.tsv#L161) | **Refused** [Preserves the original call when target or type evidence is incomplete](../../tools/decompile_forced_pointer_call_tests.blood#L89) | Selected register call with explicit pointer declaration |
 
 ## Windows x64
 
