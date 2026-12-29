@@ -248,13 +248,19 @@ For [NEON integer minima and maxima](../../tools/decompile_arm64_pairwise_tests.
 
 [NEON halving operations](../../tools/decompile_arm64_halving_arithmetic_tests.blood) widen each input before adding or subtracting. For example, `URHADD` of two unsigned bytes computes `(a + b + 1) >> 1` with room for the carry. The signed forms use an arithmetic right shift.
 
+[NEON `RSHRN` and `RSHRN2`](../../tools/decompile_arm64_rounded_narrow_tests.blood) round before narrowing each shifted lane. The second form keeps the lower half of the destination. [`UMULL`](../../tools/decompile_arm64_umull_tests.blood) widens both unsigned inputs before multiplying, even when the destination also supplies one of them.
+
+After a sign extension, [AArch64 `TBZ` and `TBNZ`](../../core/decompile/aarch64_extended_sign_tests.blood) can test any copy of the sign bit. The decompiler compares the original narrow value with zero and keeps both instructions linked to that comparison. Testing a lower bit still produces a bit test.
+
 On Linux, Windows and Intel macOS, [scalar SSE and AVX arithmetic](../../tools/decompile_x64_scalar_arithmetic_tests.blood) can appear as plain C. For example, both `ADDSD xmm0, xmm1` and `VADDSD xmm0, xmm0, xmm1` can produce `return a + b;` for two `double` arguments.
 
 On x86-64, legacy SSE2 [`PSADBW`](../../tools/decompile_psadbw_x86_tests.blood) computes two independent sums of absolute byte differences. Each group of eight bytes gives one zero-padded 64-bit result. The upper half of the YMM register stays unchanged. AVX [half-register moves](../../tools/decompile_avx_half_moves_tests.blood) combine two 64-bit lanes, clear the upper register bytes on a vector write and transfer just eight bytes on a memory write.
 
 [`VPSADBW`](../../tools/decompile_vpsadbw_x86_tests.blood) computes two sums for XMM and four for YMM, then clears the unused upper words. [`PMOVMSKB` and `VPMOVMSKB`](../../tools/decompile_pmovmskb_x86_tests.blood) collect the high bit of each byte in order. A [packed byte comparison followed by a mask and bit scan](../../tools/decompile_x86_byte_scan_tests.blood) can find the first matching byte. [`VPCMPGTB`](../../tools/decompile_vpcmpgtb_x86_tests.blood) compares signed bytes, so `0x7f` is greater than `0x80`.
 
-[SSE2 saturating addition and subtraction](../../tools/decompile_x86_saturation_tests.blood) clamp each byte or word to its signed or unsigned range. [VEX forms](../../tools/decompile_x86_vex_saturation_tests.blood) read two independent inputs and clear the upper register bits. The [SSE2 pack instructions](../../tools/decompile_x86_sse2_pack_tests.blood) narrow signed values with saturation and put the original destination's lanes first.
+[SSE2 saturating addition and subtraction](../../tools/decompile_x86_saturation_tests.blood) clamp each byte or word to its signed or unsigned range. [VEX forms](../../tools/decompile_x86_vex_saturation_tests.blood) read two independent inputs and clear the upper register bits. [Legacy packs](../../tools/decompile_x86_sse2_pack_tests.blood) narrow signed values with saturation and put the original destination's lanes first. SSE4.1 `PACKUSDW` clamps to the unsigned range from 0 to 65,535. [VEX packs](../../tools/decompile_x86_vex_pack_tests.blood) keep each 128-bit half independent.
+
+[SSE2 `PMADDWD`](../../tools/decompile_x86_pmaddwd_tests.blood) multiplies signed 16-bit integers and adds each pair of products with 32-bit wraparound. [VEX `VPAVGB` and `VPAVGW`](../../tools/decompile_x86_vex_average_tests.blood) average unsigned bytes or words, rounding odd sums up. These VEX rules support register operands and one 16-byte memory read. A 32-byte memory operand still falls back to the decoded operation.
 
 A [packed comparison](../../tools/decompile_x86_packed_compare_width_tests.blood) produces all ones for every matching word or doubleword. [VEX integer unpacks](../../tools/decompile_vpunpck_x86_tests.blood) interleave the low or high elements of two inputs. Each 128-bit half of a YMM register uses its own pair of inputs.
 

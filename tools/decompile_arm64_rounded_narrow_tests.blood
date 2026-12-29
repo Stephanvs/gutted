@@ -1,0 +1,124 @@
+namespace gutted.tools.decompile
+
+priv fn aarch64_rounded_narrow_decode(p: gutted.processors.Processor, bytes: [u8], at: u64) -> gutted.pcode.Code {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_rounded_narrow_fixture(move bytes: Vec<u8>, arguments: u64) -> gutted.model.Program {
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0..arguments],
+    } }])
+}
+
+priv fn aarch64_rounded_narrow_reference(word: u64, wide: u8, shift: u64) -> u64 {
+    let size = wide / 2
+    let mask = gutted.ir.mask_of(wide)
+    let narrow_mask = gutted.ir.mask_of(size)
+    let bias = 1u64 << (shift - 1)
+    let packed = 0u64
+    for i in 0u64..8 / wide.to_u64() {
+        let lane = word >> (8 * i * wide.to_u64()) & mask
+        let rounded = lane.wrapping_add(bias) & mask
+        packed |= ((rounded >> shift) & narrow_mask) << (8 * i * size.to_u64())
+    }
+    packed
+}
+
+test "AArch64 rounded narrowing shifts keep their lane rounding and destination halves" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let prefix: Vec<u8> = [
+            0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+            0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+            0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+            0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+        ]
+        let at = 0x1000 + prefix.len()
+        for wide in [2u8, 4, 8] {
+            let bits = 4 * wide.to_u64()
+            for shift in [1u64, bits / 2, bits] {
+                for upper in [false, true] {
+                    for source in [0u64, 1] {
+                        let opcode: [u8; 4] = [
+                            (source << 5).to_u8(), 0x8c, (2 * bits - shift).to_u8(), if upper { 0x4f } else { 0x0f },
+                        ]
+                        let code = aarch64_rounded_narrow_decode(p, opcode, at)
+                        let op = code.ops[0]
+                        let args = code.inputs(op)
+                        assert code.ops.len() == (if upper { 3 } else { 4 }) && op.opcode == .CallOther && args.len() == 5
+                        assert p.user_operation(args[0].offset) == .Some(if upper { "NEON_rshrn2" } else { "NEON_rshrn" })
+                        assert op.output == p.register_named(if upper { "q0" } else { "d0" }) && op.output == .Some(args[1])
+                        assert p.register_named("q$source") == .Some(args[2])
+                        assert args[3] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: shift }
+                        assert args[4] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: wide.to_u64() }
+
+                        for half in 0u64..2 {
+                            let bytes = prefix.clone()
+                            for byte in opcode { bytes.push(byte) }
+                            if half == 0 { bytes.append_copy([0x00, 0x00, 0x66, 0x9e]) } // fmov x0,d0
+                            else { bytes.append_copy([0x00, 0x3c, 0x18, 0x4e]) } // mov x0,v0.d[1]
+                            bytes.append_copy([0xc0, 0x03, 0x5f, 0xd6])
+                            let program = aarch64_rounded_narrow_fixture(move bytes, 4)
+                            let edge = 1u64 << (shift - 1)
+                            let samples: [[u64; 4]; 3] = [
+                                [0xffff_1234_8900_0203, 0xabcd_fedc_08ff_1011, 0xf0f0_8001_0123_ffff, 0x0708_0506_0304_0102],
+                                [std.u64.MAX, 0, 0, std.u64.MAX],
+                                [edge - 1, edge, edge, edge - 1],
+                            ]
+                            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                                let troubles: Vec<gutted.decompile.Trouble> = []
+                                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                                assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                                assert gutted.decompile.unmodeled_locations(f).is_empty()
+                                for sample in samples {
+                                    let inputs = [match input {
+                                        .Parameter(i) => sample[i],
+                                        .Register(offset) => if d.convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+                                        _ => 0u64,
+                                    } for input in f.inputs]
+                                    let lower = aarch64_rounded_narrow_reference(sample[2 * source], wide, shift)
+                                    let higher = aarch64_rounded_narrow_reference(sample[2 * source + 1], wide, shift)
+                                    let narrow = lower | (higher << 32)
+                                    let result = if upper { [sample[0], narrow] } else { [narrow, 0u64] }
+                                    let world = gutted.ir.World.new()
+                                    assert f.run(inputs, mut world, 32) == .Returned(.Some(result[half]))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 saturating narrowing shifts retain their named effects" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        for (opcode, name) in [
+            ([0x20u8, 0x9c, 0x08, 0x0f], "NEON_sqrshrn"), // sqrshrn v0.8b,v1.8h,#8
+            ([0x20u8, 0x9c, 0x08, 0x6f], "NEON_uqrshrn2"), // uqrshrn2 v0.16b,v1.8h,#8
+            ([0x20u8, 0x8c, 0x08, 0x6f], "NEON_sqrshrun2"), // sqrshrun2 v0.16b,v1.8h,#8
+        ] {
+            let code = aarch64_rounded_narrow_decode(p, opcode, 0x1000)
+            let op = code.ops[0]
+            assert op.opcode == .CallOther && p.user_operation(code.inputs(op)[0].offset) == .Some(name.clone())
+            let bytes = opcode.to_vec()
+            bytes.append_copy([0x00, 0x00, 0x66, 0x9e, 0xc0, 0x03, 0x5f, 0xd6]) // fmov x0,d0; ret
+            let program = aarch64_rounded_narrow_fixture(move bytes, 0)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let found = d.unmodeled(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            assert found.contains(gutted.ir.UnmodeledLocation { at: 0x1000, kind: .Named(name.clone()) })
+        }
+    }
+}

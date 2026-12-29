@@ -9,11 +9,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 38 | 20 |
-| [x86-64 instructions](#x86-64-instructions) | 9 | 7 |
+| [x86-64 instructions](#x86-64-instructions) | 9 | 10 |
 | [Linux x86-64](#linux-x86-64) | 21 | 10 |
 | [Windows x64](#windows-x64) | 9 | 8 |
 | [Intel macOS](#intel-macos) | 6 | 1 |
-| [ARM64 instructions](#arm64-instructions) | 5 | 5 |
+| [ARM64 instructions](#arm64-instructions) | 7 | 9 |
 | [Apple Silicon](#apple-silicon) | 7 | 2 |
 | [Linux ARM64](#linux-arm64) | 12 | 6 |
 | [Windows ARM64](#windows-arm64) | 5 | 7 |
@@ -120,9 +120,15 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [divide-by-constant](features.tsv#L68) | [Recovers a quotient from a widening multiply, correction and shift](../../core/decompile/x86_corrected_unsigned_division_machine_tests.blood#L3) | An altered multiplier retains the original operations |
 | [intrinsics-avx](features.tsv#L208) | [Saturates signed and unsigned byte and word results independently](../../tools/decompile_x86_vex_saturation_tests.blood#L3) | XMM and YMM registers with XMM memory operands |
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Retains the fallback for unsupported widths or encodings](../../core/decompile/x86_vex_saturation_tests.blood#L50) | Includes YMM memory and EVEX forms |
-| [intrinsics-sse](features.tsv#L206) | [Packs signed words or doublewords with saturation](../../tools/decompile_x86_sse2_pack_tests.blood#L3) | Legacy SSE2 register and memory forms |
-| [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves incompatible packed narrowing operations alone](../../tools/decompile_x86_sse2_pack_tests.blood#L104) | MMX, VEX, EVEX and PACKUSDW |
+| [intrinsics-sse](features.tsv#L206) | [Packs signed inputs with saturation in destination-first order](../../tools/decompile_x86_sse2_pack_tests.blood#L3) | Legacy XMM register and memory forms including PACKUSDW |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Declines MMX, wide VEX memory and EVEX packs](../../tools/decompile_x86_sse2_pack_tests.blood#L113) | Includes 32-byte VEX memory reads |
 | [divide-by-constant](features.tsv#L68) | [Recovers division by seven from the high half of a 64-bit product](../../core/decompile/x86_corrected_unsigned_division_64_machine_tests.blood#L3) | The neighboring multiplier leaves the original operations intact |
+| [intrinsics-avx](features.tsv#L208) | [Packs VEX sources in order and clears upper register words](../../core/decompile/x86_vex_pack_tests.blood#L3) | Decoded VEX packed narrowing forms |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, EVEX and mismatched extension shapes](../../core/decompile/x86_vex_pack_tests.blood#L49) | VEX pack lowering rule |
+| [intrinsics-sse](features.tsv#L206) | [Multiplies signed word pairs and accumulates wrapping doublewords](../../tools/decompile_x86_pmaddwd_tests.blood#L3) | Legacy SSE2 XMM fixture |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves incompatible packed multiply forms unlowered](../../tools/decompile_x86_pmaddwd_tests.blood#L91) | Specific PMADDWD lowering rule |
+| [intrinsics-avx](features.tsv#L208) | [Averages unsigned lanes through register aliases and XMM memory reads](../../tools/decompile_x86_vex_average_tests.blood#L16) | VPAVGB and VPAVGW with XMM and YMM registers |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, EVEX and mismatched extension shapes](../../core/decompile/x86_vex_average_tests.blood#L46) | VEX average lowering rule |
 
 ## Linux x86-64
 
@@ -258,6 +264,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [branchless-conditions](features.tsv#L91) | **Refused** [Keeps a partial mask when it cannot select a complete register](../../core/decompile/aarch64_guarded_word_tests.blood#L73) | Includes a W mask used by an X operation |
 | [vector-lanes](features.tsv#L106) | [Widens NEON lanes before halving an integer sum or difference](../../tools/decompile_arm64_halving_arithmetic_tests.blood#L35) | Signed and unsigned lanes with optional rounding on addition |
 | [vector-lanes](features.tsv#L106) | **Refused** [Keeps saturating vector operations separate from halving arithmetic](../../tools/decompile_arm64_halving_arithmetic_tests.blood#L116) | Decoded neighboring encodings |
+| [vector-lanes](features.tsv#L106) | [Retains per-lane rounding and destination halves for narrowing shifts](../../tools/decompile_arm64_rounded_narrow_tests.blood#L33) | RSHRN and RSHRN2 cases |
+| [vector-lanes](features.tsv#L106) | **Refused** [Keeps saturating narrowing shifts as named effects](../../tools/decompile_arm64_rounded_narrow_tests.blood#L103) | Saturating neighbors of RSHRN |
+| [algebraic-simplification](features.tsv#L54) | [Recovers conditional unit offsets from full-width masks](../../core/decompile/aarch64_masked_unit_offset_tests.blood#L33) | Matched 32-bit and 64-bit forms |
+| [algebraic-simplification](features.tsv#L54) | **Refused** [Keeps widened masks and incompatible subtraction order](../../core/decompile/aarch64_masked_unit_offset_tests.blood#L97) | AArch64 masked unit offset rule |
+| [vector-lanes](features.tsv#L106) | [Widens unsigned lane products while preserving aliased sources](../../tools/decompile_arm64_umull_tests.blood#L32) | Unsigned byte, halfword and word sources |
+| [vector-lanes](features.tsv#L106) | **Refused** [Keeps saturating and reserved widening multiply encodings outside this lowering](../../tools/decompile_arm64_umull_tests.blood#L100) | Neighboring widening multiply encodings |
+| [sign-bit-tests](features.tsv#L57) | [Recovers sign tests through explicit sign extension](../../core/decompile/aarch64_extended_sign_tests.blood#L25) | Bits at and above the original sign position |
+| [sign-bit-tests](features.tsv#L57) | **Refused** [Keeps a test below the original sign bit explicit](../../core/decompile/aarch64_extended_sign_tests.blood#L73) | AArch64 extended sign test rule |
 
 ## Apple Silicon
 

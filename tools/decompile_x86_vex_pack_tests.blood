@@ -1,0 +1,124 @@
+namespace gutted.tools.decompile
+
+priv fn vex_pack_fixture(prefix: u8, opcode: u8, modrm: u8, displacement: [u8] = []) -> Vec<u8> {
+    let bytes: Vec<u8> = if opcode == 0x2b { [0xc4, 0xe2, prefix & 0x7f, opcode, modrm] } else { [0xc5, prefix, opcode, modrm] }
+    bytes.append_copy(displacement.to_vec())
+    bytes
+}
+
+priv fn vex_pack_reference_word(words: [u64], first: u64, lane: u64, signed: bool) -> u64 {
+    let bits = lane * 8
+    let sign = 1u64 << (2 * bits - 1)
+    let source_mask = 2 * sign - 1
+    let mask = (1u64 << bits) - 1
+    let bound = 1i64 << (bits - 1).to_i64()
+    let minimum = if signed { -bound } else { 0 }
+    let maximum = if signed { bound - 1 } else { mask.to_i64() }
+    let result = 0u64
+    for i in 0u64..8 / lane {
+        let byte = i * 2 * lane
+        let raw = words[first + byte / 8] >> (8 * (byte % 8)) & source_mask
+        let input = (raw ^ sign).to_i64() - sign.to_i64()
+        let clipped = std.num.max(minimum, std.num.min(maximum, input))
+        result |= (clipped & mask.to_i64()).to_u64() << (bits * i)
+    }
+    result
+}
+
+test "x86-64 VEX packs narrow signed inputs with independent lanes, aliases and one XMM read" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let offsets: Vec<u64> = []
+        for i in 0u64..3 {
+            let register = opened.processor.register_named("YMM$i") ?? fail NotFound {}
+            offsets.push(register.offset)
+        }
+        let (base, source, out) = (0x3000u64, 0x3008u64, 0x4000u64)
+        for (opcode, lane, signed) in [(0x63u8, 1u64, true), (0x6b, 2, true), (0x67, 1, false), (0x2b, 2, false)] {
+            let disp: [u8; 4] = if opcode == 0x2b { [0xff, 0x1f, 0, 0] } else { [0, 0x20, 0, 0] }
+            let forms: [(Vec<u8>, u64, u64, Option<u64>); 11] = [
+                (vex_pack_fixture(0xf1, opcode, 0xc2), 2, 1, .Some(2)), // xmm0,xmm1,xmm2
+                (vex_pack_fixture(0xf9, opcode, 0xc2), 2, 0, .Some(2)), // xmm0,xmm0,xmm2
+                (vex_pack_fixture(0xf1, opcode, 0xc0), 2, 1, .Some(0)), // xmm0,xmm1,xmm0
+                (vex_pack_fixture(0xf9, opcode, 0xc0), 2, 0, .Some(0)), // xmm0,xmm0,xmm0
+                (vex_pack_fixture(0xf5, opcode, 0xc2), 4, 1, .Some(2)), // ymm0,ymm1,ymm2
+                (vex_pack_fixture(0xfd, opcode, 0xc2), 4, 0, .Some(2)), // ymm0,ymm0,ymm2
+                (vex_pack_fixture(0xf5, opcode, 0xc0), 4, 1, .Some(0)), // ymm0,ymm1,ymm0
+                (vex_pack_fixture(0xfd, opcode, 0xc0), 4, 0, .Some(0)), // ymm0,ymm0,ymm0
+                (vex_pack_fixture(0xf1, opcode, 0x46, [8]), 2, 1, .None), // xmm0,xmm1,[rsi+8]
+                (vex_pack_fixture(0xf9, opcode, 0x46, [8]), 2, 0, .None), // xmm0,xmm0,[rsi+8]
+                (vex_pack_fixture(0xf1, opcode, 0x05, disp), 2, 1, .None), // xmm0,xmm1,[0x3008]
+            ]
+            let bits = 16 * lane
+            let sign = 1i64 << (bits - 1).to_i64()
+            let mask = 2 * sign - 1
+            let bound = 1i64 << (8 * lane - 1).to_i64()
+            let minimum = if signed { -bound } else { 0 }
+            let maximum = if signed { bound - 1 } else { 2 * bound - 1 }
+            let cases: [i64; 16] = [
+                -sign, sign - 1, minimum - 1, minimum, minimum + 1, maximum - 1, maximum, maximum + 1,
+                -1, 0, 1, 31, 99, 127, 128, -25,
+            ]
+            for (instruction, groups, left, right) in forms {
+                let bytes = instruction.clone()
+                bytes.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x02,                   // movdqu [rdx],xmm0
+                    0xc4, 0xe3, 0x7d, 0x19, 0x42, 0x10, 0x01, // vextractf128 [rdx+16],ymm0,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,        // movq rax,xmm0 and ret
+                ])
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                        .{ name: "right", of: .Pointer(.Void) },
+                        .{ name: "out", of: .Pointer(.Void) },
+                    ],
+                })
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                    for sample in [0u64, 7] {
+                        let registers: Vec<(u64, u64)> = []
+                        let words: [[u64; 4]; 3] = [[0; 4]; 3]
+                        let slots = 8 / (2 * lane)
+                        for r in 0u64..3 {
+                            for word in 0u64..4 {
+                                let packed = 0u64
+                                for slot in 0u64..slots {
+                                    let i = (sample + r * 5 + word * (slots + 1) + slot) % cases.len()
+                                    packed |= (cases[i] & mask).to_u64() << (bits * slot)
+                                }
+                                words[r][word] = packed
+                                registers.push((offsets[r] + 8 * word, packed))
+                            }
+                        }
+                        let r = right ?? 2
+                        let expected: Vec<u64> = []
+                        for word in 0u64..4 {
+                            let operand = if word % 2 == 0 { left } else { r }
+                            expected.push(if word < groups { vex_pack_reference_word(words[operand], word / 2 * 2, lane, signed) } else { 0 })
+                        }
+                        let target = if right.is_none() { source } else { out }
+                        let world = gutted.ir.World.new()
+                        world.trace_limit = 8
+                        for word in 0u64..4 { world.store(target + 8 * word, 8, std.u64.MAX) }
+                        world.store(source, 8, words[r][0])
+                        world.store(source + 8, 8, words[r][1])
+                        let inputs = x86_vector_fixture_inputs(f, d.convention, [0, base, target], registers)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                        assert [world.load(target + 8 * i, 8) for i in 0u64..4] == expected
+                        let events = [event for event in world.trace if event.instruction == .Some(0x1000)]
+                        assert !world.trace_overflow
+                        if right.is_none() {
+                            assert events.len() == 1 && events[0].op == .Load && events[0].address == source && events[0].width == 16
+                            assert events[0].value == gutted.ir.Word { low: words[r][0], high: words[r][1] }
+                            assert events[0] == world.trace[0]
+                        } else { assert events.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}

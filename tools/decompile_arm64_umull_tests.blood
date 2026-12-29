@@ -1,0 +1,120 @@
+namespace gutted.tools.decompile
+
+priv fn aarch64_umull_decode(p: gutted.processors.Processor, bytes: [u8], at: u64) -> gutted.pcode.Code {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_umull_fixture(move bytes: Vec<u8>, arguments: u64) -> gutted.model.Program {
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0..arguments],
+    } }])
+}
+
+priv fn aarch64_umull_reference(a: u64, b: u64, size: u8, half: u64) -> u64 {
+    let mask = gutted.ir.mask_of(size)
+    let bits = 8 * size.to_u64()
+    let lanes = 32 / bits
+    let packed = 0u64
+    for i in 0..lanes {
+        let shift = (half * lanes + i) * bits
+        let product = (a >> shift & mask) * (b >> shift & mask)
+        packed |= product << (2 * i * bits)
+    }
+    packed
+}
+
+test "AArch64 UMULL widens unsigned lanes in order even when its destination aliases a source" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let prefix: Vec<u8> = [
+            0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+            0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+            0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+            0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+            0x82, 0x00, 0x67, 0x9e, // fmov d2,x4
+            0xa2, 0x1c, 0x18, 0x4e, // mov v2.d[1],x5
+        ]
+        let at = 0x1000 + prefix.len()
+        for (size, size_bits) in [(1u8, 0x20u8), (2, 0x60), (4, 0xa0)] {
+            for (left, right) in [(1u64, 2u64), (0, 2), (1, 0), (0, 0)] {
+                let opcode: [u8; 4] = [(left << 5).to_u8(), 0xc0, size_bits | right.to_u8(), 0x2e]
+                let code = aarch64_umull_decode(p, opcode, at)
+                let op = code.ops[0]
+                let args = code.inputs(op)
+                assert code.ops.len() == 3 && op.opcode == .CallOther && args.len() == 4
+                assert p.user_operation(args[0].offset) == .Some("NEON_umull")
+                let output = p.register_named("q0") ?? fail NotFound {}
+                assert op.output == .Some(output)
+                assert p.register_named("d$left") == .Some(args[1])
+                assert p.register_named("d$right") == .Some(args[2])
+                assert args[3] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: size.to_u64() }
+                let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
+                for i in 1u64..3 {
+                    let clear = code.ops[i]
+                    let upper = gutted.pcode.Varnode { size: 8, offset: output.offset + 8 * (i + 1), ..output }
+                    assert clear.opcode == .Copy && clear.output == .Some(upper) && code.inputs(clear) == [zero]
+                }
+
+                for half in 0u64..2 {
+                    let bytes = prefix.clone()
+                    for byte in opcode { bytes.push(byte) }
+                    if half == 0 { bytes.append_copy([0x00, 0x00, 0x66, 0x9e]) } // fmov x0,d0
+                    else { bytes.append_copy([0x00, 0x3c, 0x18, 0x4e]) } // mov x0,v0.d[1]
+                    bytes.append_copy([0xc0, 0x03, 0x5f, 0xd6])
+                    let program = aarch64_umull_fixture(move bytes, 6)
+                    let samples: [[u64; 6]; 3] = [
+                        [0xfedc_ba98_8000_ff7f, 0xff80_0203_0405_7fff, 0xffff_fffc_0000_ffff, 0x0780_ffff_8123_0180, 0x807f_03fe_0180_ff82, 0x027f_80ff_0380_7f01],
+                        [std.u64.MAX, 0, std.u64.MAX, 0, std.u64.MAX, 0],
+                        [0x8000_0000_0000_0001, std.u64.MAX, 0x0102_0304_0506_0708, std.u64.MAX, 0x817f_0080_00ff_01fe, std.u64.MAX],
+                    ]
+                    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                        let troubles: Vec<gutted.decompile.Trouble> = []
+                        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                        assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                        assert gutted.decompile.unmodeled_locations(f).is_empty()
+                        for sample in samples {
+                            let inputs = [match input {
+                                .Parameter(i) => sample[i],
+                                .Register(offset) => if d.convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+                                _ => 0u64,
+                            } for input in f.inputs]
+                            let expected = aarch64_umull_reference(sample[2 * left], sample[2 * right], size, half)
+                            let world = gutted.ir.World.new()
+                            assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 saturating and reserved widening multiply encodings retain their refusals" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = 0x1000u64
+        let invalid = gutted.processors.Instruction.new()
+        assert (try p.decode([0x20u8, 0xc0, 0xe2, 0x2e], at, p.default_context(at), mut invalid)).is_err()
+        // sqdmull v0.2d,v1.2s,v2.2s has the same lane and register shape.
+        let opcode = [0x20u8, 0xd0, 0xa2, 0x0e]
+        let code = aarch64_umull_decode(p, opcode, at)
+        let op = code.ops[0]
+        assert op.opcode == .CallOther && p.user_operation(code.inputs(op)[0].offset) == .Some("NEON_sqdmull")
+        let bytes = opcode.to_vec()
+        bytes.append_copy([0x00, 0x00, 0x66, 0x9e, 0xc0, 0x03, 0x5f, 0xd6]) // fmov x0,d0; ret
+        let program = aarch64_umull_fixture(move bytes, 0)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let found = d.unmodeled(mut gutted.model.Lens.new(program), at, mut troubles) ?? fail NotFound {}
+        assert found.contains(gutted.ir.UnmodeledLocation { at, kind: .Named("NEON_sqdmull") })
+    }
+}
