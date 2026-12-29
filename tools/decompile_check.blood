@@ -26,6 +26,7 @@ pub struct Arguments {
 priv const BUFFERS: u64 = 0x3000_0000
 priv const BUFFER: u64 = 0x1000
 priv const BUFFER_COUNT: u64 = 8
+priv const A32_MAX_ARGUMENTS: u64 = 32
 priv const STACK: u64 = 0x5000_0000
 /// The caller aligns the stack before pushing the four-byte return address.
 priv const I386_STACK: u64 = STACK + 12
@@ -97,7 +98,7 @@ pub fn pick_arguments(subject: Subject, seed: u64, abi: ArgumentAbi = .Default) 
             if of.is_pointer() {
                 let text = if of.target().size() == 1 { 1u64 } else { 0 }
                 number = if arm32 || sysv && subject.parameters.len() > 6 { BUFFERS + at * BUFFER } else { BUFFERS + (at % 4 * 2 + text) * BUFFER }
-            } else if (i386 || rv32) && i386_float(of) {
+            } else if (i386 || rv32 || arm32) && i386_float(of) {
                 let value = ((number % 257).to_f64() - 128.0) / 4.0
                 number = if of.size() == 4 { value.to_f32().to_bits().to_u64() } else { value.to_bits() }
             } else if of.size() == 8 && (i386 && i386_integer(of) || (rv32 || arm32) && rv32_integer(of)) {
@@ -222,12 +223,13 @@ priv fn sysv64_type_matches(declared: gutted.decompile.CType, recovered: gutted.
 }
 
 /// A masked comparison must not make a truncated or missing IR result pass.
-priv fn sysv64_result_width(f: gutted.ir.Function, width: u8) -> bool {
+priv fn scalar_result_width(f: gutted.ir.Function, width: u8) -> bool {
+    if f.blocks.is_empty() { return false }
     let found = false
     for block in f.order() {
         if f.blocks[block.index].end is .Return { value } {
             let id = value ?? return false
-            if f.width(id) < width { return false }
+            if id.index >= f.values.len() || f.width(id) < width { return false }
             found = true
         }
     }
@@ -427,22 +429,29 @@ priv fn arm32_pointer(of: gutted.decompile.CType) -> bool {
         (!of.points_to_volatile || of.base is .Integer { .. })
 }
 priv fn arm32_integer(of: gutted.decompile.CType) -> bool { rv32_integer(of) }
-priv fn arm32_parameter(of: gutted.decompile.CType) -> bool { arm32_integer(of) || arm32_pointer(of) }
+priv fn arm32_parameter(of: gutted.decompile.CType) -> bool { arm32_integer(of) || arm32_pointer(of) || i386_float(of) }
 
 /// Each pointer argument has its own initialized buffer and a guard gap.
 priv fn arm32_parameters(parameters: [gutted.decompile.CType]) -> bool {
-    if parameters.len() > 16 { return false }
+    // Leave room for a full S bank plus core arguments and incoming spills.
+    if parameters.len() > A32_MAX_ARGUMENTS { return false }
+    let non_fp = 0u64
     for i in 0..parameters.len() {
         if !arm32_parameter(parameters[i]) || i >= BUFFER_COUNT && arm32_pointer(parameters[i]) { return false }
+        if !parameters[i].is_float() { non_fp += 1 }
     }
-    true
+    non_fp <= 16
 }
 
 /// The common ILP32 packer supplies four registers and entry-SP words.
 priv fn arm32_arguments(arguments: [u64], parameters: [gutted.decompile.CType]) -> Option<(Vec<u64>, Vec<(u64, u64)>)> {
+    let layout = arm32_abi_arguments(arguments, parameters, false)?
+    .Some((move layout.registers, move layout.stack))
+}
+
+priv fn arm32_abi_arguments(arguments: [u64], parameters: [gutted.decompile.CType], vfp: bool) -> Option<Ilp32Arguments> {
     if !arm32_parameters(parameters) { return .None }
-    let (registers, _, slots) = ilp32_abi_arguments(arguments, parameters, 0, 4, true)?
-    .Some((move registers, move slots))
+    ilp32_abi_arguments(arguments, parameters, 0, 4, true, vfp)
 }
 
 priv fn arm32_buffer(address: u64, size: u64, parameters: [gutted.decompile.CType]) -> Option<u64> {
@@ -499,7 +508,7 @@ priv fn arm32_literal_address(instruction: u64, opcode: u64) -> Option<u64> {
 /// Literal words cannot share the checker's synthetic pointer or stack storage.
 priv fn arm32_literal_storage(address: u64) -> bool {
     !(address >= BUFFERS && address < BUFFERS + BUFFER_COUNT * BUFFER ||
-        address >= STACK - 0x10000 && address < STACK + 16 * 8 || address == RETURN_TO)
+        address >= STACK - 0x10000 && address < STACK + A32_MAX_ARGUMENTS * 8 || address == RETURN_TO)
 }
 
 /// A word must be present in exactly one image part and match even when it contains zero bytes.
@@ -619,12 +628,23 @@ priv fn rv32_saved_ok(flen: u8, before: u64, after: u64) -> bool {
 priv fn rv32_abi_arguments(
     arguments: [u64], parameters: [gutted.decompile.CType], flen: u8,
 ) -> Option<(Vec<u64>, Vec<(u64, u8)>, Vec<(u64, u64)>)> {
-    ilp32_abi_arguments(arguments, parameters, flen, 8, false)
+    let layout = ilp32_abi_arguments(arguments, parameters, flen, 8, false)?
+    .Some((move layout.registers, move layout.rv32_floating, move layout.stack))
+}
+
+@derive(Copy, Eq)
+priv struct Arm32VfpArgument { offset: u64, width: u8, bits: u64 }
+
+priv struct Ilp32Arguments {
+    registers: Vec<u64> = []
+    rv32_floating: Vec<(u64, u8)> = []
+    vfp: Vec<Arm32VfpArgument> = []
+    stack: Vec<(u64, u64)> = []
 }
 
 priv fn ilp32_abi_arguments(
-    arguments: [u64], parameters: [gutted.decompile.CType], flen: u8, register_count: u64, arm32: bool,
-) -> Option<(Vec<u64>, Vec<(u64, u8)>, Vec<(u64, u64)>)> {
+    arguments: [u64], parameters: [gutted.decompile.CType], flen: u8, register_count: u64, arm32: bool, vfp: bool = false,
+) -> Option<Ilp32Arguments> {
     if !(flen is 0 | 4 | 8) || arguments.len() < parameters.len() ||
         parameters.any({ of => if arm32 { !arm32_parameter(of) } else { !rv32_parameter(of) } }) { return .None }
     if arm32 {
@@ -632,36 +652,76 @@ priv fn ilp32_abi_arguments(
             if arm32_pointer(parameters[i]) && arguments[i] != BUFFERS + i * BUFFER { return .None }
         }
     }
-    let integers: Vec<u64> = []
-    let floating: Vec<(u64, u8)> = []
-    let slots: Vec<(u64, u64)> = []
+    let layout = Ilp32Arguments {}
     let address = STACK
+    let used_singles = 0u16
     for i in 0..parameters.len() {
         let of = parameters[i]
-        if of.is_float() && of.size() <= flen && floating.len() < 8 {
-            floating.push((arguments[i], of.size()))
+        let core = !vfp || !of.is_float()
+        if !core {
+            if arm32_vfp_argument(mut used_singles, of.size(), arguments[i]) is .Some(lane) {
+                layout.vfp.push(lane)
+                continue
+            }
+        } else if of.is_float() && of.size() <= flen && layout.rv32_floating.len() < 8 {
+            layout.rv32_floating.push((arguments[i], of.size()))
             continue
         }
         let pair = of.size() == 8
         let words = if pair { 2u64 } else { 1 }
         // AAPCS rounds the core-register index up to an even number.
         // Leave an unused odd register distinct from either argument word.
-        if arm32 && pair && integers.len() < register_count && integers.len() % 2 != 0 { integers.push(0x5EED_CAFE) }
-        if pair && integers.len() == register_count { address = (address + 7) & ~7u64 }
+        if core && arm32 && pair && layout.registers.len() < register_count && layout.registers.len() % 2 != 0 {
+            layout.registers.push(0x5EED_CAFE)
+        }
+        if pair && (!core || layout.registers.len() == register_count) { address = (address + 7) & ~7u64 }
         let value = rv32_argument(arguments, parameters, i)
         for part in 0..words {
             let bits = (value >> (32 * part)) & 0xFFFF_FFFF
-            if integers.len() < register_count { integers.push(bits) } else {
-                slots.push((address, bits))
+            if core && layout.registers.len() < register_count { layout.registers.push(bits) } else {
+                layout.stack.push((address, bits))
                 address += 4
             }
         }
     }
     for extra in arguments[parameters.len()..] {
-        if integers.len() == register_count { break }
-        integers.push(extra & 0xFFFF_FFFF)
+        if layout.registers.len() == register_count { break }
+        layout.registers.push(extra & 0xFFFF_FFFF)
     }
-    .Some((move integers, move floating, move slots))
+    .Some(move layout)
+}
+
+/// Allocate the lowest free single or even pair, including backfill holes.
+priv fn arm32_vfp_argument(mut used: u16, width: u8, bits: u64) -> Option<Arm32VfpArgument> {
+    let count = width.to_u64() / 4
+    let mask: u16 = if width == 8 { 3 } else { 1 }
+    for lane in 0u64..(16 / count) {
+        let first = lane * count
+        let lanes = mask << first.to_u16()
+        if used & lanes != 0 { continue }
+        used |= lanes
+        return .Some(.{ offset: 0x300 + 4 * first, width, bits: bits & gutted.ir.mask_of(width) })
+    }
+    // A spill closes the FP bank while core registers remain available.
+    used = std.u16.MAX
+    .None
+}
+
+priv fn arm32_vfp_word(lanes: [Arm32VfpArgument], offset: u64) -> u64 {
+    for lane in lanes {
+        if offset >= lane.offset && offset < lane.offset + lane.width.to_u64() {
+            return (lane.bits >> (8 * (offset - lane.offset))) & 0xFFFF_FFFF
+        }
+    }
+    leftover(offset) & 0xFFFF_FFFF
+}
+
+/// Recreate the physical alias bytes for a narrow S read or a D read.
+priv fn arm32_vfp_input(lanes: [Arm32VfpArgument], offset: u64) -> u64 {
+    let first = offset & ~3u64
+    let low = arm32_vfp_word(lanes, first)
+    let high = arm32_vfp_word(lanes, first + 4) << 32
+    (low | high) >> (8 * (offset - first))
 }
 
 /// i386 cdecl gives each supported scalar one or two consecutive four-byte words.
@@ -720,6 +780,13 @@ pub fn Machine.new(p: gutted.processors.Processor, move convention: gutted.decom
             if p.register_named("fs$i") is .Some(lane) { e.state.set(lane, rv32_saved_initial(i))? }
         }
     }
+    if validated_arm32_fp(p, convention) {
+        // Initialize both words explicitly so D/S aliases agree in machine and IR.
+        for i in 0u64..16 {
+            let lane = p.register_named("d$i") ?? fail gutted.emulate.MemoryFull {}
+            e.state.set(lane, arm32_fp_initial(lane.offset))?
+        }
+    }
     e.finish_at(RETURN_TO)
     let link: Option<gutted.pcode.Varnode> = if convention.rv32 || gutted.decompile.is_arm32_aapcs(convention) {
         if (validated_rv32(p, convention) || validated_arm32(p, convention)) && convention.link_register is .Some(offset) { .Some(in_register(convention, offset)) } else { .None }
@@ -775,17 +842,17 @@ priv fn run_machine_value(
     let sysv = validated_sysv64(p, m.convention)
     let sysv_bounded = sysv && parameters.len() > 6
     if m.convention.rv32 && !rv32 || gutted.decompile.is_arm32_aapcs(m.convention) && !arm32 { return .None }
-    if arm32 && (x87_result || result_float || !(result_width is 1 | 2 | 4 | 8) || address % 4 != 0) { return .None }
+    if arm32 && (x87_result || result_float && !(result_width is 4 | 8) || !(result_width is 1 | 2 | 4 | 8) || address % 4 != 0) { return .None }
+    let vfp = arm32 && m.convention.arm32_vfp
+    if vfp && !validated_arm32_fp(p, m.convention) { return .None }
     if rv32 && (x87_result || !(result_width is 1 | 2 | 4 | 8)) { return .None }
     if rv32 && result_float && !(result_width is 4 | 8) { return .None }
     if (!rv32 && !arm32 && arguments.len() < m.convention.arguments.len()) || arguments.len() < parameters.len() { return .None }
-    let layout: (Vec<u64>, Vec<(u64, u8)>, Vec<(u64, u64)>) = if rv32 {
-        rv32_abi_arguments(arguments, parameters, m.convention.rv32_float_bytes ?? return .None) ?? return .None
+    let layout = if rv32 {
+        ilp32_abi_arguments(arguments, parameters, m.convention.rv32_float_bytes ?? return .None, 8, false) ?? return .None
     } else if arm32 {
-        let (registers, slots) = arm32_arguments(arguments, parameters) ?? return .None
-        (move registers, [], move slots)
-    } else { ([], [], []) }
-    let (physical_registers, rv32_float_registers, physical_slots) = move layout
+        arm32_abi_arguments(arguments, parameters, vfp) ?? return .None
+    } else { Ilp32Arguments {} }
     let i386 = gutted.decompile.is_i386_cdecl(m.convention)
     if !m.e.go_back(p, m.ready) { return .None }
     if arm32 || sysv_bounded {
@@ -794,13 +861,17 @@ priv fn run_machine_value(
     m.is_outside = false
     for at in 0..m.convention.arguments.len() {
         let offset = m.convention.arguments[at]
-        let value = if rv32 || arm32 { physical_registers.get_cloned(at) ?? leftover(offset) } else { arguments[at] }
+        let value = if rv32 || arm32 { layout.registers.get_cloned(at) ?? leftover(offset) } else { arguments[at] }
         m.e.state.set(in_register(m.convention, offset), value)?
     }
-    for i in 0..rv32_float_registers.len() {
-        let (bits, width) = rv32_float_registers[i]
+    for i in 0..layout.rv32_floating.len() {
+        let (bits, width) = layout.rv32_floating[i]
         let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: m.convention.float_arguments[i], size: 8 }
         m.e.state.set(lane, rv32_lane(bits, width))?
+    }
+    for argument in layout.vfp {
+        let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: argument.offset, size: argument.width.to_u32() }
+        m.e.state.set(lane, argument.bits)?
     }
     let stack = if i386 { I386_STACK } else if sysv { sysv64_stack(world.seed) } else { STACK }
     m.e.state.set(in_register(m.convention, m.convention.stack_pointer), stack)?
@@ -812,7 +883,7 @@ priv fn run_machine_value(
         let slots = sysv64_slots(stack, arguments, parameters) ?? return .None
         for (place, bits) in slots { m.e.state.set(in_memory(p, place, 8), bits)? }
     } else {
-        for (place, bits) in physical_slots { m.e.state.set(in_memory(p, place, 4), bits)? }
+        for (place, bits) in layout.stack { m.e.state.set(in_memory(p, place, 4), bits)? }
     }
     for buffer in 0..BUFFER_COUNT {
         for at in 0..64u64 {
@@ -849,6 +920,15 @@ priv fn run_machine_value(
                     if arm32_thumb(m.e, p) || m.e.state.get(in_register(m.convention, m.convention.stack_pointer)) != .Some(STACK) {
                         m.abi_problem = "the A32 leaf did not return in A32 mode with its entry stack pointer"
                         return .None
+                    }
+                    if validated_arm32_fp(p, m.convention) {
+                        for i in 8u64..16 {
+                            let saved = p.register_named("d$i") ?? return .None
+                            if m.e.state.get(saved) != .Some(arm32_fp_initial(saved.offset)) {
+                                m.abi_problem = "an A32 saved floating-point register was not preserved"
+                                return .None
+                            }
+                        }
                     }
                     for i in 4u64..12 {
                         let saved = p.register_named("r$i") ?? return .None
@@ -905,6 +985,10 @@ priv fn run_machine_value(
                     let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: m.convention.float_arguments[0], size: 8 }
                     return .Some(.{ low: m.e.state.get(lane) ?? return .None })
                 }
+                if vfp && result_float {
+                    let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: m.convention.float_arguments[0], size: result_width.to_u32() }
+                    return .Some(.{ low: m.e.state.get(lane) ?? return .None })
+                }
                 let low = m.e.state.get(in_register(m.convention, m.convention.result)) ?? return .None
                 if result_width == 8 && (i386 || rv32 || arm32) {
                     let upper_register = if rv32 || arm32 { m.convention.arguments[1] } else { m.convention.i386_result_high ?? return .None }
@@ -958,7 +1042,7 @@ priv fn run_machine_value(
             },
             .Limit if arm32 => { m.abi_problem = "the A32 instruction limit was reached"; return .None },
             .Watch { place, access } if arm32 => {
-                if !arm32_access(place.offset, place.size.to_u64(), access is .Write, parameters, physical_slots) {
+                if !arm32_access(place.offset, place.size.to_u64(), access is .Write, parameters, layout.stack) {
                     m.abi_problem = "the A32 checker cannot compare an untracked or disallowed memory access"
                     return .None
                 }
@@ -999,13 +1083,11 @@ priv fn stage_inputs(
 ) -> Option<Vec<u64>> {
     let i386 = gutted.decompile.is_i386_cdecl(c)
     let arm32 = gutted.decompile.is_arm32_aapcs(c)
-    let layout: (Vec<u64>, Vec<(u64, u8)>, Vec<(u64, u64)>) = if c.rv32 {
-        rv32_abi_arguments(arguments, parameters, c.rv32_float_bytes ?? return .None) ?? return .None
+    let layout = if c.rv32 {
+        ilp32_abi_arguments(arguments, parameters, c.rv32_float_bytes ?? return .None, 8, false) ?? return .None
     } else if arm32 {
-        let (registers, slots) = arm32_arguments(arguments, parameters) ?? return .None
-        (move registers, [], move slots)
-    } else { ([], [], []) }
-    let (physical_registers, rv32_float_registers, physical_slots) = move layout
+        arm32_abi_arguments(arguments, parameters, c.arm32_vfp) ?? return .None
+    } else { Ilp32Arguments {} }
     let sysv = gutted.decompile.is_sysv64(c)
     let stack = if i386 { I386_STACK } else if sysv { sysv64_stack(world.seed) } else { STACK }
     if !c.rv32 && !arm32 { world.store(stack, c.word_size, if c.popped > 0 { RETURN_TO } else { 0 }) }
@@ -1016,14 +1098,17 @@ priv fn stage_inputs(
         let slots = sysv64_slots(stack, arguments, parameters) ?? return .None
         for (place, bits) in slots { world.store(place, 8, bits) }
     } else {
-        for (place, bits) in physical_slots { world.store(place, 4, bits) }
+        for (place, bits) in layout.stack { world.store(place, 4, bits) }
     }
     // A logical input can have several uses of different widths. Read the widest
     // slot once and let the interpreter clip narrower uses.
     let widths: Vec<u8> = Vec.filled(f.inputs.len(), 0)
     if f.inputs.any({ input => input is .Stack(_) }) {
         for v in f.values {
-            if v.op is .Input { widths[v.number] = std.num.max(widths[v.number], v.width) }
+            if v.op is .Input {
+                if v.number >= widths.len() { return .None }
+                widths[v.number] = std.num.max(widths[v.number], v.width)
+            }
         }
     }
     let inputs: Vec<u64> = []
@@ -1035,17 +1120,27 @@ priv fn stage_inputs(
             .StackPointer => stack,
             .Register(offset) => if (c.rv32 || arm32) && c.link_register == .Some(offset) { RETURN_TO }
             else if c.rv32 && c.float_arguments.find_index({ a => a == offset }) is .Some(at) {
-                if rv32_float_registers.get_cloned(at) is .Some((bits, _)) { bits } else { leftover(offset) }
+                if layout.rv32_floating.get_cloned(at) is .Some((bits, _)) { bits } else { leftover(offset) }
             } else if c.rv32 && c.float_arguments.find_index({ a => a + 4 == offset }) is .Some(at) {
-                if rv32_float_registers.get_cloned(at) is .Some((bits, width)) { rv32_lane(bits, width) >> 32 } else { leftover(offset) }
+                if layout.rv32_floating.get_cloned(at) is .Some((bits, width)) { rv32_lane(bits, width) >> 32 } else { leftover(offset) }
             } else if c.rv32 && (c.rv32_float_bytes ?? 0) != 0 && rv32_saved_input(offset).is_some() {
                 rv32_saved_input(offset) ?? 0
+            } else if arm32 && c.arm32_vfp && offset >= 0x300 && offset < 0x340 {
+                arm32_vfp_input(layout.vfp, offset)
+            } else if arm32 && offset >= 0x300 && offset < 0x380 {
+                arm32_fp_initial(offset)
             } else if c.arguments.find_index({ a => a == offset }) is .Some(at) {
-                if c.rv32 || arm32 { physical_registers.get_cloned(at) ?? leftover(offset) }
+                if c.rv32 || arm32 { layout.registers.get_cloned(at) ?? leftover(offset) }
                 else if at < arguments.len() { arguments[at] } else { return .None }
             } else { leftover(offset) },
             .Stack(offset) => {
                 let width = widths[inputs.len()]
+                if arm32 && width != 0 {
+                    // A promoted input bypasses Load tracing. Refuse private
+                    // cells, padding holes and bytes beyond the last argument.
+                    if offset < 0 || offset.to_u64() >= A32_MAX_ARGUMENTS * 8 || width > 8 ||
+                        !arm32_access(stack + offset.to_u64(), width.to_u64(), false, parameters, layout.stack) { return .None }
+                }
                 if sysv && parameters.len() > 6 {
                     // Promoted stack inputs bypass the interpreter's memory trace.
                     // Only the return address and initialized argument slots exist at entry.
@@ -1156,13 +1251,88 @@ priv fn rv32_checker_issue(subject: Subject, result: gutted.decompile.CType, wri
     .None
 }
 
+/// Validate the D/S alias bank used by machine seeding and stage inputs.
+priv fn validated_arm32_fp(p: gutted.processors.Processor, c: gutted.decompile.Convention) -> bool {
+    if !validated_arm32(p, c) { return false }
+    if c.arm32_vfp && c.float_arguments.len() != 16 { return false }
+    for i in 0u64..16 {
+        let d = p.register_named("d$i") ?? return false
+        if d.space != c.registers || d.offset != 0x300 + 8 * i || d.size != 8 { return false }
+        for part in 0u64..2 {
+            let n = 2 * i + part
+            let s = p.register_named("s$n") ?? return false
+            if s.space != c.registers || s.offset != d.offset + 4 * part || s.size != 4 { return false }
+            if c.arm32_vfp && n < 16 && c.float_arguments[n] != s.offset { return false }
+        }
+    }
+    let fpscr = p.register_named("fpscr") ?? return false
+    fpscr.space == c.registers && fpscr.size == 4
+}
+
+/// Initial 64-bit D value; odd S offsets receive the corresponding upper word.
+priv fn arm32_fp_initial(offset: u64) -> u64 {
+    (leftover(offset) & 0xFFFF_FFFF) | (leftover(offset + 4) << 32)
+}
+
 /// Inspect the decoded instructions too: an unused FP register write can
 /// disappear from the IR but still violate the integer-only scope.
 priv fn arm32_fp_node(node: gutted.pcode.Varnode, registers: gutted.pcode.SpaceId) -> bool {
     node.space == registers && node.offset < 0x400 && node.offset.saturating_add(node.size.to_u64()) > 0x300
 }
 
-priv fn arm32_integer_code(p: gutted.processors.Processor, c: gutted.decompile.Convention, program: gutted.model.Program, addresses: [u64]) -> bool {
+/// A leaf may return via BX LR or restore PC from a proven saved link.
+/// The execution loop independently checks the return address and mode.
+priv fn arm32_return_mode_switch(p: gutted.processors.Processor, bytes: [u8], code: gutted.pcode.Code, at: u64) -> bool {
+    if bytes.len() < 4 || code.ops.len() < 3 || at != code.ops.len() - 3 { return false }
+    let word = arm32_word_bytes(bytes)
+    if word != 0xe12f_ff1e && word & 0xffff_e000 != 0xe8bd_8000 { return false }
+    let op = code.ops[at]
+    let args = code.inputs(op)
+    let last = code.ops[code.ops.len() - 1]
+    op.opcode == .CallOther && op.output.is_none() && args.len() == 2 && args[0].space == gutted.pcode.CONSTANT &&
+        p.user_operation(args[0].offset) == .Some("setISAMode") && (last.opcode is .Return | .BranchIndirect) &&
+        op.address == last.address
+}
+
+/// VMOV between a D register and two core registers is decoded as either a
+/// split or a join. Only these bit-preserving forms can cross the two banks.
+priv fn arm32_double_move(p: gutted.processors.Processor, code: gutted.pcode.Code, word: u64) -> bool {
+    // Unconditional A32 VMOV with D0-D15 and distinct R0-R12.
+    if word & 0xffe0_0ff0 != 0xec40_0b10 { return false }
+    let a = (word >> 12) & 15
+    let b = (word >> 16) & 15
+    let d = word & 15
+    if a == b || a >= 13 || b >= 13 { return false }
+    let low = p.register_named("r$a") ?? return false
+    let high = p.register_named("r$b") ?? return false
+    let wide = p.register_named("d$d") ?? return false
+    if wide.size != 8 || low.size != 4 || high.size != 4 { return false }
+    if word & 0x0010_0000 != 0 {
+        if code.ops.len() != 2 { return false }
+        let upper = code.ops[0]
+        let lower = code.ops[1]
+        return upper.opcode == .SubPiece && upper.output == .Some(high) &&
+            code.inputs(upper) == [wide, .{ space: gutted.pcode.CONSTANT, offset: 4, size: 4 }] &&
+            lower.opcode == .Copy && lower.output == .Some(low) && code.inputs(lower) == [.{ size: 4, ..wide }]
+    }
+    if code.ops.len() != 4 { return false }
+    let extend_high = code.ops[0]
+    let shift = code.ops[1]
+    let extend_low = code.ops[2]
+    let join = code.ops[3]
+    let top = extend_high.output ?? return false
+    let shifted = shift.output ?? return false
+    let bottom = extend_low.output ?? return false
+    if top.size != 8 || shifted.size != 8 || bottom.size != 8 || top.space != shifted.space ||
+        top.space != bottom.space || p.spaces()[top.space.index].kind != .Unique ||
+        shifted.offset < bottom.offset.saturating_add(8) && bottom.offset < shifted.offset.saturating_add(8) { return false }
+    extend_high.opcode == .IntZeroExtend && code.inputs(extend_high) == [high] &&
+        shift.opcode == .IntLeft && code.inputs(shift) == [top, .{ space: gutted.pcode.CONSTANT, offset: 32, size: 4 }] &&
+        extend_low.opcode == .IntZeroExtend && code.inputs(extend_low) == [low] &&
+        join.opcode == .IntAdd && join.output == .Some(wide) && code.inputs(join) == [shifted, bottom]
+}
+
+priv fn arm32_integer_code(p: gutted.processors.Processor, c: gutted.decompile.Convention, program: gutted.model.Program, addresses: [u64], fp_moves: bool = false) -> bool {
     if addresses.is_empty() { return false }
     let instruction = gutted.processors.Instruction.new()
     let code = gutted.pcode.Code.new()
@@ -1172,10 +1342,24 @@ priv fn arm32_integer_code(p: gutted.processors.Processor, c: gutted.decompile.C
         if count < 4 || !(try p.decode(bytes[..count], address, p.default_context(address), mut instruction)).is_ok() || instruction.length() != 4 { return false }
         code.clear()
         p.write_pcode(mut instruction, mut code)
-        for op in code.ops {
+        if fp_moves && arm32_double_move(p, code, arm32_word_bytes(bytes)) { continue }
+        for at in 0..code.ops.len() {
+            let op = code.ops[at]
             if op.opcode is .Unimplemented || gutted.ir.Op.from_float_opcode(op.opcode).is_some() { return false }
-            if op.output is .Some(out) && arm32_fp_node(out, c.registers) { return false }
-            if code.inputs(op).any({ node => arm32_fp_node(node, c.registers) }) { return false }
+            if fp_moves && op.opcode is .CallOther && !arm32_return_mode_switch(p, bytes[..count], code, at) { return false }
+            let touches_fp = (op.output is .Some(out) && arm32_fp_node(out, c.registers)) ||
+                code.inputs(op).any({ node => arm32_fp_node(node, c.registers) })
+            // VFP transfers preserve bits. The memory checks still bound stack and buffer accesses.
+            let vfp_memory = op.opcode is .Load | .Store
+            if touches_fp && (!fp_moves || op.opcode != .Copy && !vfp_memory) { return false }
+            if touches_fp {
+                if op.output is .Some(out) && arm32_fp_node(out, c.registers) && out.offset.saturating_add(out.size.to_u64()) > 0x380 { return false }
+                if code.inputs(op).any({ node => arm32_fp_node(node, c.registers) && node.offset.saturating_add(node.size.to_u64()) > 0x380 }) { return false }
+            }
+            if fp_moves && p.register_named("fpscr") is .Some(control) {
+                if op.output is .Some(out) && out.space == control.space && out.offset < control.offset + control.size.to_u64() && control.offset < out.offset + out.size.to_u64() { return false }
+                if code.inputs(op).any({ node => node.space == control.space && node.offset < control.offset + control.size.to_u64() && control.offset < node.offset + node.size.to_u64() }) { return false }
+            }
         }
     }
     true
@@ -1184,14 +1368,16 @@ priv fn arm32_integer_code(p: gutted.processors.Processor, c: gutted.decompile.C
 priv fn arm32_checker_issue(subject: Subject, result: gutted.decompile.CType, writes_c: bool) -> Option<str> {
     if writes_c { return .Some("C output is unsupported by the A32 checker") }
     if !arm32_parameter(result) || !arm32_parameters(subject.parameters) {
-        return .Some("the A32 checker requires a scalar result and up to 16 integers with single-level integer pointers allowed in the first eight positions")
+        return .Some("the A32 checker requires up to 32 scalar parameters, at most 16 non-floating, with single-level integer pointers allowed in the first eight positions")
     }
+    let fp_signature = result.is_float() || subject.parameters.any({ of => of.is_float() })
     for (_, f) in subject.stages {
-        if !f.calls.is_empty() || f.float_result.is_some() { return .Some("the A32 checker supports only integer leaves") }
+        if i386_float(result) && !scalar_result_width(f, result.size()) { return .Some("the A32 floating result is absent or truncated") }
+        if !f.calls.is_empty() || f.float_result.is_some() && (!i386_float(result) || f.float_result != .Some(result.size())) { return .Some("the A32 checker supports only matching scalar leaf results") }
         if f.values.any({ v => v.op.is_float() || v.op is .Named ||
-            v.op is .Input && (v.number >= f.inputs.len() ||
+            v.op is .Input && (v.number >= f.inputs.len() || !fp_signature &&
                 f.inputs[v.number] is .Register(offset) && offset >= 0x300 && offset < 0x400) }) {
-            return .Some("the A32 checker does not model floating or opaque operations")
+            return .Some("the A32 checker does not model floating arithmetic or opaque operations")
         }
     }
     .None
@@ -1256,7 +1442,7 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: "the SysV checker requires matching fixed scalar types, at most 16 parameters, and pointers in the first eight positions" })
             return checked
         }
-        if subject.stages.any({ stage => !sysv64_result_width(stage.1, result.tree.result.size()) }) {
+        if subject.stages.any({ stage => !scalar_result_width(stage.1, result.tree.result.size()) }) {
             checked.troubles.push(.{ at: address, what: "a SysV IR stage has an absent or truncated result" })
             return checked
         }
@@ -1276,11 +1462,16 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: "the A32 checker supports volatile only on 1-, 2- or 4-byte integer pointees" })
             return checked
         }
+        let arm_fp = result.tree.result.is_float() || subject.parameters.any({ of => of.is_float() })
+        if arm_fp && !validated_arm32_fp(p, decompiler.convention) {
+            checked.troubles.push(.{ at: address, what: "the A32 checker requires a validated floating register layout" })
+            return checked
+        }
         if arm32_checker_issue(subject, result.tree.result, writes_c) is .Some(what) {
             checked.troubles.push(.{ at: address, what: move what })
             return checked
         }
-        if subject.stages.is_empty() || !arm32_integer_code(p, decompiler.convention, program, subject.stages[0].1.instructions) {
+        if subject.stages.is_empty() || !arm32_integer_code(p, decompiler.convention, program, subject.stages[0].1.instructions, arm_fp) {
             checked.troubles.push(.{ at: address, what: "the A32 checker cannot validate non-integer or undecodable instructions" })
             return checked
         }
@@ -1345,7 +1536,7 @@ pub fn check_function(
         let given = pick_arguments(subject, case, abi)
         let (world, _) = world_for(blank, subject, result.tree, case)
         let start = world.clone()
-        let observed = run_machine_value(mut m, p, address, given, mut world, subject.parameters, result.tree.result.size(), x87, rv32 && result.tree.result.is_float())?
+        let observed = run_machine_value(mut m, p, address, given, mut world, subject.parameters, result.tree.result.size(), x87, (rv32 || arm32) && result.tree.result.is_float())?
         let .Some(expected) = observed else {
             if (arm32 || sysv_bounded) && checked.troubles.is_empty() {
                 let what = if !m.abi_problem.is_empty() { m.abi_problem.clone() } else { if sysv { "a SysV case did not complete" } else { "an A32 case did not complete" } }
@@ -1359,8 +1550,8 @@ pub fn check_function(
             continue
         }
         let arm_slots: Vec<(u64, u64)> = if arm32 {
-            let (_, slots) = arm32_arguments(given, subject.parameters) ?? return checked
-            move slots
+            let layout = arm32_abi_arguments(given, subject.parameters, m.convention.arm32_vfp) ?? return checked
+            move layout.stack
         } else { [] }
         if rv32 && (m.convention.rv32_float_bytes ?? 0) >= 4 && result.tree.result.is_float() &&
             result.tree.result.size() == 4 && !rv32_result_boxed(expected.low) {
