@@ -37,7 +37,7 @@ priv fn win64_home_test_bytes(which: Win64HomeCase) -> Vec<u8> {
 }
 
 priv fn win64_home_test_machine(
-    p: gutted.processors.Processor, code: [u8], sp: u64,
+    p: gutted.processors.Processor, code: [u8], sp: u64, branch: u64 = 0,
 ) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
     let e = gutted.emulate.Emulator.new(p, .{})
     let ram = p.code_space()
@@ -47,6 +47,7 @@ priv fn win64_home_test_machine(
     let rax = p.register_named("RAX") ?? fail NotFound {}
     let rcx = p.register_named("RCX") ?? fail NotFound {}
     let rdx = p.register_named("RDX") ?? fail NotFound {}
+    let r8 = p.register_named("R8") ?? fail NotFound {}
     e.state.write(.{ space: ram, offset: WIN64_HOME_TEST_ENTRY, size: code.len().to_u32() }, code)?
     e.state.set(.{ space: ram, offset: sp, size: 8 }, 0x2000)?
     e.state.set(.{ space: ram, offset: sp + 8, size: 8 }, WIN64_HOME_TEST_SEED)?
@@ -55,6 +56,7 @@ priv fn win64_home_test_machine(
     e.state.set(rsp, sp)?
     e.state.set(rcx, WIN64_HOME_TEST_ARG)?
     e.state.set(rdx, WIN64_HOME_TEST_WRITE)?
+    e.state.set(r8, branch)?
     e.jump(p, WIN64_HOME_TEST_ENTRY)
     e.finish_at(0x2000)
     assert e.run(p, 64) == .Finished && e.state.get(rsp) == .Some(sp + 8)
@@ -123,5 +125,103 @@ test "Windows x64 forwards a proved integer home reload after realignment" {
 test "Windows x64 refuses an integer home reload across partial stores, aligned aliases and calls" {
     provide { std.sys.Host } {
         for which in [Win64HomeCase.Partial, .Aliased, .Call] { win64_home_test_check(which)? }
+    }
+}
+
+@derive(Copy)
+priv enum Win64HomeDiamond { Dominating, OneArm, Overwrite }
+
+priv fn win64_home_diamond_bytes(which: Win64HomeDiamond) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0x55, 0x53,                 // push rbp; push rbx
+        0x48, 0x83, 0xec, 8,        // sub rsp, 8
+        0x48, 0x8d, 0x6c, 0x24, 16, // lea rbp, [rsp+16]
+        0x48, 0x83, 0xec, 32,       // sub rsp, 32
+        0x48, 0x83, 0xe4, 0xc0,     // and rsp, -64
+    ]
+    if which is .OneArm { code.append_copy([0x90, 0x90, 0x90, 0x90]) }
+    else { code.append_copy([0x48, 0x89, 0x4d, 16]) } // 0x1013: mov [rbp+16], rcx
+    code.append_copy([
+        0x48, 0x89, 0x54, 0x24, 0, // mov [rsp], rdx
+        0x45, 0x85, 0xc0,          // test r8d, r8d
+        0x74, 6,                   // jz 0x1027
+    ])
+    let left: Vec<u8> = match which {
+        .Dominating => [0x48, 0x89, 0x55, 24], // 0x1021: mov [rbp+24], rdx
+        .OneArm => [0x48, 0x89, 0x4d, 16],     // mov [rbp+16], rcx
+        .Overwrite => [0x89, 0x55, 20, 0x90],  // mov [rbp+20], edx; nop
+    }
+    code.append_copy(left)
+    code.append_copy([
+        0xeb, 4,                   // jmp 0x102b
+        0x48, 0x89, 0x4d, 24,     // 0x1027: mov [rbp+24], rcx
+        0x48, 0x8b, 0x45, 16,     // 0x102b: mov rax, [rbp+16]
+        0x48, 0x8d, 0x65, 0xf8,   // lea rsp, [rbp-8]
+        0x5b, 0x5d, 0xc3,         // pop rbx; pop rbp; ret
+    ])
+    move code
+}
+
+priv fn win64_home_diamond_check(which: Win64HomeDiamond) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/windows-x86_64/control_flow-O2.exe", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let code = win64_home_diamond_bytes(which)
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let program = code_fragment(code.clone(), [
+        .Prototype { at: gutted.model.Address.new(WIN64_HOME_TEST_ENTRY), prototype: .{
+            result: word.clone(), parameters: [.{ name: name.clone(), of: word.clone() } for name in ["value", "replacement", "selector"]],
+        } },
+    ])
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_HOME_TEST_ENTRY, mut troubles, .Stack) ?? fail NotFound {}
+    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+    assert !f.inputs.any({ input => input is .Stack(_) })
+    assert f.blocks.any({ block => block.before.len() == 2 })
+    assert f.values.any({ v => v.op == .Load && f.first_address(v.source_origin()) == .Some(0x102b) }) == !(which is .Dominating)
+    if which is .Dominating {
+        assert f.blocks.any({ block => block.end is .Return { value: .Some(value) } &&
+            f.op(value) == .Input && f.inputs[f.values[value.index].number] == .Register(0x08) })
+    }
+
+    for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+        for branch in [0u64, 1] {
+            let expected = if which is .OneArm && branch == 0 { WIN64_HOME_TEST_SEED }
+                else if which is .Overwrite && branch != 0 {
+                    (WIN64_HOME_TEST_ARG & 0xffff_ffff) | ((WIN64_HOME_TEST_WRITE & 0xffff_ffff) << 32)
+                } else { WIN64_HOME_TEST_ARG }
+            assert win64_home_test_machine(opened.processor, code, sp, branch)? == expected
+            let inputs = [match input {
+                .StackPointer => sp,
+                .Register(0x08) => WIN64_HOME_TEST_ARG,
+                .Register(0x10) => WIN64_HOME_TEST_WRITE,
+                .Register(0x80) => branch,
+                _ => 0u64,
+            } for input in f.inputs]
+            let home = sp + 8
+            let world = gutted.ir.World.new()
+            world.store(home, 8, WIN64_HOME_TEST_SEED)
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 12) == .Returned(.Some(expected)) && !world.trace_overflow
+            assert world.load(home, 8) == expected
+            let trace: Vec<(gutted.ir.Op, u64, u8, Option<u64>)> = []
+            if !(which is .OneArm) { trace.push((.Store, home, 8, .Some(0x1013))) }
+            if which is .OneArm && branch != 0 { trace.push((.Store, home, 8, .Some(0x1021))) }
+            if which is .Overwrite && branch != 0 { trace.push((.Store, home + 4, 4, .Some(0x1021))) }
+            if !(which is .Dominating) { trace.push((.Load, home, 8, .Some(0x102b))) }
+            assert [(event.op, event.address, event.width, event.instruction) for event in world.trace
+                if event.address >= home && event.address < home + 8] == trace
+        }
+    }
+}
+
+test "Windows x64 forwards a realigned home reload across a diamond" {
+    provide { std.sys.Host } { win64_home_diamond_check(.Dominating)? }
+}
+
+test "Windows x64 keeps a realigned home reload after a conditional store or overwrite" {
+    provide { std.sys.Host } {
+        for which in [Win64HomeDiamond.OneArm, .Overwrite] { win64_home_diamond_check(which)? }
     }
 }
