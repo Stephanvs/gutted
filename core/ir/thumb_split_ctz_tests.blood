@@ -1,0 +1,152 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv enum ThumbSplitCtzCase {
+    Exact, OtherHigh, OtherNegativeHigh, BadNegation, ReversedInner, AddedInner,
+    WrongNonzero, WrongZero, OtherNonzero, OtherIsolatedNegation,
+}
+
+priv fn thumb_ctz_high_word(mut f: Function, source: ValueId, distance: ValueId, origin: OriginId) -> ValueId {
+    let shifted = f.push(.Shr, 8, [source, distance], 0, origin)
+    f.push(.Truncate, 4, [shifted], 0, origin)
+}
+
+priv fn thumb_ctz_sum(mut f: Function, source: ValueId, other: ValueId, lifted: bool, reverse: bool,
+    form: ThumbSplitCtzCase) -> ValueId {
+    let distance = f.push(.Constant, 8, [], 32, NOWHERE)
+    let zero = f.push(.Constant, 4, [], 0, NOWHERE)
+    let zero_flag = f.push(.Constant, 1, [], 0, NOWHERE)
+    let ones = f.push(.Constant, 4, [], 0xffff_ffff, NOWHERE)
+    let low = f.push(.Truncate, 4, [source], 0, f.one_origin(0x202ac))
+    let high_at = f.one_origin(0x202ae)
+    let high = thumb_ctz_high_word(mut f, if form is .OtherHigh { other } else { source }, distance, high_at)
+    let negative_input = if form is .OtherNegativeHigh { thumb_ctz_high_word(mut f, other, distance, high_at) } else { high }
+    let first_borrow_at = f.one_origin(0x202b0)
+    let low_tested = if form is .OtherNonzero { f.push(.Truncate, 4, [other], 0, NOWHERE) } else { low }
+    let nonzero = if lifted {
+        let is_zero = f.push(.Eq, 1, [low_tested, zero], 0, first_borrow_at)
+        f.push(.Eq, 1, [is_zero, zero_flag], 0, first_borrow_at)
+    } else { f.push(if form is .WrongNonzero { .Eq } else { .Ne }, 1, [low_tested, zero], 0, first_borrow_at) }
+    let inner_at = f.one_origin(0x202b6)
+    let extend = f.push(.ZeroExtend, 4, [nonzero], 0, inner_at)
+    let negative_high = if lifted { f.push(.Sub, 4, [zero, negative_input], 0, inner_at) } else {
+        let factor = if form is .BadNegation { f.push(.Constant, 4, [], 0xffff_fffe, NOWHERE) } else { ones }
+        f.push(.Mul, 4, [negative_input, factor], 0, inner_at)
+    }
+    let operands = if form is .ReversedInner { [extend, negative_high] } else { [negative_high, extend] }
+    let adjusted = f.push(if form is .AddedInner { .Add } else { .Sub }, 4, operands, 0, inner_at)
+    let gated = f.push(.And, 4, if reverse { [adjusted, high] } else { [high, adjusted] }, 0, f.one_origin(0x202ba))
+    let isolated_input = if form is .OtherIsolatedNegation { f.push(.Truncate, 4, [other], 0, NOWHERE) } else { low }
+    let negative_low = if lifted { f.push(.Sub, 4, [zero, isolated_input], 0, first_borrow_at) }
+        else { f.push(.Mul, 4, [isolated_input, ones], 0, first_borrow_at) }
+    let isolated_low = f.push(.And, 4, if reverse { [negative_low, low] } else { [low, negative_low] }, 0, f.one_origin(0x202be))
+    let second_test_at = f.one_origin(0x202c0)
+    let is_zero = if lifted {
+        let one = f.push(.Constant, 4, [], 1, NOWHERE)
+        let at_least_one = f.push(.LessEqual, 1, [one, isolated_low], 0, second_test_at)
+        f.push(.Eq, 1, [at_least_one, zero_flag], 0, second_test_at)
+    } else { f.push(if form is .WrongZero { .Ne } else { .Eq }, 1, [isolated_low, zero], 0, second_test_at) }
+    let second_borrow_at = f.one_origin(0x202c2)
+    let borrow = f.push(.ZeroExtend, 4, [is_zero], 0, second_borrow_at)
+    let gated = if lifted { f.push(.Sub, 4, [gated, zero], 0, second_borrow_at) } else { gated }
+    let mask = f.push(.Sub, 4, [gated, borrow], 0, second_borrow_at)
+    let pop = f.push(.PopCount, 4, [mask], 0, f.one_origin(0x202ea))
+    let count = f.push(.TrailingZeros, 4, [low], 0, f.one_origin(0x20308))
+    f.push(.Add, 4, if reverse { [pop, count] } else { [count, pop] }, 0, f.one_origin(0x2030a))
+}
+
+test "Thumb-2 split CTZ recognizes high negation followed by subtraction of the low nonzero bit" {
+    let rules = Rules.new(true)?
+    let instructions = [0x202acu64, 0x202ae, 0x202b0, 0x202b6, 0x202ba, 0x202be, 0x202c0, 0x202c2, 0x202ea, 0x20308, 0x2030a]
+    for (lifted, reverse) in [(false, false), (false, true), (true, false), (true, true)] {
+        let f = Function.new(0x202a2)
+        let x = f.input(.Parameter(0), 8)
+        f.values[x.index].origin = f.one_origin(0x202aa)
+        let sum = thumb_ctz_sum(mut f, x, x, lifted, reverse, .Exact)
+        let returned = f.push(.ZeroExtend, 8, [sum], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(returned) } })
+
+        if !lifted {
+            let b = Builder.adopt(f.clone(), rules)
+            let found = split_ctz_popcount(mut b, .Add, 4, f.args(sum), f.values[sum.index].origin) ?? fail NotFound {}
+            assert b.f.op(found) == .Truncate && b.f.width(found) == 4
+            let wide = b.f.arg(found, 0)
+            assert b.f.op(wide) == .TrailingZeros && b.f.width(wide) == 8 && b.f.arg(wide, 0) == x
+            assert b.f.addresses(b.f.values[found.index].origin) == instructions
+        }
+        let reduced = f.clone().simplify(rules)
+        let result = result_of(reduced)?
+        assert f.faults() == [] && reduced.faults() == [] && reduced.values.len() == 2
+        assert reduced.op(result) == .TrailingZeros && reduced.width(result) == 8
+        assert reduced.op(reduced.arg(result, 0)) == .Input
+        assert reduced.addresses(reduced.values[result.index].origin) == instructions
+
+        let world = World.new()
+        assert f.run([0], mut world, 1) == .Returned(.Some(64))
+        assert reduced.run([0], mut world, 1) == .Returned(.Some(64))
+        for at in 0u64..64 {
+            let bit = 1u64 << at
+            for value in [bit, std.u64.MAX ^ (bit - 1)] {
+                assert f.run([value], mut world, 1) == .Returned(.Some(at))
+                assert reduced.run([value], mut world, 1) == .Returned(.Some(at))
+            }
+        }
+    }
+}
+
+test "Thumb-2 split CTZ rejects unrelated limbs and changes to either borrow" {
+    let rules = Rules.new(true)?
+    for (form, x, y) in [
+        (ThumbSplitCtzCase.OtherHigh, 0u64, 0x1_0000_0000u64),
+        (.OtherNegativeHigh, 0x1_0000_0000, 0), (.BadNegation, 0x1_0000_0000, 0),
+        (.ReversedInner, 0x2_0000_0001, 0), (.AddedInner, 0x2_0000_0001, 0),
+        (.WrongNonzero, 0x1_0000_0000, 0), (.WrongZero, 0, 0),
+        (.OtherNonzero, 0x1_0000_0000, 1), (.OtherIsolatedNegation, 1, 0),
+    ] {
+        let f = Function.new(0x202a2)
+        let source = f.input(.Parameter(0), 8)
+        let other = f.input(.Parameter(1), 8)
+        let sum = thumb_ctz_sum(mut f, source, other, false, false, form)
+        let returned = f.push(.ZeroExtend, 8, [sum], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(returned) } })
+
+        let b = Builder.adopt(f.clone(), rules)
+        assert split_ctz_popcount(mut b, .Add, 4, f.args(sum), f.values[sum.index].origin).is_none()
+        let reduced = f.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == []
+        assert !reduced.values.any({ v => v.op is .TrailingZeros && v.width == 8 })
+        let world = World.new()
+        let .Returned(.Some(actual)) = f.run([x, y], mut world, 1) else { fail NotFound {} }
+        let wide = if x == 0 { 64u64 } else { x.trailing_zeros() }
+        assert actual != wide && reduced.run([x, y], mut world, 1) == .Returned(.Some(actual))
+    }
+}
+
+test "Thumb-2 split CTZ retains its volatile input read and instruction address" {
+    let f = Function.new(0x202a2)
+    let address = f.input(.Parameter(0), 8)
+    let load = f.push(.Load, 8, [address], 0, f.one_origin(0x202a8))
+    f.mark_volatile(load)
+    let sum = thumb_ctz_sum(mut f, load, load, false, false, .Exact)
+    let returned = f.push(.ZeroExtend, 8, [sum], 0, NOWHERE)
+    f.blocks.push(.{ effects: [load], end: .Return { value: .Some(returned) } })
+
+    let reduced = f.clone().simplify(Rules.new(true)?)
+    let result = result_of(reduced)?
+    assert f.faults() == [] && reduced.faults() == [] && reduced.blocks[0].effects.len() == 1
+    let read = reduced.blocks[0].effects[0]
+    assert reduced.is_volatile(read) && reduced.op(result) == .TrailingZeros && reduced.arg(result, 0) == read
+    let before = World.new()
+    let after = World.new()
+    let sample = 0x8000_0000_0000_0000u64
+    before.trace_limit = 1
+    after.trace_limit = 1
+    before.store(16, 8, sample)
+    after.store(16, 8, sample)
+    assert f.run([16], mut before, 1) == .Returned(.Some(63))
+    assert reduced.run([16], mut after, 1) == .Returned(.Some(63))
+    assert before.trace == after.trace && after.trace == [
+        MemoryEvent { op: .Load, address: 16, width: 8, value: Word { low: sample }, instruction: .Some(0x202a8), access: .Volatile },
+    ]
+    assert !after.trace_overflow
+}

@@ -1,0 +1,119 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv enum ThumbMagnitudeCase {
+    Exact, WrongSign, MixedHigh, MixedMask, WrongHighSubtrahend, ReversedHighSub,
+    ReversedBorrow, BorrowFromLow, SignedBorrow, AddedBorrow,
+}
+
+priv fn thumb_magnitude_mask(mut f: Function, source: ValueId, high: ValueId, lifted: bool, wrong_sign: bool,
+    origin: OriginId) -> ValueId {
+    if lifted {
+        let count = f.push(.Constant, 4, [], 31, NOWHERE)
+        return f.push(.Sar, 4, [high, count], 0, origin)
+    }
+    let count = f.push(.Constant, 8, [], if wrong_sign { 62 } else { 63 }, NOWHERE)
+    let spread = f.push(.Sar, 8, [source, count], 0, origin)
+    f.push(.Truncate, 4, [spread], 0, origin)
+}
+
+priv fn thumb_paired_magnitude(mut f: Function, source: ValueId, other: ValueId, lifted: bool,
+    form: ThumbMagnitudeCase) -> ValueId {
+    let xor_low_at = f.one_origin(0x20124)
+    let xor_high_at = f.one_origin(0x20128)
+    let subs_at = f.one_origin(0x2012c)
+    let sbc_at = f.one_origin(0x20130)
+    let pack_at = f.one_origin(0x20134)
+    let count = f.push(.Constant, 8, [], 32, NOWHERE)
+    let low = f.push(.Truncate, 4, [source], 0, xor_low_at)
+    let shifted = f.push(.Shr, 8, [if form is .MixedHigh { other } else { source }, count], 0, xor_high_at)
+    let high = f.push(.Truncate, 4, [shifted], 0, xor_high_at)
+    let mask = thumb_magnitude_mask(mut f, source, high, lifted, form is .WrongSign, xor_low_at)
+    let low_mask = if lifted { thumb_magnitude_mask(mut f, source, high, true, false, subs_at) } else { mask }
+    let high_mask = if lifted || form is .MixedMask {
+        thumb_magnitude_mask(mut f, if form is .MixedMask { other } else { source }, high, lifted, false, xor_high_at)
+    } else { mask }
+    let mixed_low = f.push(.Xor, 4, [low, mask], 0, xor_low_at)
+    let mixed_high = f.push(.Xor, 4, [high, high_mask], 0, xor_high_at)
+    let result_low = f.push(.Sub, 4, [mixed_low, low_mask], 0, subs_at)
+    let flag = if lifted {
+        let zero = f.push(.Constant, 1, [], 0, NOWHERE)
+        let no_borrow = f.push(.LessEqual, 1, [low_mask, mixed_low], 0, subs_at)
+        f.push(.Eq, 1, [no_borrow, zero], 0, sbc_at)
+    } else {
+        let word = if form is .BorrowFromLow { low } else { mixed_low }
+        let operands = if form is .ReversedBorrow { [mask, word] } else { [word, mask] }
+        f.push(if form is .SignedBorrow { .SignedLess } else { .Less }, 1, operands, 0, subs_at)
+    }
+    let bit = f.push(.ZeroExtend, 4, [flag], 0, sbc_at)
+    let subtract = if lifted { thumb_magnitude_mask(mut f, source, high, true, false, sbc_at) }
+        else if form is .WrongHighSubtrahend { f.push(.Constant, 4, [], 1, NOWHERE) } else { mask }
+    let operands = if form is .ReversedHighSub { [subtract, mixed_high] } else { [mixed_high, subtract] }
+    let unadjusted = f.push(.Sub, 4, operands, 0, sbc_at)
+    let result_high = f.push(if form is .AddedBorrow { .Add } else { .Sub }, 4, [unadjusted, bit], 0, sbc_at)
+    let bottom = f.push(.ZeroExtend, 8, [result_low], 0, pack_at)
+    let extended = f.push(.ZeroExtend, 8, [result_high], 0, pack_at)
+    let scale = if lifted { count } else { f.push(.Constant, 8, [], 0x1_0000_0000, NOWHERE) }
+    let top = f.push(if lifted { .Shl } else { .Mul }, 8, [extended, scale], 0, pack_at)
+    f.push(.Or, 8, [bottom, top], 0, pack_at)
+}
+
+test "Thumb-2 SUBS and SBC recover wrapping magnitude from the lifted and normalized forms" {
+    let rules = Rules.new(true)?
+    let instructions = [0x20124u64, 0x20128, 0x2012c, 0x20130, 0x20134]
+    for lifted in [false, true] {
+        let f = Function.new(0x20124)
+        let x = f.input(.Parameter(0), 8)
+        f.values[x.index].origin = f.one_origin(0x20120)
+        let packed = thumb_paired_magnitude(mut f, x, x, lifted, .Exact)
+        f.blocks.push(.{ end: .Return { value: .Some(packed) } })
+
+        if !lifted {
+            let b = Builder.adopt(f.clone(), rules)
+            let found = wide_unary(mut b, .Or, 8, f.args(packed), f.values[packed.index].origin) ?? fail NotFound {}
+            let (source, _) = b.f.wrapping_abs_choice(found) ?? fail NotFound {}
+            assert source == x && b.f.addresses(b.f.values[found.index].origin) == instructions
+        }
+        let reduced = f.clone().simplify(rules)
+        let result = result_of(reduced)?
+        let (source, _) = reduced.wrapping_abs_choice(result) ?? fail NotFound {}
+        assert f.faults() == [] && reduced.faults() == []
+        assert reduced.width(result) == 8 && reduced.op(source) == .Input
+        assert reduced.addresses(reduced.values[result.index].origin) == instructions
+
+        let world = World.new()
+        for value in [0u64, 1, 0xffff_ffff, 0x1_0000_0000, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000,
+            0x8000_0000_0000_0001, 0x8000_0000_8000_0000, 0xffff_ffff_0000_0000, std.u64.MAX] {
+            let expected = Outcome.Returned(.Some(int_abs_result(8, value)))
+            assert f.run([value], mut world, 1) == expected
+            assert reduced.run([value], mut world, 1) == expected
+        }
+    }
+}
+
+test "Thumb-2 paired magnitude rejects altered mask, source and borrow proofs" {
+    let rules = Rules.new(true)?
+    let min = sign_of(8)
+    for (form, value, other) in [
+        (ThumbMagnitudeCase.WrongSign, 0x4000_0000_0000_0001u64, 0u64),
+        (.MixedHigh, 0x1_0000_0000, 0), (.MixedMask, min, 0), (.WrongHighSubtrahend, 1, 0),
+        (.ReversedHighSub, 0x1_0000_0000, 0), (.ReversedBorrow, min + 1, 0),
+        (.BorrowFromLow, min, 0), (.SignedBorrow, min + 0x8000_0000, 0), (.AddedBorrow, min + 1, 0),
+    ] {
+        let f = Function.new(0x20124)
+        let x = f.input(.Parameter(0), 8)
+        let y = f.input(.Parameter(1), 8)
+        let packed = thumb_paired_magnitude(mut f, x, y, false, form)
+        f.blocks.push(.{ end: .Return { value: .Some(packed) } })
+
+        let b = Builder.adopt(f.clone(), rules)
+        assert wide_unary(mut b, .Or, 8, f.args(packed), f.values[packed.index].origin).is_none()
+        let reduced = f.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == []
+        assert reduced.wrapping_abs_choice(result_of(reduced)?).is_none()
+        let world = World.new()
+        let .Returned(.Some(actual)) = f.run([value, other], mut world, 1) else { fail NotFound {} }
+        assert actual != int_abs_result(8, value)
+        assert reduced.run([value, other], mut world, 1) == .Returned(.Some(actual))
+    }
+}
