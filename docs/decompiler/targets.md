@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 42 | 29 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 44 | 31 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 12 |
-| [Linux x86-64](#linux-x86-64) | 22 | 16 |
+| [Linux x86-64](#linux-x86-64) | 23 | 16 |
 | [Windows x64](#windows-x64) | 10 | 12 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
 | [ARM64 instructions](#arm64-instructions) | 8 | 11 |
@@ -111,6 +111,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [switch-from-comparisons](features.tsv#L189) | **Refused** [Keeps signed wrapping, overlapping and incompatible default ranges as tests](../../core/decompile/switch_case_range_tests.blood#L90) | Range to switch recovery |
 | [offset-references](features.tsv#L141) | [Preserves pointer type and source evidence for a global array offset](../../core/decompile/global_elements_tests.blood#L33) | Declared global array with proved interior offset |
 | [offset-references](features.tsv#L141) | **Refused** [Keeps numeric addresses when declaration proof fails](../../core/decompile/global_elements_tests.blood#L58) | Global array offset recovery |
+| [string-casts](features.tsv#L148) | [Retains fixed argument types and links on string casts](../../core/decompile/string_casts_tests.blood#L43) | Opt-in source style and authoritative fixed call |
+| [string-casts](features.tsv#L148) | **Refused** [Declines weak typing, mismatched widths and unsafe storage](../../core/decompile/string_casts_tests.blood#L74) | Fixed argument string cast capture |
+| [variable-comments](features.tsv#L252) | [Escapes local declaration comments and preserves source spans](../../core/decompile/source_local_comment_tests.blood#L30) | Render-scoped edit for a unique live declaration |
+| [variable-comments](features.tsv#L252) | **Refused** [Rejects ambiguous, shared or overlong local comment edits](../../core/decompile/source_local_comment_tests.blood#L58) | Render-scoped edit without journal persistence |
 
 ## x86-64 instructions
 
@@ -231,6 +235,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [realigned-frames](features.tsv#L98) | [Promotes frameless leaf spills after an entry RSP mask](../../tools/decompile_sysv_x64_frameless_mask_tests.blood#L118) | Validated System V leaf frame |
 | [realigned-frames](features.tsv#L98) | **Refused** [Keeps aligned spills with aliases, escapes, conditional writes or deep slots](../../tools/decompile_sysv_x64_frameless_mask_tests.blood#L126) | Frameless entry stack alignment |
 | [offset-references](features.tsv#L141) | [Links an interior address to the declared global array name](../../core/decompile/global_elements_tests.blood#L100) | Decoded x86-64 immediate pointer return |
+| [string-casts](features.tsv#L148) | [Links a typed literal to both its instruction and its data address](../../tools/decompile_string_cast_tests.blood#L3) | Read-only byte pointer at a fixed call |
 
 ## Windows x64
 
