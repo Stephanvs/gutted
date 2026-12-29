@@ -8,12 +8,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 22 | 5 |
-| [x86-64 instructions](#x86-64-instructions) | 6 | 5 |
-| [Linux x86-64](#linux-x86-64) | 17 | 4 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 27 | 7 |
+| [x86-64 instructions](#x86-64-instructions) | 9 | 7 |
+| [Linux x86-64](#linux-x86-64) | 17 | 6 |
 | [Windows x64](#windows-x64) | 8 | 7 |
 | [Intel macOS](#intel-macos) | 6 | 1 |
-| [ARM64 instructions](#arm64-instructions) | 5 | 3 |
+| [ARM64 instructions](#arm64-instructions) | 5 | 5 |
 | [Apple Silicon](#apple-silicon) | 7 | 2 |
 | [Linux ARM64](#linux-arm64) | 12 | 6 |
 | [Windows ARM64](#windows-arm64) | 5 | 7 |
@@ -52,6 +52,15 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Tracks a live incoming value through a phi without a printed entry read](../../core/decompile/source_parameters_tests.blood#L33) | Retained source and IR |
 | [type-propagation](features.tsv#L118) | [Checks the offset, width and index expression before sharing memory type evidence](../../core/decompile/memory_type_propagation_tests.blood#L62) | Multiple independent indices remain unresolved |
 | [stack-variables](features.tsv#L97) | [Preserves returned data that a scratch register saved on the stack](../../core/decompile/padding_observed_spill_tests.blood#L13) | One private slot with a direct store and read |
+| [multiply-by-constant](features.tsv#L71) | [Combines two terms scaled by the same constant](../../core/ir/factor_equal_scales_tests.blood#L14) | Uses modular arithmetic and a single use of each term |
+| [multiply-by-constant](features.tsv#L71) | **Refused** [Leaves a reused product in place](../../core/ir/factor_equal_scales_tests.blood#L118) | One term also feeds another live expression |
+| [algebraic-simplification](features.tsv#L54) | [Combines masks of one value after normalization](../../core/ir/merge_masked_arms_tests.blood#L13) | Bitwise OR and XOR of constant masks |
+| [volatile-memory](features.tsv#L60) | [Keeps both volatile reads on either side of a store](../../core/ir/factor_equal_scales_tests.blood#L86) | Ordered effects in the IR |
+| [divide-by-constant](features.tsv#L68) | [Recovers division by seven from a corrected reciprocal multiply](../../core/ir/corrected_unsigned_division_tests.blood#L33) | Unsigned 32-bit operands |
+| [divide-by-constant](features.tsv#L68) | **Refused** [Keeps a multiply when its coefficient or shifts do not prove division](../../core/ir/corrected_unsigned_division_tests.blood#L61) | Unsigned 32-bit pattern with deliberately changed operands |
+| [bitfields](features.tsv#L133) | [Recovers a field update that preserves the low byte by truncation and extension](../../core/decompile/bitfield_normalized_store_tests.blood#L25) | Variable value in the high field |
+| [bitfields](features.tsv#L133) | [Recognizes a signed field isolated with a mask and extended with XOR and subtraction](../../core/decompile/signed_bitfield_bias_tests.blood#L19) | One contiguous field |
+| [undefined-values](features.tsv#L66) | [Distinguishes an unknown value from a register clobbered by a call](../../core/decompile/unknown_warning_tests.blood#L3) | Warnings for live values |
 
 ## x86-64 instructions
 
@@ -76,6 +85,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-sse](features.tsv#L206) | [Clamps signed and unsigned sums and differences to each lane’s limits](../../tools/decompile_x86_saturation_tests.blood#L3) | Legacy XMM register and 16-byte memory operands |
 | [intrinsics-sse](features.tsv#L206) | **Refused** [Rejects other vector encodings and malformed operands in the legacy saturation rule](../../core/decompile/x86_packed_saturation_tests.blood#L44) | Separate rules are needed for other register classes |
 | [stack-variables](features.tsv#L97) | [Recovers the unchanged half of a pushed register after a four-byte overwrite](../../tools/decompile_x64_scratch_push_tests.blood#L3) | Both halves of RAX on System V and Windows x64 |
+| [multiply-by-constant](features.tsv#L71) | [Recovers multiplication from a subtraction of two equally scaled addresses](../../core/decompile/x86_factor_equal_scales_machine_tests.blood#L3) | Decoded LEA instructions with the same scale |
+| [algebraic-simplification](features.tsv#L54) | [Combines separate masks of the same register](../../core/decompile/x86_merge_masked_arms_machine_tests.blood#L3) | Decoded integer operations |
+| [divide-by-constant](features.tsv#L68) | [Recovers a quotient from a widening multiply, correction and shift](../../core/decompile/x86_corrected_unsigned_division_machine_tests.blood#L3) | An altered multiplier retains the original operations |
+| [intrinsics-avx](features.tsv#L208) | [Saturates signed and unsigned byte and word results independently](../../tools/decompile_x86_vex_saturation_tests.blood#L3) | XMM and YMM registers with XMM memory operands |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Retains the fallback for unsupported widths or encodings](../../core/decompile/x86_vex_saturation_tests.blood#L50) | Includes YMM memory and EVEX forms |
+| [intrinsics-sse](features.tsv#L206) | [Packs signed words or doublewords with saturation](../../tools/decompile_x86_sse2_pack_tests.blood#L3) | Legacy SSE2 register and memory forms |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves incompatible packed narrowing operations alone](../../tools/decompile_x86_sse2_pack_tests.blood#L104) | MMX, VEX, EVEX and PACKUSDW |
 
 ## Linux x86-64
 
@@ -117,6 +133,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [stack-aliasing](features.tsv#L43) | [Checks how many bytes a local leaf reads through an address passed as an integer](../../tools/decompile_x64_pointee_reservations_tests.blood#L128) | A direct register dereference in one straight-line callee |
 | [prologue-epilogue](features.tsv#L36) | [Uses the call override to decide whether an allocation push supplied part of a pointee](../../tools/decompile_x64_pointee_reservations_tests.blood#L135) | Source rendering of initialized four-byte and partially initialized eight-byte locals |
 | [parameter-recovery](features.tsv#L150) | [Forwards mixed floating and integer arguments through a tail jump without a second return-address adjustment](../../core/decompile/call_type_sysv64_tail_mixed_machine_tests.blood#L124) | Declared scalar arguments spilled from both register banks |
+| [bitfields](features.tsv#L133) | [Prints an assignment to a declared high field after preserving the low byte](../../tools/decompile_normalized_bitfield_store_tests.blood#L36) | Variable value in a 24-bit field |
+| [bitfields](features.tsv#L133) | **Refused** [Rejects writes with incomplete or ambiguous evidence for preserved bits](../../tools/decompile_normalized_bitfield_store_tests.blood#L61) | Checks the emitted C assignment |
+| [bitfields](features.tsv#L133) | [Prints a signed member read after verifying XOR and subtract sign extension](../../tools/decompile_signed_bitfield_bias_tests.blood#L41) | All 256 byte values |
+| [bitfields](features.tsv#L133) | **Refused** [Keeps the explicit arithmetic for an unsigned field](../../tools/decompile_signed_bitfield_bias_tests.blood#L65) | Checks the declaration and sign bit |
 
 ## Windows x64
 
@@ -181,6 +201,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [flags-to-comparisons](features.tsv#L56) | [Recovers signed comparisons after conditional addition, including signed overflow](../../core/decompile/aarch64_cond_compare_order_tests.blood#L33) | Less-than and greater-or-equal tests at 32 and 64 bits |
 | [branchless-conditions](features.tsv#L91) | [Preserves a chain of conditional comparisons from a compiled triangle classifier](../../core/decompile/aarch64_cond_compare_order_tests.blood#L112) | One optimized function with several fallback flag values |
 | [vector-lanes](features.tsv#L106) | [Finds the smallest or largest integer in a vector and clears the rest of the destination](../../tools/decompile_arm64_pairwise_tests.blood#L114) | Signed and unsigned SMINV, SMAXV, UMINV and UMAXV forms |
+| [branchless-conditions](features.tsv#L91) | [Recognizes a conditional negation built from CSETM, EOR and SUB](../../core/decompile/aarch64_masked_negation_tests.blood#L46) | Full-width masks including signed overflow cases |
+| [branchless-conditions](features.tsv#L91) | [Renders a masked register as a choice between the register and zero](../../core/decompile/aarch64_guarded_word_tests.blood#L26) | W and X registers with full-width masks |
+| [branchless-conditions](features.tsv#L91) | **Refused** [Keeps a partial mask when it cannot select a complete register](../../core/decompile/aarch64_guarded_word_tests.blood#L73) | Includes a W mask used by an X operation |
+| [vector-lanes](features.tsv#L106) | [Widens NEON lanes before halving an integer sum or difference](../../tools/decompile_arm64_halving_arithmetic_tests.blood#L35) | Signed and unsigned lanes with optional rounding on addition |
+| [vector-lanes](features.tsv#L106) | **Refused** [Keeps saturating vector operations separate from halving arithmetic](../../tools/decompile_arm64_halving_arithmetic_tests.blood#L116) | Decoded neighboring encodings |
 
 ## Apple Silicon
 

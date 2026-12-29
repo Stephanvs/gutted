@@ -1,0 +1,213 @@
+namespace gutted.ir
+
+priv fn mask_test_rewrite(mut f: Function) {
+    let (values, uses) = factoring_live_uses(f)
+    merge_masked_arms(mut f, values, uses)
+}
+
+priv fn mask_arm_fixture(mut f: Function, source: ValueId, width: u8, mask: u64, reversed: bool, at: u64) -> ValueId {
+    let literal = f.literal(width, mask, f.one_origin(at))
+    f.push(.And, width, if reversed { [literal, source] } else { [source, literal] }, 0, f.one_origin(at + 1))
+}
+
+test "same-source masked arms combine after normalization" {
+    let rules = Rules.new(true)?
+    for width in [1u8, 2, 4, 8] {
+        let first = 0x5555_5555_5555_5555u64 & mask_of(width)
+        let second = 0x3333_3333_3333_3333u64 & mask_of(width)
+        for op in [Op.Or, .Xor] {
+            let f = Function.new(0)
+            let x = f.input(.Parameter(0), width)
+            let left = mask_arm_fixture(mut f, x, width, first, true, 0x10)
+            let right = mask_arm_fixture(mut f, x, width, second, false, 0x20)
+            let root = f.push(op, width, [right, left], 0, f.one_origin(0x30))
+            f.blocks.push(.{ end: .Return { value: .Some(root) } })
+            // Neither the scalar table nor the existing builder rules combine these arms.
+            let before = f.clone().normalize(rules)
+            let before_id = result_of(before)?
+            assert before.op(before_id) == op
+            assert before.op(before.arg(before_id, 0)) == .And && before.op(before.arg(before_id, 1)) == .And
+            let result = f.clone().simplify(rules)
+            let stable = result.clone().simplify(rules)
+            let id = result_of(result)?
+            let expected_mask = if op is .Or { first | second } else { first ^ second }
+            assert result.faults() == [] && stable.faults() == []
+            assert result.op(id) == .And && result.constant(result.arg(id, 1)) == .Some(expected_mask)
+            assert stable.values.len() == result.values.len()
+            assert result.addresses(result.values[id.index].origin) == [0x10, 0x11, 0x20, 0x21, 0x30]
+            let world = World.new()
+            let values: Vec<u64> = if width == 1 { [n for n in 0u64..256] } else { [0, 1, sign_of(width), mask_of(width), 0x0123_4567_89ab_cdef & mask_of(width)] }
+            for n in values {
+                let expected = n & expected_mask
+                assert f.run([n], mut world, 1) == .Returned(.Some(expected))
+                assert result.run([n], mut world, 1) == .Returned(.Some(expected))
+                assert stable.run([n], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+test "masked arm combining refuses different and shifted sources" {
+    let rules = Rules.new(true)?
+    for shifted in [false, true] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 1)
+        let y = f.input(.Parameter(1), 1)
+        let by = f.literal(1, 1, NOWHERE)
+        let other = if shifted { f.push(.Shr, 1, [x, by], 0, NOWHERE) } else { y }
+        let left = mask_arm_fixture(mut f, x, 1, 0x55, false, 0x10)
+        let right = mask_arm_fixture(mut f, other, 1, 0x33, false, 0x20)
+        let root = f.push(.Or, 1, [left, right], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(root) } })
+        let probe = f.clone().normalize(rules)
+        let id = result_of(probe)?
+        mask_test_rewrite(mut probe)
+        assert probe.settled(id) == id
+        let result = f.clone().simplify(rules)
+        assert f.faults() == [] && result.faults() == []
+        let world = World.new()
+        for n in 0u64..256 {
+            let other = if shifted { n >> 1 } else { 0xaau64 }
+            let expected = (n & 0x55) | (other & 0x33)
+            assert result.run([n, 0xaa], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}
+
+test "masked arm combining refuses shared live masks" {
+    let rules = Rules.new(true)?
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    let left = mask_arm_fixture(mut f, x, 1, 0x55, false, 0x10)
+    let duplicate = mask_arm_fixture(mut f, x, 1, 0x55, false, 0x40)
+    let right = mask_arm_fixture(mut f, x, 1, 0x33, false, 0x20)
+    let joined = f.push(.Or, 1, [left, right], 0, NOWHERE)
+    let root = f.push(.Xor, 1, [joined, duplicate], 0, NOWHERE)
+    f.blocks.push(.{ end: .Return { value: .Some(root) } })
+    let probe = f.clone().normalize(rules)
+    let id = probe.arg(result_of(probe)?, 0)
+    assert probe.op(id) == .Or
+    assert probe.arg(id, 0) == probe.arg(result_of(probe)?, 1)
+    mask_test_rewrite(mut probe)
+    assert probe.settled(id) == id
+    let result = f.clone().simplify(rules)
+    assert f.faults() == [] && result.faults() == []
+    let world = World.new()
+    for n in 0u64..256 {
+        let expected = ((n & 0x55) | (n & 0x33)) ^ (n & 0x55)
+        assert result.run([n], mut world, 1) == .Returned(.Some(expected))
+    }
+}
+
+test "masked arm combining retains volatile read and store order" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let load = f.push(.Load, 1, [address], 0, f.one_origin(0x30))
+    let stored = f.literal(1, 0xa5, NOWHERE)
+    let store = f.push(.Store, 0, [address, stored], 0, f.one_origin(0x34))
+    let after_load = f.push(.Load, 1, [address], 0, f.one_origin(0x38))
+    for effect in [load, store, after_load] { f.mark_volatile(effect) }
+    let left = mask_arm_fixture(mut f, load, 1, 0x55, false, 0x10)
+    let right = mask_arm_fixture(mut f, load, 1, 0x33, false, 0x20)
+    let joined = f.push(.Or, 1, [left, right], 0, NOWHERE)
+    let root = f.push(.Xor, 1, [joined, after_load], 0, NOWHERE)
+    f.blocks.push(.{ effects: [load, store, after_load], end: .Return { value: .Some(root) } })
+    let result = f.clone().simplify(Rules.new(true)?)
+    assert f.faults() == [] && result.faults() == []
+    assert result.blocks[0].effects.len() == 3
+    let before = World.new()
+    let after = World.new()
+    before.trace_limit = 3
+    after.trace_limit = 3
+    before.store(16, 1, 0xff)
+    after.store(16, 1, 0xff)
+    assert f.run([16], mut before, 1) == .Returned(.Some(0xd2))
+    assert result.run([16], mut after, 1) == .Returned(.Some(0xd2))
+    assert before.trace == after.trace && after.trace.len() == 3 && !after.trace_overflow
+    assert [event.instruction for event in after.trace] == [.Some(0x30u64), .Some(0x34), .Some(0x38)]
+}
+
+test "masked arm combining refuses unsupported and mismatched widths" {
+    for wide in [false, true] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 1)
+        let left = mask_arm_fixture(mut f, x, 1, 0x55, false, 0x10)
+        // This malformed-width fixture tests the guard directly, without running IR verification.
+        let other = if wide { f.input(.Parameter(1), 2) } else { x }
+        let right = mask_arm_fixture(mut f, other, if wide { 2 } else { 1 }, 0x33, false, 0x20)
+        let root = f.push(.Or, if wide { 1 } else { 16 }, [left, right], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(root) } })
+        mask_test_rewrite(mut f)
+        assert f.settled(root) == root
+    }
+}
+
+test "masked arm combining leaves valid sixteen-byte values alone" {
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 16)
+    let left = mask_arm_fixture(mut f, x, 16, 0x55, false, 0x10)
+    let right = mask_arm_fixture(mut f, x, 16, 0x33, false, 0x20)
+    let root = f.push(.Or, 16, [left, right], 0, NOWHERE)
+    f.blocks.push(.{ end: .Return { value: .Some(root) } })
+    assert f.faults() == []
+    mask_test_rewrite(mut f)
+    assert f.settled(root) == root
+}
+
+test "mask factoring preserves unknown sources and source origins" {
+    for derived in [false, true] {
+        let f = Function.new(0)
+        let unknown = f.push(.Unknown, 1, [], 0, f.one_origin(0x08))
+        let one = f.literal(1, 1, NOWHERE)
+        let source = if derived { f.push(.Add, 1, [unknown, one], 0, NOWHERE) } else { unknown }
+        let left = mask_arm_fixture(mut f, source, 1, 0x55, false, 0x10)
+        let right = mask_arm_fixture(mut f, source, 1, 0x33, false, 0x20)
+        let root = f.push(.Or, 1, [left, right], 0, f.one_origin(0x30))
+        f.blocks.push(.{ end: .Return { value: .Some(root) } })
+        assert f.faults() == []
+        mask_test_rewrite(mut f)
+        assert f.settled(root) == root
+        assert f.addresses(f.values[unknown.index].origin) == [0x08]
+    }
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    f.values[x.index].origin = f.one_origin(0x08)
+    let left = mask_arm_fixture(mut f, x, 1, 0x55, false, 0x10)
+    let right = mask_arm_fixture(mut f, x, 1, 0xaa, false, 0x20)
+    let root = f.push(.Or, 1, [left, right], 0, f.one_origin(0x30))
+    f.blocks.push(.{ end: .Return { value: .Some(root) } })
+    mask_test_rewrite(mut f)
+    assert f.settled(root) == root && f.addresses(f.values[x.index].origin) == [0x08]
+}
+
+test "scale and mask factoring cooperate on independent values" {
+    let rules = Rules.new(true)?
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    let y = f.input(.Parameter(1), 1)
+    let z = f.input(.Parameter(2), 1)
+    let three = f.literal(1, 3, NOWHERE)
+    let a = f.push(.Mul, 1, [x, three], 0, NOWHERE)
+    let b = f.push(.Mul, 1, [y, three], 0, NOWHERE)
+    let scaled = f.push(.Sub, 1, [a, b], 0, NOWHERE)
+    let low = mask_arm_fixture(mut f, z, 1, 0x55, false, 0x10)
+    let high = mask_arm_fixture(mut f, z, 1, 0x33, false, 0x20)
+    let masked = f.push(.Or, 1, [low, high], 0, NOWHERE)
+    let root = f.push(.Xor, 1, [scaled, masked], 0, NOWHERE)
+    f.blocks.push(.{ end: .Return { value: .Some(root) } })
+    let result = f.clone().simplify(rules)
+    let stable = result.clone().simplify(rules)
+    let id = result_of(result)?
+    assert f.faults() == [] && result.faults() == [] && stable.faults() == []
+    assert result.op(id) == .Xor && result.op(result.arg(id, 0)) == .Mul && result.op(result.arg(id, 1)) == .And
+    assert result.constant(result.arg(result.arg(id, 1), 1)) == .Some(0x77)
+    assert stable.values.len() == result.values.len()
+    let world = World.new()
+    for a in 0u64..256 {
+        for b in [0u64, 1, 0x80, 0xff] {
+            let expected = (a.wrapping_sub(b).wrapping_mul(3) & 0xff) ^ (a & 0x77)
+            assert result.run([a, b, a], mut world, 1) == .Returned(.Some(expected))
+            assert stable.run([a, b, a], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}

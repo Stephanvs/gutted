@@ -1,0 +1,127 @@
+namespace gutted.tools.decompile
+
+test "x86-64 SSE2 packs saturate in destination-first lane order" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let xmm1 = opened.processor.register_named("XMM1") ?? fail NotFound {}
+        let xmm2 = opened.processor.register_named("XMM2") ?? fail NotFound {}
+        let (right, out) = (0x3000u64, 0x4000u64)
+        let upper = 0x0f1e_2d3c_4b5a_6978u64
+        for (opcode, lane, signed) in [(0x63u8, 1u64, true), (0x6b, 2, true), (0x67, 1, false)] {
+            let forms: [(Vec<u8>, bool, bool); 4] = [
+                ([0x66, 0x0f, opcode, 0xca], false, false),                    // xmm1,xmm2
+                ([0x66, 0x0f, opcode, 0xc9], false, true),                     // xmm1,xmm1
+                ([0x66, 0x0f, opcode, 0x0e], true, false),                     // xmm1,[rsi]
+                ([0x66, 0x0f, opcode, 0x0d, 0xf8, 0x1f, 0, 0], true, false),  // xmm1,[0x3000]
+            ]
+            let bits = 8 * lane
+            let source_bits = 2 * bits
+            let source_sign = 1i64 << (source_bits.to_i64() - 1)
+            let source_mask = (1i64 << source_bits.to_i64()) - 1
+            let sign = 1i64 << (bits.to_i64() - 1)
+            let mask = (1i64 << bits.to_i64()) - 1
+            let minimum = if signed { -sign } else { 0 }
+            let maximum = if signed { sign - 1 } else { mask }
+            let cases: [i64; 16] = [
+                -source_sign, source_sign - 1, minimum - 1, minimum,
+                minimum + 1, maximum - 1, maximum, maximum + 1,
+                -1, 0, 1, 5, 23, 63, 117, 3,
+            ]
+            for (instruction, memory, aliases) in forms {
+                let bytes = instruction.clone()
+                bytes.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x0a,                   // movdqu [rdx],xmm1
+                    0xc4, 0xe3, 0x7d, 0x19, 0x4a, 0x10, 0x01, // vextractf128 [rdx+16],ymm1,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc8,             // movq rax,xmm1
+                    0xc3,
+                ])
+                let byte = gutted.model.Type.Integer { size: 1, signed: false }
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                        .{ name: "right", of: .Pointer(.Const(byte.clone())) },
+                        .{ name: "out", of: .Pointer(move byte) },
+                    ],
+                })
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty()
+                    for sample in [0u64, 4, 9, 13] {
+                        let lhs = [0u64; 2]
+                        let rhs = [0u64; 2]
+                        let low = 0u64
+                        let high = 0u64
+                        let per_word = 64 / source_bits
+                        for i in 0u64..2 * per_word {
+                            let a = cases[(sample + i) % cases.len()]
+                            let b = cases[(sample + 7 + 3 * i) % cases.len()]
+                            let word = i / per_word
+                            let at = (i % per_word) * source_bits
+                            lhs[word] |= (a & source_mask).to_u64() << at
+                            rhs[word] |= (b & source_mask).to_u64() << at
+                            let actual_rhs = if aliases { a } else { b }
+                            let a_sat = std.num.max(minimum, std.num.min(maximum, a))
+                            let b_sat = std.num.max(minimum, std.num.min(maximum, actual_rhs))
+                            low |= (a_sat & mask).to_u64() << (bits * i)
+                            high |= (b_sat & mask).to_u64() << (bits * i)
+                        }
+                        let registers = [
+                            (xmm1.offset, lhs[0]), (xmm1.offset + 8, lhs[1]),
+                            (xmm1.offset + 16, upper), (xmm1.offset + 24, ~upper),
+                            (xmm2.offset, rhs[0]), (xmm2.offset + 8, rhs[1]),
+                        ]
+                        let inputs = x86_vector_fixture_inputs(f, d.convention, [0, right, out], registers)
+                        let world = gutted.ir.World.new()
+                        world.trace_limit = 16
+                        world.store(right, 8, rhs[0])
+                        world.store(right + 8, 8, rhs[1])
+                        world.store(out - 1, 1, 0x76)
+                        world.store(out, 8, ~low)
+                        world.store(out + 8, 8, ~high)
+                        world.store(out + 16, 8, ~upper)
+                        world.store(out + 24, 8, upper)
+                        world.store(out + 32, 1, 0x67)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(low))
+                        assert world.load(out, 8) == low && world.load(out + 8, 8) == high
+                        assert world.load(out + 16, 8) == upper && world.load(out + 24, 8) == ~upper
+                        assert world.load(out - 1, 1) == 0x76 && world.load(out + 32, 1) == 0x67
+                        let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(0x1000)]
+                        assert !world.trace_overflow
+                        if memory {
+                            assert reads.len() == 1 && reads[0].address == right && reads[0].width == 16
+                            assert world.trace[0] == reads[0]
+                        } else { assert reads.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "x86-64 legacy signed pack lifting declines MMX, VEX, EVEX and PACKUSDW" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let forms: [([u8], str); 7] = [
+            (b"\x0f\x63\xca", "packsswb"),
+            (b"\x0f\x6b\xca", "packssdw"),
+            (b"\xc5\xf1\x63\xc2", "vpacksswb_avx"),
+            (b"\xc5\xf5\x6b\xc2", "vpackssdw_avx2"),
+            (b"\xc5\xf1\x67\xc2", "vpackuswb_avx"),
+            (b"\x62\xf1\x75\x09\x63\xc2", "vpacksswb_avx512vl"),
+            (b"\x66\x0f\x38\x2b\xca", "packusdw"),
+        ]
+        for (instruction, name) in forms {
+            let bytes = instruction.to_vec()
+            bytes.push(0xc3)
+            let program = wide_x86_fragment(move bytes, .{ result: .Void, parameters: [] })
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            assert f.values.any({ v => v.op is .Named && f.names[v.number] == name })
+            assert troubles.any({ trouble => trouble.what.contains(name) })
+        }
+    }
+}

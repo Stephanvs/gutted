@@ -1,0 +1,322 @@
+namespace gutted.ir
+
+priv fn factor_test_rewrite(mut f: Function) -> bool {
+    let (values, uses) = factoring_live_uses(f)
+    factor_equal_scales(mut f, values, uses)
+}
+
+priv fn factor_test_operand(mut f: Function, source: ValueId, op: Op, number: u64, reversed: bool, at: u64) -> ValueId {
+    let width = f.width(source)
+    let literal = f.literal(width, number, f.one_origin(at))
+    f.push(op, width, if reversed { [literal, source] } else { [source, literal] }, 0, f.one_origin(at + 4))
+}
+
+test "equal constant shifts and products factor across wrapping addition and subtraction" {
+    let rules = Rules.new(true)?
+    for width in [1u8, 2, 4, 8] {
+        let boundary = 8 * width.to_u64() - 1
+        let mask = mask_of(width)
+        for (op, left_op, right_op, left_number, right_number, factor) in [
+            (Op.Add, Op.Shl, Op.Shl, 3u64, 3u64, 8u64),
+            (.Sub, .Shl, .Mul, boundary, 1u64 << boundary, 1u64 << boundary),
+            (.Sub, .Mul, .Mul, mask - 2, mask - 2, mask - 2),
+        ] {
+            let f = Function.new(32)
+            let x = f.input(.Parameter(0), width)
+            let y = f.input(.Parameter(1), width)
+            f.values[x.index].origin = f.one_origin(0x08)
+            f.values[y.index].origin = f.one_origin(0x0c)
+            let left = factor_test_operand(mut f, x, left_op, left_number, left_op == .Mul, 0x10)
+            let right = factor_test_operand(mut f, y, right_op, right_number, right_op == .Mul, 0x18)
+            let result = f.push(op, width, [left, right], 0, f.one_origin(0x20))
+            f.blocks.push(.{ end: .Return { value: .Some(result) } })
+
+            // The preexisting builder keeps the distinct scaled terms.
+            let baseline = f.clone().normalize(rules)
+            assert baseline.op(result_of(baseline)?) == op
+            let reduced = f.clone().simplify(rules)
+            let stable = reduced.clone().simplify(rules)
+            assert f.faults() == [] && reduced.faults() == [] && stable.faults() == []
+            let id = result_of(reduced)?
+            let combined = reduced.arg(id, 0)
+            let a = reduced.arg(combined, 0)
+            let c = reduced.arg(combined, 1)
+            assert reduced.values.len() == 5 && stable.values.len() == 5
+            assert reduced.op(id) == .Mul && stable.op(result_of(stable)?) == .Mul && reduced.width(id) == width
+            assert reduced.constant(reduced.arg(id, 1)) == .Some(factor) && reduced.op(combined) == op
+            assert reduced.addresses(reduced.values[a.index].origin) == [0x08]
+            assert reduced.addresses(reduced.values[c.index].origin) == [0x0c]
+            assert reduced.addresses(reduced.values[id.index].origin) == [0x10, 0x14, 0x18, 0x1c, 0x20]
+
+            let world = World.new()
+            let values: Vec<u64> = if width == 1 { [n for n in 0u64..256] } else { [0, 1, factor, mask - 1, mask] }
+            for a in values {
+                for c in [0u64, 1, sign_of(width), mask] {
+                    let combined = if op == .Add { a.wrapping_add(c) } else { a.wrapping_sub(c) }
+                    let expected = Outcome.Returned(.Some(combined.wrapping_mul(factor) & mask))
+                    assert f.run([a, c], mut world, 1) == expected
+                    assert reduced.run([a, c], mut world, 1) == expected
+                }
+            }
+        }
+    }
+}
+
+
+test "equal-scale factoring requires matching literal multipliers and an in-range shift" {
+    let rules = Rules.new(true)?
+    for (right_op, number, dynamic) in [(Op.Mul, 4u64, false), (.Shl, 8, false), (.Shl, 3, true)] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 1)
+        let y = f.input(.Parameter(1), 1)
+        let count = if dynamic { f.input(.Parameter(2), 1) } else { f.push(.Constant, 1, [], number, NOWHERE) }
+        let left = factor_test_operand(mut f, x, .Mul, 8, false, 0x10)
+        let right = f.push(right_op, 1, [y, count], 0, NOWHERE)
+        let id = f.push(.Sub, 1, [left, right], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(id) } })
+        let reduced = f.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == []
+        let world = World.new()
+        let .Returned(.Some(value)) = f.run([1, 1, 2], mut world, 1) else { fail NotFound {} }
+        assert value != 0 && reduced.run([1, 1, 2], mut world, 1) == .Returned(.Some(value))
+    }
+}
+
+
+test "equal-scale factoring retains both volatile reads separated by a store" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let first = f.push(.Load, 4, [address], 0, f.one_origin(0x30))
+    let four = f.push(.Constant, 4, [], 4, NOWHERE)
+    let store = f.push(.Store, 0, [address, four], 0, f.one_origin(0x34))
+    let second = f.push(.Load, 4, [address], 0, f.one_origin(0x38))
+    for effect in [first, store, second] { f.mark_volatile(effect) }
+    let left = factor_test_operand(mut f, first, .Shl, 3, false, 0x10)
+    let right = factor_test_operand(mut f, second, .Mul, 8, false, 0x18)
+    let result = f.push(.Sub, 4, [left, right], 0, f.one_origin(0x20))
+    f.blocks.push(.{ effects: [first, store, second], end: .Return { value: .Some(result) } })
+
+    let reduced = f.clone().simplify(Rules.new(true)?)
+    let id = result_of(reduced)?
+    let effects = reduced.blocks[0].effects
+    assert f.faults() == [] && reduced.faults() == [] && effects.len() == 3
+    assert reduced.op(id) == .Mul && reduced.op(reduced.arg(id, 0)) == .Sub
+    assert reduced.args(reduced.arg(id, 0)).eq([effects[0], effects[2]])
+    let before = World.new()
+    let after = World.new()
+    before.trace_limit = 3
+    after.trace_limit = 3
+    before.store(16, 4, 9)
+    after.store(16, 4, 9)
+    assert f.run([16], mut before, 1) == .Returned(.Some(40))
+    assert reduced.run([16], mut after, 1) == .Returned(.Some(40))
+    assert before.trace == after.trace && after.trace.len() == 3 && !after.trace_overflow
+    assert [event.instruction for event in after.trace] == [.Some(0x30u64), .Some(0x34), .Some(0x38)]
+}
+
+
+test "equal-scale factoring refuses a live shared product" {
+    let rules = Rules.new(true)?
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    let y = f.input(.Parameter(1), 1)
+    let left = factor_test_operand(mut f, x, .Mul, 3, false, 0x10)
+    let right = factor_test_operand(mut f, y, .Mul, 3, false, 0x18)
+    let difference = f.push(.Sub, 1, [left, right], 0, NOWHERE)
+    let result = f.push(.Xor, 1, [difference, left], 0, NOWHERE)
+    f.blocks.push(.{ end: .Return { value: .Some(result) } })
+    let normalized = f.clone().normalize(rules)
+    let root = result_of(normalized)?
+    let difference = normalized.arg(root, 0)
+    assert normalized.op(difference) == .Sub
+    assert !factor_test_rewrite(mut normalized)
+    assert normalized.settled(difference) == difference
+    let reduced = f.clone().simplify(rules)
+    assert f.faults() == [] && reduced.faults() == []
+    let world = World.new()
+    for a in 0u64..256 {
+        for c in [0u64, 1, 0x80, 0xff] {
+            let expected = (a.wrapping_mul(3).wrapping_sub(c.wrapping_mul(3)) ^ a.wrapping_mul(3)) & 0xff
+            assert f.run([a, c], mut world, 1) == .Returned(.Some(expected))
+            assert reduced.run([a, c], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}
+
+
+test "equal-scale factoring counts uses after common products are interned" {
+    let rules = Rules.new(true)?
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    let y = f.input(.Parameter(1), 1)
+    let left = factor_test_operand(mut f, x, .Mul, 3, false, 0x10)
+    let duplicate = factor_test_operand(mut f, x, .Mul, 3, false, 0x20)
+    let right = factor_test_operand(mut f, y, .Mul, 3, false, 0x18)
+    let difference = f.push(.Sub, 1, [left, right], 0, NOWHERE)
+    let result = f.push(.Xor, 1, [difference, duplicate], 0, NOWHERE)
+    f.blocks.push(.{ end: .Return { value: .Some(result) } })
+    let normalized = f.clone().normalize(rules)
+    let root = result_of(normalized)?
+    let difference = normalized.arg(root, 0)
+    assert normalized.op(difference) == .Sub
+    assert normalized.arg(difference, 0) == normalized.arg(root, 1)
+    assert !factor_test_rewrite(mut normalized)
+    assert normalized.settled(difference) == difference
+    let reduced = f.clone().simplify(rules)
+    assert f.faults() == [] && reduced.faults() == []
+    let world = World.new()
+    for a in [0u64, 1, 0x7f, 0x80, 0xff] {
+        for c in [0u64, 1, 0x80, 0xff] {
+            assert reduced.run([a, c], mut world, 1) == f.run([a, c], mut world, 1)
+        }
+    }
+}
+
+
+
+test "equal-scale factoring preserves signed interpretations after wrapping" {
+    let rules = Rules.new(true)?
+    for width in [1u8, 2, 4, 8] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), width)
+        let y = f.input(.Parameter(1), width)
+        let left = factor_test_operand(mut f, x, .Mul, mask_of(width) - 2, false, 0x10)
+        let right = factor_test_operand(mut f, y, .Mul, mask_of(width) - 2, false, 0x18)
+        let difference = f.push(.Sub, width, [left, right], 0, NOWHERE)
+        let zero = f.literal(width, 0, NOWHERE)
+        let negative = f.push(.SignedLess, 1, [difference, zero], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(negative) } })
+        let reduced = f.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == []
+        let world = World.new()
+        for a in [0u64, 1, sign_of(width) - 1, sign_of(width), mask_of(width)] {
+            for c in [0u64, 1, sign_of(width), mask_of(width)] {
+                let bits = a.wrapping_sub(c).wrapping_mul(mask_of(width) - 2) & mask_of(width)
+                let expected = if bits & sign_of(width) != 0 { 1u64 } else { 0u64 }
+                assert f.run([a, c], mut world, 1) == .Returned(.Some(expected))
+                assert reduced.run([a, c], mut world, 1) == .Returned(.Some(expected))
+            }
+        }
+    }
+}
+
+
+test "factoring leaves unknown and derived sources alone" {
+    for derived in [false, true] {
+        let f = Function.new(0)
+        let unknown = f.push(.Unknown, 1, [], 0, f.one_origin(0x10))
+        let one = f.literal(1, 1, NOWHERE)
+        let source = if derived { f.push(.Add, 1, [unknown, one], 0, NOWHERE) } else { unknown }
+        let y = f.input(.Parameter(0), 1)
+        let three = f.literal(1, 3, NOWHERE)
+        let a = f.push(.Mul, 1, [source, three], 0, NOWHERE)
+        let b = f.push(.Mul, 1, [y, three], 0, NOWHERE)
+        let root = f.push(.Sub, 1, [a, b], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(root) } })
+        assert f.faults() == []
+        assert !factor_test_rewrite(mut f)
+        assert f.settled(root) == root
+    }
+}
+
+test "equal-scale factoring refuses signed high products and arithmetic shifts" {
+    let rules = Rules.new(true)?
+    for op in [Op.SignedMulHigh, .MulHigh, .Sar, .Shr] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 1)
+        let y = f.input(.Parameter(1), 1)
+        let left = factor_test_operand(mut f, x, op, 3, false, 0x10)
+        let right = factor_test_operand(mut f, y, op, 3, false, 0x18)
+        let result = f.push(.Sub, 1, [left, right], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(result) } })
+        let probe = f.clone()
+        assert !factor_test_rewrite(mut probe)
+        assert probe.settled(result) == result
+        let reduced = f.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == []
+        let world = World.new()
+        for a in [0u64, 1, 0x7f, 0x80, 0xff] {
+            for c in [0u64, 1, 0x80, 0xff] {
+                assert reduced.run([a, c], mut world, 1) == f.run([a, c], mut world, 1)
+            }
+        }
+    }
+}
+
+
+test "equal-scale factoring refuses sixteen-byte values and mismatched widths" {
+    for wide in [false, true] {
+        let f = Function.new(0)
+        let width: u8 = if wide { 1 } else { 16 }
+        let x = f.input(.Parameter(0), width)
+        let y = f.input(.Parameter(1), if wide { 2 } else { width })
+        let left = factor_test_operand(mut f, x, .Mul, 3, false, 0x10)
+        let right = factor_test_operand(mut f, y, .Mul, 3, false, 0x18)
+        let root = f.push(.Sub, width, [left, right], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(root) } })
+        // The mixed-width case deliberately tests the guard before IR validation.
+        if !wide { assert f.faults() == [] }
+        assert !factor_test_rewrite(mut f)
+        assert f.settled(root) == root
+    }
+}
+
+test "scale factoring reports whether it rewrote the graph" {
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    let y = f.input(.Parameter(1), 1)
+    let left = factor_test_operand(mut f, x, .Mul, 3, false, 0x10)
+    let right = factor_test_operand(mut f, y, .Mul, 3, false, 0x18)
+    let root = f.push(.Sub, 1, [left, right], 0, f.one_origin(0x20))
+    f.blocks.push(.{ end: .Return { value: .Some(root) } })
+    assert factor_test_rewrite(mut f)
+    assert f.settled(root) != root
+    let empty = Function.new(0)
+    let value = empty.input(.Parameter(0), 1)
+    empty.blocks.push(.{ end: .Return { value: .Some(value) } })
+    assert !factor_test_rewrite(mut empty)
+}
+
+test "a scaled value used by a volatile store is not factored" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let x = f.input(.Parameter(1), 4)
+    let y = f.input(.Parameter(2), 4)
+    f.values[x.index].origin = f.one_origin(0x08)
+    f.values[y.index].origin = f.one_origin(0x0c)
+    let left = factor_test_operand(mut f, x, .Mul, 3, false, 0x10)
+    let right = factor_test_operand(mut f, y, .Mul, 3, false, 0x18)
+    let store = f.push(.Store, 0, [address, left], 0, f.one_origin(0x30))
+    f.mark_volatile(store)
+    let difference = f.push(.Sub, 4, [left, right], 0, f.one_origin(0x20))
+    f.blocks.push(.{ effects: [store], end: .Return { value: .Some(difference) } })
+    assert !factor_test_rewrite(mut f)
+    assert f.settled(difference) == difference
+    assert f.addresses(f.values[left.index].origin) == [0x14]
+    assert f.addresses(f.values[right.index].origin) == [0x1c]
+    assert f.addresses(f.values[difference.index].origin) == [0x20]
+    assert f.addresses(f.values[store.index].effect_origin) == [0x30]
+    assert f.addresses(f.values[x.index].origin) == [0x08]
+    assert f.addresses(f.values[y.index].origin) == [0x0c]
+    let reduced = f.clone().simplify(Rules.new(true)?)
+    assert f.faults() == [] && reduced.faults() == []
+    let id = result_of(reduced)?
+    assert reduced.op(id) == .Sub
+    let stored = reduced.arg(reduced.blocks[0].effects[0], 1)
+    assert reduced.op(stored) == .Mul && reduced.arg(id, 0) == stored
+    assert reduced.addresses(reduced.values[stored.index].origin) == [0x14]
+    assert reduced.addresses(reduced.values[reduced.arg(stored, 0).index].origin) == [0x08]
+    let other = reduced.arg(id, 1)
+    assert reduced.op(other) == .Mul && reduced.addresses(reduced.values[other.index].origin) == [0x1c]
+    assert reduced.addresses(reduced.values[reduced.arg(other, 0).index].origin) == [0x0c]
+    assert reduced.addresses(reduced.values[id.index].origin) == [0x20]
+    assert reduced.addresses(reduced.values[reduced.blocks[0].effects[0].index].effect_origin) == [0x30]
+    let before = World.new()
+    let after = World.new()
+    before.trace_limit = 1
+    after.trace_limit = 1
+    assert f.run([16, 9, 4], mut before, 1) == .Returned(.Some(15))
+    assert reduced.run([16, 9, 4], mut after, 1) == .Returned(.Some(15))
+    assert before.trace == after.trace && after.trace.len() == 1 && !after.trace_overflow
+    assert [event.instruction for event in after.trace] == [.Some(0x30u64)]
+}
