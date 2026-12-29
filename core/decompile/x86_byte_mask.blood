@@ -1,0 +1,92 @@
+namespace gutted.decompile
+
+/// The decoded vector width and register numbers of a canonical PMOVMSKB or VPMOVMSKB encoding.
+priv fn x86_byte_mask_encoding(bytes: [u8]) -> Option<(u32, u8, u8)> {
+    let count = bytes.len()
+    if !(count is 4 | 5) || bytes[count - 2] != 0xd7 || bytes[count - 1] < 0xc0 { return .None }
+    let (width, rex) = match bytes[0] {
+        0x66 if count == 4 && bytes[1] == 0x0f => (16u32, 0u8),
+        0x66 if count == 5 && (bytes[1] & 0xf0) == 0x40 && bytes[2] == 0x0f => (16u32, bytes[1]),
+        0xc5 if count == 4 && (bytes[1] & 0x7b) == 0x79 =>
+            (if bytes[1] & 4 == 0 { 16u32 } else { 32u32 }, (~bytes[1] >> 5) & 4),
+        0xc4 if count == 5 && (bytes[1] & 0x1f) == 1 && (bytes[2] & 0x7b) == 0x79 =>
+            (if bytes[2] & 4 == 0 { 16u32 } else { 32u32 }, (~bytes[1] >> 5) & 5),
+        _ => return .None,
+    }
+    let modrm = bytes[count - 1]
+    let source = (modrm & 7) | ((rex & 1) << 3)
+    let dest = ((modrm >> 3) & 7) | ((rex & 4) << 1)
+    .Some((width, source, dest))
+}
+
+/// Read the vector as independent 64-bit register words and put the sign of
+/// byte i in bit i of the 32-bit mask.
+priv fn lower_x86_byte_mask(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64, bytes: [u8]) {
+    let (width, source_index, dest_index) = x86_byte_mask_encoding(bytes) ?? return
+    let vector = if width == 16 { "XMM" } else { "YMM" }
+    let source = p.register_named("$vector$source_index") ?? return
+    let gprs = ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"]
+    let dest_name = if dest_index < 8 { gprs[dest_index.to_u64()].clone() } else { "R${dest_index}D" }
+    let dest = p.register_named(dest_name) ?? return
+    if source.size != width || dest.size != 4 || dest.space != source.space { return }
+
+    let end = code.ops.len()
+    if first > end || end - first < 11 { return }
+    let extension = code.ops[end - 1]
+    let result = code.ops[end - 2]
+    let wide_dest = gutted.pcode.Varnode { size: 8, ..dest }
+    let result_op: gutted.pcode.Opcode = if width == 16 { .IntZeroExtend } else { .Copy }
+    if extension.opcode != .IntZeroExtend || extension.output != .Some(wide_dest) || code.inputs(extension) != [dest] ||
+        result.opcode != result_op || result.output != .Some(dest) { return }
+
+    // Reuse two disjoint temporaries from the original per-byte shifts.
+    let first_shift = code.ops[first + 2]
+    let next_shift = code.ops[first + 8]
+    let first_args = code.inputs(first_shift)
+    let next_args = code.inputs(next_shift)
+    let a = first_shift.output ?? return
+    let b = next_shift.output ?? return
+    let spaces = p.spaces()
+    if first_shift.opcode != .IntRight || next_shift.opcode != .IntRight ||
+        first_args.len() != 2 || next_args.len() != 2 || first_args[0] != source || next_args[0] != source ||
+        first_args[1] != x86_byte_mask_constant(4, 7) || next_args[1] != x86_byte_mask_constant(4, 15) ||
+        a.space != b.space || a.space.index >= spaces.len() || spaces[a.space.index].kind != .Unique ||
+        a.size != width || b.size != width || std.num.max(a.offset, b.offset) > std.u64.MAX - 7 ||
+        std.num.max(a.offset, b.offset) - std.num.min(a.offset, b.offset) < 8 { return }
+    for i in first..end {
+        let op = code.ops[i]
+        if op.address != extension.address || op.index.to_u64() != i - first { return }
+        if i >= end - 2 { continue }
+        let output = op.output ?? return
+        if output.space != a.space ||
+            !(op.opcode is .IntAnd | .IntOr | .IntRight | .IntLeft | .SubPiece | .IntZeroExtend | .Copy) { return }
+    }
+    let word = gutted.pcode.Varnode { size: 8, ..a }
+    let part = gutted.pcode.Varnode { size: 4, ..b }
+
+    // The mask leaves bit 7 in every byte. Multiplication places those eight
+    // bits in order in the high byte, with other terms below it or past bit 63.
+    let signs = x86_byte_mask_constant(8, 0x8080_8080_8080_8080)
+    let pack = x86_byte_mask_constant(8, 0x0002_0408_1020_4081)
+    let shift = x86_byte_mask_constant(4, 56)
+    let low = x86_byte_mask_constant(4, 0)
+    let at = extension.address
+    code.truncate(first)
+    for i in 0u64..width.to_u64() / 8 {
+        let index = (code.ops.len() - first).to_u32()
+        let input = gutted.pcode.Varnode { offset: source.offset + 8 * i, size: 8, ..source }
+        code.push(.IntAnd, at, index, .Some(word), [input, signs])
+        code.push(.IntMult, at, index + 1, .Some(word), [word, pack])
+        code.push(.IntRight, at, index + 2, .Some(word), [word, shift])
+        code.push(.SubPiece, at, index + 3, .Some(if i == 0 { dest } else { part }), [word, low])
+        if i != 0 {
+            code.push(.IntLeft, at, index + 4, .Some(part), [part, x86_byte_mask_constant(4, 8 * i)])
+            code.push(.IntOr, at, index + 5, .Some(dest), [dest, part])
+        }
+    }
+    code.push(.IntZeroExtend, at, (code.ops.len() - first).to_u32(), .Some(wide_dest), [dest])
+}
+
+priv fn x86_byte_mask_constant(size: u32, offset: u64) -> gutted.pcode.Varnode {
+    gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size, offset }
+}

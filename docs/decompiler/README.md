@@ -178,7 +178,13 @@ On A32, Gutted can lift the D-register forms of `VCNT.8`, unsigned `VPADDL`, `VA
 
 For AArch64 [conditional comparisons](../../core/decompile/aarch64_cond_compare_tests.blood), `CCMP` and `CCMN` test the incoming flags before setting new ones. Gutted keeps that condition and selects the four resulting flags from the comparison or the instruction's fallback bits. The recovered expression can use those flags without a separate branch.
 
+For [`CINC`](../../core/decompile/aarch64_cond_increment_tests.blood), Gutted adds one when the condition holds and zero otherwise. The addition wraps at 32 or 64 bits and preserves the flags. In [NEON `SDOT` and `UDOT`](../../tools/decompile_arm64_dot_tests.blood), each group of four byte products contributes to its own 32-bit accumulator. The vector forms handle both signed and unsigned bytes. Indexed operands and bfloat operations still produce warnings.
+
+On Linux, Windows and Intel macOS, [scalar SSE and AVX arithmetic](../../tools/decompile_x64_scalar_arithmetic_tests.blood) can appear as plain C. For example, both `ADDSD xmm0, xmm1` and `VADDSD xmm0, xmm0, xmm1` can produce `return a + b;` for two `double` arguments.
+
 On x86-64, legacy SSE2 [`PSADBW`](../../tools/decompile_psadbw_x86_tests.blood) computes two independent sums of absolute byte differences. Each group of eight bytes gives one zero-padded 64-bit result. The upper half of the YMM register stays unchanged. AVX [half-register moves](../../tools/decompile_avx_half_moves_tests.blood) combine two 64-bit lanes, clear the upper register bytes on a vector write and transfer just eight bytes on a memory write.
+
+[`VPSADBW`](../../tools/decompile_vpsadbw_x86_tests.blood) computes two sums for XMM and four for YMM, then clears the unused upper words. The 32-byte memory form remains unmodeled. [`PMOVMSKB` and `VPMOVMSKB`](../../tools/decompile_pmovmskb_x86_tests.blood) collect the high bit of each byte in order. The 128-bit [AVX immediate shuffles](../../tools/decompile_avx_shuffle_tests.blood) preserve the original source lanes even when the destination aliases the source. A memory source produces one 16-byte read.
 
 When A32 loads masks from a literal pool, the C view can use the values of immutable file-backed words. The IR retains the loads. The machine checker verifies each PC-relative word load against its instruction, effective address and bytes in the file and mapped image.
 

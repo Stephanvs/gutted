@@ -1,0 +1,88 @@
+namespace gutted.tools.decompile
+
+test "x86-64 VEX.128 immediate shuffles select lanes with aliased registers and one memory read" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let xmm8 = opened.processor.register_named("XMM8") ?? fail NotFound {}
+        let upper = [(xmm8.offset + 16, 0x1122_3344_5566_7788u64), (xmm8.offset + 24, 0x8877_6655_4433_2211u64)]
+        let (left, right, out) = (0x2000u64, 0x3000u64, 0x4000u64)
+        let (low, high) = (0x4004_3003_2002_1001u64, 0x8008_7007_6006_5005u64)
+        let (other_low, other_high) = (0xdead_beef_a123_4567u64, 0x0fed_cba9_8765_4321u64)
+        let cases: [(u8, u8, u64, u64); 5] = [
+            (0x79, 0x1b, 0x6006_5005_8008_7007, 0x2002_1001_4004_3003), // VPSHUFD reverse
+            (0x79, 0xe4, low, high),                                      // VPSHUFD identity
+            (0x79, 0x55, 0x4004_3003_4004_3003, 0x4004_3003_4004_3003), // VPSHUFD broadcast
+            (0x7b, 0x1b, 0x1001_2002_3003_4004, high),                    // VPSHUFLW reverse
+            (0x7a, 0x1b, low, 0x5005_6006_7007_8008),                     // VPSHUFHW reverse
+        ]
+        for (prefix, control, expected_low, expected_high) in cases {
+            let forms: Vec<(Vec<u8>, u64, bool)> = [
+                ([0xc4, 0x41, prefix, 0x70, 0xc0, control], left, false),      // xmm8,xmm8
+                ([0xc4, 0x41, prefix, 0x70, 0xc1, control], left + 16, false), // xmm8,xmm9
+                ([0xc4, 0x61, prefix, 0x70, 0x46, 8, control], right + 8, true), // xmm8,[rsi+8]
+                ([0xc4, 0x61, prefix, 0x70, 0x05, 0xf3, 0x1f, 0, 0, control], right + 8, true), // xmm8,[rip+0x1ff3]
+            ]
+            for (shuffle, source, memory) in forms {
+                let bytes: Vec<u8> = [
+                    0xf3, 0x44, 0x0f, 0x6f, 0x07,       // movdqu xmm8,[rdi]
+                    0xf3, 0x44, 0x0f, 0x6f, 0x4f, 16,   // movdqu xmm9,[rdi+16]
+                ]
+                let shuffle_at = 0x1000 + bytes.len()
+                bytes.append_copy(shuffle)
+                bytes.append_copy([
+                    0xf3, 0x44, 0x0f, 0x7f, 0x02,               // movdqu [rdx],xmm8
+                    0xc4, 0x63, 0x7d, 0x19, 0x42, 16, 1,         // vextractf128 [rdx+16],ymm8,1
+                    0xf3, 0x44, 0x0f, 0x7f, 0x4a, 32,           // movdqu [rdx+32],xmm9
+                    0x66, 0x4c, 0x0f, 0x7e, 0xc0, 0xc3,          // movq rax,xmm8 and ret
+                ])
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [.{ name: name.clone(), of: .Pointer(.Void) } for name in ["left", "right", "out"]],
+                })
+                let (neighbor_low, neighbor_high) = if source == left + 16 { (low, high) } else { (other_low, other_high) }
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                    for target in [out, source] {
+                        let world = gutted.ir.World.new()
+                        world.trace_limit = 16
+                        for i in 0u64..6 { world.store(target + 8 * i, 8, std.u64.MAX) }
+                        for addr in [left, left + 16, right + 8] {
+                            world.store(addr, 8, if addr == source { low } else { other_low })
+                            world.store(addr + 8, 8, if addr == source { high } else { other_high })
+                        }
+                        let inputs = x86_vector_fixture_inputs(f, d.convention, [left, right, target], upper)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(expected_low))
+                        assert [world.load(target + 8 * i, 8) for i in 0u64..6] == [expected_low, expected_high, 0, 0, neighbor_low, neighbor_high]
+                        let events = [event for event in world.trace if event.instruction == .Some(shuffle_at)]
+                        assert !world.trace_overflow
+                        if memory {
+                            assert events.len() == 1 && events[0].op == .Load && events[0].address == source && events[0].width == 16
+                            assert events[0].value == gutted.ir.Word { low, high }
+                        } else { assert events.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "x86-64 immediate shuffle lowering refuses YMM and masked EVEX forms" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let cases: Vec<Vec<u8>> = [
+            [0xc5, 0xfd, 0x70, 0xc2, 0x1b, 0xc3],               // vpshufd ymm0,ymm2,0x1b
+            [0x62, 0xf1, 0x7d, 0x09, 0x70, 0xc2, 0x1b, 0xc3],   // vpshufd xmm0{k1},xmm2,0x1b
+        ]
+        for bytes in cases {
+            let program = wide_x86_fragment(bytes.clone(), .{ result: .Void, parameters: [] })
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            assert f.values.any({ v => v.op is .Named && f.names[v.number].starts_with("vpshufd_") && f.names[v.number] != "vpshufd_avx" })
+            assert troubles.any({ trouble => trouble.at == 0x1000 && trouble.what.contains("vpshufd_") })
+        }
+    }
+}
