@@ -385,6 +385,28 @@ Line and block comments stay with their operation in memory. Pass `.None` to rem
 
 To see why a type was chosen, call [`Session.ir_types`](../../core/requests/ir_types.blood). The report keeps the exact IR used to prepare C, which can include a recognized string operation in place of a loop. Bind value numbers through `report.view.listing()` and use `typed_value` for the chosen type or `class_of` for the observations behind it. These can include an argument declaration, a call site and its prototype owner, memory accesses, a checked record field or a signedness vote. A width-based default means the decompiler lacked stronger evidence. The report covers one function.
 
+## Follow a value through the C
+
+[`Session.source_render`](../../core/requests/source_render.blood) returns the C text, its links, recovery warnings and the SSA values behind individual tokens. A host with an engine and a program lens can use [`Decompiler.source_render`](../../core/decompile/source_slice.blood) directly. Both keep the presentation IR that produced the text.
+
+For the x86-64 `control_flow-O0` sample, select the remainder operation in `gcd` and inspect its operands.
+
+```blood
+let report = session.source_render("gcd")?
+let offset = report.view.text().text.find("%") ?? fail NotFound {}
+let selected = report.view.select(offset) ?? fail NotFound {}
+let inputs = report.view.slice(selected, false, 1)? ?? fail NotFound {}
+assert inputs.graph.edges.len() == 2
+```
+
+Set `forward` to `true` to follow users. Depth zero highlights occurrences of just the selected value. Each edge records a definition, a user and the operand slot. A visible phi assignment also identifies its destination block and incoming slot. Return and branch expressions can carry marks, but their terminators have no separate value edges.
+
+Offsets are UTF-8 bytes. The optional half-open window clips the returned marks without changing the graph. Use offsets and value IDs only with the render that produced them. Two values at one instruction can have different marks. A synthetic constant, a combined update such as `i++`, or a merged return can have no unique value to select.
+
+To format one switch, call [`select_switch`](../../core/decompile/source_switch.blood) on its keyword or a case label, then `set_switch_label_format(selection, .Some(.Hex))`. Pass `.None` to inherit the style again. A successful change issues a new render ID, so select again from the new text. A rejected or unchanged setting preserves the original selections. These formatting changes stay in the capture.
+
+Capture is limited to 4,000,000 bytes, 250,000 spans and 65,536 associations of each kind. A lower output limit still applies. A slice returns at most 10,000 nodes and edges combined. Invalid windows and over-budget queries return `.None` without partial results. A selection from another render raises `.OtherRender`.
+
 ## Preview an assumption or edit
 
 [`Decompiler.capture_pseudocode`](../../core/decompile/assertion_render.blood) retains the final executable IR and borrows the engine and program used for the analysis. Use `capture_pseudocode_in` to keep the original byte extent as well. Choose the value and block through `capture.listing()`. Then call `capture.assert_value(value, block, after_effects, width, bits)`. The width is in bytes and the bit pattern is a `gutted.ir.Word`. A count of zero places the assumption just after the block's phi assignments. A count of one places it after the first scheduled effect.

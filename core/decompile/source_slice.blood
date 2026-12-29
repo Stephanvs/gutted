@@ -1,0 +1,306 @@
+namespace gutted.decompile
+
+/// What a displayed token represents. Phi writes identify an incoming CFG
+/// edge by destination block and operand slot in that block's predecessor order.
+@derive(Copy, Eq)
+pub enum SourceRole {
+    Read
+    Operation
+    Call
+    Definition
+    PhiWrite { block: gutted.ir.BlockId, slot: u32 }
+}
+
+@derive(Copy, Eq)
+pub struct SourceValue {
+    pub value: gutted.ir.ValueId
+    pub role: SourceRole
+}
+
+@derive(Copy, Eq)
+pub struct SourceWindow { pub from: u64, pub to: u64 }
+
+@derive(Copy, Eq)
+pub struct SourceMark {
+    pub bytes: SourceWindow
+    pub source: SourceValue
+}
+
+/// IDs in graph and marks are relative to the SourceRender that returned them.
+pub struct SourceSlice {
+    pub render: SourceRenderId
+    pub graph: gutted.ir.DataSlice
+    pub marks: Vec<SourceMark>
+}
+
+@derive(Copy)
+priv struct SourceToken { span: u64, source: SourceValue }
+
+priv const MOST_SOURCE_BYTES: u64 = 4_000_000
+priv const MOST_SOURCE_SPANS: u64 = 250_000
+priv const MOST_SOURCE_MARKS: u64 = 65_536
+priv const MOST_SOURCE_SLICE: u64 = 10_000
+
+/// Process-local identity of one completed C render.
+@derive(Copy, Eq)
+pub struct SourceRenderId { priv serial: u64 }
+
+/// The exact value at an evidenced token in this render.
+@derive(Copy, Eq)
+pub struct SourceSelection { priv render: SourceRenderId, priv source: SourceValue }
+
+@derive(Copy, Eq, Show)
+pub enum SourceSelectionError { OtherRender }
+
+/// Private ownership ties value IDs, byte offsets and evidence to one render.
+/// The renderer is the only constructor. No slice or projection accepts Text,
+/// Function, or value IDs as independently supplied inputs.
+pub struct SourceRender {
+    priv identity: SourceRenderId
+    priv f: gutted.ir.Function
+    priv live: Vec<bool>
+    priv presentation: SourcePresentation
+    priv output: SourceOutput
+}
+
+priv struct SourcePresentation {
+    tree: Tree
+    notes: Map<u32, Vec<CComment>>
+    style: Style
+    limit: Option<u64>
+}
+
+priv struct SourceOutput {
+    text: gutted.model.Text
+    tokens: Vec<SourceToken>
+    switches: Vec<SourceSwitchMark>
+}
+
+pub fn SourceRender.id(render: SourceRender) -> SourceRenderId { render.identity }
+pub fn SourceRender.text(render: SourceRender) -> view gutted.model.Text { render.output.text }
+pub fn SourceSelection.source(selection: SourceSelection) -> SourceValue { selection.source }
+
+priv fn source_output_limit(configured: Option<u64>) -> Option<u64> {
+    .Some(std.num.min(configured ?? MOST_SOURCE_BYTES, MOST_SOURCE_BYTES))
+}
+
+/// Capture the final presentation IR and its formatted C in one pass.
+/// This capture has its own identity and retains source warnings.
+pub fn Decompiler.source_render(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, layout: Option<gutted.types.Target> = .None,
+) -> Result<(SourceRender, Vec<Trouble>), Vec<Trouble>> {
+    let warnings: Vec<Trouble> = []
+    let .Some(input) = source_input(d, mut lens, address, .Final, { _, _ => {} }, .None, mut warnings) else {
+        return .Err(move warnings)
+    }
+    let output = match move render_prepared_source(d, mut lens, move input, move warnings, layout, false, true) {
+        .Ok(result) => move result,
+        .Err(refused) => return .Err(move refused),
+    }
+    let PreparedSourceRender { printed, tree, origins, notes, output_limit, troubles } = move output
+    let presentation = SourcePresentation {
+        tree: move tree, notes: move notes, style: d.style, limit: output_limit,
+    }
+    let captured = make_source_render(move origins, move presentation, move printed)
+    if captured is .Some(capture) { return .Ok((move capture, move troubles)) }
+    let problems: Vec<Trouble> = [Trouble { at: address, what: "exact source capture exceeded its limits or could not verify the rendered spans" }]
+    problems.append_move(move troubles)
+    .Err(move problems)
+}
+
+priv fn make_source_render(
+    move f: gutted.ir.Function, move presentation: SourcePresentation, move printed: PrintedSource,
+) -> Option<SourceRender> {
+    let live = f.data_slice_live()?
+    let output = verify_source_output(f, live, presentation.tree, move printed)?
+    .Some(SourceRender {
+        identity: .{ serial: std.sync.next_unique_id() },
+        f: move f, live: move live, presentation: move presentation, output: move output,
+    })
+}
+
+priv fn verify_source_output(
+    f: gutted.ir.Function, live: [bool], tree: Tree, move printed: PrintedSource,
+) -> Option<SourceOutput> {
+    let PrintedSource { text: rendered, marks, switches } = move printed
+    let .Some(tokens) = move marks else { return .None }
+    let .Some(switches) = move switches else { return .None }
+    if rendered.text.len() > MOST_SOURCE_BYTES || rendered.spans.len() > MOST_SOURCE_SPANS ||
+        tokens.len() > MOST_SOURCE_MARKS { return .None }
+    let previous: u64 = 0
+    for span in rendered.spans {
+        if span.from < previous || span.from >= span.to || span.to > rendered.text.len() ||
+            !rendered.text.is_char_boundary(span.from) || !rendered.text.is_char_boundary(span.to) { return .None }
+        previous = span.to
+    }
+    let homes: Vec<u32> = []
+    if tokens.any({ token => token.source.role is .PhiWrite { .. } }) {
+        homes = Vec.filled(live.len(), gutted.ir.NOT_THERE)
+        for block in 0..f.blocks.len() {
+            for phi in f.blocks[block].phis { homes[phi.index] = block.to_u32() }
+        }
+    }
+    let next: u64 = 0
+    for token in tokens {
+        if token.span < next || token.span >= rendered.spans.len() || token.source.value.index >= live.len() { return .None }
+        let ink = rendered.spans[token.span].ink
+        match token.source.role {
+            .Read if !(ink is .Name | .Number) => return .None,
+            .Operation if ink != .Punctuation => return .None,
+            .Call if ink != .Name || f.op(token.source.value) != .Call => return .None,
+            .Definition if ink != .Name => return .None,
+            .PhiWrite { block, slot } => {
+                if ink != .Name || block.index >= f.blocks.len() || homes[token.source.value.index] != block.index ||
+                    slot >= f.blocks[block.index].before.len() || slot >= f.values[token.source.value.index].count { return .None }
+            },
+            _ => {},
+        }
+        next = token.span + 1
+    }
+    let live_tokens = move tokens
+    live_tokens.retain { token => live[token.source.value.index] }
+    let switch_marks = verify_switch_marks(tree, rendered, switches)?
+    .Some(SourceOutput { text: move rendered, tokens: move live_tokens, switches: move switch_marks })
+}
+
+/// Bind the evidenced token covering this render-relative byte, if any.
+pub fn SourceRender.select(render: SourceRender, offset: u64) -> Option<SourceSelection> {
+    if offset >= render.output.text.text.len() { return .None }
+    let spans = render.output.text.spans
+    let tokens = render.output.tokens
+    let hit = tokens.view_of().partition_point { token => spans[token.span].to <= offset }
+    if hit >= tokens.len() || spans[tokens[hit].span].from > offset { return .None }
+    .Some(SourceSelection { render: render.identity, source: tokens[hit].source })
+}
+
+/// Follow live SSA operand edges. Marks include the evidenced occurrences of
+/// selected nodes. Terminal uses can print a marked expression, but this
+/// graph has no separate terminal edges.
+pub fn SourceRender.slice(
+    render: SourceRender, selected: SourceSelection, forward: bool, depth: u32, window: Option<SourceWindow> = .None,
+    graph_limit: u64 = MOST_SOURCE_SLICE, mark_limit: u64 = MOST_SOURCE_MARKS,
+) -> Option<SourceSlice> fails { SourceSelectionError } {
+    if selected.render != render.identity { fail SourceSelectionError.OtherRender }
+    let bytes = render.output.text.text
+    let spans = render.output.text.spans
+    let tokens = render.output.tokens
+    let bounds = window ?? SourceWindow { from: 0, to: bytes.len() }
+    if bounds.from > bounds.to || bounds.to > bytes.len() ||
+        !bytes.is_char_boundary(bounds.from) || !bytes.is_char_boundary(bounds.to) { return .None }
+
+    let root = selected.source.value
+    let .Some(graph) = render.f.slice_live_values(render.live, root, forward, depth, std.num.min(graph_limit, MOST_SOURCE_SLICE)) else {
+        return .None
+    }
+
+    // The value table length was bounded before the liveness computation.
+    let included = Vec.filled(render.live.len(), false)
+    for (value, _) in graph.nodes { included[value.index] = true }
+    let marks: Vec<SourceMark> = []
+    let limit = std.num.min(mark_limit, MOST_SOURCE_MARKS)
+    let at = tokens.view_of().partition_point { token => spans[token.span].to <= bounds.from }
+    for i in at..tokens.len() {
+        let token = tokens[i]
+        let span = spans[token.span]
+        if span.from >= bounds.to { break }
+        if !included[token.source.value.index] { continue }
+        let from = std.num.max(bounds.from, span.from)
+        let to = std.num.min(bounds.to, span.to)
+        if from >= to { continue }
+        if marks.len() == limit { return .None }
+        marks.push(SourceMark { bytes: SourceWindow { from, to }, source: token.source })
+    }
+    .Some(SourceSlice { render: render.identity, graph: move graph, marks: move marks })
+}
+
+priv struct SourceTracking {
+    expressions: Map<u32, SourceValue> = Map.new()
+    declarations: Map<u32, SourceValue> = Map.new()
+    parameters: Map<u32, SourceValue> = Map.new()
+    hidden: Set<u32> = Set.new()
+    remaining: u64 = MOST_SOURCE_MARKS
+}
+
+/// Bind the prototype to the original input, even if a loop later reuses its name.
+priv fn track_source_parameters(mut tree: Tree, f: gutted.ir.Function, parameters: [(gutted.ir.ValueId, CType)]) {
+    let tracking = SourceTracking {}
+    for i in 0..parameters.len() {
+        let value = parameters[i].0
+        let variable = tree.parameters[i]
+        if value.index == gutted.ir.NOT_THERE || tree.variables[variable.index].of.size() != f.width(value) { continue }
+        if tracking.remaining == 0 { return }
+        tracking.remaining -= 1
+        tracking.parameters.insert(variable.index, .{ value, role: .Definition })
+    }
+    tree.source_tracking = .Some(move tracking)
+}
+
+priv fn parameter_source(tree: Tree, variable: VariableId) -> Option<SourceValue> {
+    let .Some(tracking) = tree.source_tracking else { return .None }
+    tracking.parameters.lookup(variable.index)
+}
+
+priv fn express_source(mut tree: Tree, move form: Form, of: CType, origin: gutted.ir.OriginId, source: SourceValue) -> ExpressionId {
+    let id = tree.express(move form, of, origin)
+    record_source(mut tree, id, source)
+    id
+}
+
+priv fn expression_source(tree: Tree, id: ExpressionId) -> Option<SourceValue> {
+    let .Some(tracking) = tree.source_tracking else { return .None }
+    tracking.expressions.lookup(id.index)
+}
+
+priv fn record_source(mut tree: Tree, id: ExpressionId, source: SourceValue) {
+    let .Some(tracking) = std.mem.replace(mut tree.source_tracking, .None) else { return }
+    if tracking.remaining == 0 { return }
+    tracking.remaining -= 1
+    tracking.expressions.insert(id.index, source)
+    tree.source_tracking = .Some(move tracking)
+}
+
+priv fn declaration_source(tree: Tree, id: StatementId) -> Option<SourceValue> {
+    let .Some(tracking) = tree.source_tracking else { return .None }
+    tracking.declarations.lookup(id.index)
+}
+
+priv fn hidden_source(tree: Tree, id: StatementId) -> bool {
+    let .Some(tracking) = tree.source_tracking else { return false }
+    tracking.hidden.contains(id.index)
+}
+
+priv fn source_declaration(mut tree: Tree, statement: StatementId, to: ExpressionId) {
+    let .Some(tracking) = std.mem.replace(mut tree.source_tracking, .None) else { return }
+    if tracking.expressions.lookup(to.index) is .Some(source) {
+        if tracking.remaining == 0 { return }
+        tracking.remaining -= 1
+        tracking.declarations.insert(statement.index, source)
+    }
+    tree.source_tracking = .Some(move tracking)
+}
+
+/// A single printed return may represent several independent return values.
+priv fn hide_source(mut tree: Tree, statement: StatementId) {
+    let .Some(tracking) = std.mem.replace(mut tree.source_tracking, .None) else { return }
+    if !tracking.hidden.contains(statement.index) {
+        if tracking.remaining == 0 { return }
+        tracking.remaining -= 1
+        let _ = tracking.hidden.insert(statement.index)
+    }
+    tree.source_tracking = .Some(move tracking)
+}
+
+/// Capture a whole existing span after one explicit token-writing call.
+priv fn mark_source(mut w: Writer, expression: ExpressionId, before: u64) {
+    if w.source_marks.is_none() || w.source_suppressed { return }
+    let .Some(source) = expression_source(w.tree, expression) else { return }
+    mark_source_token(mut w, source, before)
+}
+
+priv fn mark_source_token(mut w: Writer, source: SourceValue, span: u64) {
+    if w.source_suppressed || w.exceeded || w.text.spans.len() != span + 1 { return }
+    let .Some(tokens) = std.mem.replace(mut w.source_marks, .None) else { return }
+    if tokens.len() == MOST_SOURCE_MARKS { return }
+    tokens.push(SourceToken { span, source })
+    w.source_marks = .Some(move tokens)
+}

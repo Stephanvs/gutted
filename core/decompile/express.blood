@@ -55,9 +55,13 @@ pub fn Expresser.read(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId {
         if e.variables.of[id.index] is .Some(variable) {
             let name = e.names[variable.index]
             let of = e.tree.variables[name.index].of
-            let whole = e.tree.express(.Variable(name), of, e.origin(id))
+            let origin = e.origin(id)
             let width = e.plan.f.width(id)
-            if of.size() == width || of.size() == 0 || of.is_float() && float_storage(of.size()) == width { return whole }
+            if of.size() == width {
+                return express_source(mut e.tree, .Variable(name), of, origin, .{ value: id, role: .Read })
+            }
+            let whole = e.tree.express(.Variable(name), of, origin)
+            if of.size() == 0 || of.is_float() && float_storage(of.size()) == width { return whole }
             return e.convert(whole, CType.integer(width, of.is_signed()))
         }
         if frame_offset(e.plan.f, id) is .Some(offset) { return e.frame_address(offset, e.origin(id)) }
@@ -108,12 +112,19 @@ priv fn Expresser.advance(mut e: Expresser, pointer: ExpressionId, bytes: u64, o
 }
 
 /// `left + number`, or a subtraction when the number is negative.
-priv fn Expresser.sum(mut e: Expresser, left: ExpressionId, number: u64, of: CType, origin: gutted.ir.OriginId) -> ExpressionId {
+priv fn Expresser.sum(
+    mut e: Expresser, left: ExpressionId, number: u64, of: CType, origin: gutted.ir.OriginId,
+    addition: Option<gutted.ir.ValueId> = .None,
+) -> ExpressionId {
     let size = of.size()
     let is_negative = gutted.ir.signed(number, size) < 0 && gutted.ir.signed(number, size) > -0x1_0000
     let amount = if is_negative { 0u64.wrapping_sub(number) & gutted.ir.mask_of(size) } else { number }
     let right = e.number(amount, if of.is_pointer() { CType.integer(size, true) } else { of })
-    e.tree.express(.Binary { operator: if is_negative { .Subtract } else { .Add }, left, right }, of, origin)
+    // Element counts and the positive magnitude of a negative offset are synthetic.
+    if !is_negative && addition is .Some(id) {
+        record_source(mut e.tree, right, .{ value: e.plan.f.arg(id, 1), role: .Read })
+    }
+    e.binary(if is_negative { .Subtract } else { .Add }, left, right, of, origin, addition)
 }
 
 /// The same bits as another type.
@@ -122,7 +133,14 @@ pub fn Expresser.convert(mut e: Expresser, id: ExpressionId, to: CType) -> Expre
     if from == to || to.size() == 0 { return id }
     let origin = e.tree.expressions[id.index].origin
     if from.is_float() || to.is_float() { return e.reinterpret(id, to) }
-    if e.tree.expressions[id.index].form is .Number(value) && !to.is_pointer() { return e.tree.express(.Number(value & gutted.ir.mask_of(to.size())), to, origin) }
+    if e.tree.expressions[id.index].form is .Number(value) && !to.is_pointer() {
+        let bits = value & gutted.ir.mask_of(to.size())
+        let converted = e.tree.express(.Number(bits), to, origin)
+        if from.size() == to.size() && bits == value && expression_source(e.tree, id) is .Some(source) {
+            record_source(mut e.tree, converted, source)
+        }
+        return converted
+    }
     // What looks like a text is only one if the code uses it as one.
     if e.tree.expressions[id.index].form is .Text { address: .Some(address), .. } && !to.is_void_pointer() {
         let number = e.tree.express(.Number(address), CType.integer(from.size(), false), origin)
@@ -205,8 +223,13 @@ priv fn Expresser.wanted(mut e: Expresser, id: gutted.ir.ValueId) -> CType {
     if of == BOOL { CType.integer(1, false) } else { of }
 }
 
-priv fn Expresser.binary(mut e: Expresser, operator: Operator, left: ExpressionId, right: ExpressionId, of: CType, origin: gutted.ir.OriginId) -> ExpressionId {
-    e.tree.express(.Binary { operator, left, right }, of, origin)
+priv fn Expresser.binary(
+    mut e: Expresser, operator: Operator, left: ExpressionId, right: ExpressionId, of: CType, origin: gutted.ir.OriginId,
+    operation: Option<gutted.ir.ValueId> = .None,
+) -> ExpressionId {
+    let result = e.tree.express(.Binary { operator, left, right }, of, origin)
+    if operation is .Some(id) { record_source(mut e.tree, result, .{ value: id, role: .Operation }) }
+    result
 }
 
 /// An operation whose bits do not depend on the signs of its operands.
@@ -218,7 +241,7 @@ priv fn Expresser.arithmetic(mut e: Expresser, operator: Operator, id: gutted.ir
     let right = e.as_integer(e.read_arg(id, 1), width)
     if width < 4 {
         // C calculates with `int`, so the result has to be cut off again.
-        let sum = e.binary(operator, left, right, CType.integer(4, true), origin)
+        let sum = e.binary(operator, left, right, CType.integer(4, true), origin, .Some(id))
         let of = e.wanted(id)
         return e.tree.express(.Cast(sum), if of.is_pointer() { CType.integer(width, false) } else { of }, origin)
     }
@@ -249,7 +272,7 @@ priv fn Expresser.arithmetic(mut e: Expresser, operator: Operator, id: gutted.ir
             right = short
         }
     }
-    e.binary(operator, left, right, of, origin)
+    e.binary(operator, left, right, of, origin, .Some(id))
 }
 
 /// Next to other operations on bits, a product with a power of two is a shift.
@@ -332,7 +355,11 @@ priv fn Expresser.shift(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId
     } else {
         left = e.shift_operand(left, of, v.origin)
     }
-    let count = if amount is .Some(n) { e.number(std.num.min(n, bits - 1), integer) } else {
+    let count = if amount is .Some(n) {
+        let literal = e.number(std.num.min(n, bits - 1), integer)
+        if n < bits { record_source(mut e.tree, literal, .{ value: e.plan.f.arg(id, 1), role: .Read }) }
+        literal
+    } else {
         e.masked_byte_shift_count(e.plan.f.arg(id, 1)) ?? e.read_arg(id, 1)
     }
     if e.tree.type_of(count).is_pointer() { count = e.convert(count, unsigned) }
@@ -347,7 +374,7 @@ priv fn Expresser.shift(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId
     }
     let operator: Operator = if v.op is .Shl { .ShiftLeft } else { .ShiftRight }
     let promoted = if v.width < 4 { integer } else { of }
-    let result = e.binary(operator, left, count, promoted, v.origin)
+    let result = e.binary(operator, left, count, promoted, v.origin, .Some(id))
     if valid is .Some(condition) {
         result = e.tree.express(.Choice { condition, yes: result, no: e.number(0, integer) }, promoted, v.origin)
     }
@@ -423,7 +450,7 @@ priv fn Expresser.with_sign(mut e: Expresser, operator: Operator, id: gutted.ir.
         let other = e.tree.type_of(sides[1 - at])
         if e.is_number(sides[at]) && other.base is .Character && !other.is_pointer() { sides[at] = e.convert(sides[at], other) }
     }
-    e.binary(operator, sides[0], sides[1], result, e.origin(id))
+    e.binary(operator, sides[0], sides[1], result, e.origin(id), .Some(id))
 }
 
 /// A comparison for equality, where only the bits matter.
@@ -444,7 +471,7 @@ priv fn Expresser.equality(mut e: Expresser, operator: Operator, id: gutted.ir.V
         let short = e.drop_widening(right)
         if short != right { right = short } else { left = e.drop_widening(left) }
     }
-    e.binary(operator, left, right, BOOL, e.origin(id))
+    e.binary(operator, left, right, BOOL, e.origin(id), .Some(id))
 }
 
 priv fn Expresser.high_product(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId {
@@ -598,7 +625,7 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         .Constant => {
             if v.width == e.typing.pointer_size && e.readable.texts.lookup(v.number) is .Some(text) { return e.tree.express(.Text { text: move text, address: .Some(v.number) }, CType { base: .Character, stars: 1, pointer_size: e.typing.pointer_size }, origin) }
             if v.width == 8 && e.readable.names.lookup(v.number) is .Some(name) { return e.tree.express(.Call { name: move name, at: .Some(v.number), arguments: [] }, unsigned, origin) }
-            e.tree.express(.Number(v.number), signed, origin)
+            express_source(mut e.tree, .Number(v.number), signed, origin, .{ value: id, role: .Read })
         },
         .Input | .Phi | .Unknown | .Store => e.tree.express(.Call { name: "unknown", at: .None, arguments: [] }, unsigned, origin),
         .Add | .Sub => {
@@ -607,7 +634,7 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
             let right = e.plan.f.arg(id, 1)
             if v.op is .Add && v.width >= 4 && v.width <= 8 && e.plan.f.constant(right) is .Some(number) {
                 let left = e.as_integer(e.read_arg(id, 0), v.width)
-                return e.sum(left, number, e.tree.type_of(left), origin)
+                return e.sum(left, number, e.tree.type_of(left), origin, .Some(id))
             }
             if v.op is .Sub && v.width >= 4 && v.width <= 8 && e.plan.f.constant(e.plan.f.arg(id, 0)) == .Some(gutted.ir.mask_of(v.width)) {
                 let inner = e.as_integer(e.read_arg(id, 1), v.width)
@@ -633,12 +660,12 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
             let operator: Operator = if v.op is .Or { .Or }
                 else if e.plan.f.is_bool(e.plan.f.arg(id, 0)) && e.plan.f.is_bool(e.plan.f.arg(id, 1)) { .And }
                 else { .BitAnd }
-            e.binary(operator, left, right, BOOL, origin)
+            e.binary(operator, left, right, BOOL, origin, .Some(id))
         },
         .Xor => if is_bool {
             let left = e.read_arg(id, 0)
             let right = e.read_arg(id, 1)
-            e.binary(.NotEqual, left, right, BOOL, origin)
+            e.binary(.NotEqual, left, right, BOOL, origin, .Some(id))
         } else {
             e.arithmetic(.BitXor, id)
         },
@@ -663,11 +690,13 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
             let result = e.with_sign(if v.op is .Less | .SignedLess { .Less } else { .LessEqual }, id, v.op is .SignedLess | .SignedLessEqual, BOOL)
             // People write the constant on the right.
             if e.tree.expressions[result.index].form is .Binary { operator, left, right } && e.is_number(left) {
-                return e.with_round_number(if operator is .Less { .Greater } else { .GreaterEqual }, right, left, origin)
+                let swapped = e.with_round_number(if operator is .Less { .Greater } else { .GreaterEqual }, right, left, origin)
+                record_source(mut e.tree, swapped, .{ value: id, role: .Operation })
+                return swapped
             }
             // They also start with what the code looks at, and end with what it compares that to.
             if e.tree.expressions[result.index].form is .Binary { operator, left, right } && !e.is_number(right) && e.comes_later(left, right) {
-                return e.binary(if operator is .Less { .Greater } else { .GreaterEqual }, right, left, BOOL, origin)
+                return e.binary(if operator is .Less { .Greater } else { .GreaterEqual }, right, left, BOOL, origin, .Some(id))
             }
             result
         },
@@ -1203,6 +1232,7 @@ priv fn Expresser.call(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionId 
     else if target is .Some(to) && e.readable.results.lookup(to) is .Some(result) && result.size() > 0 && v.width > 0 { of = result }
     let form = if target is .Some(to) { Form.Call { name: e.readable.names.lookup(to) ?? "function", at: target, arguments: move arguments } } else { Form.CallPointer { pointer: e.read(args[0]), arguments: move arguments } }
     let call = e.tree.express(move form, of, v.origin)
+    if target.is_some() { record_source(mut e.tree, call, .{ value: id, role: .Call }) }
     if v.width == 16 && site.x87_result is .Some(width) && width < 10 {
         // Show the extended storage even though the nominal C call can round first.
         let extended = e.tree.express(.Cast(call), CType.floating(10), v.origin)
