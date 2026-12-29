@@ -1,0 +1,131 @@
+namespace gutted.decompile
+
+priv const TAIL_CANON_ENTRY: u64 = 0x1000
+priv const TAIL_CANON_TARGET: u64 = 0x1040
+priv const TAIL_CANON_SP: u64 = 0x8008
+priv const TAIL_CANON_EXIT: u64 = 0x3000
+priv const TAIL_CANON_BITS: u64 = 0x3ff8_0000_0000_0000
+
+priv fn tail_canon_signature(floating_result: bool, float_first: bool) -> gutted.model.Prototype {
+    let integer = gutted.model.Parameter { name: "tag", of: .Integer { signed: true, size: 4 } }
+    let real = gutted.model.Parameter { name: "value", of: .Float(8) }
+    let parameters: Vec<gutted.model.Parameter> = if float_first { [real, integer] } else { [integer, real] }
+    .{ result: if floating_result { .Float(8) } else { .Integer { signed: true, size: 4 } }, parameters: move parameters }
+}
+
+priv fn tail_canon_code(floating_result: bool, changed: bool = false) -> Vec<u8> {
+    let code: Vec<u8> = []
+    if changed { let move_argument: Vec<u8> = [0x89, 0xf7]; code.append_copy(move_argument) } // mov edi, esi
+    let displacement = TAIL_CANON_TARGET - (TAIL_CANON_ENTRY + code.len() + 5)
+    code.push(0xe9)
+    for i in 0u32..4 { code.push((displacement >> (8 * i)).to_u8()) }
+    while code.len() < TAIL_CANON_TARGET - TAIL_CANON_ENTRY { code.push(0x90) }
+    if !floating_result { let return_tag: Vec<u8> = [0x89, 0xf8]; code.append_copy(return_tag) } // mov eax, edi
+    code.push(0xc3)
+    move code
+}
+
+priv fn tail_canon_program(floating_result: bool, float_first: bool, changed: bool, strength: gutted.model.Strength) -> gutted.model.Program {
+    let code = tail_canon_code(floating_result, changed)
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("typed", strength), ("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: at(TAIL_CANON_ENTRY), mapped: .{ name: "code", size, file_size: size, file_offset: 0, access: .{ execute: true } } },
+        .Function(at(TAIL_CANON_ENTRY)), .Function(at(TAIL_CANON_TARGET)),
+        .Name { at: at(TAIL_CANON_ENTRY), name: .{ text: "outer", role: .Function } },
+        .Name { at: at(TAIL_CANON_TARGET), name: .{ text: "inner", role: .Function } },
+    ])
+    says(mut program, "typed", 0, [.Prototype { at: at(TAIL_CANON_TARGET), prototype: tail_canon_signature(floating_result, float_first) }])
+    move program
+}
+
+priv fn tail_canon_machine(p: gutted.processors.Processor, floating_result: bool) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, .{})
+    let code = tail_canon_code(floating_result)
+    let space = p.code_space()
+    machine.state.write(.{ space, offset: TAIL_CANON_ENTRY, size: code.len().to_u32() }, code)?
+    machine.state.set(p.register_named("RDI") ?? fail NotFound {}, 37)?
+    machine.state.set(p.register_named("XMM0_Qa") ?? fail NotFound {}, TAIL_CANON_BITS)?
+    machine.state.set(p.register_named("RSP") ?? fail NotFound {}, TAIL_CANON_SP)?
+    machine.state.set(.{ space, offset: TAIL_CANON_SP, size: 8 }, TAIL_CANON_EXIT)?
+    machine.jump(p, TAIL_CANON_ENTRY)
+    machine.finish_at(TAIL_CANON_EXIT)
+    assert machine.run(p, 32) == .Finished
+    let name = if floating_result { "XMM0_Qa" } else { "RAX" }
+    machine.state.get(p.register_named(name) ?? fail NotFound {}) ?? fail NotFound {}
+}
+
+test "System V exact mixed tail wrapper recovers an ABI equivalent fixed signature" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        assert is_sysv64(d.convention) && d.convention.x64_float_call_lanes
+        for floating_result in [false, true] {
+            let observed = tail_canon_machine(processor, floating_result)?
+            assert observed == if floating_result { TAIL_CANON_BITS } else { 37u64 }
+            for float_first in [false, true] {
+                let program = tail_canon_program(floating_result, float_first, false, .Loaded)
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), TAIL_CANON_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+                assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1 && f.calls[0].is_jump
+                let layout = sysv_exact_tail_mixed_inputs(mut gutted.model.Lens.new(program), f, d.convention) ?? fail NotFound {}
+                let expected: Vec<gutted.ir.Input> = if float_first {
+                    [.Register(d.convention.float_arguments[0]), .Register(d.convention.arguments[0])]
+                } else { [.Register(d.convention.arguments[0]), .Register(d.convention.float_arguments[0])] }
+                assert layout.places == expected && layout.floating.len() == 1
+                let inputs = [match input {
+                    .StackPointer => TAIL_CANON_SP,
+                    .Register(offset) if offset == d.convention.arguments[0] => 37u64,
+                    .Register(offset) if offset == d.convention.float_arguments[0] => TAIL_CANON_BITS,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let widths: Vec<u8> = if float_first { [8, 4] } else { [4, 8] }
+                let expected_bits: Vec<u64> = if float_first { [TAIL_CANON_BITS, 37] } else { [37, TAIL_CANON_BITS] }
+                let world = gutted.ir.World.new()
+                world.store(TAIL_CANON_SP, 8, TAIL_CANON_EXIT)
+                world.counted.insert(TAIL_CANON_TARGET, widths)
+                let answer = f.run(inputs, mut world, 100)
+                assert world.calls.len() == 1 && world.calls[0].arguments == expected_bits
+                let mask = if floating_result { std.u64.MAX } else { 0xffff_ffffu64 }
+                assert answer == .Returned(.Some(world.calls[0].answer & mask))
+                let output = d.pseudocode(mut gutted.model.Lens.new(program), TAIL_CANON_ENTRY)
+                assert output.troubles.is_empty()
+                let recovered = output.tree.recovered_prototype().ok() ?? fail NotFound {}
+                assert recovered.parameters.len() == 2 && recovered.parameters[if float_first { 0u64 } else { 1u64 }].of == .Float(8)
+                if floating_result { assert recovered.result == .Float(8) }
+                else { assert recovered.result is .Integer { size: 4, .. } }
+            }
+        }
+    }
+}
+
+test "System V mixed tail signature refuses changed arguments and weak declarations" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for (changed, strength) in [(true, gutted.model.Strength.Loaded), (false, .Suggested)] {
+            let program = tail_canon_program(false, false, changed, strength)
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), TAIL_CANON_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+            assert sysv_exact_tail_mixed_inputs(mut gutted.model.Lens.new(program), f, d.convention).is_none()
+        }
+        let program = tail_canon_program(false, false, false, .Loaded)
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), TAIL_CANON_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+        let not_tail = f.clone()
+        not_tail.calls[0].is_jump = false
+        assert sysv_exact_tail_mixed_inputs(mut gutted.model.Lens.new(program), not_tail, d.convention).is_none()
+        let conflicting = f.clone()
+        let zero = conflicting.push(.Constant, 4, [], 0, gutted.ir.NOWHERE)
+        let exit = conflicting.order()[0]
+        conflicting.blocks[exit.index].end = .Return { value: .Some(zero) }
+        assert sysv_exact_tail_mixed_inputs(mut gutted.model.Lens.new(program), conflicting, d.convention).is_none()
+        let stored = f.clone()
+        let address = stored.push(.Constant, 8, [], 0x5000, gutted.ir.NOWHERE)
+        let value = stored.push(.Constant, 4, [], 7, gutted.ir.NOWHERE)
+        let effect = stored.push(.Store, 0, [address, value], 0, gutted.ir.NOWHERE)
+        let block = stored.order()[0]
+        stored.blocks[block.index].effects.push(effect)
+        assert sysv_exact_tail_mixed_inputs(mut gutted.model.Lens.new(program), stored, d.convention).is_none()
+    }
+}

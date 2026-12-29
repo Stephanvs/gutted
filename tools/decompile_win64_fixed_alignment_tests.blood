@@ -1,0 +1,122 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum Win64FixedAlignment { Private, Alias, DifferentMask, Home, PreserveReads, VolatileArgument }
+
+priv const WIN64_FIXED_ALIGNMENT_VALUE: u64 = 0x8877_6655_4433_2211
+priv const WIN64_FIXED_ALIGNMENT_REPLACEMENT: u64 = 0x1234_5678_aabb_ccdd
+priv const WIN64_FIXED_ALIGNMENT_FIFTH: u64 = 0x1122_3344_5566_7788
+
+priv fn win64_fixed_alignment_bytes(which: Win64FixedAlignment) -> Vec<u8> {
+    let mask: u8 = if which is .DifferentMask { 0xe0 } else { 0xf0 }
+    let store: u8 = if which is .Home { 32 } else { 8 }
+    let reload: u8 = if which is .Home { 64 } else { 40 }
+    let code: Vec<u8> = [
+        0x55,                    // push rbp
+        0x48, 0x83, 0xec, 48,    // sub rsp, 48
+        0x48, 0x8d, 0x6c, 0x24, 32, // lea rbp, [rsp+32]
+        0x48, 0x83, 0xe4, mask,  // and rsp, -16 or -32
+        0x49, 0x89, 0xe3,        // mov r11, rsp
+        0x48, 0x89, 0x4d, store, // 0x1011: mov [rbp+store], rcx
+    ]
+    let extra: Vec<u8> = match which {
+        .Alias => [0x4c, 0x89, 0x02, 0x90],          // 0x1015: mov [rdx], r8; nop
+        .DifferentMask => [0x4c, 0x89, 0x45, 0xf8], // mov [rbp-8], r8
+        _ => [0x90, 0x90, 0x90, 0x90],
+    }
+    code.append_copy(extra)
+    code.append_copy([
+        0x48, 0x83, 0xc4, 16,    // add rsp, 16
+        0x49, 0x8b, 0x43, reload, // 0x101d: mov rax, [r11+reload]
+        0x48, 0x33, 0x45, 64,    // 0x1021: xor rax, [rbp+64] (fifth argument)
+        0x48, 0x8d, 0x65, 16,    // lea rsp, [rbp+16]
+        0x5d, 0xc3,             // pop rbp; ret
+    ])
+    move code
+}
+
+priv fn win64_fixed_alignment_check(which: Win64FixedAlignment) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/windows-x86_64/control_flow-O2.exe", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    d.keep_unused_reads = which is .PreserveReads
+    let code = win64_fixed_alignment_bytes(which)
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let program = code_fragment(code.clone(), [
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "value", of: word.clone() },
+            .{ name: "destination", of: .Pointer(word.clone()) },
+            .{ name: "replacement", of: word.clone() },
+            .{ name: "fourth", of: word.clone() },
+            .{ name: "fifth", of: if which is .VolatileArgument { .Volatile(word.clone()) } else { word.clone() } },
+        ] } },
+    ])
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+    let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+    assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+    assert !after.inputs.any({ input => input is .Stack(offset) && offset != 40 })
+    let fifth_bound = which is .Private | .DifferentMask | .Home
+    assert after.inputs.contains(.Stack(40)) == fifth_bound
+    let local_in_memory = which is .Alias | .DifferentMask | .Home | .PreserveReads
+    assert after.values.any({ v => v.op == .Load && after.first_address(v.source_origin()) == .Some(0x101d) }) == local_in_memory
+    if which is .Private {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty()
+        let text = source.text.text
+        assert text.contains("return ") && (text.contains("value ^ fifth") || text.contains("fifth ^ value"))
+    }
+
+    for sp in [0x5000_0008u64, 0x5000_0018] {
+        for pointer in [sp - 16, 0x8000u64] {
+            let stored_at = if which is .Home { sp + 8 } else { sp - 16 }
+            let slot = if which is .DifferentMask && (sp & 31) == 8 { sp - 32 } else { stored_at }
+            let local = if slot == sp - 32 || which is .Alias && pointer == slot { WIN64_FIXED_ALIGNMENT_REPLACEMENT }
+                else { WIN64_FIXED_ALIGNMENT_VALUE }
+            let expected = local ^ WIN64_FIXED_ALIGNMENT_FIFTH
+            let arguments = [WIN64_FIXED_ALIGNMENT_VALUE, pointer, WIN64_FIXED_ALIGNMENT_REPLACEMENT, 0, WIN64_FIXED_ALIGNMENT_FIFTH]
+            assert win64_realigned_input_machine(opened.processor, code, sp, arguments)? == expected
+            assert win64_realigned_input_run(before, d.convention, sp, arguments) == .Returned(.Some(expected))
+            let inputs = [match input {
+                .StackPointer => sp,
+                .Stack(40) => WIN64_FIXED_ALIGNMENT_FIFTH,
+                .Register(0x08) => WIN64_FIXED_ALIGNMENT_VALUE,
+                .Register(0x10) => pointer,
+                .Register(0x80) => WIN64_FIXED_ALIGNMENT_REPLACEMENT,
+                _ => 0u64,
+            } for input in after.inputs]
+            let world = gutted.ir.World.new()
+            world.store(sp + 40, 8, WIN64_FIXED_ALIGNMENT_FIFTH)
+            world.trace_limit = 16
+            assert after.run(inputs, mut world, 12) == .Returned(.Some(expected)) && !world.trace_overflow
+            let effects: Vec<(gutted.ir.Op, u64, u64, Option<u64>)> = []
+            if local_in_memory { effects.push((.Store, stored_at, WIN64_FIXED_ALIGNMENT_VALUE, .Some(0x1011))) }
+            if which is .Alias { effects.push((.Store, pointer, WIN64_FIXED_ALIGNMENT_REPLACEMENT, .Some(0x1015))) }
+            if which is .DifferentMask { effects.push((.Store, sp - 32, WIN64_FIXED_ALIGNMENT_REPLACEMENT, .Some(0x1015))) }
+            if local_in_memory { effects.push((.Load, slot, local, .Some(0x101d))) }
+            if !fifth_bound { effects.push((.Load, sp + 40, WIN64_FIXED_ALIGNMENT_FIFTH, .Some(0x1021))) }
+            let origins: Vec<u64> = [0x1011u64, 0x1015, 0x101d, 0x1021]
+            assert [(event.op, event.address, event.value.low, event.instruction) for event in world.trace
+                if origins.contains(event.instruction ?? 0)] == effects
+            if which is .PreserveReads {
+                assert world.trace.any({ event => event.instruction == .Some(0x101d) && event.access == .PreserveRead })
+            }
+            if which is .VolatileArgument {
+                assert world.trace.any({ event => event.instruction == .Some(0x1021) && event.access == .Volatile })
+            }
+        }
+    }
+}
+
+test "Windows x64 recovers a fixed RBP spill reloaded through copied RSP" {
+    provide { std.sys.Host } { win64_fixed_alignment_check(.Private)? }
+}
+
+test "Windows x64 retains home space, aliases and observable fixed-frame reads" {
+    provide { std.sys.Host } {
+        for which in [Win64FixedAlignment.Home, .Alias, .DifferentMask, .PreserveReads, .VolatileArgument] {
+            win64_fixed_alignment_check(which)?
+        }
+    }
+}
