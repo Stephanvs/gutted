@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 60 | 55 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 61 | 55 |
 | [x86-64 instructions](#x86-64-instructions) | 17 | 22 |
-| [Linux x86-64](#linux-x86-64) | 25 | 22 |
+| [Linux x86-64](#linux-x86-64) | 25 | 23 |
 | [Windows x64](#windows-x64) | 10 | 16 |
 | [Intel macOS](#intel-macos) | 9 | 3 |
 | [ARM64 instructions](#arm64-instructions) | 9 | 18 |
@@ -19,7 +19,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Windows ARM64](#windows-arm64) | 7 | 13 |
 | [Linux i386](#linux-i386) | 9 | 20 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 3 | 11 |
-| [Linux ARM32](#linux-arm32) | 11 | 21 |
+| [Linux ARM32](#linux-arm32) | 11 | 25 |
 
 ## Shared analysis and rendering
 
@@ -172,6 +172,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [split-expression](features.tsv#L81) | [Splits a 64-bit comparison into two linked halves and undoes the change](../../core/decompile/source_split_expression_tests.blood#L47) | Unsigned parameter compared with a literal |
 | [split-expression](features.tsv#L81) | **Refused** [Rejects ordered, signed and memory-backed comparisons](../../core/decompile/source_split_expression_tests.blood#L96) | One selected comparison |
 | [split-expression](features.tsv#L81) | **Refused** [Refuses ambiguous selections and rolls back an over-limit reprint](../../core/decompile/source_split_expression_tests.blood#L109) | Shared syntax and selected literals |
+| [float-expressions](features.tsv#L194) | [Retains processor-specific scalar NaN selection through normalization](../../core/ir/float_run_tests.blood#L40) | ARM, x86, RISC-V and unspecified p-code |
+| [float-expressions](features.tsv#L194) | [Preserves sign-only operations, conversion payloads and integer results](../../core/ir/float_run_tests.blood#L60) | Scalar processor rules |
 
 ## x86-64 instructions
 
@@ -331,6 +333,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [adjust-variadic-arguments](features.tsv#L155) | **Refused** [Refuses unknown or nonzero vector counts and unavailable integer values](../../core/decompile/sysv_integer_variadic_count_tests.blood#L61) | No partial call edits |
 | [realigned-frames](features.tsv#L98) | [Promotes a private allocated spill across a verified leaf call](../../tools/decompile_sysv_x64_realigned_call_tests.blood#L109) | Realigned frame with a saved base pointer |
 | [realigned-frames](features.tsv#L98) | **Refused** [Keeps a possibly observed or overwritten spill in memory](../../tools/decompile_sysv_x64_realigned_call_tests.blood#L113) | Return-address and leaf side effects |
+| [realigned-frames](features.tsv#L98) | **Refused** [Keeps a masked argument without assuming a realigned stack frame](../../tools/decompile_sysv_x64_realigned_call_tests.blood#L119) | Absent RBP or a read of BPL alone |
 
 ## Windows x64
 
@@ -725,6 +728,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [indirect-return](features.tsv#L29) | [Follows a Thumb return through r12 after preserving the link in r4](../../tools/decompile_thumb_return_link_tests.blood#L631) | BLX to an A32 leaf |
 | [indirect-return](features.tsv#L29) | **Refused** [Rejects clobbered links and unbalanced frames](../../tools/decompile_thumb_return_link_tests.blood#L658) | Thumb link in r4 |
 | [indirect-return](features.tsv#L29) | **Refused** [Rejects conditional exits and conflicting instruction modes](../../tools/decompile_thumb_return_link_tests.blood#L676) | Thumb BLX return through r12 |
+| [parameter-recovery](features.tsv#L150) | [Recovers fresh outgoing words for repeated calls](../../tools/decompile_arm32_outgoing_values_tests.blood#L155) | Narrow arguments and aligned pairs |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Retains the original read after a missing refresh or possible alias](../../tools/decompile_arm32_outgoing_values_tests.blood#L165) | Reused outgoing slots |
+| [indirect-return](features.tsv#L29) | [Follows a post-indexed PC reload over frame padding](../../tools/decompile_arm32_proved_link_tests.blood#L160) | A32 with balanced stack and saved link |
+| [indirect-return](features.tsv#L29) | **Refused** [Stops only the unproved path when the saved link or frame is lost](../../tools/decompile_arm32_proved_link_tests.blood#L195) | Per-path return checks |
+| [indirect-return](features.tsv#L29) | **Refused** [Refuses predicated, misaligned and mode-conflicting PC reloads](../../tools/decompile_arm32_proved_link_tests.blood#L215) | A32 padded returns |
+| [float-expressions](features.tsv#L194) | [Preserves sign bits, signed zero, NaN payloads and invalid square roots](../../tools/decompile_arm32_vfp_unary_tests.blood#L25) | A32 and Thumb-2 VFP with hard and soft calling conventions |
+| [float-expressions](features.tsv#L194) | **Refused** [Declines predicated or truncated unary VFP operations](../../tools/decompile_arm32_vfp_unary_tests.blood#L103) | Thumb-2 leaf |
 
 ## Reproduce the checks
 

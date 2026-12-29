@@ -154,6 +154,8 @@ Gutted checks that `BX LR`, a supported `POP` into `PC` or a [post-indexed load 
 
 Run `blood run gutted.tools.roundtrip.main -- --jobs=4 arm_thumb_leaf i386_pointers arm_fp_transport arm_fp_mixed` to compare recovered functions with their C originals. The integer examples cover ARMv5TE Thumb and ARMv7 Thumb-2. The ARMv7 floating-point examples pass values through registers and the stack under both calling conventions. The mixed examples also check that a 32-bit unsigned result wraps before conversion to double.
 
+[`VABS`, `VNEG` and `VSQRT`](../../tools/decompile_arm32_vfp_unary_tests.blood) preserve scalar values across A32 and Thumb-2 under both calling conventions. The IR interpreter uses the [processor’s scalar NaN rules](../../core/emulate/nans.blood) after normalization. With default ARM settings, a square root of a negative number produces a positive quiet NaN. A signaling NaN becomes quiet and retains its sign and payload.
+
 The comparison tool runs serially by default. Put `--jobs=N` before the fixture names to run up to 16 suites at once. Omit the names to run all suites. Workers share a single build of each tool and keep their inputs and outputs in separate temporary directories. The report groups results by fixture in a stable order. Any failed suite makes the command fail.
 
 ### Direct calls on ARM32
@@ -162,9 +164,13 @@ For an unconditional `BL`, Gutted can follow a local leaf in the same instructio
 
 A [Thumb caller](../../tools/decompile_thumb_return_link_tests.blood) can keep its incoming link in `r4` across a `BLX` and return through `BX r12`. The callee must preserve `r4`, and the caller must restore its stack and the original value of `r4`.
 
+An [A32 return](../../tools/decompile_arm32_proved_link_tests.blood) can reload the program counter from the stack and advance the stack pointer past padding in one instruction. The saved link and final stack position must agree on each returning path.
+
 A32 callers can combine [extended narrow integers and aligned 64-bit arguments](../../tools/decompile_arm32_mixed_boundary_call_tests.blood). Each narrow argument needs the required sign or zero extension and each stacked pair needs both words. [Branch-specific stores](../../tools/decompile_arm32_branch_stack_call_tests.blood) can supply them if both words reach the call on every path. Two [aligned halfword stores](../../tools/decompile_arm32_split_word_call_tests.blood) can also provide one complete outgoing word. Gutted also accepts [byte stores](../../tools/decompile_arm32_byte_stack_call_tests.blood) mixed with aligned halfwords when they supply every byte. For a [byte or halfword return](../../tools/decompile_arm32_narrow_result_call_tests.blood), the callee must extend the value into the full `r0` register as declared. A [64-bit return](../../tools/decompile_arm32_pair_result_call_tests.blood) requires both `r0` and `r1` to come from permitted inputs. A [pointer result](../../tools/decompile_arm32_pointer_call_tests.blood) can derive from a declared pointer argument with a constant offset. The checks reject unknown stores that could replace the saved link.
 
 A [narrow register argument](../../tools/decompile_arm32_joined_register_call_tests.blood) may come from different branches. Each branch must apply the extension required by the declaration.
+
+In [consecutive AAPCS32 calls](../../tools/decompile_arm32_outgoing_values_tests.blood), Gutted can follow narrow arguments and aligned pairs through reused stack slots. A missing refresh or a possible alias leaves the read in place.
 
 Run `blood run gutted.tools.roundtrip.main -- a32_nonleaf` to compare [six- and seven-argument callers](../../tools/roundtrip/a32_nonleaf.c) with their C originals under both calling conventions. Calls through function pointers and nested callees remain outside this return proof.
 

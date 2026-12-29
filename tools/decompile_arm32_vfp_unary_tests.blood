@@ -1,0 +1,116 @@
+namespace gutted.tools.decompile
+
+// A32 words and Thumb-2 halfword order encode the same unpredicated VFP operations.
+priv fn arm_unary_emit(mut bytes: Vec<u8>, word: u32, thumb: bool) {
+    if thumb {
+        bytes.push((word >> 16).to_u8())
+        bytes.push((word >> 24).to_u8())
+        bytes.push(word.to_u8())
+        bytes.push((word >> 8).to_u8())
+    } else {
+        for shift in [0u32, 8, 16, 24] { bytes.push((word >> shift).to_u8()) }
+    }
+}
+
+priv fn arm_unary_bytes(word: u32, width: u8, thumb: bool, hard: bool) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    if !hard { arm_unary_emit(mut bytes, if width == 4 { 0xee00_0a10 } else { 0xec41_0b10 }, thumb) }
+    arm_unary_emit(mut bytes, word, thumb)
+    if !hard { arm_unary_emit(mut bytes, if width == 4 { 0xee10_0a10 } else { 0xec51_0b10 }, thumb) }
+    if thumb { bytes.push(0x70); bytes.push(0x47) }
+    else { arm_unary_emit(mut bytes, 0xe12f_ff1e, false) }
+    move bytes
+}
+
+test "ARM scalar unary VFP operations preserve bits through decoded machine and IR stages" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let r0 = p.register_named("r0") ?? fail NotFound {}
+        let r1 = p.register_named("r1") ?? fail NotFound {}
+        let d0 = p.register_named("d0") ?? fail NotFound {}
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let fpscr = p.register_named("fpscr") ?? fail NotFound {}
+        let variables = p.context_variables()
+        let mode_index = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+        for (width, operation, word) in [
+            (4u8, gutted.ir.Op.FloatAbs, 0xeeb0_0ac0u32),
+            (4, .FloatNegate, 0xeeb1_0a40), (4, .FloatSqrt, 0xeeb1_0ac0),
+            (8, .FloatAbs, 0xeeb0_0bc0), (8, .FloatNegate, 0xeeb1_0b40),
+            (8, .FloatSqrt, 0xeeb1_0bc0),
+        ] {
+            let known = gutted.model.Prototype { result: .Float(width), parameters: [.{ name: "value", of: .Float(width) }] }
+            let sign = if width == 4 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+            let one = if width == 4 { 0x3f80_0000u64 } else { 0x3ff0_0000_0000_0000u64 }
+            let four = if width == 4 { 0x4080_0000u64 } else { 0x4010_0000_0000_0000u64 }
+            let two = if width == 4 { 0x4000_0000u64 } else { 0x4000_0000_0000_0000u64 }
+            let infinity = if width == 4 { 0x7f80_0000u64 } else { 0x7ff0_0000_0000_0000u64 }
+            let quiet = if width == 4 { 0x7fc0_0000u64 } else { 0x7ff8_0000_0000_0000u64 }
+            let payload = quiet | 0x1234
+            let signalling = infinity | 0x1234
+            let samples: Vec<(u64, u64)> = if operation == .FloatSqrt {
+                // Default FPSCR settings quiet signaling NaNs and retain the payload.
+                [(0, 0), (sign, sign), (four, two), (infinity, infinity), (sign | one, quiet),
+                    (payload, payload), (signalling, payload), (sign | signalling, sign | payload)]
+            } else {
+                let values = [0u64, sign, one, sign | one, infinity, sign | infinity,
+                    payload, sign | payload, signalling, sign | signalling, 1, sign | 1]
+                [(bits, if operation == .FloatAbs { bits & ~sign } else { bits ^ sign }) for bits in values]
+            }
+            for thumb in [false, true] {
+                for hard in [false, true] {
+                    let bytes = arm_unary_bytes(word, width, thumb, hard)
+                    let d = a32_proved_link_decompiler(p, if hard { 0x0500_0400 } else { 0x0500_0200 })?
+                    let program = a32_mode_program(bytes.clone(), [a32_mode_fact(0x1000, if thumb { 1 } else { 0 }),
+                        .Prototype { at: gutted.model.Address.new(0x1000), prototype: known.clone() }])
+                    let stages: Vec<gutted.ir.Function> = []
+                    let answer = d.decompile(mut gutted.model.Lens.new(program), 0x1000, { _, f => stages.push(f.clone()) })
+                    assert answer.troubles.is_empty() && answer.tree.recovered_prototype().ok() == .Some(known.clone())
+                    assert stages.len() > 1
+                    let raw = stages[0]
+                    let at = if hard { 0x1000u64 } else { 0x1004u64 }
+                    assert raw.values.any({ v => v.op == operation && v.width == width && raw.first_address(v.origin) == .Some(at) })
+                    for (bits, expected) in samples {
+                        let e = gutted.emulate.Emulator.new(p, .{})
+                        e.state.write(.{ space: p.code_space(), offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+                        e.state.set(r0, bits & 0xffff_ffff)?
+                        e.state.set(r1, bits >> 32)?
+                        e.state.set(d0, bits)?
+                        e.state.set(lr, if thumb { 0x4001 } else { 0x4000 })?
+                        e.state.set(fpscr, 0)?
+                        let context = p.default_context(0x1000)
+                        context.set(variables[mode_index], if thumb { 1 } else { 0 })
+                        e.jump_with(p, 0x1000, context)
+                        e.finish_at(0x4000)
+                        assert e.run(p, 16) == .Finished
+                        let actual = if hard { (e.state.get(d0) ?? fail NotFound {}) & (if width == 4 { 0xffff_ffffu64 } else { 0xffff_ffff_ffff_ffffu64 }) } else {
+                            let low = e.state.get(r0) ?? fail NotFound {}
+                            if width == 4 { low } else { low | (e.state.get(r1) ?? fail NotFound {}) << 32 }
+                        }
+                        assert actual == expected
+                        let given = A32RealFpInputs { core: [bits & 0xffff_ffff, bits >> 32, 0, 0], doubles: [bits], stack: [], arguments: [bits] }
+                        let registers = a32_real_fp_registers(p, given)?
+                        for f in stages {
+                            assert f.faults().is_empty() && f.float_result == .Some(width)
+                            assert a32_real_fp_ir(f, registers, given) == .Returned(.Some(expected))
+                        }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb unary VFP leaf refuses IT predication and incomplete encodings" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let cases: Vec<(Vec<u8>, u64)> = [
+            ([0x00u8,0x28, 0x18,0xbf, 0xb0,0xee,0xc0,0x0a, 0x70,0x47], 0x1004u64),
+            ([0xb1u8,0xee], 0x1000u64),
+        ]
+        for (bytes, refused) in cases {
+            let program = a32_mode_program(bytes.clone(), [a32_mode_fact(0x1000, 1)])
+            assert_a32_mode_refused(d, program, 0x1000, refused)
+        }
+    } }
+}
