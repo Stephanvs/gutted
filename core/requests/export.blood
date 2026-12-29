@@ -6,9 +6,15 @@ priv const MOST_SOURCE_SPANS: u64 = 500_000
 
 priv fn export_functions(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
     let .Export {
-        kind, functions, callees, limit, after, bookmarks, coverage, types, syntax, argument_names, keep_unused_reads, keep_unused_divisions,
+        kind, functions, callees, limit, after, bookmark_group, globals, bookmarks, coverage, types, syntax, argument_names, keep_unused_reads, keep_unused_divisions,
         no_bytes, no_source, byte_width, comment_column, marker, ..
     } = request else { fail Refusal.bad_input("Expected an export.", "") }
+    if bookmark_group.is_some() && kind != .C {
+        fail Refusal.bad_input("--bookmark-group requires C output.", "Use 'gut export c --bookmark-group GROUP'.")
+    }
+    if globals && kind != .C {
+        fail Refusal.bad_input("--globals requires C output.", "Use 'gut export c --globals'.")
+    }
     if bookmarks && kind != .Html {
         fail Refusal.bad_input("--bookmarks requires HTML output.", "Use 'gut export html --bookmarks'.")
     }
@@ -34,7 +40,11 @@ priv fn export_functions(session: Session, request: Request) -> Answer needs { g
     if kind == .Html {
         return export_html(session, functions, callees, limit, after, bookmarks, coverage, types, syntax, argument_names, style, keep_unused_reads, keep_unused_divisions)?
     }
-    if kind == .C { return export_c(session, functions, callees, limit, after, argument_names, style, keep_unused_reads, keep_unused_divisions)? }
+    if kind == .C {
+        let page = export_c(session, functions, callees, limit, after, argument_names, style, keep_unused_reads, keep_unused_divisions, bookmark_group, globals)?
+        let declarations: Option<gutted.model.Text> = if globals { .Some(move page.globals) } else { .None }
+        return .Source { functions: move page.functions, more: move page.more, globals: move declarations }
+    }
     if argument_names { fail Refusal.bad_input("--argument-names requires C or HTML output.", "Use 'gut export c' or 'gut export html'.") }
     if kind == .Ir { return export_ir(session, functions, callees, limit, after, keep_unused_reads, keep_unused_divisions)? }
     if no_bytes && byte_width.is_some() { fail Refusal.bad_input("--byte-width cannot be combined with --no-bytes.", "") }
@@ -95,7 +105,10 @@ priv enum Visit { Enter(gutted.model.Address), Leave(gutted.model.Address) }
 
 /// Depth first in call-site order. Mark on entry to break recursion, then emit on return
 /// so each shared callee appears once, before the first caller that reached it.
-priv fn with_callees(session: Session, roots: [gutted.model.Address]) -> Vec<gutted.model.Address> fails { Refusal } {
+priv fn with_callees(
+    session: Session, roots: [gutted.model.Address], bookmark_group: Option<str> = .None,
+) -> Vec<gutted.model.Address> needs { gutted.analysis.Monitor } fails { Refusal } {
+    if roots.is_empty() { return [] }
     let order: Vec<gutted.model.Address> = []
     let pending: Vec<Visit> = []
     let seen: Set<gutted.model.Address> = Set.new()
@@ -107,6 +120,7 @@ priv fn with_callees(session: Session, roots: [gutted.model.Address]) -> Vec<gut
             if visit is .Leave(at) { order.push(at); continue }
             let .Enter(at) = visit else { continue }
             if !seen.insert(at) { continue }
+            if seen.len() % 256 == 0 { check_stored_cancelled()? }
             if seen.len() > MOST_EXPORTED_FUNCTIONS {
                 fail Refusal.bad_input("The selected call tree exceeds $MOST_EXPORTED_FUNCTIONS functions.", "Select fewer functions or omit --callees.")
             }
@@ -116,6 +130,8 @@ priv fn with_callees(session: Session, roots: [gutted.model.Address]) -> Vec<gut
                 if !(kind is .Call) { continue }
                 let to = call_target(session, link.to)
                 if to.space != gutted.model.Space.main() || seen.contains(to) { continue }
+                // An excluded callee cannot pull its descendants into a filtered export.
+                if bookmark_group is .Some(group) && !export_bookmark_matches(session, to, group) { continue }
                 if session.program.function_at(to).is_some() { pending.push(.Enter(to)) }
             }
         }
@@ -126,13 +142,20 @@ priv fn with_callees(session: Session, roots: [gutted.model.Address]) -> Vec<gut
 priv fn export_c(
     session: Session, functions: [str], callees: bool, limit: Option<u64>, after: Option<str>, argument_names: bool,
     style: gutted.decompile.Style, keep_unused_reads: bool = false, keep_unused_divisions: bool = false,
-) -> Answer fails { Refusal } {
+    bookmark_group: Option<str> = .None, include_globals: bool = false,
+) -> CGlobalExport needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_stored_cancelled()?
+    if bookmark_group is .Some(group) && (group.trim().is_empty() || group.len() > 256 || group.trim() != group) {
+        fail Refusal.bad_input("Give an exact nonempty bookmark group of at most 256 bytes.", "")
+    }
     if callees && functions.is_empty() {
         fail Refusal.bad_input("--callees requires at least one function.", "Choose one or more names or addresses.")
     }
-    let starts = export_starts(session, functions, limit, after)?
-    if callees { starts = with_callees(session, starts)? }
-    if starts.is_empty() { return .Source { functions: [], more: .None } }
+    let starts = if bookmark_group is .Some(group) {
+        filtered_export_starts(session, functions, limit, after, group)?
+    } else { export_starts(session, functions, limit, after)? }
+    if callees { starts = with_callees(session, starts, bookmark_group)? }
+    if starts.is_empty() { return CGlobalExport { globals: .{}, functions: [], more: .None } }
     if session.program.region_at(starts[0]).is_none() { check_debug_file(session)? }
     let .Some(processor) = session.knowledge.processor else { fail no_processor() }
     let decompiler = decompiler_for(processor, session, starts[0], argument_names, style)?
@@ -140,9 +163,11 @@ priv fn export_c(
     decompiler.keep_unused_divisions = keep_unused_divisions
     let results: Vec<ExportedFunction> = []
     let (bytes, spans) = (MOST_SOURCE_BYTES, MOST_SOURCE_SPANS)
+    let refs: Map<str, gutted.model.Address> = Map.new()
     for at in starts {
         if results.len() == (limit ?? MOST_EXPORTED_FUNCTIONS) { break }
-        let body = source_body(session, decompiler, at)
+        check_stored_cancelled()?
+        let (body, _, references) = source_components(session, decompiler, at, include_globals)
         let (size, count) = source_size(body)
         if size > bytes || count > spans {
             if results.is_empty() || !functions.is_empty() {
@@ -152,10 +177,18 @@ priv fn export_c(
         }
         bytes -= size
         spans -= count
+        if include_globals {
+            let found = references ?? fail Refusal.bad_input("Global reference evidence exceeds the source limit.", "")
+            for (base, name) in move found {
+                if refs.lookup(name) is .Some(previous) && previous != base { fail ambiguous_export_global(name) }
+                refs.insert(move name, base)
+            }
+        }
         results.push(.{ at, body: move body })
     }
     let more: Option<str> = if results.len() < starts.len() { .Some(starts[results.len() - 1].offset_text()) } else { .None }
-    .Source { functions: move results, more: move more }
+    if refs.is_empty() { return CGlobalExport { globals: .{}, functions: move results, more: move more } }
+    declared_export(session, refs, move results, move more)?
 }
 
 priv fn source_body(session: Session, decompiler: gutted.decompile.Decompiler, at: gutted.model.Address) -> SourceBody {
@@ -167,12 +200,24 @@ priv fn source_body(session: Session, decompiler: gutted.decompile.Decompiler, a
 priv fn source_parts(
     session: Session, decompiler: gutted.decompile.Decompiler, at: gutted.model.Address,
 ) -> (SourceBody, Vec<gutted.decompile.SyntaxNode>) {
+    let (body, nodes, _) = source_components(session, decompiler, at, false)
+    (move body, move nodes)
+}
+
+/// Take global references from the same recovery that produced the emitted text.
+priv fn source_components(
+    session: Session, decompiler: gutted.decompile.Decompiler, at: gutted.model.Address, include_globals: bool,
+) -> (SourceBody, Vec<gutted.decompile.SyntaxNode>, Option<Vec<(gutted.model.Address, str)>>) {
     if session.program.region_at(at).is_none() {
-        return (.Refused(Refusal { reason: .NotFound, message: "There is no function body at $at." }), [])
+        return (.Refused(Refusal { reason: .NotFound, message: "There is no function body at $at." }), [], .Some([]))
     }
     match move try recover_function(session, decompiler, at) {
-        .Ok(result) => (.Recovered { text: move result.text, warnings: move result.troubles }, move result.nodes),
-        .Err(why) => (.Refused(move why), []),
+        .Ok(result) => {
+            let refs: Option<Vec<(gutted.model.Address, str)>> =
+                if include_globals { result.tree.rendered_globals(result.text) } else { .Some([]) }
+            (.Recovered { text: move result.text, warnings: move result.troubles }, move result.nodes, move refs)
+        },
+        .Err(why) => (.Refused(move why), [], .Some([])),
     }
 }
 
