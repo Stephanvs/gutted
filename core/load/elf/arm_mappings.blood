@@ -1,0 +1,121 @@
+namespace gutted.load.elf
+
+@derive(Copy, Eq, Ord)
+priv struct ArmMark { section: u64, address: u64, tag: u8 }
+
+// Events are ordered by source class, address-to-file delta, and boundary.
+@derive(Copy, Eq, Ord)
+priv enum ArmEventKind { Source, A32, Thumb, Data, Conflicting }
+
+@derive(Copy, Eq, Ord)
+priv struct ArmSourceEvent { zero: bool, delta: u64, at: u64, category: ArmEventKind, starts: bool }
+
+priv fn arm_source_events(mut events: Vec<ArmSourceEvent>, zero: bool, delta: u64, start: u64, last: u64, category: ArmEventKind) {
+    events.push(.{ zero, delta, at: start, category, starts: true })
+    if last != std.u64.MAX { events.push(.{ zero, delta, at: last + 1, category, starts: false }) }
+}
+
+/// Join nominal section claims with actual mapped sources by a sorted boundary
+/// sweep, then emit disjoint mapping ranges. A claim and a file-backed stretch
+/// match only when their address-to-file deltas agree. NOBITS uses zero-filled tails.
+priv fn say_arm_mappings(move marks: Vec<ArmMark>, sections: [Section], image: gutted.load.Image, mut loaded: gutted.load.Loaded) {
+    marks.sort()
+    let events: Vec<ArmSourceEvent> = []
+    let i: u64 = 0
+    while i < marks.len() {
+        let mark = marks[i]
+        i += 1
+        let conflict = false
+        while i < marks.len() && marks[i].section == mark.section && marks[i].address == mark.address {
+            conflict = conflict || marks[i].tag != mark.tag
+            i += 1
+        }
+        if mark.section >= sections.len() { continue }
+        let section = sections[mark.section]
+        if section.flags & IN_MEMORY == 0 || mark.address < section.at || mark.address - section.at >= section.size { continue }
+        let skip = mark.address - section.at
+        let size = section.size - skip
+        if i < marks.len() && marks[i].section == mark.section { size = std.num.min(size, marks[i].address - mark.address) }
+        if size == 0 { continue }
+        let last = mark.address + std.num.min(size - 1, std.u64.MAX - mark.address)
+        let zero = section.kind == NO_BYTES
+        let delta: u64 = if zero { 0 } else { section.offset.wrapping_sub(section.at) }
+        if !zero {
+            if skip > std.u64.MAX - section.offset { continue }
+            last = mark.address + std.num.min(last - mark.address, std.u64.MAX - section.offset - skip)
+        }
+        let kind: ArmEventKind = if conflict { .Conflicting } else if mark.tag == 'd' { .Data } else if mark.tag == 't' { .Thumb } else { .A32 }
+        arm_source_events(mut events, zero, delta, mark.address, last, kind)
+    }
+    for stretch in image.stretches {
+        if stretch.file_size > 0 {
+            let last = stretch.start + std.num.min(std.num.min(stretch.file_size - 1, stretch.last - stretch.start), std.u64.MAX - stretch.offset)
+            arm_source_events(mut events, false, stretch.offset.wrapping_sub(stretch.start), stretch.start, last, .Source)
+        }
+        // The zero-filled tail follows file bytes, even if their file offset
+        // overflowed; such bytes must not be reinterpreted as zero fill.
+        if stretch.file_size <= stretch.last - stretch.start {
+            arm_source_events(mut events, true, 0, stretch.start + stretch.file_size, stretch.last, .Source)
+        }
+    }
+    events.sort()
+    let n: u64 = 0
+    while n < events.len() {
+        let (zero, delta) = (events[n].zero, events[n].delta)
+        let active = ArmClaims {}
+        while n < events.len() && events[n].zero == zero && events[n].delta == delta {
+            let at = events[n].at
+            let code_start = false
+            while n < events.len() && events[n].zero == zero && events[n].delta == delta && events[n].at == at {
+                let event = events[n]
+                active.apply(event)
+                if event.starts && event.category is .A32 | .Thumb { code_start = true }
+                n += 1
+            }
+            let kind = active.kind() ?? continue
+            let end = if n < events.len() && events[n].zero == zero && events[n].delta == delta {
+                events[n].at - 1
+            } else { std.u64.MAX }
+            let place = gutted.model.Address.new(at)
+            // A mapping symbol names an exact byte. Only function symbols
+            // use the Thumb bit, so never round a mapping symbol down.
+            if code_start && (kind == .A32 && at % 4 == 0 || kind == .Thumb && at % 2 == 0) {
+                loaded.draft.say(.Mode { at: place, mode: .{ variable: "TMode", value: if kind == .Thumb { 1 } else { 0 } } })
+            }
+            if at == 0 && end == std.u64.MAX {
+                loaded.draft.say(.DecodeRange { at: gutted.model.Address.new(end), mapping: .{ size: 1, kind } })
+                end -= 1
+            }
+            loaded.draft.say(.DecodeRange { at: place, mapping: .{ size: end - at + 1, kind } })
+        }
+    }
+}
+
+priv struct ArmClaims {
+    source: i64 = 0
+    a32: i64 = 0
+    thumb: i64 = 0
+    data: i64 = 0
+    conflicting: i64 = 0
+}
+
+priv fn ArmClaims.apply(mut active: ArmClaims, event: ArmSourceEvent) {
+    let count: i64 = if event.starts { 1 } else { -1 }
+    match event.category {
+        .Source => active.source += count,
+        .A32 => active.a32 += count,
+        .Thumb => active.thumb += count,
+        .Data => active.data += count,
+        .Conflicting => active.conflicting += count,
+    }
+}
+
+priv fn ArmClaims.kind(active: ArmClaims) -> Option<gutted.model.DecodeKind> {
+    if active.source == 0 { return .None }
+    if active.conflicting != 0 || active.a32 != 0 && active.thumb != 0 ||
+        active.data != 0 && (active.a32 != 0 || active.thumb != 0) { return .Some(.Conflicting) }
+    if active.a32 != 0 { return .Some(.A32) }
+    if active.thumb != 0 { return .Some(.Thumb) }
+    if active.data != 0 { return .Some(.Data) }
+    .None
+}
