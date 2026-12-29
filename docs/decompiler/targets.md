@@ -9,11 +9,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 40 | 26 |
-| [x86-64 instructions](#x86-64-instructions) | 9 | 10 |
+| [x86-64 instructions](#x86-64-instructions) | 9 | 12 |
 | [Linux x86-64](#linux-x86-64) | 21 | 15 |
 | [Windows x64](#windows-x64) | 10 | 11 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
-| [ARM64 instructions](#arm64-instructions) | 7 | 9 |
+| [ARM64 instructions](#arm64-instructions) | 8 | 11 |
 | [Apple Silicon](#apple-silicon) | 7 | 4 |
 | [Linux ARM64](#linux-arm64) | 14 | 12 |
 | [Windows ARM64](#windows-arm64) | 7 | 8 |
@@ -140,9 +140,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | [Packs VEX sources in order and clears upper register words](../../core/decompile/x86_vex_pack_tests.blood#L3) | Decoded VEX packed narrowing forms |
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, EVEX and mismatched extension shapes](../../core/decompile/x86_vex_pack_tests.blood#L49) | VEX pack lowering rule |
 | [intrinsics-sse](features.tsv#L206) | [Multiplies signed word pairs and accumulates wrapping doublewords](../../tools/decompile_x86_pmaddwd_tests.blood#L3) | Legacy SSE2 XMM fixture |
-| [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves incompatible packed multiply forms unlowered](../../tools/decompile_x86_pmaddwd_tests.blood#L91) | Specific PMADDWD lowering rule |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves MMX, wide VEX memory operands and EVEX outside the PMADDWD lowering](../../tools/decompile_x86_pmaddwd_tests.blood#L91) | Legacy XMM and validated VEX operands only |
 | [intrinsics-avx](features.tsv#L208) | [Averages unsigned lanes through register aliases and XMM memory reads](../../tools/decompile_x86_vex_average_tests.blood#L16) | VPAVGB and VPAVGW with XMM and YMM registers |
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, EVEX and mismatched extension shapes](../../core/decompile/x86_vex_average_tests.blood#L46) | VEX average lowering rule |
+| [intrinsics-sse](features.tsv#L206) | [Widens mixed signed and unsigned bytes and saturates adjacent products](../../tools/decompile_x86_pmaddubsw_tests.blood#L8) | Legacy XMM register and memory forms |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves incompatible packed multiply forms outside the legacy rule](../../tools/decompile_x86_pmaddubsw_tests.blood#L102) | MMX VEX and EVEX forms |
+| [intrinsics-avx](features.tsv#L208) | [Wraps signed word products in separate VEX lanes](../../tools/decompile_x86_vpmaddwd_tests.blood#L18) | VEX XMM and YMM register forms and XMM memory |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, EVEX and mismatched extension shapes](../../core/decompile/x86_vex_pmaddwd_tests.blood#L48) | VPMADDWD lowering rule |
 
 ## Linux x86-64
 
@@ -305,6 +309,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [vector-lanes](features.tsv#L106) | **Refused** [Keeps saturating and reserved widening multiply encodings outside this lowering](../../tools/decompile_arm64_umull_tests.blood#L100) | Neighboring widening multiply encodings |
 | [sign-bit-tests](features.tsv#L57) | [Recovers sign tests through explicit sign extension](../../core/decompile/aarch64_extended_sign_tests.blood#L25) | Bits at and above the original sign position |
 | [sign-bit-tests](features.tsv#L57) | **Refused** [Keeps a test below the original sign bit explicit](../../core/decompile/aarch64_extended_sign_tests.blood#L73) | AArch64 extended sign test rule |
+| [vector-lanes](features.tsv#L106) | [Packs signed widening products from the original source halves](../../tools/decompile_arm64_smull_tests.blood#L35) | Tested SMULL and SMULL2 forms |
+| [vector-lanes](features.tsv#L106) | **Refused** [Keeps reserved and saturating widening multiply neighbors separate](../../tools/decompile_arm64_smull_tests.blood#L117) | Signed widening multiply rule |
+| [min-max](features.tsv#L94) | [Renders a projected 64-bit extremum at 32-bit width](../../core/decompile/aarch64_projected_extreme_tests.blood#L30) | Matched signed or unsigned 64-bit comparison and 32-bit choice |
+| [min-max](features.tsv#L94) | **Refused** [Keeps a narrow conditional select with a different clamp arm](../../core/decompile/aarch64_projected_extreme_tests.blood#L76) | Projected extremum rule |
 
 ## Apple Silicon
 

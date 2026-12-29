@@ -1,0 +1,122 @@
+namespace gutted.tools.decompile
+
+priv fn pmaddubsw_signed_byte(value: u8) -> i64 {
+    let magnitude = value.to_i64()
+    if magnitude >= 128 { magnitude - 256 } else { magnitude }
+}
+
+test "x86-64 legacy PMADDUBSW widens mixed bytes and saturates adjacent pairs" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let xmm1 = opened.processor.register_named("XMM1") ?? fail NotFound {}
+        let xmm2 = opened.processor.register_named("XMM2") ?? fail NotFound {}
+        let (right, out) = (0x3000u64, 0x4000u64)
+        let upper = 0x0f1e_2d3c_4b5a_6978u64
+        let forms: [([u8], bool, bool, u64); 5] = [
+            (b"\x66\x0f\x38\x04\xca", false, false, right),                   // xmm1,xmm2
+            (b"\x66\x0f\x38\x04\xc9", false, true, right),                    // xmm1,xmm1
+            (b"\x66\x0f\x38\x04\x0e", true, false, right),                    // xmm1,[rsi]
+            (b"\x66\x0f\x38\x04\x4c\x8e\x21", true, false, right - 0x25),     // xmm1,[rsi+rcx*4+0x21]
+            (b"\x66\x0f\x38\x04\x0d\xf7\x1f\x00\x00", true, false, right),   // xmm1,[0x3000]
+        ]
+        let operands: [([u8; 16], [u8; 16]); 3] = [
+            // Pair sums start at 32767, 32768, -32768 and -32769.
+            ([255, 191, 254, 255, 255, 1, 255, 129, 128, 255, 0, 255, 1, 0, 3, 200],
+             [127, 2, 127, 2, 128, 128, 128, 255, 128, 127, 255, 1, 1, 255, 3, 128]),
+            ([255, 255, 255, 255, 128, 255, 1, 128, 255, 1, 0, 3, 7, 0, 9, 15],
+             [127, 127, 128, 128, 128, 127, 255, 1, 255, 3, 128, 1, 1, 255, 128, 9]),
+            ([0, 0, 1, 0, 0, 1, 0, 255, 255, 0, 0, 0, 13, 0, 0, 1],
+             [255, 255, 1, 0, 0, 1, 0, 255, 1, 0, 0, 0, 2, 0, 0, 1]),
+        ]
+        for (instruction, memory, aliases, right_argument) in forms {
+            let bytes = instruction.to_vec()
+            bytes.append_copy([
+                0xf3, 0x0f, 0x7f, 0x0a,                   // movdqu [rdx],xmm1
+                0xc4, 0xe3, 0x7d, 0x19, 0x4a, 0x10, 0x01, // vextractf128 [rdx+16],ymm1,1
+                0x66, 0x48, 0x0f, 0x7e, 0xc8,             // movq rax,xmm1
+                0xc3,
+            ])
+            let byte = gutted.model.Type.Integer { size: 1, signed: false }
+            let program = wide_x86_fragment(move bytes, .{
+                result: .Integer { signed: false, size: 8 },
+                parameters: [
+                    .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                    .{ name: "right", of: .Pointer(.Const(byte.clone())) },
+                    .{ name: "out", of: .Pointer(move byte) },
+                    .{ name: "index", of: .Integer { signed: false, size: 8 } },
+                ],
+            })
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty()
+                for (a, b) in operands {
+                    let lhs = [0u64; 2]
+                    let rhs = [0u64; 2]
+                    let expected = [0u64; 2]
+                    for i in 0u64..16 {
+                        lhs[i / 8] |= a[i].to_u64() << (8 * (i % 8))
+                        rhs[i / 8] |= b[i].to_u64() << (8 * (i % 8))
+                    }
+                    for lane in 0u64..8 {
+                        let j = 2 * lane
+                        let x = pmaddubsw_signed_byte(if aliases { a[j] } else { b[j] })
+                        let y = pmaddubsw_signed_byte(if aliases { a[j + 1] } else { b[j + 1] })
+                        let sum = a[j].to_i64() * x + a[j + 1].to_i64() * y
+                        let clipped = std.num.max(-32768i64, std.num.min(32767i64, sum))
+                        expected[lane / 4] |= (clipped & 0xffff).to_u64() << (16 * (lane % 4))
+                    }
+                    let registers = [
+                        (xmm1.offset, lhs[0]), (xmm1.offset + 8, lhs[1]),
+                        (xmm1.offset + 16, upper), (xmm1.offset + 24, ~upper),
+                        (xmm2.offset, rhs[0]), (xmm2.offset + 8, rhs[1]),
+                    ]
+                    let inputs = x86_vector_fixture_inputs(f, d.convention, [0, right_argument, out, 1], registers)
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 16
+                    world.store(right, 8, rhs[0])
+                    world.store(right + 8, 8, rhs[1])
+                    world.store(out - 1, 1, 0x76)
+                    world.store(out, 8, ~expected[0])
+                    world.store(out + 8, 8, ~expected[1])
+                    world.store(out + 16, 8, ~upper)
+                    world.store(out + 24, 8, upper)
+                    world.store(out + 32, 1, 0x67)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                    assert world.load(out, 8) == expected[0] && world.load(out + 8, 8) == expected[1]
+                    assert world.load(out + 16, 8) == upper && world.load(out + 24, 8) == ~upper
+                    assert world.load(out - 1, 1) == 0x76 && world.load(out + 32, 1) == 0x67
+                    let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(0x1000)]
+                    assert !world.trace_overflow
+                    if memory {
+                        assert reads.len() == 1 && reads[0].address == right && reads[0].width == 16
+                        assert world.trace[0] == reads[0]
+                    } else { assert reads.is_empty() }
+                }
+            }
+        }
+    }
+}
+
+test "x86-64 legacy PMADDUBSW lifting declines MMX, VEX and EVEX" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let opaque: [([u8], str); 4] = [
+            (b"\x0f\x38\x04\xca", "pmaddubsw"),
+            (b"\xc4\xe2\x71\x04\xc2", "vpmaddubsw_avx"),
+            (b"\xc4\xe2\x75\x04\xc2", "vpmaddubsw_avx2"),
+            (b"\x62\xf2\x75\x09\x04\xc2", "vpmaddubsw_avx512vl"),
+        ]
+        for (instruction, name) in opaque {
+            let bytes = instruction.to_vec()
+            bytes.push(0xc3)
+            let program = wide_x86_fragment(move bytes, .{ result: .Void, parameters: [] })
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            assert f.values.any({ v => v.op is .Named && f.names[v.number] == name })
+            assert troubles.any({ trouble => trouble.what.contains(name) })
+        }
+    }
+}
