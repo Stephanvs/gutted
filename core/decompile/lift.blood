@@ -398,6 +398,8 @@ priv struct Lifter {
     sysv_al: Map<u64, gutted.ir.ValueId> = Map.new()
     capture_sysv_al: bool = false
     consumed: Map<u64, I386Word> = Map.new()
+    /// Argument witnesses inserted by the tentative i386 lift, never decoded loads.
+    witnessed_reads: Vec<gutted.ir.ValueId> = []
     spaces: Vec<gutted.pcode.Space>
 }
 
@@ -619,7 +621,11 @@ priv fn record_sysv_al_counts(mut lens: gutted.model.Lens, mut l: Lifter) {
 /// A return instruction can pop its destination from the stack. The return
 /// statement already represents that read. Keep other loads, including spills.
 priv fn Lifter.preserve_data_reads(mut l: Lifter) {
+    // Witnesses model what the callee consumes. Preserving machine reads
+    // must not make these synthetic reads observable in the caller.
+    let synthetic = [id for id in l.witnessed_reads if l.f.values[id.index].access == .Ordinary]
     l.f.preserve_reads()
+    for id in synthetic { l.f.values[id.index].access = .Ordinary }
     for block in 0..l.f.blocks.len() {
         if !(l.f.blocks[block].end is .Return { .. }) { continue }
         let count = l.f.blocks[block].effects.len()
@@ -862,7 +868,7 @@ priv fn arm_exchange(p: gutted.processors.Processor, code: gutted.pcode.Code, la
 /// Find the copies and phis reachable from each branch target before checking their sources.
 priv fn incoming_links(
     f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], reloaded: Set<gutted.ir.ValueId>,
-    riscv: bool, width: u8,
+    riscv: bool, width: u8, allow_entry_link: bool = true,
 ) -> (Set<gutted.ir.ValueId>, Vec<gutted.ir.ValueId>) {
     let open = roots.to_vec()
     let seen: Set<gutted.ir.ValueId> = Set.new()
@@ -874,7 +880,7 @@ priv fn incoming_links(
         let value = f.values[id.index]
         let args = f.args(id)
         let sources = match value.op {
-            .Input if f.inputs[value.number] == .Register(register) => { links.push(id); continue },
+            .Input if allow_entry_link && f.inputs[value.number] == .Register(register) => { links.push(id); continue },
             .Load => {
                 if reloaded.contains(id) { links.push(id) } else { loads.push(id) }
                 continue
@@ -1114,6 +1120,8 @@ priv fn Lifter.finish_indirect_exits(
     let width = if l.convention.rv32 || arm32 { 4u8 } else { 8 }
     let (proven, loads) = incoming_links(l.f, register, roots, Set.new(), riscv, width)
     let arm_calls = arm32 && !l.f.calls.is_empty()
+    let join_thumb_reloads = arm_calls && l.listing.thumb_mode && exits.any({ exit => exit.requires_balanced_stack })
+    let joined_reloads: Set<gutted.ir.ValueId> = Set.new()
     if arm_calls { proven = Set.new() }
     if !loads.is_empty() && (l.f.calls.is_empty() || l.convention.rv32 || arm_calls && arm32_entry) {
         let safe_above = if arm_calls { arm32_call_limits(mut lens, p, l) } else { rv32_call_limits(mut lens, p, l) }
@@ -1124,9 +1132,11 @@ priv fn Lifter.finish_indirect_exits(
             let guarded_outside = if arm_calls { Set.new() } else { outside }
             let reloaded = reloaded_links(l.f, register, roots, loads, riscv, width, guarded_outside, incoming, arm32)
             if !reloaded.is_empty() {
-                let (checked, _) = incoming_links(l.f, register, roots, reloaded, riscv, width)
+                // A join for a Thumb scratch return must get every incoming value from a certified reload.
+                let (checked, _) = incoming_links(l.f, register, roots, reloaded, riscv, width, !join_thumb_reloads)
                 if arm_calls {
                     for root in roots { if reloaded.contains(root) && checked.contains(root) { let _ = proven.insert(root) } }
+                    if join_thumb_reloads { joined_reloads = move checked }
                 } else if l.convention.rv32 || arm32 || roots.all({ id => checked.contains(id) }) { proven = move checked }
             }
         }
@@ -1144,7 +1154,8 @@ priv fn Lifter.finish_indirect_exits(
     } else { [] }
     for i in 0..exits.len() {
         let exit = exits[i]
-        if proven.contains(exit.target) && (!(check_all_stacks || exit.requires_balanced_stack) || balanced[i]) {
+        let link_proved = proven.contains(exit.target) || exit.requires_balanced_stack && joined_reloads.contains(exit.target)
+        if link_proved && (!(check_all_stacks || exit.requires_balanced_stack) || balanced[i]) {
             l.f.blocks[exit.block.index].end_origin = exit.origin
         } else if arm32 { l.stop_arm_transfer(exit.block, exit.instruction) }
         else {
@@ -2222,7 +2233,9 @@ priv fn Lifter.call(
         witnessed_text_word = word == .Text
         // Keep the signature open: these are witnessed words, not an arity.
         for at in 0..i386_word_count(word) {
-            l.read_arguments(mut args, [(.Stack(4 + at.to_i64() * 4), i386_word_width(word, at))], block, stack, origin)
+            let read = l.stack_argument(block, stack, 4 + at.to_i64() * 4, i386_word_width(word, at), origin)
+            l.witnessed_reads.push(read)
+            args.push(read)
         }
     }
     if is_open {

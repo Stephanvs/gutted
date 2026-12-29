@@ -412,3 +412,140 @@ test "Thumb BX r3 refuses IT and conflicting mode" {
         }
     } }
 }
+
+priv const THUMB_JOINED_RELOAD_EXIT: u64 = 0x1032
+priv const THUMB_JOINED_RELOAD_TARGET: u64 = 0x1040
+
+@derive(Copy)
+priv enum ThumbJoinedReloadCase { Valid, Overwrite, Unbalanced, Unspilled, InIt, WrongMode }
+
+priv fn thumb_joined_reload_fixture(example: ThumbJoinedReloadCase) -> (gutted.model.Program, Vec<u8>) {
+    let bytes = arm_call_bound_thumb_bytes([
+        0x2800, 0xd009, // cmp r0,#0; beq 0x1018
+        0xb510, 0x4604, // push {r4,lr}; mov r4,r0
+        0xf000, 0xf81a, // bl 0x1040 from 0x1008
+        0x4620, 0xf8dd, 0xc004, // mov r0,r4; ldr.w r12,[sp,#4]
+        0xbc10, 0xb001, 0xe00b, // pop {r4}; add sp,#4; b 0x1030
+    ])
+    if example is .Unspilled {
+        bytes.append_copy(arm_call_bound_thumb_bytes([0x46f4, 0xe009])) // mov r12,lr; b 0x1030
+    } else {
+        bytes.append_copy(arm_call_bound_thumb_bytes([
+            0xb082, 0xb510, 0x4604, // sub sp,#8; push {r4,lr}; mov r4,r0
+            0xf000, 0xf80f, // bl 0x1040 from 0x101e
+            0x4620, // mov r0,r4
+            if example is .Overwrite { 0x9001 } else { 0xbf00 }, // str r0,[sp,#4] or nop
+            0xf8dd, 0xc004, // ldr.w r12,[sp,#4]
+            0xbc10, 0xb001, // pop {r4}; add sp,#4
+            if example is .Unbalanced { 0xb001 } else { 0xb002 }, // release only four or all eight local bytes
+        ]))
+    }
+    while bytes.len() < 0x30 { bytes.push(0) }
+    bytes.append_copy(arm_call_bound_thumb_bytes([
+        if example is .InIt { 0xbf08 } else { 0xbf00 }, // it eq or nop
+        0x4760, // bx r12
+    ]))
+    if example is .InIt { bytes.append_copy([0x70, 0x47]) }
+    while bytes.len() < THUMB_JOINED_RELOAD_TARGET - 0x1000 { bytes.push(0) }
+    bytes.append_copy(arm_call_bound_thumb_bytes([0x3007, 0x4770])) // adds r0,#7; bx lr
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(0x1000, 1), a32_mode_fact(THUMB_JOINED_RELOAD_TARGET, 1),
+        thumb_test_range(0x1000, bytes.len(), .Thumb),
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: arm_call_bound_prototype(1) },
+        .Prototype { at: gutted.model.Address.new(THUMB_JOINED_RELOAD_TARGET), prototype: arm_call_bound_prototype(1) },
+    ]
+    if example is .WrongMode { facts.push(a32_mode_fact(THUMB_JOINED_RELOAD_EXIT, 0)) }
+    let program = a32_mode_program(bytes.clone(), move facts)
+    (move program, move bytes)
+}
+
+priv fn thumb_joined_reload_machine(p: gutted.processors.Processor, bytes: [u8], value: u64, link: u64, final_stack: u64)
+    -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let ip = p.register_named("r12") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 1)
+    let frame = if value == 0 { 16u64 } else { 8u64 }
+    let next = if value == 0 { 0x1022u64 } else { 0x100c }
+    let slot = gutted.pcode.Varnode { space, offset: ARM_CALL_BOUND_STACK - frame + 4, size: 4 }
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(sp, ARM_CALL_BOUND_STACK)?
+    e.state.set(lr, link)?
+    e.state.set(r0, value)?
+    e.state.set(r4, 0x55cc_1133)?
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(next)
+    assert e.run(p, 20) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - frame) && e.state.get(lr) == .Some(next | 1)
+    assert e.state.get(slot) == .Some(link) && e.state.get(r0) == .Some((value + 7) & 0xffff_ffff)
+    e.finish_at(link & ~1u64)
+    assert e.run(p, 20) == .Finished && e.program_counter() == (link & ~1u64)
+    assert e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(sp) == .Some(final_stack) && e.state.get(r4) == .Some(0x55cc_1133) && e.state.get(ip) == .Some(link)
+    e.state.get(r0) ?? fail NotFound {}
+}
+
+test "Thumb shared BX r12 returns through independently reloaded links" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let (program, bytes) = thumb_joined_reload_fixture(.Valid)
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let lift = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && lift.faults().is_empty() && f.faults().is_empty() && lift.calls.len() == 2
+            assert arm_call_bound_site(lift, 0x1008, THUMB_JOINED_RELOAD_TARGET, 1, -8)
+            assert arm_call_bound_site(lift, 0x101e, THUMB_JOINED_RELOAD_TARGET, 1, -16)
+            assert lift.blocks.any({ block => block.end is .Return { .. } &&
+                lift.first_address(block.end_origin) == .Some(THUMB_JOINED_RELOAD_EXIT) })
+            for value in [0u64, 0xffff_fffd] {
+                for link in [0x2000u64, 0x2003] {
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(THUMB_JOINED_RELOAD_TARGET, [4u8])
+                    let inputs = thumb_capture_inputs(d, f, [value], ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(value))
+                    assert world.calls.len() == 1 && world.calls[0].arguments == [value]
+                    assert thumb_joined_reload_machine(p, bytes, value, link, ARM_CALL_BOUND_STACK)? == value
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb shared BX r12 requires a private reload and balanced cleanup on both paths" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbJoinedReloadCase.Overwrite, .Unbalanced, .Unspilled] {
+            let (program, bytes) = thumb_joined_reload_fixture(example)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_JOINED_RELOAD_EXIT, what: "the ARM transfer does not have a proved return destination",
+            }]
+            if example is .Unbalanced {
+                assert thumb_joined_reload_machine(p, bytes, 0, 0x2003, ARM_CALL_BOUND_STACK - 4)? == 0
+            }
+        }
+    } }
+}
+
+test "Thumb shared BX r12 still refuses IT and conflicting mode" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbJoinedReloadCase.InIt, .WrongMode] {
+            let (program, _) = thumb_joined_reload_fixture(example)
+            assert_a32_mode_refused(d, program, 0x1000, THUMB_JOINED_RELOAD_EXIT)
+        }
+    } }
+}
