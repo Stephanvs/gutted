@@ -1,0 +1,138 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum Arm64UnusedCallCase {
+    SelectSecond
+    ReturnFirst
+    ReadDiscarded
+    Constant
+    Backward
+    DiscardedLoad
+    Truncated
+    OtherReturnRegister
+    Weak
+    Variadic
+    Indirect
+    Edited
+    Patched
+    Relocated
+    DecodeMode
+}
+
+priv fn arm64_unused_call_program(which: Arm64UnusedCallCase) -> (gutted.model.Program, u64, gutted.model.Address) fails { NotFound } {
+    let caller: Vec<u8> = [
+        0xfd, 0x7b, 0xbf, 0xa9 // stp x29, x30, [sp, #-16]!
+        0xfd, 0x03, 0x00, 0x91 // mov x29, sp
+        0x60, 0x01, 0x80, 0x52 // mov w0, #11
+        0xc1, 0x02, 0x80, 0x52 // mov w1, #22
+        0x22, 0x04, 0x80, 0x52 // mov w2, #33
+    ]
+    if which is .Indirect {
+        caller.append_copy([
+            0x09, 0x08, 0x82, 0xd2 // mov x9, #0x1040
+            0x20, 0x01, 0x3f, 0xd6 // blr x9
+        ])
+    } else if which is .Backward {
+        caller.append_copy([0xeb, 0xff, 0xff, 0x97]) // bl 0x1000 from 0x1054
+    } else {
+        caller.append_copy([0x0b, 0x00, 0x00, 0x94]) // bl 0x1040 from 0x1014
+    }
+    caller.append_copy([
+        0xfd, 0x7b, 0xc1, 0xa8 // ldp x29, x30, [sp], #16
+        0xc0, 0x03, 0x5f, 0xd6 // ret
+    ])
+    let body: Vec<u8> = []
+    if which is .ReadDiscarded { body.append_copy([0xe3, 0x03, 0x00, 0x2a]) } // mov w3, w0
+    if which is .DiscardedLoad { body.append_copy([0x03, 0x00, 0x40, 0xb9]) } // ldr w3, [x0]
+    if which is .Constant { body.append_copy([0x80, 0x00, 0x80, 0x52]) } // mov w0, #4
+    else if !(which is .ReturnFirst) { body.append_copy([0xe0, 0x03, 0x01, 0x2a]) } // mov w0, w1
+    if which is .Truncated { body.append_copy([0xc0, 0x03]) }
+    else if which is .OtherReturnRegister { body.append_copy([0xa0, 0x03, 0x5f, 0xd6]) } // ret x29
+    else { body.append_copy([0xc0, 0x03, 0x5f, 0xd6]) } // ret
+
+    let entry = gutted.model.Address.new(if which is .Backward { 0x1040 } else { 0x1000 })
+    let worker = gutted.model.Address.new(if which is .Backward { 0x1000 } else { 0x1040 })
+    let site = gutted.model.Address.new(entry.offset() + if which is .Indirect { 0x18 } else { 0x14 })
+    let bytes = if which is .Backward { body.clone() } else { caller.clone() }
+    while bytes.len() < 0x40 { bytes.push(0) }
+    if which is .Backward { bytes.append_copy(caller) } else { bytes.append_copy(body) }
+    let int = gutted.model.Type.Integer { size: 4, signed: true }
+    let known = gutted.model.Prototype { result: int.clone(), parameters: [
+        .{ name: "first", of: int.clone() }, .{ name: "second", of: int.clone() }, .{ name: "third", of: int.clone() },
+    ], variadic: which is .Variadic }
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(entry))
+    facts.say(.Function(worker))
+    facts.say(.Name { at: worker, name: .{ text: "worker", role: .Function } })
+    facts.say(.Prototype { at: entry, prototype: .{ result: int.clone(), parameters: [] } })
+    if !(which is .Weak) { facts.say(.Prototype { at: worker, prototype: known.clone() }) }
+    if which is .Edited {
+        facts.say(.CallType { call: .{ caller: entry, instruction: site }, override: .{ target: worker, prototype: known.clone() } })
+    }
+    if which is .Patched { facts.say(.Byte { at: worker, value: 0xe0 }) }
+    if which is .Relocated {
+        let fixup = gutted.model.Fixup.new([0x0b, 0x00, 0x00, 0x94], .Some(worker)) ?? fail NotFound {}
+        facts.say(.Fixup { at: site, fixup })
+    }
+    if which is .DecodeMode {
+        facts.say(.Mode { at: worker, mode: .{ variable: "TMode", value: 1 } })
+    }
+    facts.say(.Region { at: gutted.model.Address.new(0x1000), mapped: .{
+        name: ".text", size: bytes.len(), file_offset: 0, file_size: bytes.len(), access: .{ execute: true },
+    } })
+    let program = gutted.model.Program.new(move bytes, [("fixture", .Stated), ("suggestion", .Suggested)])
+    let layer = program.layer_of("fixture") ?? fail NotFound {}
+    let _ = program.absorb(layer, .Whole, move facts)
+    if which is .Weak {
+        let layer = program.layer_of("suggestion") ?? fail NotFound {}
+        let suggestion = gutted.model.Draft.new()
+        suggestion.say(.Prototype { at: worker, prototype: move known })
+        let _ = program.absorb(layer, .Whole, move suggestion)
+    }
+    (move program, entry.offset(), site)
+}
+
+test "Linux AArch64 call annotations preserve actuals and distinguish incoming reads from writes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let cases: Vec<(Arm64UnusedCallCase, Vec<u64>)> = [
+            (.SelectSecond, [0, 2]), (.ReturnFirst, [1, 2]), (.ReadDiscarded, [2]), (.Constant, [0, 1, 2]), (.Backward, [0, 2]),
+        ]
+        for (which, expected) in cases {
+            let (program, entry, at) = arm64_unused_call_program(which)?
+            let (ordinary, warnings) = d.source_render(mut gutted.model.Lens.new(program), entry).ok() ?? fail NotFound {}
+            let (marked, notes) = d.source_render(mut gutted.model.Lens.new(program), entry, .None, true).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && notes == warnings && ordinary.text() == marked.text()
+            assert ordinary.unused_call_arguments().is_empty() && marked.text().text.contains("worker(11, 22, 33)")
+            let marks = marked.unused_call_arguments()
+            assert marks.len() == 1 && marks[0].positions == expected && marks[0].render == marked.id()
+            let span = marks[0].bytes
+            assert marked.text().text[span.from..span.to] == "worker"
+            let selected = marked.select(span.from) ?? fail NotFound {}
+            assert marked.select_call(at) == .Some(selected) && marked.call_site(selected)? == .Some(marks[0].site)
+        }
+    }
+}
+
+test "Linux AArch64 call annotations refuse unsupported call evidence and callee bodies" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for which in [
+            Arm64UnusedCallCase.DiscardedLoad, .Truncated, .OtherReturnRegister, .Weak, .Variadic,
+            .Indirect, .Edited, .Patched, .Relocated, .DecodeMode,
+        ] {
+            let (program, entry, _) = arm64_unused_call_program(which)?
+            let (ordinary, warnings) = d.source_render(mut gutted.model.Lens.new(program), entry).ok() ?? fail NotFound {}
+            let (marked, notes) = d.source_render(mut gutted.model.Lens.new(program), entry, .None, true).ok() ?? fail NotFound {}
+            assert notes == warnings && marked.text() == ordinary.text() && marked.unused_call_arguments().is_empty()
+        }
+        let (processor, _) = register_call_machine(true)?
+        let builtin = gutted.decompile.Decompiler.new(processor)?
+        let (program, entry, _) = arm64_unused_call_program(.SelectSecond)?
+        let (ordinary, warnings) = builtin.source_render(mut gutted.model.Lens.new(program), entry).ok() ?? fail NotFound {}
+        let (marked, notes) = builtin.source_render(mut gutted.model.Lens.new(program), entry, .None, true).ok() ?? fail NotFound {}
+        assert notes == warnings && marked.text() == ordinary.text() && marked.unused_call_arguments().is_empty()
+    }
+}

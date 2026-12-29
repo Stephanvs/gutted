@@ -1,0 +1,93 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum SysvNarrowUse { Ignored, WholeRegisterRead, ByteRead, Volatile, NarrowResult, Variadic }
+
+/// The leaf bytes `mov eax,esi; ret` are shared with the existing
+/// unused_call_program fixture. The accompanying C fixture is intended for
+/// compiler cross-checking; these bytes are not asserted to come from it.
+priv fn sysv_narrow_use_program(width: u8, signed: bool, variant: SysvNarrowUse) -> gutted.model.Program {
+    let code: Vec<u8> = [
+        0x48, 0x83, 0xec, 8,          // sub rsp,8
+        0xbf, 0x80, 0xff, 0xff, 0xff, // mov edi,0xffffff80
+        0xbe, 22, 0, 0, 0,            // mov esi,22
+        0xe8, 0x2d, 0, 0, 0,          // call 0x1040
+        0x48, 0x83, 0xc4, 8, 0xc3,
+    ]
+    while code.len() < 0x40 { code.push(0x90) }
+    if variant == .WholeRegisterRead { code.append_copy([0x89, 0xf8, 0xc3]) } // eax=edi
+    else if variant == .ByteRead { code.append_copy([0x40, 0x0f, 0xbe, 0xc7, 0xc3]) } // movsx eax,dil
+    else { code.append_copy([0x89, 0xf0, 0xc3]) } // eax=esi
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("fixture", .Stated)])
+    let number = gutted.model.Type.Integer { signed, size: width }
+    let first = if variant == .Volatile { gutted.model.Type.Volatile(number.clone()) } else { number.clone() }
+    let result: gutted.model.Type = if variant == .NarrowResult { number.clone() } else { .Integer { signed: true, size: 4 } }
+    let draft = gutted.model.Draft.new()
+    let entry = gutted.model.Address.new(0x1000)
+    let worker = gutted.model.Address.new(0x1040)
+    draft.say(.Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } })
+    draft.say(.Function(entry))
+    draft.say(.Function(worker))
+    draft.say(.Name { at: worker, name: .{ text: "worker", role: .Function } })
+    draft.say(.Prototype { at: entry, prototype: .{ result: .Integer { signed: true, size: 4 }, parameters: [] } })
+    draft.say(.Prototype { at: worker, prototype: .{ result: move result, variadic: variant == .Variadic, parameters: [
+        .{ name: "narrow", of: move first }, .{ name: "kept", of: .Integer { signed: true, size: 4 } },
+    ] } })
+    let owner = program.layer_of("fixture") ?? return move program
+    let _ = program.absorb(owner, .Whole, move draft)
+    move program
+}
+
+priv fn sysv_narrow_use_machine(p: gutted.processors.Processor, program: gutted.model.Program) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    e.state.write(.{ space: ram, offset: 0x1000, size: program.file.len().to_u32() }, program.file)?
+    e.state.set(p.register_named("RSP") ?? fail NotFound {}, 0x8008)?
+    e.state.set(.{ space: ram, offset: 0x8008, size: 8 }, 0x3000)?
+    e.jump(p, 0x1000)
+    e.finish_at(0x3000)
+    assert e.run(p, 64) == .Finished
+    e.state.get(p.register_named("RAX") ?? fail NotFound {}) ?? fail NotFound {}
+}
+
+test "Intel macOS fixed calls can prove an unused narrow integer register argument" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/macos-x86_64/control_flow-O2", "")?
+        assert opened.convention.machine == .Some(.{ container: .MachO, bits: 64, number: 0x0100_0007, detail: 3 })
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        assert gutted.decompile.is_sysv64(d.convention)
+        for (width, signed) in [(1u8, true), (1, false), (2, true), (2, false)] {
+            let program = sysv_narrow_use_program(width, signed, .Ignored)
+            assert sysv_narrow_use_machine(p, program)? == 22
+            let (plain, plain_warnings) = d.source_render(mut gutted.model.Lens.new(program), 0x1000).ok() ?? fail NotFound {}
+            let (marked, warnings) = d.source_render(mut gutted.model.Lens.new(program), 0x1000, .None, true).ok() ?? fail NotFound {}
+            assert plain_warnings.is_empty() && warnings == plain_warnings && marked.text() == plain.text()
+            assert plain.unused_call_arguments().is_empty()
+            let marks = marked.unused_call_arguments()
+            assert marks.len() == 1 && marks[0].positions == [0] && marks[0].site.key.instruction == gutted.model.Address.new(0x100e)
+            let text = marked.text()
+            assert text.text[marks[0].bytes.from..marks[0].bytes.to] == "worker"
+            let selection = marked.select_call(gutted.model.Address.new(0x100e)) ?? fail NotFound {}
+            assert marked.call_site(selection)? == .Some(marks[0].site)
+        }
+    }
+}
+
+test "Intel macOS narrow call nonuse proof refuses reads qualifiers and narrow results" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/macos-x86_64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        for variant in [SysvNarrowUse.WholeRegisterRead, .ByteRead, .Volatile, .NarrowResult, .Variadic] {
+            let program = sysv_narrow_use_program(1, true, variant)
+            let (render, _) = d.source_render(mut gutted.model.Lens.new(program), 0x1000, .None, true).ok() ?? fail NotFound {}
+            // A whole-register read can still prove position 1 unused, but
+            // never position 0. Unhandled instructions refuse the whole proof.
+            assert render.unused_call_arguments().all({ mark => !mark.positions.contains(0) })
+            if variant is .ByteRead | .Volatile | .NarrowResult | .Variadic { assert render.unused_call_arguments().is_empty() }
+            if variant is .WholeRegisterRead { assert sysv_narrow_use_machine(p, program)? == 0xffff_ff80 }
+        }
+    }
+}

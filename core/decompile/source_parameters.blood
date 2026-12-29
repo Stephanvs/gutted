@@ -79,7 +79,7 @@ pub fn Decompiler.source_render_with_parameter_uses(
 
 priv const MOST_UNUSED_LEAF_INSTRUCTIONS: u64 = 128
 
-priv struct X64UnusedParameters { unused: Vec<bool>, widths: Vec<u8> }
+priv struct UnusedLeafParameters { unused: Vec<bool>, widths: Vec<u8> }
 
 priv fn x64_unused_abi(d: Decompiler) -> bool {
     let abi = d.convention
@@ -87,26 +87,41 @@ priv fn x64_unused_abi(d: Decompiler) -> bool {
         supports_call_types(d.processor, abi)
 }
 
-priv fn x64_unused_integer(of: gutted.model.Type) -> bool { of is .Integer { size: 4 | 8, .. } }
+priv fn unused_leaf_integer(of: gutted.model.Type) -> bool { of is .Integer { size: 4 | 8, .. } }
 
-priv fn x64_unused_parameters(
-    d: Decompiler, mut lens: gutted.model.Lens, address: u64, count: u64, rendered: [u64] = [], pristine: bool = false,
-) -> Option<X64UnusedParameters> {
-    let abi = d.convention
-    if count == 0 || count > abi.arguments.len() || rendered.len() > MOST_UNUSED_LEAF_INSTRUCTIONS { return .None }
-    let start = gutted.model.Address.new(address)
+/// Narrow System V arguments have no upper-bit promise. Each witness counts
+/// reads across the whole physical register, including those upper bits.
+priv fn unused_leaf_argument(abi: Convention, of: gutted.model.Type) -> bool {
+    unused_leaf_integer(of) || is_sysv64(abi) && of is .Integer { size: 1 | 2, .. }
+}
+
+priv fn unused_leaf_signature(
+    abi: Convention, mut lens: gutted.model.Lens, start: gutted.model.Address, count: u64,
+) -> Option<BoundSignature> {
+    if count == 0 || count > abi.arguments.len() { return .None }
     let (known, strength) = lens.prototype_declaration_at(start)?
     if !authoritative_declaration(strength) || !lens.function_at(start) || lens.thunk_at(start).is_some() ||
         lens.import_at(start).is_some() || known.variadic || known.parameters.len() != count ||
-        !x64_unused_integer(known.result) || known.parameters.any({ p => !x64_unused_integer(p.of) }) ||
+        !unused_leaf_integer(known.result) || known.parameters.any({ p => !unused_leaf_argument(abi, p.of) }) ||
         !known.convention.trim().is_empty() && known.convention != abi.name { return .None }
     let bound = bind_signature(abi, known).ok()?
     if bound.arguments.len() != count || bound.variadic || bound.has_float_parameters || bound.floating_result ||
         has_wide_parameters(bound) || bound.result_high.is_some() || bound.result != abi.result ||
         !bound.extensions.is_empty() || bound.result_extension.is_some() { return .None }
     for i in 0..count {
-        if bound.arguments[i].0 != .Register(abi.arguments[i]) || !(bound.arguments[i].1 is 4 | 8) { return .None }
+        if bound.arguments[i].0 != .Register(abi.arguments[i]) ||
+            !(bound.arguments[i].1 is 4 | 8 || is_sysv64(abi) && bound.arguments[i].1 is 1 | 2) { return .None }
     }
+    .Some(move bound)
+}
+
+priv fn x64_unused_parameters(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, count: u64, rendered: [u64] = [], pristine: bool = false,
+) -> Option<UnusedLeafParameters> {
+    if rendered.len() > MOST_UNUSED_LEAF_INSTRUCTIONS { return .None }
+    let abi = d.convention
+    let start = gutted.model.Address.new(address)
+    let bound = unused_leaf_signature(abi, mut lens, start, count)?
 
     let listing = list_code(mut lens, d.processor, address, Map.new(), Map.new(), .Discover(MOST_UNUSED_LEAF_INSTRUCTIONS))
     if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.is_empty() ||
@@ -138,18 +153,18 @@ priv fn x64_unused_parameters(
             let op = listing.code.ops[op_index]
             if !x64_unused_opcode(op.opcode) && !(terminal && op.opcode is .Load | .Return) { return .None }
             if op.output is .Some(output) {
-                if !x64_unused_varnode(spaces, abi, output) { return .None }
-                if !terminal && output.space == abi.registers && abi.kept.any({ saved => x64_parameter_overlap(output, saved) }) { return .None }
+                if !unused_leaf_varnode(spaces, abi, output) { return .None }
+                if !terminal && output.space == abi.registers && abi.kept.any({ saved => unused_parameter_overlap(output, saved) }) { return .None }
             } else if !terminal { return .None }
             for input in listing.code.inputs(op) {
-                if !x64_unused_varnode(spaces, abi, input) { return .None }
+                if !unused_leaf_varnode(spaces, abi, input) { return .None }
                 if input.space != abi.registers { continue }
-                if !terminal && x64_parameter_overlap(input, abi.stack_pointer) { return .None }
-                for p in 0..count { if x64_parameter_overlap(input, abi.arguments[p]) { unused[p] = false } }
+                if !terminal && unused_parameter_overlap(input, abi.stack_pointer) { return .None }
+                for p in 0..count { if unused_parameter_overlap(input, abi.arguments[p]) { unused[p] = false } }
             }
         }
     }
-    if !x64_unused_executable(mut lens, d.processor, start, next - address, start, pristine) { return .None }
+    if !unused_leaf_executable(mut lens, d.processor, start, next - address, start, pristine) { return .None }
 
     let widths = [item.1 for item in bound.arguments]
     let issues: Vec<Trouble> = []
@@ -157,11 +172,120 @@ priv fn x64_unused_parameters(
     if lens.was_limited() || !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() ||
         !exits.is_empty() || order.len() != 2 || !(leaf.f.blocks[order[1].index].end is .Return { .. }) ||
         !leaf.f.faults().is_empty() { return .None }
-    .Some(X64UnusedParameters { unused: move unused, widths: move widths })
+    .Some(UnusedLeafParameters { unused: move unused, widths: move widths })
+}
+
+priv fn arm64_unused_abi(d: Decompiler) -> bool {
+    d.convention.arm64 == .Some(.ElfLp64) && supports_arm64_call_types(d.processor, d.convention)
+}
+
+priv fn arm64_unused_parameters(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, count: u64,
+) -> Option<UnusedLeafParameters> {
+    if address % 4 != 0 { return .None }
+    let abi = d.convention
+    let start = gutted.model.Address.new(address)
+    let bound = unused_leaf_signature(abi, mut lens, start, count)?
+    let widths = [item.1 for item in bound.arguments]
+    let listing = list_code(mut lens, d.processor, address, Map.new(), Map.new(), .Discover(MOST_UNUSED_LEAF_INSTRUCTIONS))
+    if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.is_empty() { return .None }
+
+    let next = address
+    let unused = Vec.filled(count, true)
+    let writes_result = false
+    let spaces = d.processor.spaces()
+    let link = d.processor.register_named("x30")?
+    let pc = d.processor.register_named("pc")?
+    for i in 0..listing.instructions.len() {
+        let ins = listing.instructions[i]
+        let terminal = i + 1 == listing.instructions.len()
+        if !lens.step() || !ins.decoded || ins.address != next || ins.length != 4 || ins.first >= ins.end ||
+            ins.fusion.is_some() || ins.tail.is_some() || ins.address > std.u64.MAX - 4 { return .None }
+        next = ins.address + 4
+        let word = unused_leaf_word(mut lens, gutted.model.Address.new(ins.address))?
+        if !arm64_unused_context(mut lens, d.processor, ins.address) { return .None }
+        if terminal {
+            if word != 0xd65f_03c0 || ins.next.is_some() || ins.end - ins.first != 2 { return .None }
+            // The decoder copies the architectural link to PC before emitting RETURN.
+            let copy = listing.code.ops[ins.first]
+            let ret = listing.code.ops[ins.first + 1]
+            if copy.opcode != .Copy || copy.output != .Some(pc) || listing.code.inputs(copy) != [link] ||
+                ret.opcode != .Return || ret.output.is_some() || listing.code.inputs(ret) != [pc] { return .None }
+            continue
+        }
+        if ins.next != .Some(next) { return .None }
+        let destination = (word & 31).to_u64()
+        if destination >= abi.arguments.len() { return .None }
+        if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
+            // MOV Wd/Wm or Xd/Xm, an alias of unshifted ORR with WZR/XZR.
+            let source = (word >> 16 & 31).to_u64()
+            if source >= abi.arguments.len() { return .None }
+            if source < count { unused[source] = false }
+        } else if word & 0x7fe0_0000 != 0x5280_0000 {
+            // The other admitted move is shift-zero MOVZ.
+            return .None
+        }
+        if destination == 0 { writes_result = true }
+        for op_index in ins.first..ins.end {
+            let op = listing.code.ops[op_index]
+            if !(op.opcode is .Copy | .IntOr | .IntZeroExtend | .IntLeft | .SubPiece) { return .None }
+            let output = op.output ?? return .None
+            if !unused_leaf_varnode(spaces, abi, output) ||
+                output.space == abi.registers && !unused_parameter_overlap(output, abi.arguments[destination]) { return .None }
+            for input in listing.code.inputs(op) {
+                if !unused_leaf_varnode(spaces, abi, input) { return .None }
+                if input.space != abi.registers { continue }
+                if !abi.arguments.any({ register => unused_parameter_overlap(input, register) }) { return .None }
+                for p in 0..count { if unused_parameter_overlap(input, abi.arguments[p]) { unused[p] = false } }
+            }
+        }
+    }
+    if !unused_leaf_executable(mut lens, d.processor, start, next - address, start, true) { return .None }
+    // RET also returns the current ABI result to the caller.
+    if !writes_result { unused[0] = false }
+
+    let issues: Vec<Trouble> = []
+    let (leaf, _, order, exits) = lift_registers(mut lens, d.processor, abi, address, move listing, Map.new(), .Some(bound), mut issues)?
+    let f = leaf.f
+    if lens.was_limited() || !issues.is_empty() || !leaf.listing.troubles.is_empty() || !f.calls.is_empty() ||
+        !f.unmodeled.is_empty() || !exits.is_empty() || order.len() != 2 || !f.faults().is_empty() { return .None }
+    let body = f.blocks[order[1].index]
+    if !(body.end is .Return { value: .Some(_) }) || !body.effects.is_empty() { return .None }
+    let (live, _) = f.live_values(order)
+    for id in live {
+        let value = f.values[id.index]
+        if value.op == .Unknown { return .None }
+        if value.op != .Input { continue }
+        let .Register(offset) = f.inputs[value.number] else { return .None }
+        let parameter = abi.arguments[..count].find_index({ register => register == offset }) ?? return .None
+        if unused[parameter] { return .None }
+    }
+    .Some(UnusedLeafParameters { unused: move unused, widths: move widths })
+}
+
+priv fn unused_leaf_word(mut lens: gutted.model.Lens, at: gutted.model.Address) -> Option<u32> {
+    let bytes: [u8; 4] = [0; 4]
+    if lens.read(at, mut bytes) != 4 { return .None }
+    .Some(bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24)
+}
+
+priv fn arm64_unused_context(mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64) -> bool {
+    let context = p.default_context(address)
+    let variables = p.context_variables()
+    for i in 0u64..4 {
+        let at = gutted.model.Address.new(address + i)
+        if lens.decode_range_at(at).is_some() ||
+            lens.modes_at(at).any({ fact => !variables.any({ variable => variable.name == fact.variable }) }) { return false }
+        for variable in variables {
+            if variable.last_bit < variable.first_bit || variable.last_bit - variable.first_bit >= 32 ||
+                !lens.mode_agrees(at, variable.name, context.get(variable).to_u64()) { return false }
+        }
+    }
+    !lens.was_limited()
 }
 
 /// A leaf proof requires one executable mapping and the decoder's current context.
-priv fn x64_unused_executable(
+priv fn unused_leaf_executable(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, start: gutted.model.Address, length: u64,
     owner: gutted.model.Address, pristine: bool,
 ) -> bool {
@@ -180,7 +304,7 @@ priv fn x64_unused_executable(
         if mapped.extent != mapping.extent || mapped.value != mapping.value { return false }
         if lens.cover_at(at) is .Some(cover) {
             let .Code { context, .. } = cover.value else { return false }
-            // Listing uses the default context for x86. A run can carry a
+            // The proof uses the processor's default context. A run can carry a
             // different context independently of per-address mode facts.
             if !context.is_empty() && context.view_of() != p.default_context(at.offset()).words() { return false }
         }
@@ -212,12 +336,12 @@ priv fn x64_unused_opcode(op: gutted.pcode.Opcode) -> bool {
         .IntLeft | .IntRight | .IntSignedRight | .SubPiece | .Piece | .BoolNot
 }
 
-priv fn x64_unused_varnode(spaces: [gutted.pcode.Space], abi: Convention, v: gutted.pcode.Varnode) -> bool {
+priv fn unused_leaf_varnode(spaces: [gutted.pcode.Space], abi: Convention, v: gutted.pcode.Varnode) -> bool {
     if v.space.index >= spaces.len() || v.size == 0 || v.size > 8 || v.offset > std.u64.MAX - v.size.to_u64() { return false }
     let space = spaces[v.space.index]
     space.kind is .Constant | .Unique || space.kind is .Register && v.space == abi.registers
 }
 
-priv fn x64_parameter_overlap(v: gutted.pcode.Varnode, offset: u64) -> bool {
+priv fn unused_parameter_overlap(v: gutted.pcode.Varnode, offset: u64) -> bool {
     v.offset < offset + 8 && offset < v.offset + v.size.to_u64()
 }

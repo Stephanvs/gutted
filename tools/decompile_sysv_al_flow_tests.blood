@@ -1,0 +1,122 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum SysvAlFlow { TwoCalls, BranchGood, BranchBad, BranchUnknown, Clobbered, Reset, TailGood, TailBad }
+
+priv fn sysv_al_flow_target(mut code: Vec<u8>, target: u64, tail: bool = false) {
+    let site = 0x1000u64 + code.len()
+    let displacement = target - (site + 5)
+    code.push(if tail { 0xe9 } else { 0xe8 })
+    for i in 0u32..4 { code.push((displacement >> (8 * i)).to_u8()) }
+}
+
+priv fn sysv_al_flow_format(mut code: Vec<u8>, mut patches: Vec<u64>) {
+    code.push(0xbf) // mov edi,format
+    patches.push(code.len())
+    code.append_copy([0u8, 0, 0, 0].to_vec())
+}
+
+priv fn sysv_al_flow_double(mut code: Vec<u8>) {
+    code.append_copy([0x48u8, 0xb8, 0, 0, 0, 0, 0, 0, 0xf8, 0x3f].to_vec())
+    code.append_copy([0x66u8, 0x48, 0x0f, 0x6e, 0xc0].to_vec())
+}
+
+priv fn sysv_al_flow_program(which: SysvAlFlow) -> gutted.model.Program {
+    let tail = which is .TailGood | .TailBad
+    let code: Vec<u8> = if tail { [] } else { [0x48, 0x83, 0xec, 8] }
+    let patches: Vec<u64> = []
+    sysv_al_flow_double(mut code)
+    if which is .Clobbered | .Reset {
+        code.append_copy([0xb0u8, 1].to_vec())
+        sysv_al_flow_target(mut code, 0x2040) // clobbers RAX and XMM0
+        if which == .Reset { sysv_al_flow_double(mut code) }
+    }
+    sysv_al_flow_format(mut code, mut patches)
+    if which is .BranchGood | .BranchBad | .BranchUnknown {
+        code.append_copy([0x85u8, 0xf6, 0x74, 0x04, 0xb0, 1, 0xeb, 0x02].to_vec())
+        if which == .BranchUnknown { code.append_copy([0x88u8, 0xc8].to_vec()) } // mov al,cl
+        else { code.append_copy([0xb0u8, if which == .BranchGood { 2u8 } else { 0 }].to_vec()) }
+    } else if which == .TailBad { code.append_copy([0xb0u8, 0].to_vec()) }
+    else if which != .Clobbered { code.append_copy([0xb0u8, 1].to_vec()) }
+    // AL need not be the immediately preceding instruction.
+    code.append_copy([0xbeu8, 17, 0, 0, 0].to_vec())
+    sysv_al_flow_target(mut code, 0x2000, tail)
+    if which == .TwoCalls {
+        sysv_al_flow_double(mut code)
+        sysv_al_flow_format(mut code, mut patches)
+        code.append_copy([0xb0u8, 1, 0xbe, 19, 0, 0, 0].to_vec())
+        sysv_al_flow_target(mut code, 0x2000)
+    }
+    if !tail { code.append_copy([0x48u8, 0x83, 0xc4, 8, 0xc3].to_vec()) }
+    let format = 0x1000u64 + code.len()
+    for patch in patches { for i in 0u32..4 { code[patch + i.to_u64()] = (format >> (8 * i)).to_u8() } }
+    code.push_bytes("%f")
+    code.push(0)
+    let printf = gutted.model.Address.new(0x2000)
+    let side = gutted.model.Address.new(0x2040)
+    code_fragment(move code, [
+        .Name { at: printf, name: .{ text: "printf", role: .Function } },
+        .Prototype { at: printf, prototype: .{ result: .Integer { signed: true, size: 4 }, variadic: true,
+            parameters: [.{ name: "format", of: .Pointer(.Character(1)) }] } },
+        .Name { at: side, name: .{ text: "side", role: .Function } },
+        .Prototype { at: side, prototype: .{ result: .Integer { signed: true, size: 4 }, parameters: [] } },
+    ])
+}
+
+priv fn sysv_al_flow_check(
+    d: gutted.decompile.Decompiler, which: SysvAlFlow, expected: Option<u8>, count: u64,
+) fails { NotFound } {
+    let program = sysv_al_flow_program(which)
+    let issues: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut issues, .Optimized) ?? fail NotFound {}
+    assert f.faults().is_empty()
+    let calls = [site for site in f.calls if site.target == .Some(0x2000)]
+    assert calls.len() == count
+    let accepted = expected is .Some(minimum) && minimum >= 1
+    for site in calls {
+        assert site.is_jump == (which is .TailGood | .TailBad)
+        assert site.sysv_al_min == expected
+        assert (site.double_arguments != 0) == accepted
+    }
+    let rendered = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+    let warning = rendered.troubles.any({ issue => issue.what.contains("floating-point argument whose storage is unknown") })
+    assert warning == !accepted
+    if accepted {
+        let world = gutted.ir.World.new()
+        world.counted.insert(0x2000, [8, 8])
+        let inputs = [if input is .StackPointer { 0x8008u64 } else { 0u64 } for input in f.inputs]
+        let _ = f.run(inputs, mut world, 1000)
+        let printed = [i for i in 0..world.calls.len() if world.calls[i].target == 0x2000]
+        assert printed.len() == count
+        assert printed.all({ i => world.calls[i].arguments.len() == 2 && world.calls[i].arguments[1] == 0x3ff8_0000_0000_0000 })
+    }
+}
+
+test "System V printf AL follows register SSA across earlier calls and nonadjacent writes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        sysv_al_flow_check(d, .TwoCalls, .Some(1), 2)?
+        sysv_al_flow_check(d, .Reset, .Some(1), 1)?
+        sysv_al_flow_check(d, .Clobbered, .None, 1)?
+    }
+}
+
+test "System V printf AL checks direct sibling jumps before accepting floating arguments" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        sysv_al_flow_check(d, .TailGood, .Some(1), 1)?
+        sysv_al_flow_check(d, .TailBad, .Some(0), 1)?
+    }
+}
+
+test "System V printf AL joins all incoming branch values and refuses unknowns" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        sysv_al_flow_check(d, .BranchGood, .Some(1), 1)?
+        sysv_al_flow_check(d, .BranchBad, .Some(0), 1)?
+        sysv_al_flow_check(d, .BranchUnknown, .None, 1)?
+    }
+}

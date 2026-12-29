@@ -27,7 +27,9 @@ priv fn apple_align_prototype(floating: bool, stacked: bool = false) -> gutted.m
     .{ result: .Integer { signed: true, size: 4 }, parameters: move parameters }
 }
 
-priv fn apple_align_program(floating: bool, local: bool = false) -> gutted.model.Program {
+priv fn apple_align_program(
+    floating: bool, local: bool = false, high_word_store: Option<[u8; 4]> = .None,
+) -> gutted.model.Program {
     let bytes: Vec<u8> = [
         0xff, 0xc3, 0x00, 0xd1, // sub sp, sp, #48
         0xfd, 0x7b, 0x02, 0xa9, // stp x29, x30, [sp, #32]
@@ -35,13 +37,18 @@ priv fn apple_align_program(floating: bool, local: bool = false) -> gutted.model
         0xa8, 0x0b, 0x80, 0x52, // mov w8, #0x5d
         0xe8, 0x43, 0x00, 0x39, // strb w8, [sp, #16]
     ]
-    if floating {
-        bytes.append_copy([0x48, 0x04, 0xe8, 0xd2]) // mov x8, #0x4022000000000000
+    if high_word_store is .Some(high) {
+        bytes.append_copy([0xe0, 0x0b, 0x00, 0xb9]) // str w0, [sp, #8]
+        bytes.append_copy(high[..].to_vec())
     } else {
-        bytes.append_copy([0x88, 0x46, 0x82, 0x92]) // movn x8, #0x1234
+        if floating {
+            bytes.append_copy([0x48, 0x04, 0xe8, 0xd2]) // mov x8, #0x4022000000000000
+        } else {
+            bytes.append_copy([0x88, 0x46, 0x82, 0x92]) // movn x8, #0x1234
+        }
+        bytes.append_copy([0xe8, 0x07, 0x00, 0xf9]) // str x8, [sp, #8]
     }
     bytes.append_copy([
-        0xe8, 0x07, 0x00, 0xf9, // str x8, [sp, #8]
         0xe8, 0xdd, 0x97, 0x52, // mov w8, #0xbeef
         0xe8, 0x07, 0x00, 0x79, // strh w8, [sp, #2]
         0xa8, 0x14, 0x80, 0x52, // mov w8, #0xa5
@@ -83,13 +90,19 @@ priv fn apple_align_inputs(f: gutted.ir.Function, abi: Convention, parameters: [
     } for input in f.inputs]
 }
 
-priv fn apple_align_check(d: Decompiler, program: gutted.model.Program, floating: bool, local: bool = false) fails { NotFound } {
+priv fn apple_align_check(
+    d: Decompiler, program: gutted.model.Program, floating: bool, local: bool = false, split: bool = false,
+) fails { NotFound } {
     let known = apple_align_prototype(floating, true)
     let prefix = if floating { 16u64 } else { 8u64 }
     let bound = bind_signature(d.convention, known).ok() ?? fail NotFound {}
     assert bound.arguments[prefix..] == [(.Stack(0), 1), (.Stack(2), 2), (.Stack(8), 8), (.Stack(16), 1)]
 
     let registers: Vec<u64> = [17 + i for i in 0u64..8]
+    if split {
+        registers[0] = 0x89ab_cdef
+        registers[1] = 0xfedc_ba98
+    }
     let widths = Vec.filled(8, 4u8)
     if floating {
         registers.append_copy([
@@ -98,7 +111,8 @@ priv fn apple_align_check(d: Decompiler, program: gutted.model.Program, floating
         ])
         widths.append_copy([4, 8, 4, 8, 4, 8, 4, 8])
     }
-    let aligned = if floating { 0x4022_0000_0000_0000u64 } else { 0xffff_ffff_ffff_edcb }
+    let aligned = if split { 0xfedc_ba98_89ab_cdefu64 }
+        else if floating { 0x4022_0000_0000_0000 } else { 0xffff_ffff_ffff_edcb }
     let expected = registers.clone()
     expected.append_copy([0xa5, 0xbeef, aligned, 0x5d])
     widths.append_copy([1, 2, 8, 1])
@@ -149,5 +163,47 @@ test "Darwin arm64 call-site edit reads an aligned double after packed narrow in
         ])
         apple_align_check(d, program, true, true)?
         assert program.prototype_at(site.target) is .Some(global) && global.value == prior
+    } }
+}
+
+test "Darwin packed call edits prove an aligned scalar written in words" {
+    provide { std.sys.SystemFs } { provide { AppleArm64AlignmentFiles } {
+        let processor = gutted.library.open_processor("AARCH64:LE:64:AppleSilicon")?
+        let d = apple_narrow_decompiler(processor)?
+        let program = apple_align_program(false, true, .Some([0xe1, 0x0f, 0x00, 0xb9])) // str w1, [sp, #12]
+        let site = SourceCallSite { key: call_type_key(APPLE_ALIGN_CALLER, APPLE_ALIGN_BL), target: at(APPLE_ALIGN_TARGET) }
+        let proposal = apple_align_prototype(false, true)
+        let lens = gutted.model.Lens.new(program)
+        assert d.validate_call_type(mut lens, site, .Some(proposal.clone())).is_ok()
+        says(mut program, "person", 1, [
+            .CallType { call: site.key, override: .{ target: site.target, prototype: move proposal } },
+        ])
+        apple_align_check(d, program, false, true, true)?
+    } }
+}
+
+test "Darwin packed call edits reject incomplete words of an aligned scalar" {
+    provide { std.sys.SystemFs } { provide { AppleArm64AlignmentFiles } {
+        let processor = gutted.library.open_processor("AARCH64:LE:64:AppleSilicon")?
+        let d = apple_narrow_decompiler(processor)?
+        let site = SourceCallSite { key: call_type_key(APPLE_ALIGN_CALLER, APPLE_ALIGN_BL), target: at(APPLE_ALIGN_TARGET) }
+        for high in [
+            [0x1fu8, 0x20, 0x03, 0xd5], // nop
+            [0xe1, 0x1b, 0x00, 0x79], // strh w1, [sp, #12]
+        ] {
+            let program = apple_align_program(false, true, .Some(high))
+            let proposal = apple_align_prototype(false, true)
+            let lens = gutted.model.Lens.new(program)
+            let .Err(reason) = d.validate_call_type(mut lens, site, .Some(proposal.clone())) else { fail NotFound {} }
+            assert reason.contains(UNPROVEN_STACK_CALL)
+            says(mut program, "person", 1, [
+                .CallType { call: site.key, override: .{ target: site.target, prototype: move proposal, returns: .Some(false) } },
+            ])
+            let issues: Vec<Trouble> = []
+            let f = d.lifted(mut gutted.model.Lens.new(program), APPLE_ALIGN_CALLER, mut issues) ?? fail NotFound {}
+            assert f.faults().is_empty() && f.instructions.contains(APPLE_ALIGN_BL + 4)
+            assert f.calls.len() == 1 && !f.calls[0].overridden
+            assert issues.len() == 1 && issues[0].at == APPLE_ALIGN_BL && issues[0].what.contains(UNPROVEN_STACK_CALL)
+        }
     } }
 }

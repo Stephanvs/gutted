@@ -387,6 +387,9 @@ priv struct Lifter {
     callees: Map<u64, BoundSignature> = Map.new()
     /// Callee-entry SP for direct calls that require stack evidence.
     call_stacks: Map<u64, gutted.ir.ValueId> = Map.new()
+    /// Low RAX before each direct variadic SysV call, keyed by call index.
+    sysv_al: Map<u64, gutted.ir.ValueId> = Map.new()
+    capture_sysv_al: bool = false
     consumed: Map<u64, I386Word> = Map.new()
     spaces: Vec<gutted.pcode.Space>
 }
@@ -478,7 +481,9 @@ priv fn lift_registers(
 ) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
-        convention: convention.clone(), spaces: p.spaces().to_vec(), extra: extra.clone(), consumed: consumed.clone()
+        convention: convention.clone(), spaces: p.spaces().to_vec(), extra: extra.clone(), consumed: consumed.clone(),
+        capture_sysv_al: p.id == "x86:LE:64:default" && is_sysv64(convention) &&
+            convention.x64_float_call_lanes && convention.float_arguments.len() == 8
     }
     // Nothing may jump to the entry, so it is a block of its own.
     l.f.blocks.push(gutted.ir.Block {})
@@ -499,13 +504,13 @@ priv fn lift_registers(
     l.call_sizes(order, mut lens, mut accesses, mut troubles, speculative_unknown_calls)?
     if entry is .Some(signature) {
         signature_accesses(l.convention, signature, mut accesses)
-        let windows = native_windows_arm64(convention)
-        let use_result = !windows || signature.exact_entry_prototype
+        let exact_result = arm64_entry_result_requires_exact_declaration(convention, signature.variadic, signature.width)
+        let use_result = !exact_result || signature.exact_entry_result
         if use_result { l.result_high = signature.result_high }
         if signature.floating_result && use_result {
             l.f.float_result = .Some(if signature.x87_result.is_some() { 10 } else { signature.width })
             l.float_result_register = .Some(signature.result)
-        } else if convention.word_size == 4 || windows && use_result {
+        } else if convention.word_size == 4 || exact_result && use_result {
             l.integer_result_width = .Some(signature.width)
         }
     }
@@ -560,7 +565,28 @@ priv fn lift_registers(
     let exits: Vec<IndirectExit> = []
     for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) } }
     close_places(mut l.places, mut l.f)
+    record_sysv_al_counts(mut lens, mut l)
     .Some((move l, link, move order, move exits))
+}
+
+/// Preserve the existing immutable-code boundary before trusting the SSA
+/// values. A later AL write or call is already represented by register SSA.
+priv fn record_sysv_al_counts(mut lens: gutted.model.Lens, mut l: Lifter) {
+    if !l.capture_sysv_al || l.sysv_al.is_empty() || !l.f.unmodeled.is_empty() ||
+        !l.f.faults().is_empty() || !l.listing.troubles.is_empty() || l.listing.instructions.len() > 256 { return }
+    for ins in l.listing.instructions {
+        if !ins.decoded || ins.length == 0 || ins.address > std.u64.MAX - ins.length.to_u64() { return }
+        for i in 0..ins.length.to_u64() {
+            let at = gutted.model.Address.new(ins.address + i)
+            let mapping = lens.region_at(at) ?? return
+            if mapping.value.access.write || !mapping.value.access.execute || !lens.mode_agrees(at, "longMode", 1) { return }
+        }
+    }
+    if lens.was_limited() { return }
+    for i in 0..l.f.calls.len() {
+        let al = l.sysv_al.lookup(i) ?? continue
+        l.f.calls[i].sysv_al_min = sysv_al_min(l.f, al)
+    }
 }
 
 /// A return instruction can pop its destination from the stack. The return
@@ -1953,13 +1979,23 @@ priv fn Lifter.call_sizes(
                 for (input, width) in layout.arguments {
                     if input is .Register(offset) { accesses.push((registers, offset.to_i64(), width.to_u32())) }
                 }
+                for (_, xmm) in layout.win64_mirrors { accesses.push((registers, xmm.to_i64(), 8)) }
             }
-            if l.callees.get_view(target.offset()).is_some() { continue }
+            if l.callees.get_view(target.offset()) is .Some(bound) {
+                if native_windows_arm64(l.convention) && bound.variadic && op.opcode != .Call && !speculative_unknown_calls {
+                    troubles.push(Trouble { at: op.address.offset, what: "variadic Windows ARM64 signatures are unsupported for tail calls" })
+                    return .None
+                }
+                continue
+            }
             let .Some((owner, known, strength)) = prototype_source(mut lens, target) else {
                 untyped = true
                 continue
             }
-            let bound = match move bind_signature(l.convention, known, .Callee) {
+            let use: SignatureUse = if known.variadic && op.opcode == .Call && l.listing.mode is .Decompile(_) &&
+                native_windows_arm64(l.convention) &&
+                windows_arm64_printf_at(mut lens, l.convention, target) { .WindowsPrintf } else { .Callee }
+            let bound = match move bind_signature(l.convention, known, use) {
                 .Ok(abi) => move abi,
                 .Err(reason) => {
                     // A provisional fallthrough may disappear after a proved
@@ -2064,8 +2100,14 @@ priv fn Lifter.call(
         extension = bound.result_extension
         is_open = bound.variadic && !l.convention.variadic_on_stack
         rest = bound.integer_slots
+        // A direct sibling jump passes the same vector count as a call.
+        if bound.variadic && l.capture_sysv_al && target.is_some() && !overridden {
+            let al = read_place(mut l.places, mut l.f, block, registers, l.convention.result.to_i64(), 1, origin)
+            l.sysv_al.insert(l.f.calls.len(), al)
+        }
         l.read_arguments(mut args, bound.arguments, block, stack, origin, bound.high)
-        if bound.variadic && l.extra.get_view(instruction) is .Some(layout) {
+        if bound.variadic && l.extra.get_view(instruction) is .Some(layout) &&
+            prove_win64_variadic_mirrors(mut l.places, mut l.f, registers, block, layout.win64_mirrors, origin) {
             is_open = false
             double_arguments = layout.double_arguments
             l.read_arguments(mut args, layout.arguments, block, stack, origin)

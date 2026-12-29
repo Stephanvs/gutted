@@ -1,0 +1,199 @@
+namespace gutted.decompile
+
+priv const ELF_ARM64_RESULT_ENTRY: u64 = 0x1000
+priv const ELF_ARM64_RESULT_TARGET: u64 = 0x1040
+priv const ELF_ARM64_RESULT_BITS: u64 = 0x1234_0000_0000_80e7
+priv const ELF_ARM64_INTEGER_BODY: [u8; 12] = [
+    0xe0, 0x1c, 0x90, 0xd2, // movz x0, #0x80e7
+    0x80, 0x46, 0xe2, 0xf2, // movk x0, #0x1234, lsl #48
+    0xc0, 0x03, 0x5f, 0xd6, // ret
+]
+
+@derive(Copy)
+priv enum ElfArm64ResultEvidence { Exact, Weak, Inherited }
+
+priv fn elf_arm64_result_program(move code: Vec<u8>, move prototype: gutted.model.Prototype, evidence: ElfArm64ResultEvidence)
+    -> gutted.model.Program {
+    let size = code.len()
+    let entry = at(ELF_ARM64_RESULT_ENTRY)
+    let target = at(ELF_ARM64_RESULT_TARGET)
+    let program = gutted.model.Program.new(move code, [("person", .Stated), ("hint", .Suggested), ("elf", .Loaded)])
+    says(mut program, "elf", ELF_ARM64_RESULT_ENTRY, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    match evidence {
+        .Exact => says(mut program, "person", 1, [.Prototype { at: entry, prototype: move prototype }]),
+        .Weak => says(mut program, "hint", 1, [.Prototype { at: entry, prototype: move prototype }]),
+        .Inherited => says(mut program, "person", 1, [.Thunk { at: entry, to: target }, .Prototype { at: target, prototype: move prototype }]),
+    }
+    move program
+}
+
+priv fn elf_arm64_result_machine(p: gutted.processors.Processor, code: [u8], x0_bits: u64, floating: bool = false)
+    -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let result = if floating { p.register_named("d0") ?? fail NotFound {} } else { x0 }
+    e.state.write(.{ space: p.code_space(), offset: ELF_ARM64_RESULT_ENTRY, size: code.len().to_u32() }, code)?
+    e.state.set(sp, 0x8000)?
+    e.state.set(link, 0x2000)?
+    e.state.set(x0, x0_bits)?
+    e.jump(p, ELF_ARM64_RESULT_ENTRY)
+    e.finish_at(0x2000)
+    assert e.run(p, 64) == .Finished && e.state.get(sp) == .Some(0x8000)
+    e.state.get(result) ?? fail NotFound {}
+}
+
+priv fn elf_arm64_result_check(d: Decompiler, program: gutted.model.Program, width: u8, bits: u64, x0_bits: u64, floating: bool = false)
+    fails { NotFound } {
+    let lens = gutted.model.Lens.new(program)
+    for stage in [IrStage.Lift, .Stack, .Calls, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut lens, ELF_ARM64_RESULT_ENTRY, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty()
+        assert f.float_result == if floating { .Some(width) } else { .None }
+        let block = f.blocks.find_index({ block => block.end is .Return { value: .Some(_) } }) ?? fail NotFound {}
+        let .Return { value: .Some(result) } = f.blocks[block].end else { fail NotFound {} }
+        assert f.width(result) == width
+        let inputs = [if input is .StackPointer { 0x8000u64 } else if input == .Register(0x4000) { x0_bits } else { 0u64 } for input in f.inputs]
+        assert f.run(inputs, mut gutted.ir.World.new(), 32) == .Returned(.Some(bits))
+    }
+    let source = d.pseudocode(mut lens, ELF_ARM64_RESULT_ENTRY)
+    assert source.troubles.is_empty() && source.tree.result.size() == width && source.tree.result.is_float() == floating
+}
+
+test "Linux AArch64 fixes narrow scalar results at lift with an exact ELF entry declaration" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let spec = linux_aarch64_call_convention(p)?
+        let d = Decompiler.for_convention(p, spec)?
+        let raw = elf_arm64_result_machine(p, ELF_ARM64_INTEGER_BODY, 0)?
+        assert raw == ELF_ARM64_RESULT_BITS
+        for width in [1u8, 2, 4] {
+            let result = gutted.model.Type.Integer { signed: true, size: width }
+            let leaf = elf_arm64_result_program(ELF_ARM64_INTEGER_BODY.to_vec(), .{ result, parameters: [] }, .Exact)
+            elf_arm64_result_check(d, leaf, width, raw & gutted.ir.mask_of(width), 0)?
+        }
+
+        let short = gutted.model.Type.Integer { signed: true, size: 2 }
+        // AAPCS64 defines the low 16 bits without sign-extending the parameter or its result.
+        let identity: [u8; 4] = [0xc0, 0x03, 0x5f, 0xd6]
+        let leaf = elf_arm64_result_program(identity.to_vec(), .{
+            result: short.clone(), parameters: [.{ name: "value", of: short.clone() }],
+        }, .Exact)
+        assert elf_arm64_result_machine(p, identity, raw)? == raw
+        elf_arm64_result_check(d, leaf, 2, 0x80e7, raw)?
+
+        let plain_spec = spec.clone()
+        plain_spec.machine = .None
+        let unproven = Decompiler.for_convention(p, plain_spec)?
+        let leaf = elf_arm64_result_program(ELF_ARM64_INTEGER_BODY.to_vec(), .{ result: move short, parameters: [] }, .Exact)
+        let issues: Vec<Trouble> = []
+        let f = unproven.lifted(mut gutted.model.Lens.new(leaf), ELF_ARM64_RESULT_ENTRY, mut issues) ?? fail NotFound {}
+        assert issues.is_empty() && f.run([0u64 for _ in f.inputs], mut gutted.ir.World.new(), 32) == .Returned(.Some(raw))
+    }
+}
+
+test "Linux AArch64 keeps the decoded integer result across weak and inherited scalar hints" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        assert elf_arm64_result_machine(p, ELF_ARM64_INTEGER_BODY, 0)? == ELF_ARM64_RESULT_BITS
+        for evidence in [ElfArm64ResultEvidence.Weak, .Inherited] {
+            for result in [gutted.model.Type.Float(8), .Integer { signed: false, size: 2 }, .Void] {
+                let program = elf_arm64_result_program(ELF_ARM64_INTEGER_BODY.to_vec(), .{ result: result.clone(), parameters: [] }, evidence)
+                elf_arm64_result_check(d, program, 8, ELF_ARM64_RESULT_BITS, 0)?
+            }
+        }
+    }
+}
+
+test "Linux AArch64 ignores incompatible and unspecified exact entry results" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let raw = elf_arm64_result_machine(p, ELF_ARM64_INTEGER_BODY, 0)?
+        assert raw == ELF_ARM64_RESULT_BITS
+        for (result, convention) in [
+            (gutted.model.Type.Integer { signed: true, size: 2 }, "__stdcall"),
+            (.Unknown(2), ""),
+        ] {
+            let program = elf_arm64_result_program(ELF_ARM64_INTEGER_BODY.to_vec(), .{
+                result: result.clone(), convention: convention.clone(), parameters: [],
+            }, .Exact)
+            elf_arm64_result_check(d, program, 8, raw, 0)?
+        }
+    }
+}
+
+test "Linux AArch64 requires an authoritative result alias to narrow X0" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let raw = elf_arm64_result_machine(p, ELF_ARM64_INTEGER_BODY, 0)?
+        assert raw == ELF_ARM64_RESULT_BITS
+        for (author, width) in [("hint", 8u8), ("person", 2)] {
+            let program = elf_arm64_result_program(ELF_ARM64_INTEGER_BODY.to_vec(), .{
+                result: .Named(gutted.model.TypeId.of("result_t")), parameters: [],
+            }, .Exact)
+            says(mut program, "person", 2, [
+                .Type(.{ name: "result_t", shape: .Alias(.Named(gutted.model.TypeId.of("result_bits"))) }),
+            ])
+            says(mut program, author, 3, [
+                .Type(.{ name: "result_bits", shape: .Alias(.Integer { signed: true, size: 2 }) }),
+            ])
+            elf_arm64_result_check(d, program, width, raw & gutted.ir.mask_of(width), 0)?
+        }
+    }
+}
+
+test "Linux AArch64 exact floating declarations select D0 beside unrelated X0 bits" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let code: [u8; 12] = [
+            0x00, 0x10, 0x6f, 0x1e, // fmov d0, #1.5
+            0x40, 0x05, 0x80, 0x52, // mov w0, #42
+            0xc0, 0x03, 0x5f, 0xd6, // ret
+        ]
+        assert elf_arm64_result_machine(p, code, 0)? == 42
+        let raw = elf_arm64_result_machine(p, code, 0, true)?
+        assert raw == 0x3ff8_0000_0000_0000
+        let program = elf_arm64_result_program(code.to_vec(), .{ result: .Float(8), parameters: [] }, .Exact)
+        elf_arm64_result_check(d, program, 8, raw, 0, true)?
+    }
+}
+
+test "Linux AArch64 leaves sign extension of a narrow call result to the decoded caller" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let code: Vec<u8> = [
+            0xfe, 0x0f, 0x1f, 0xf8, // str x30, [sp, #-16]!
+            0x0f, 0x00, 0x00, 0x94, // bl 0x1040
+            0x00, 0x3c, 0x00, 0x13, // sxth w0, w0
+            0xfe, 0x07, 0x41, 0xf8, // ldr x30, [sp], #16
+            0xc0, 0x03, 0x5f, 0xd6, // ret
+        ]
+        while code.len() < ELF_ARM64_RESULT_TARGET - ELF_ARM64_RESULT_ENTRY { code.push(0) }
+        code.append_copy(ELF_ARM64_INTEGER_BODY[..].to_vec())
+        assert elf_arm64_result_machine(p, code, 0)? == 0xffff_80e7
+        let program = elf_arm64_result_program(move code, .{ result: .Integer { signed: true, size: 4 }, parameters: [] }, .Exact)
+        says(mut program, "elf", ELF_ARM64_RESULT_TARGET, [
+            .Prototype { at: at(ELF_ARM64_RESULT_TARGET), prototype: .{ result: .Integer { signed: true, size: 2 }, parameters: [] } },
+        ])
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), ELF_ARM64_RESULT_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+        assert f.calls[0].target == .Some(ELF_ARM64_RESULT_TARGET) && !f.calls[0].overridden
+        assert f.values.any({ v => v.op is .Call && v.width == 2 })
+        let inputs = [if input is .StackPointer { 0x8000u64 } else { 0u64 } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        let returned = f.run(inputs, mut world, 32)
+        assert world.calls.len() == 1
+        assert returned == .Returned(.Some(gutted.ir.signed(world.calls[0].answer, 2).to_u64() & 0xffff_ffff))
+    }
+}

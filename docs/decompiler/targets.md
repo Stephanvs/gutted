@@ -8,15 +8,15 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 38 | 20 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 39 | 20 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 10 |
-| [Linux x86-64](#linux-x86-64) | 21 | 10 |
-| [Windows x64](#windows-x64) | 9 | 8 |
-| [Intel macOS](#intel-macos) | 6 | 1 |
+| [Linux x86-64](#linux-x86-64) | 21 | 13 |
+| [Windows x64](#windows-x64) | 10 | 11 |
+| [Intel macOS](#intel-macos) | 7 | 2 |
 | [ARM64 instructions](#arm64-instructions) | 7 | 9 |
-| [Apple Silicon](#apple-silicon) | 7 | 2 |
-| [Linux ARM64](#linux-arm64) | 12 | 6 |
-| [Windows ARM64](#windows-arm64) | 5 | 7 |
+| [Apple Silicon](#apple-silicon) | 7 | 4 |
+| [Linux ARM64](#linux-arm64) | 14 | 12 |
+| [Windows ARM64](#windows-arm64) | 7 | 8 |
 | [Linux i386](#linux-i386) | 9 | 8 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 5 |
 | [Linux ARM32](#linux-arm32) | 10 | 8 |
@@ -91,6 +91,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [ir-view-constant-origins](features.tsv#L10) | [Links an unchanged addend to its own defining instruction](../../core/decompile/source_add_literal_tests.blood#L3) | Merged, computed and negated literals receive no link |
 | [inline-memory-operations](features.tsv#L85) | [Copies 16 unaligned bytes from a fixed address into a local buffer with separate instruction links](../../core/decompile/wide_frame_copy_tests.blood#L28) | A single-use load immediately precedes the store |
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Keeps volatile or shared reads and writes separated by another effect](../../core/decompile/wide_frame_copy_tests.blood#L47) | Also declines dynamic and wrapping source addresses |
+| [variadic-arguments](features.tsv#L154) | [Recognizes a complete numbered list of scanf destination pointers](../../core/decompile/scanf_tests.blood#L28) | Contiguous positions with a trusted format |
+| [stack-variables](features.tsv#L97) | [Distinguishes loop-carried scalars from stack addresses that escape a frame](../../core/decompile/volatile_spill_flow_tests.blood#L3) | Cyclic IR with a register or frame address on either input |
 
 ## x86-64 instructions
 
@@ -192,6 +194,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [union-fields](features.tsv#L131) | [Selects the first field of a record array inside a union](../../tools/decompile_source_union_tests.blood#L247) | An explicitly chosen alternative at offset zero |
 | [union-fields](features.tsv#L131) | **Refused** [Rejects empty record arrays and arrays wider than the union](../../tools/decompile_source_union_tests.blood#L293) | Fixed element count and known layout |
 | [inline-memory-operations](features.tsv#L85) | [Keeps the source snapshot when two arrays alias](../../tools/decompile_x64_word_copy_tests.blood#L3) | An eight-byte transfer over two 32-bit elements |
+| [stack-variables](features.tsv#L97) | **Refused** [Keeps a spill in memory when a reloaded escaped frame pointer can reach it](../../tools/decompile_x64_red_zone_pointer_tests.blood#L90) | System V red-zone leaf fixture |
+| [stack-variables](features.tsv#L97) | [Promotes disjoint spills beside a bounded red-zone access](../../tools/decompile_x64_red_zone_pointer_tests.blood#L98) | System V red-zone leaf fixture |
+| [variadic-arguments](features.tsv#L154) | [Checks AL as a vector-register upper bound and retains a ninth double on the stack](../../tools/decompile_sysv_printf_al_tests.blood#L73) | Straight-line System V printf fixture |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Declines underspecified, invalid or conditionally bypassed AL](../../tools/decompile_sysv_printf_al_tests.blood#L86) | Floating printf argument refinement |
+| [variadic-arguments](features.tsv#L154) | [Recovers a numbered scanf stack destination in ABI order](../../tools/decompile_scanf_tests.blood#L51) | Trusted glibc import and immutable format |
+| [variadic-arguments](features.tsv#L154) | [Tracks AL through intervening instructions and earlier calls](../../tools/decompile_sysv_al_flow_tests.blood#L95) | System V printf with a proved low byte |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Rejects a floating layout if any incoming AL value is unknown or insufficient](../../tools/decompile_sysv_al_flow_tests.blood#L114) | System V branch joins |
+| [variadic-arguments](features.tsv#L154) | [Checks the AL vector count on direct sibling jumps to printf](../../tools/decompile_sysv_al_flow_tests.blood#L105) | One floating argument with a sufficient or insufficient count |
 
 ## Windows x64
 
@@ -206,7 +216,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Recovers mixed scalar inputs through stack spills](../../tools/decompile_mixed_spill_tests.blood#L25) | Two Clang byte fixtures |
 | [parameter-recovery](features.tsv#L150) | [Recovers the upper word of the fifth parameter after a register save and a call](../../tools/decompile_win64_stack_part_tests.blood#L54) | Eight-byte fifth parameter and 32-byte home space |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
-| [variadic-arguments](features.tsv#L154) | [Recovers mixed integer and floating variadic slots including stack arguments](../../tools/decompile_win_variadic_tests.blood#L3) | Decoded byte fixture with declared printf prototype |
+| [variadic-arguments](features.tsv#L154) | [Recovers mixed integer and floating variadic slots including stack arguments](../../tools/decompile_win_variadic_tests.blood#L69) | Decoded byte fixture with declared printf prototype |
 | [variadic-arguments](features.tsv#L154) | [Reads a four-byte long after the home space without using padding](../../tools/decompile_format_tests.blood#L57) | Decoded byte fixture with declared printf prototype |
 | [override-call-type](features.tsv#L160) | **Refused** [Declines unwritten stack arguments, wide values, extended floats and variadic overrides](../../core/decompile/call_type_windows_tests.blood#L88) | The global declaration remains in effect |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines to treat home space and padding as declared argument bytes](../../tools/decompile_win64_stack_part_tests.blood#L79) | Incoming home space and a four-byte fifth parameter |
@@ -215,8 +225,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Excludes a nonreturning branch from the stack proof at a later call](../../core/decompile/call_type_windows_probe_flow_tests.blood#L23) | Both the ordinary call and its requested override stop |
 | [parameter-recovery](features.tsv#L150) | [Gives a declared stack parameter its name without labeling adjacent padding or home space](../../tools/decompile_win64_stack_payload_names_tests.blood#L3) | Two four-byte arguments beyond the 32-byte home space |
 | [volatile-memory](features.tsv#L60) | [Keeps both reads and the write to a volatile stack argument in order](../../tools/decompile_win64_stack_payload_tests.blood#L80) | An explicitly qualified parameter |
-| [realigned-frames](features.tsv#L98) | [Recovers a stack argument through the saved frame pointer after realignment](../../tools/decompile_win64_realigned_input_tests.blood#L138) | Validated PE x64 with one alignment mask |
-| [stack-aliasing](features.tsv#L43) | **Refused** [Keeps realigned writes that might overwrite an incoming argument or home space](../../tools/decompile_win64_realigned_input_tests.blood#L142) | Tests all possible entry alignments for a 64-byte mask |
+| [realigned-frames](features.tsv#L98) | [Recovers a stack argument through the saved frame pointer after realignment](../../tools/decompile_win64_realigned_input_tests.blood#L141) | Validated PE x64 with one alignment mask |
+| [stack-aliasing](features.tsv#L43) | **Refused** [Keeps realigned writes that might overwrite an incoming argument or home space](../../tools/decompile_win64_realigned_input_tests.blood#L145) | Tests all possible entry alignments for a 64-byte mask |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Does not widen a read using a suggested parameter declaration](../../tools/decompile_win64_stack_payload_tests.blood#L109) | Partial overwrite of an incoming slot |
 | [override-call-type](features.tsv#L160) | [Accepts a fifth mixed scalar argument supplied independently on both branches](../../core/decompile/call_type_windows_branch_stack_tests.blood#L86) | A fixed direct-call override with a complete eight-byte fifth argument on each path |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a malformed fifth stack argument on either branch](../../core/decompile/call_type_windows_branch_stack_tests.blood#L121) | An invalid write leaves the original fall-through reachable |
@@ -225,6 +235,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [unused-arguments](features.tsv#L156) | [Tracks reads and nonuse in the four shared integer register positions](../../tools/decompile_win64_parameter_use_tests.blood#L3) | Supported fixed scalar declarations |
 | [unused-arguments](features.tsv#L156) | **Refused** [Leaves nonuse unproved for unsupported home-space operations](../../tools/decompile_win64_parameter_use_tests.blood#L29) | Overwritten aliases and home-space accesses |
 | [unused-arguments](features.tsv#L156) | [Marks the unused first argument of a direct call with two integer arguments](../../tools/decompile_unused_call_argument_tests.blood#L124) | A spill to home space prevents the mark |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Declines variadic floating refinement without proved register mirrors](../../tools/decompile_win_variadic_tests.blood#L92) | Mismatched or missing mirrors and weak declaration |
+| [realigned-frames](features.tsv#L98) | [Forwards a proved integer home reload after stack realignment](../../tools/decompile_win64_realigned_home_tests.blood#L119) | Validated Windows x64 integer argument home |
+| [realigned-frames](features.tsv#L98) | **Refused** [Keeps a home reload across partial stores, aligned aliases and calls](../../tools/decompile_win64_realigned_home_tests.blood#L123) | Windows x64 realigned frame |
+| [register-variables](features.tsv#L100) | [Preserves the high word of a nonvolatile XMM register across a fixed call](../../core/decompile/windows_x64_saved_xmm_tests.blood#L63) | Validated Windows x64 XMM6 through XMM15 preservation |
+| [register-variables](features.tsv#L100) | **Refused** [Leaves volatile or unproved XMM high words unknown](../../core/decompile/windows_x64_saved_xmm_tests.blood#L82) | Includes volatile XMM and shortened preserved-register metadata |
 
 ## Intel macOS
 
@@ -240,6 +255,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [realigned-frames](features.tsv#L98) | [Recovers stack arguments through a saved frame pointer after realignment](../../tools/decompile_intel_realigned_incoming_tests.blood#L72) | Mach-O x86_64 with one alignment mask |
 | [stack-aliasing](features.tsv#L43) | **Refused** [Keeps memory operations when a spill may alias or the entry alignment is unknown](../../tools/decompile_intel_realigned_incoming_tests.blood#L76) | Requires validated native machine metadata |
 | [volatile-memory](features.tsv#L60) | [Retains an observable read across stack realignment](../../tools/decompile_intel_realigned_incoming_tests.blood#L83) | One volatile stack argument |
+| [unused-arguments](features.tsv#L156) | [Proves an unused narrow integer register argument at a fixed call](../../tools/decompile_sysv_narrow_unused_tests.blood#L54) | Validated Intel macOS System V fixed declaration |
+| [unused-arguments](features.tsv#L156) | **Refused** [Declines narrow call nonuse when reads, qualifiers or narrow results interfere](../../tools/decompile_sysv_narrow_unused_tests.blood#L78) | Tested Intel macOS fixtures |
 
 ## ARM64 instructions
 
@@ -288,7 +305,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Extends a narrow call result through W0 according to signedness](../../core/decompile/arm64_apple_narrow_machine_tests.blood#L105) | Direct calls with local declarations |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [variadic-arguments](features.tsv#L154) | [Recovers stack-passed string operands at two fortified snprintf calls](../../core/requests/fortified_tests.blood#L3) | Two literal formats in one unoptimized executable |
-| [override-call-type](features.tsv#L160) | [Packs narrow stack arguments and aligns the following double](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L137) | Fixed arguments with independent integer and floating banks |
+| [override-call-type](features.tsv#L160) | [Packs narrow stack arguments and aligns the following double](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L151) | Fixed arguments with independent integer and floating banks |
 | [parameter-recovery](features.tsv#L150) | [Splits one load across three naturally aligned parameters](../../core/decompile/arm64_apple_packed_frame_tests.blood#L94) | Two consecutive bytes and a halfword |
 | [parameter-recovery](features.tsv#L150) | [Keeps a padding byte independent of its two neighboring parameters](../../core/decompile/arm64_apple_packed_frame_tests.blood#L115) | One four-byte load |
 | [parameter-recovery](features.tsv#L150) | [Preserves a write to the gap between two parameters before a wider load](../../core/decompile/arm64_apple_packed_frame_tests.blood#L133) | One byte store followed by a four-byte read |
@@ -296,6 +313,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects incomplete or unresolved packed stack arguments and incompatible signatures](../../core/decompile/call_type_arm64_apple_halfword_tests.blood#L116) | Includes a missing byte, unresolved store, wrong slot and variadic edit |
 | [variadic-arguments](features.tsv#L154) | [Places named byte and halfword arguments at natural stack offsets before the unnamed arguments](../../core/decompile/arm64_apple_variadic_prefix_tests.blood#L64) | Leaves the unnamed tail unresolved without a trusted format |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Rejects an ambiguous packed prefix in a variadic declaration](../../core/decompile/arm64_apple_variadic_prefix_tests.blood#L104) | Checks machine metadata, scalar sizes and calling convention |
+| [return-recovery](features.tsv#L151) | **Refused** [Keeps the decoded W0 width when a narrow entry result lacks authority](../../core/decompile/arm64_apple_narrow_machine_tests.blood#L206) | Weak entry result hints |
+| [return-recovery](features.tsv#L151) | [Honors an exact authoritative narrow entry result](../../core/decompile/arm64_apple_narrow_machine_tests.blood#L233) | Fixed entry declaration |
+| [override-call-type](features.tsv#L160) | [Proves an aligned packed scalar written in two words](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L169) | Fixed call edit with complete four-byte halves |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects incomplete words of an aligned packed scalar](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L185) | Missing or partial half |
+| [return-recovery](features.tsv#L151) | [Requires an authoritative typedef before narrowing W0](../../core/decompile/arm64_apple_narrow_machine_tests.blood#L250) | Apple Silicon signed byte result |
 
 ## Linux ARM64
 
@@ -324,6 +346,17 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines variadic floating entries and calls without ELF ABI provenance](../../tools/decompile_aapcs64_variadic_prefix_tests.blood#L117) | Tests a variadic entry and a missing machine classification |
 | [variadic-arguments](features.tsv#L154) | [Recovers the ninth named floating argument and warns that further stack arguments may exist](../../tools/decompile_aapcs64_variadic_exhaustion_tests.blood#L62) | The integer bank still has free registers |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Ignores format hints from an incompatible fixed prefix](../../tools/decompile_aapcs64_variadic_exhaustion_tests.blood#L115) | Compares printf with an incompatible fprintf declaration |
+| [return-recovery](features.tsv#L151) | [Applies an exact ELF entry declaration to narrow scalar results at lift](../../core/decompile/aapcs64_result_authority_tests.blood#L68) | Little-endian LP64 ELF |
+| [return-recovery](features.tsv#L151) | **Refused** [Keeps decoded integer result width for weak or inherited scalar hints](../../core/decompile/aapcs64_result_authority_tests.blood#L100) | Weak and inherited declarations |
+| [stack-variables](features.tsv#L97) | [Eliminates a redundant ABI alignment mask before local promotion](../../core/decompile/aapcs64_aligned_frame_tests.blood#L80) | Authoritative fixed ELF LP64 entry declaration |
+| [stack-variables](features.tsv#L97) | **Refused** [Keeps stronger alignment masks and overlapping transfers in memory](../../core/decompile/aapcs64_aligned_frame_tests.blood#L97) | Tested entry stack alignments |
+| [return-recovery](features.tsv#L151) | [Selects the declared double result from D0 even when X0 contains unrelated data](../../core/decompile/aapcs64_result_authority_tests.blood#L153) | Exact ELF entry declaration |
+| [return-recovery](features.tsv#L151) | **Refused** [Leaves extension of a narrow result to the decoded caller](../../core/decompile/aapcs64_result_authority_tests.blood#L170) | Linux AAPCS64 direct call |
+| [return-recovery](features.tsv#L151) | **Refused** [Preserves the decoded result for incomplete or incompatible declarations](../../core/decompile/aapcs64_result_authority_tests.blood#L114) | Exact ELF entry with invalid result evidence |
+| [return-recovery](features.tsv#L151) | [Checks the full typedef chain before narrowing X0](../../core/decompile/aapcs64_result_authority_tests.blood#L132) | Two aliases ending in a signed halfword |
+| [stack-variables](features.tsv#L97) | **Refused** [Retains the stack alignment mask for a weak entry declaration](../../core/decompile/aapcs64_aligned_frame_tests.blood#L114) | Suggested ELF declaration |
+| [unused-arguments](features.tsv#L156) | [Marks unused integer arguments without removing their evaluations](../../tools/decompile_arm64_unused_call_argument_tests.blood#L95) | Direct call to a validated AAPCS64 leaf |
+| [unused-arguments](features.tsv#L156) | **Refused** [Withholds unused argument annotations when the callee or ABI is uncertain](../../tools/decompile_arm64_unused_call_argument_tests.blood#L118) | Unsupported signatures and callee bodies |
 
 ## Windows ARM64
 
@@ -347,6 +380,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | **Refused** [Rejects unsupported results, variadic declarations and saved hybrid metadata](../../core/requests/arm64_windows_return_width_tests.blood#L79) | Tests a 16-byte float, a variadic prototype and ARM64EC metadata |
 | [return-recovery](features.tsv#L151) | **Refused** [Retains the full integer result under weak void, floating or narrow result hints](../../core/requests/arm64_windows_result_authority_tests.blood#L52) | Native PE with two distinct upper halves |
 | [return-recovery](features.tsv#L151) | **Refused** [Declines to narrow the result using a different function's declaration](../../core/requests/arm64_windows_result_authority_tests.blood#L69) | An entry with its own code and a stale thunk annotation |
+| [variadic-arguments](features.tsv#L154) | [Reads a promoted printf double from the witnessed integer slot](../../tools/decompile_windows_arm64_printf_tests.blood#L63) | Native ARM64 direct printf call with constant register arguments |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Declines weak types, dynamic formats, unwitnessed registers and stack spills](../../tools/decompile_windows_arm64_printf_tests.blood#L82) | Limited direct printf recognition |
+| [register-variables](features.tsv#L100) | [Preserves only the low halves of V8 through V15 across fixed calls](../../tools/decompile_arm64_windows_preservation_tests.blood#L97) | Native Windows ARM64 fixed-call convention |
 
 ## Linux i386
 
