@@ -18,6 +18,7 @@ priv struct Listing {
     call_type_targets: Map<u64, u64> = Map.new()
     /// Validated overrides on unambiguous direct call instructions.
     call_types: Map<u64, ListedCallType> = Map.new()
+    pending_stack_calls: Set<u64> = Set.new()
     call_type_troubles: Vec<Trouble> = []
     troubles: Vec<Trouble>
     mode_refused: bool = false
@@ -68,6 +69,7 @@ priv fn fetch_instruction_bytes(mode: LiftMode, mut lens: gutted.model.Lens, at:
 priv fn list_code(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, jumps: Map<u64, Vec<u64>>, calls: Map<u64, u64>, mode: LiftMode,
     arm: bool = false, capture_thumb_contexts: bool = false, call_type_abi: Option<Convention> = .None,
+    proposal: Option<ProposedCallType> = .None, proven: Option<Set<u64>> = .None,
 ) -> Listing {
     let listing = Listing { mode, code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), jumps: jumps.clone(), calls: calls.clone(), troubles: [] }
     if arm && (p.id != "ARM:LE:32:v8" || p.is_big_endian()) {
@@ -246,7 +248,7 @@ priv fn list_code(
         if flow.kind is .Call && targets.len() == 1 {
             let target = targets[0]
             if call_type_abi is .Some(abi) && target.space == p.code_space() && flow.delay_slot == .None {
-                read_call_type(mut listing, mut lens, abi, address, at, target, first)
+                read_call_type(mut listing, mut lens, abi, address, at, target, first, proposal, proven)
             }
             if listing.call_stops(mut lens, at, target.offset) { continue }
         }
@@ -370,7 +372,7 @@ priv struct Lifter {
     integer_result_width: Option<u8> = .None
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
-    /// Entry SP for each direct RV32 or ARM32 call, before any register clobbers.
+    /// Callee-entry SP for direct calls that require stack evidence.
     call_stacks: Map<u64, gutted.ir.ValueId> = Map.new()
     consumed: Map<u64, I386Word> = Map.new()
     spaces: Vec<gutted.pcode.Space>
@@ -381,11 +383,18 @@ priv fn lift(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
     jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, mode: LiftMode, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
     keep_unused_reads: bool, keep_unused_divisions: bool, calls: Map<u64, u64>, consumed: Map<u64, I386Word> = Map.new(),
+    proposal: Option<ProposedCallType> = .None,
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
     let call_type_abi: Option<Convention> = if mode is .Decompile(_) && supports_call_types(p, convention) {
         .Some(convention.clone())
     } else { .None }
-    let listing = list_code(mut lens, p, address, jumps, calls, mode, is_arm32_aapcs(convention), false, call_type_abi)
+    let listing = list_code(mut lens, p, address, jumps, calls, mode, is_arm32_aapcs(convention), false, call_type_abi, proposal)
+    if !listing.pending_stack_calls.is_empty() {
+        let accepted = proven_stack_calls(mut lens, p, convention, address, move listing, extra, entry)
+        // Re-decode with the accepted signatures and return behavior. Diagnostics
+        // from speculative fall-through paths do not belong to the final lift.
+        listing = list_code(mut lens, p, address, jumps, calls, mode, false, false, call_type_abi, proposal, .Some(accepted))
+    }
     if listing.mode_refused {
         troubles.append_cloned(listing.troubles)
         return .None
@@ -913,10 +922,11 @@ priv fn private_link_slot(
     !roots.any({ id => offsets[id.index] is .At(_) || !selected.is_empty() && selected[f.settled(id).index] })
 }
 
-/// Each path back from the load must encounter the same exact save first.
-priv fn reaching_link_save(
+/// Each path must reach the same store before any other overlapping write.
+/// A saved register needs an exact store. An argument can occupy part of one.
+priv fn reaching_stack_store(
     f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, width: u8, mut budget: u64,
-    outside: Set<gutted.ir.ValueId> = Set.new(),
+    outside: Set<gutted.ir.ValueId> = Set.new(), allow_containing: bool = false,
 ) -> Option<gutted.ir.ValueId> {
     let open: Vec<(gutted.ir.BlockId, u64)> = [(block, before)]
     let seen: Set<gutted.ir.BlockId> = Set.new()
@@ -947,7 +957,8 @@ priv fn reaching_link_save(
             let size = f.width(f.arg(effect, 1)).to_i64()
             if start > std.i64.MAX - size || f.width(address) == 4 && start + size > I386_FRAME_LIMIT { return .None }
             if start >= slot + width.to_i64() || start + size <= slot { continue }
-            if start != slot || size != width.to_i64() || (save.is_some() && save != .Some(effect)) { return .None }
+            if start > slot || start + size < slot + width.to_i64() || save.is_some() && save != .Some(effect) { return .None }
+            if !allow_containing && (start != slot || size != width.to_i64()) { return .None }
             save = .Some(effect)
             found = true
             break
@@ -983,7 +994,7 @@ priv fn reloaded_links(
             if width == 4 && slot % 4 != 0 { continue }
             let first = volatile_ranges.view_of().partition_point { range => range.1 <= slot }
             if first < volatile_ranges.len() && volatile_ranges[first].0 < slot + width.to_i64() { continue }
-            if reaching_link_save(f, offsets, block, at, slot, width, mut budget, outside) is .Some(save) {
+            if reaching_stack_store(f, offsets, block, at, slot, width, mut budget, outside) is .Some(save) {
                 pairs.push((load, f.arg(save, 1)))
             }
         }
@@ -1747,7 +1758,7 @@ priv fn Lifter.call(
         }
     }
     let arm_bl = is_arm32_aapcs(l.convention) && (!l.listing.thumb_mode || l.listing.thumb_calls.contains(instruction))
-    if (l.convention.rv32 || arm_bl) &&
+    if (l.listing.pending_stack_calls.contains(instruction) || l.convention.rv32 || arm_bl) &&
         !is_last && !is_open && target.is_some() && !l.listing.calls.contains(instruction) {
         l.call_stacks.insert(l.f.calls.len(), stack)
     }

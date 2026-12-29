@@ -698,7 +698,7 @@ The `returns` setting controls whether execution continues after the call. Use `
 
 To keep the override in the [edit journal](../../core/model/call_type_tests.blood), wrap the fact in `Edit.Say`. Use `Edit.Withdraw(.CallType(key))` to reveal lower layers again or `Edit.Deny(.CallType(key))` to hide their overrides. Recover the function again after editing.
 
-Use a fixed list of integers, pointers, `float` or `double` values that each fit one register. The result can use one of those types or `void`. Gutted checks the processor and the compiler's register layout before accepting an override.
+Use a fixed list of integers, pointers, `float` or `double` values. Each argument must fit in one register or one stack location. The result can use one register or be `void`. Gutted checks the processor and calling convention before accepting an override.
 
 | Target | Integer and pointer arguments | Floating-point arguments |
 |---|---|---|
@@ -710,7 +710,11 @@ Use a fixed list of integers, pointers, `float` or `double` values that each fit
 
 For example, the Windows x64 call `double worker(float sample, int count, double scale, int choice)` reads XMM0, EDX, XMM2 and R9D. The result uses XMM0. When a wrapper passes a scalar through unchanged, [the decompiler checks each branch](../../tools/decompile_forwarded_override_tests.blood) before inferring the wrapper's signature, even if both branches call the same address.
 
-Indirect calls and tail jumps do not use this override. A conflicting convention, split value, stack argument, extended floating-point type or variadic signature makes the edit fail. If such a declaration already exists in the project, Gutted reports a warning and uses the ordinary binding.
+For a stack argument, Gutted checks that the same store supplies all its bytes on every path to the call. A wider store can supply several packed arguments. A partial overwrite, a possible alias or an intervening call can prevent that proof. A saved frame or link register alone cannot supply an argument.
+
+On [Windows x64](../../core/decompile/call_type_windows_stack_tests.blood), the fifth `double` starts at the caller's `RSP + 32`, after the four home slots. The return address makes that `RSP + 40` on entry to the callee. [System V x86-64](../../core/decompile/call_type_sysv64_stack_bias_tests.blood) uses the same eight-byte adjustment without home slots. ARM64 keeps the return address in a register. The first spill can start at `SP`, and [Apple Silicon](../../core/decompile/call_type_arm64_apple_alignment_tests.blood) can pack narrow fixed arguments next to one another.
+
+Indirect calls and tail jumps do not use this override. A conflicting convention, split value, unproved stack argument, extended floating-point type or variadic signature makes the edit fail. If such an override already exists in the project, Gutted warns and uses the ordinary signature and return behavior.
 
 ## Inspect calls and recovery quality
 

@@ -8,10 +8,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared) | 17 | 3 |
+| [Shared analysis and rendering](#shared) | 18 | 4 |
 | [x86-64 instructions](#x86-64) | 5 | 4 |
 | [Linux x86-64](#linux-x86_64) | 11 | 0 |
-| [Windows x64](#windows-x86_64) | 6 | 2 |
+| [Windows x64](#windows-x86_64) | 6 | 3 |
 | [Intel macOS](#macos-x86_64) | 4 | 0 |
 | [ARM64 instructions](#arm64) | 5 | 2 |
 | [Apple Silicon](#macos-arm64) | 7 | 0 |
@@ -47,6 +47,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [choose-union-field](features.tsv#L132) | [Selects different union members for a load and store at the same instruction](../../core/decompile/source_union_tests.blood#L38) | One captured source render with declared scalar members |
 | [choose-union-field](features.tsv#L132) | **Refused** [Rejects incompatible widths, const stores and weak declarations](../../core/decompile/source_union_tests.blood#L75) | Checks the original field remains selected |
 | [union-fields](features.tsv#L131) | [Resolves nested union member offsets with the selected scalar alignment](../../core/decompile/union_member_tests.blood#L190) | System V i386 and Win32 |
+| [override-call-type](features.tsv#L160) | [Accepts a single store covering two packed stack values](../../core/decompile/outgoing_stack_call_proof_tests.blood#L76) | Raw IR with two four-byte arguments |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects a store that only reaches the call from one branch](../../core/decompile/outgoing_stack_call_proof_tests.blood#L45) | Requires the same store on every incoming path |
 
 <a id="x86-64"></a>
 
@@ -93,6 +95,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [vector-lanes](features.tsv#L106) | [Packs byte sign bits in order and zeroes the upper result bits](../../tools/decompile_pmovmskb_x86_tests.blood#L3) | XMM and VEX YMM register sources |
 | [vector-lanes](features.tsv#L106) | [Keeps the original input when a shuffle writes back to its source](../../tools/decompile_avx_shuffle_tests.blood#L3) | VPSHUFD, VPSHUFLW and VPSHUFHW with a register or one 16-byte read |
 | [vector-lanes](features.tsv#L106) | [Computes independent sums of absolute byte differences and clears the unused words](../../tools/decompile_vpsadbw_x86_tests.blood#L3) | VEX XMM and AVX2 YMM register sources |
+| [override-call-type](features.tsv#L160) | [Reads mixed stack values after the return address at two frame depths](../../core/decompile/call_type_sysv64_stack_bias_tests.blood#L149) | Four stack arguments with distinct padding bytes |
+| [override-call-type](features.tsv#L160) | [Stops at a proved nonreturning call while retaining a later edit](../../core/decompile/call_type_sysv64_noreturn_stack_tests.blood#L102) | Emulated seventh integer argument and two IR stages |
 
 <a id="windows-x86_64"></a>
 
@@ -111,8 +115,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [variadic-arguments](features.tsv#L154) | [Recovers mixed integer and floating variadic slots including stack arguments](../../tools/decompile_win_variadic_tests.blood#L3) | Decoded byte fixture with declared printf prototype |
 | [variadic-arguments](features.tsv#L154) | [Reads a four-byte long after the home space without using padding](../../tools/decompile_format_tests.blood#L57) | Decoded byte fixture with declared printf prototype |
-| [override-call-type](features.tsv#L160) | **Refused** [Declines stack, wide, extended and variadic overrides](../../core/decompile/call_type_windows_tests.blood#L88) | The global declaration remains in effect |
+| [override-call-type](features.tsv#L160) | **Refused** [Declines unwritten stack arguments, wide values, extended floats and variadic overrides](../../core/decompile/call_type_windows_tests.blood#L88) | The global declaration remains in effect |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines to treat home space and padding as declared argument bytes](../../tools/decompile_win64_stack_part_tests.blood#L79) | Incoming home space and a four-byte fifth parameter |
+| [override-call-type](features.tsv#L160) | [Reads a fifth double after the four home slots](../../core/decompile/call_type_windows_stack_tests.blood#L111) | One initialized stack slot |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects a short write and a write inside the home area](../../core/decompile/call_type_windows_stack_tests.blood#L164) | Checks the fifth argument |
+| [override-call-type](features.tsv#L160) | [Excludes a nonreturning branch from the stack proof at a later call](../../core/decompile/call_type_windows_probe_flow_tests.blood#L23) | Both the ordinary call and its requested override stop |
 
 <a id="macos-x86_64"></a>
 
@@ -126,6 +133,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [ir-stages](features.tsv#L7) | [Checks an array sum, byte reversal and enum lookup](../../tools/decompile_macos_x64_optimized_tests.blood#L10) | Includes a declaration for the imported non-returning helper |
 | [override-call-type](features.tsv#L160) | [Edits one allocation call in loaded Mach-O and checks sibling and undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O2 Mach-O sample |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
+| [override-call-type](features.tsv#L160) | [Reads mixed stack values at two frame depths using the Intel macOS convention](../../core/decompile/call_type_sysv64_stack_bias_tests.blood#L149) | Synthetic caller with four stack arguments |
 
 <a id="arm64"></a>
 
@@ -160,6 +168,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Extends a narrow call result through W0 according to signedness](../../core/decompile/arm64_apple_narrow_machine_tests.blood#L105) | Direct calls with local declarations |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [variadic-arguments](features.tsv#L154) | [Recovers stack-passed string operands at two fortified snprintf calls](../../core/requests/fortified_tests.blood#L3) | Two literal formats in one unoptimized executable |
+| [override-call-type](features.tsv#L160) | [Packs narrow stack arguments and aligns the following double](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L137) | Fixed arguments with independent integer and floating banks |
 
 <a id="linux-arm64"></a>
 
@@ -179,7 +188,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variadic-arguments](features.tsv#L154) | [Recovers a printf double and integer from separate register banks](../../tools/decompile_arm_variadic_tests.blood#L21) | One literal format |
 | [vector-lanes](features.tsv#L106) | [Accumulates four signed or unsigned byte products per wrapping 32-bit lane](../../tools/decompile_arm64_dot_tests.blood#L36) | SDOT and UDOT with 64-bit and 128-bit register operands |
 | [override-call-type](features.tsv#L160) | **Refused** [Ignores overrides on indirect calls and tail branches](../../core/decompile/call_type_aarch64_linux_tests.blood#L195) | Includes a resolved BLR destination |
-| [override-call-type](features.tsv#L160) | **Refused** [Rejects a ninth floating-point register argument and variadic edits](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L78) | Also checks the original fall-through |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects an unwritten ninth float and variadic edits](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L78) | Also checks the original fall-through |
+| [override-call-type](features.tsv#L160) | [Reads spilled scalars in signature order and keeps later register arguments](../../core/decompile/call_type_aarch64_linux_stack_tests.blood#L123) | Direct BL on little-endian LP64 ELF |
 
 <a id="windows-arm64"></a>
 
@@ -196,6 +206,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Declines call selection on a hybrid Windows image](../../core/requests/retype_call_aarch64_windows_tests.blood#L61) | Checks saved hybrid metadata before editing |
 | [target-arm64](features.tsv#L226) | **Refused** [Declines the native ABI for an older saved hybrid image](../../tools/decompile_arm64_windows_hybrid_tests.blood#L3) | Hybrid ARM64EC and ARM64X calls remain unsupported |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines variadic entries and calls](../../tools/decompile_arm64_windows_tests.blood#L80) | Windows ARM64 needs a different variadic layout |
+| [override-call-type](features.tsv#L160) | [Changes one call to pass a ninth integer at SP and restores the original source on undo](../../core/requests/retype_call_aarch64_windows_stack_tests.blood#L40) | Loaded native PE with two calls to the same function |
+| [override-call-type](features.tsv#L160) | [Recovers the first spilled fixed float at a direct call](../../core/decompile/call_type_aarch64_windows_stack_tests.blood#L113) | Native Windows ARM64 convention |
 
 <a id="linux-x86"></a>
 
