@@ -16,10 +16,12 @@ These programs are small enough to read in a few minutes. Use them to try Gutted
 
 `bin/` holds the C programs compiled for eleven systems. Each folder is named after the system and the processor, such as `linux-aarch64`, `macos-aarch64` and `windows-aarch64`. The end of the file name is the optimization level:
 
-- `O2` is optimized and has no symbols, which is what most released software looks like.
+- `O2` is optimized. Some functions disappear when the compiler inlines them into their callers. The remaining symbols depend on the target.
 - `O0` is not optimized. The Linux and macOS files also export the names of their functions, so you can compare the output with the source.
 
 The compiled files are in Git because expected results belong to their exact bytes. Another compiler version emits other code.
+
+On Intel macOS, compare [control_flow-O0](bin/macos-x86_64/control_flow-O0) with [control_flow-O2](bin/macos-x86_64/control_flow-O2). The unoptimized file has a standalone `_gcd`. The optimized file contains its arithmetic in `_main`. The [stage comparisons](../tools/decompile_macos_x64_optimized_tests.blood) exercise both versions.
 
 ## Rebuild the compiled versions
 

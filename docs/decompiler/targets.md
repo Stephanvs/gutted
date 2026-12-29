@@ -4,16 +4,18 @@
 
 Each row links to one feature and one Blood test. The scope column describes what that test leaves open. A refusal records a known limit. Missing rows mean the behavior still needs evidence here.
 
-Shared tests cover analysis and rendering in isolation. Each platform lists its own instruction, calling convention or loaded program tests. A feature counts once per platform even when several tests exercise it. These counts do not measure feature parity. The native comparison suite measures example functions on specific processors.
+Shared tests cover analysis and rendering in isolation. Processor tests check instruction behavior. Platform tests use a specific calling convention or loaded program. A feature counts once per section even when several tests exercise it. These counts do not measure feature parity. The native comparison suite measures example functions on specific processors.
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
 | [Shared analysis and rendering](#shared) | 12 | 0 |
-| [Linux x86-64](#linux-x86_64) | 8 | 0 |
+| [x86-64 instructions](#x86-64) | 1 | 0 |
+| [Linux x86-64](#linux-x86_64) | 9 | 0 |
 | [Windows x64](#windows-x86_64) | 5 | 1 |
-| [Intel macOS](#macos-x86_64) | 1 | 0 |
+| [Intel macOS](#macos-x86_64) | 3 | 0 |
+| [ARM64 instructions](#arm64) | 2 | 0 |
 | [Apple Silicon](#macos-arm64) | 6 | 0 |
-| [Linux ARM64](#linux-arm64) | 7 | 1 |
+| [Linux ARM64](#linux-arm64) | 8 | 1 |
 | [Windows ARM64](#windows-arm64) | 2 | 2 |
 | [Linux i386](#linux-x86) | 6 | 0 |
 | [Windows x86 (32-bit)](#windows-x86) | 0 | 1 |
@@ -38,6 +40,15 @@ Shared tests cover analysis and rendering in isolation. Each platform lists its 
 | [value-ranges](features.tsv#L52) | [Checks bounded comparisons for every pair of bytes](../../core/ir/bounds_tests.blood#L3) | Signed and unsigned comparisons in both operand orders |
 | [volatile-memory](features.tsv#L60) | [Keeps a volatile wide read while simplifying selected bits](../../core/ir/word_slice_tests.blood#L57) | One volatile load |
 
+<a id="x86-64"></a>
+
+## x86-64 instructions
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [vector-lanes](features.tsv#L106) | [Keeps both input lanes when an AVX half move aliases either source](../../core/decompile/vex_half_move_tests.blood#L53) | Six register encodings |
+| [vector-lanes](features.tsv#L106) | [Stores only the selected half of a vector](../../core/decompile/vex_half_move_tests.blood#L122) | Eight-byte AVX stores |
+
 <a id="linux-x86_64"></a>
 
 ## Linux x86-64
@@ -46,12 +57,14 @@ Shared tests cover analysis and rendering in isolation. Each platform lists its 
 |---|---|---|
 | [decompile-function](features.tsv#L23) | [Decompiles six unoptimized control flow functions to expected C](../../tools/decompile_tests.blood#L19) | One bundled O0 ELF sample |
 | [inline-memory-operations](features.tsv#L85) | [Recognizes guarded byte fill and checks optimized IR memory writes](../../tools/decompile_memset_tests.blood#L27) | Small decoded byte fixture and three input cases |
-| [ir-stages](features.tsv#L7) | [Compares each decompiler stage with machine behavior across ten functions](../../tools/decompile_check_tests.blood#L22) | Bounded generated inputs and one O0 ELF sample |
+| [ir-stages](features.tsv#L7) | [Compares each decompiler stage with machine behavior across ten functions](../../tools/decompile_check_tests.blood#L25) | Bounded generated inputs and one O0 ELF sample |
 | [override-call-type](features.tsv#L160) | [Edits one recursive call and restores source on undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O0 ELF sample |
 | [parameter-recovery](features.tsv#L150) | [Infers floating parameter types from scalar arithmetic](../../tools/decompile_float_inputs_x86_tests.blood#L27) | Two short instruction fixtures |
 | [realigned-frames](features.tsv#L98) | [Recovers a spill after two pushes and a 64-byte alignment mask](../../tools/decompile_x64_realigned_frame_tests.blood#L61) | All four legal entry residues for one mask |
-| [variadic-arguments](features.tsv#L154) | [Recovers integer variadic arguments from registers and stack](../../tools/decompile_format_tests.blood#L28) | Byte fixture with declared printf prototype |
 | [stack-aliasing](features.tsv#L43) | [Leaves a spill in memory when it can overlap a stack write](../../core/decompile/realigned_x64_displacement_tests.blood#L45) | One possible alignment can block promotion |
+| [variadic-arguments](features.tsv#L154) | [Recovers integer variadic arguments from registers and stack](../../tools/decompile_format_tests.blood#L28) | Byte fixture with declared printf prototype |
+| [vector-lanes](features.tsv#L106) | [Executes AVX half moves with overlapping input and output buffers](../../tools/decompile_avx_half_moves_tests.blood#L3) | Checks both live 64-bit lanes and the cleared upper half |
+| [vector-lanes](features.tsv#L106) | [Computes both unsigned SSE2 byte-distance sums with one source read](../../tools/decompile_psadbw_x86_tests.blood#L25) | Legacy PSADBW with XMM operands |
 
 <a id="windows-x86_64"></a>
 
@@ -60,8 +73,9 @@ Shared tests cover analysis and rendering in isolation. Each platform lists its 
 | Feature | Tested behavior | Scope |
 |---|---|---|
 | [decompile-function](features.tsv#L23) | [Decompiles a PE function with its declared Windows x64 parameter](../../tools/decompile_tests.blood#L119) | One O0 PE function and explicit prototype |
-| [ir-stages](features.tsv#L7) | [Checks Windows argument registers against machine behavior for two functions](../../tools/decompile_check_tests.blood#L35) | Bounded generated inputs and two O0 PE functions |
+| [ir-stages](features.tsv#L7) | [Checks Windows argument registers against machine behavior for two functions](../../tools/decompile_check_tests.blood#L38) | Bounded generated inputs and two O0 PE functions |
 | [override-call-type](features.tsv#L160) | [Retypes one direct call and keeps its sibling unchanged](../../core/decompile/call_type_windows_tests.blood#L55) | Four integer registers and a pointer result |
+| [override-call-type](features.tsv#L160) | [Relabels one recursive call and restores the original C on undo](../../tools/decompile_windows_x64_loaded_override_tests.blood#L16) | Two calls in one unoptimized PE function |
 | [parameter-recovery](features.tsv#L150) | [Infers mixed register and stack parameter slots](../../tools/decompile_mixed_stack_tests.blood#L3) | Two Clang byte fixtures |
 | [parameter-recovery](features.tsv#L150) | [Recovers mixed scalar inputs through stack spills](../../tools/decompile_mixed_spill_tests.blood#L25) | Two Clang byte fixtures |
 | [variadic-arguments](features.tsv#L154) | [Recovers mixed integer and floating variadic slots including stack arguments](../../tools/decompile_win_variadic_tests.blood#L3) | Decoded byte fixture with declared printf prototype |
@@ -74,7 +88,20 @@ Shared tests cover analysis and rendering in isolation. Each platform lists its 
 
 | Feature | Tested behavior | Scope |
 |---|---|---|
+| [decompile-function](features.tsv#L23) | [Renders inlined arithmetic, a switch and a loop in main](../../tools/decompile_macos_x64_optimized_tests.blood#L33) | Analyzed O2 executable |
+| [ir-stages](features.tsv#L7) | [Checks eight unoptimized functions against machine execution](../../tools/decompile_macos_x64_optimized_tests.blood#L3) | Bounded generated inputs in one Mach-O sample |
+| [ir-stages](features.tsv#L7) | [Checks an optimized recursive function against machine execution](../../tools/decompile_macos_x64_optimized_tests.blood#L27) | One standalone optimized function |
+| [ir-stages](features.tsv#L7) | [Checks an array sum, byte reversal and enum lookup](../../tools/decompile_macos_x64_optimized_tests.blood#L10) | Includes a declaration for the imported non-returning helper |
 | [override-call-type](features.tsv#L160) | [Edits one allocation call in loaded Mach-O and checks sibling and undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O2 Mach-O sample |
+
+<a id="arm64"></a>
+
+## ARM64 instructions
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [branchless-conditions](features.tsv#L91) | [Lifts a conditional compare without introducing a branch](../../core/decompile/aarch64_cond_compare_tests.blood#L98) | One signed predicate and two outcomes |
+| [flags-to-comparisons](features.tsv#L56) | [Selects four flags from the comparison or the fallback literal](../../core/decompile/aarch64_cond_compare_tests.blood#L14) | Six CCMP and CCMN forms with all sixteen initial flag states |
 
 <a id="macos-arm64"></a>
 
@@ -96,6 +123,7 @@ Shared tests cover analysis and rendering in isolation. Each platform lists its 
 
 | Feature | Tested behavior | Scope |
 |---|---|---|
+| [bit-counting](features.tsv#L75) | [Recovers a single population count through a signed widening sum](../../tools/decompile_arm64_neon_tests.blood#L21) | CNT and SADDLV on eight or sixteen bytes |
 | [bitfields](features.tsv#L133) | [Prints an unsigned UBFX extraction as a named structure field](../../tools/decompile_bitfield_arm_tests.blood#L3) | Declared structure and one field read |
 | [float-expressions](features.tsv#L194) | [Renders scalar fused multiply-add forms with the correct operand signs and one rounding](../../tools/decompile_fma_arm_tests.blood#L30) | Declared float and double leaf signatures |
 | [inline-string-operations](features.tsv#L86) | [Prints a byte scan as strlen before a later store and retains the loop in IR](../../tools/decompile_strlen_arm_tests.blood#L41) | One scalar byte loop |
@@ -111,7 +139,8 @@ Shared tests cover analysis and rendering in isolation. Each platform lists its 
 
 | Feature | Tested behavior | Scope |
 |---|---|---|
-| [ir-stages](features.tsv#L7) | [Compares eight functions with the original Windows instructions](../../tools/decompile_check_tests.blood#L41) | Bounded generated inputs in one optimized PE file |
+| [ir-stages](features.tsv#L7) | [Compares eight functions with the original Windows instructions](../../tools/decompile_check_tests.blood#L44) | Bounded generated inputs in one optimized PE file |
+| [ir-stages](features.tsv#L7) | [Checks an array sum, byte reversal and enum lookup](../../tools/decompile_macos_x64_optimized_tests.blood#L18) | Three functions from the optimized PE sample |
 | [target-arm64](features.tsv#L226) | [Binds mixed floating-point and integer parameters to independent banks](../../tools/decompile_arm64_windows_tests.blood#L5) | Fixed parameters and eight-byte stack slots |
 | [target-arm64](features.tsv#L226) | **Refused** [Declines the native ABI for an older saved hybrid image](../../tools/decompile_arm64_windows_hybrid_tests.blood#L3) | Hybrid ARM64EC and ARM64X calls remain unsupported |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines variadic entries and calls](../../tools/decompile_arm64_windows_tests.blood#L80) | Windows ARM64 needs a different variadic layout |
@@ -146,13 +175,13 @@ Shared tests cover analysis and rendering in isolation. Each platform lists its 
 | [indirect-return](features.tsv#L29) | [Recovers the saved link return after a direct A32 call and compares captured base and VFP ABI callers with machine execution](../../tools/decompile_arm32_nonleaf_capture_tests.blood#L198) | Fixed integer signatures and a local same-mode leaf callee |
 | [multi-register-returns](features.tsv#L152) | [Combines distinct A32 r0 and r1 words into one 64-bit return in optimized IR and recovers its prototype under both calling conventions](../../tools/decompile_arm32_pair_location_tests.blood#L35) | One fixed unsigned integer result with a declared prototype |
 | [predicated-instructions](features.tsv#L31) | [Renders two adjacent A32 stores under one condition and preserves store order in optimized IR](../../tools/decompile_arm32_predicated_effects_tests.blood#L18) | One captured pair of stores under the base calling convention |
+| [stack-aliasing](features.tsv#L43) | [Withholds A32 return recovery when stores can overwrite a saved link or its stack address escapes](../../tools/decompile_arm32_proved_link_tests.blood#L52) | Negative cases for a saved link slot under the base calling convention |
 | [target-arm](features.tsv#L225) | [Decompiles captured A32 mixed floating point arithmetic with base and VFP calling conventions and matches the exact machine result](../../tools/decompile_arm32_mixed_real_tests.blood#L139) | One compiled function with rounding and unsigned wraparound cases |
 | [target-arm](features.tsv#L225) | [Decompiles captured Thumb-2 mixed floating point arithmetic with base and VFP calling conventions at each IR stage](../../tools/decompile_thumb_fp_arithmetic_tests.blood#L3) | One compiled function with two expected results and no machine comparison in this test |
 | [target-arm](features.tsv#L225) | [Recovers four call arguments and tagged returns in captured Thumb callers with base and VFP calling conventions](../../tools/decompile_thumb_nonleaf_capture_tests.blood#L161) | Fixed integer signatures and a local Thumb BL target |
+| [target-arm](features.tsv#L225) | [Uses ELF mapping symbols to reject A32 branch targets in Thumb code or data in executable and relocatable images](../../tools/decompile_arm32_elf_mapping_tests.blood#L98) | Little-endian fixture with A32 source branches |
 | [vector-lanes](features.tsv#L106) | [Preserves independent 32-bit lane wraparound and the selected lane of an A32 D-register store](../../tools/decompile_arm32_neon_tests.blood#L102) | Two D-register operations under the base calling convention |
 | [volatile-memory](features.tsv#L60) | [Preserves the address, width, value and order of a Thumb volatile load and store across IR stages](../../tools/decompile_thumb_checker_tests.blood#L249) | One 32-bit volatile pointer under the base calling convention |
-| [stack-aliasing](features.tsv#L43) | [Withholds A32 return recovery when stores can overwrite a saved link or its stack address escapes](../../tools/decompile_arm32_proved_link_tests.blood#L52) | Negative cases for a saved link slot under the base calling convention |
-| [target-arm](features.tsv#L225) | [Uses ELF mapping symbols to reject A32 branch targets in Thumb code or data in executable and relocatable images](../../tools/decompile_arm32_elf_mapping_tests.blood#L98) | Little-endian fixture with A32 source branches |
 
 ## Reproduce the checks
 
