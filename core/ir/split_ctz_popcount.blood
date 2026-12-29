@@ -1,0 +1,86 @@
+namespace gutted.ir
+
+/// A zero test of low or its isolated least significant bit is equivalent.
+priv fn split_ctz_flag(f: Function, widened: ValueId, low: ValueId, nonzero: bool) -> bool {
+    if f.width(widened) != 4 || f.op(widened) != .ZeroExtend || f.args(widened).len() != 1 { return false }
+    let flag = f.arg(widened, 0)
+    if f.width(flag) != 1 || f.op(flag) != (if nonzero { Op.Ne } else { Op.Eq }) || f.args(flag).len() != 2 { return false }
+    let (a, c) = (f.arg(flag, 0), f.arg(flag, 1))
+    let (tested, zero) = if f.constant(a) == .Some(0) { (c, a) } else { (a, c) }
+    if f.width(tested) != 4 || f.width(zero) != 4 || f.constant(zero) != .Some(0) { return false }
+    if tested == low { return true }
+    if f.op(tested) != .And { return false }
+    let .Some((left, right)) = trailing_mask_operands(f, tested, 4) else { return false }
+    negated_pair(f, left, right) is .Some((word, _)) && word == low
+}
+
+/// The high mask for the complement form is `(high - (low==0)) & ~high`.
+priv fn split_ctz_complement(f: Function, mask: ValueId, low: ValueId, high: ValueId) -> bool {
+    if f.op(mask) != .And { return false }
+    let .Some((a, c)) = trailing_mask_operands(f, mask, 4) else { return false }
+    for (inverted, previous) in [(a, c), (c, a)] {
+        let .Some((source, _)) = trailing_mask_part(f, inverted, 4, .Invert) else { continue }
+        if source != high || f.op(previous) != .Sub { continue }
+        let .Some((word, flag)) = trailing_mask_operands(f, previous, 4) else { continue }
+        if word == high && split_ctz_flag(f, flag, low, false) { return true }
+    }
+    false
+}
+
+/// The isolated-bit form is `(high & -(high + (low!=0))) - (low==0)`.
+priv fn split_ctz_isolated(f: Function, mask: ValueId, low: ValueId, high: ValueId) -> bool {
+    if f.op(mask) != .Sub { return false }
+    let .Some((isolated, zero_flag)) = trailing_mask_operands(f, mask, 4) else { return false }
+    if !split_ctz_flag(f, zero_flag, low, false) || f.op(isolated) != .And { return false }
+    let .Some((a, c)) = trailing_mask_operands(f, isolated, 4) else { return false }
+    for (word, negated) in [(a, c), (c, a)] {
+        if word != high { continue }
+        let .Some((sum, _)) = trailing_mask_part(f, negated, 4, .Negate) else { continue }
+        if f.op(sum) != .Add { continue }
+        let .Some((left, right)) = trailing_mask_operands(f, sum, 4) else { continue }
+        if left == high && split_ctz_flag(f, right, low, true) || right == high && split_ctz_flag(f, left, low, true) { return true }
+    }
+    false
+}
+
+/// A low CTZ plus the proven high popcount is CTZ64, including zero = 64.
+/// Call at the 32-bit Add in Builder.make. The returned low 32 bits hold
+/// the complete 0..64 result of an 8-byte TrailingZeros operation.
+priv fn split_ctz_popcount(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    if op != .Add || width != 4 || args.len() != 2 { return .None }
+    for (count, pop) in [(args[0], args[1]), (args[1], args[0])] {
+        if b.f.op(count) != .TrailingZeros || b.f.width(count) != 4 || b.f.args(count).len() != 1 ||
+            b.f.op(pop) != .PopCount || b.f.width(pop) != 4 || b.f.args(pop).len() != 1 { continue }
+        let low = b.f.arg(count, 0)
+        if b.f.op(low) != .Truncate || b.f.width(low) != 4 || b.f.args(low).len() != 1 { continue }
+        let source = b.f.arg(low, 0)
+        if b.f.width(source) != 8 { continue }
+        let mask = b.f.arg(pop, 0)
+        // Find the upper half among the root operands in either observed form.
+        let candidates = if b.f.op(mask) is .And { b.f.args(mask).to_vec() }
+            else if b.f.op(mask) is .Sub && b.f.args(mask).len() == 2 && b.f.op(b.f.arg(mask, 0)) is .And {
+                b.f.args(b.f.arg(mask, 0)).to_vec()
+            } else { continue }
+        for part in candidates {
+            let high = if b.f.op(mask) is .And {
+                if trailing_mask_part(b.f, part, 4, .Invert) is .Some((word, _)) { word } else { continue }
+            } else { part }
+            if b.f.width(high) != 4 || b.f.op(high) != .Truncate { continue }
+            let .Some(shift) = upper_shift(b.f, high, 8) else { continue }
+            if b.f.arg(shift, 0) != source { continue }
+            if !split_ctz_complement(b.f, mask, low, high) && !split_ctz_isolated(b.f, mask, low, high) { continue }
+            let pending: Vec<ValueId> = [count, pop]
+            let whole = origin
+            for _ in 0..128 {
+                let .Some(id) = pending.try_pop() else {
+                    let wide = b.make(.TrailingZeros, 8, [source], 0, whole)
+                    return .Some(b.make(.Truncate, 4, [wide], 0, whole))
+                }
+                if id == source { continue }
+                whole = b.f.join_origins(whole, b.f.values[id.index].origin)
+                for arg in b.f.args(id) { pending.push(arg) }
+            }
+        }
+    }
+    .None
+}

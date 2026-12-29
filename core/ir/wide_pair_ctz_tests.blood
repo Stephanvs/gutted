@@ -1,0 +1,113 @@
+namespace gutted.ir
+
+@derive(Copy, Eq)
+priv enum PairCtzCase { Exact, Offset, Shift, HighSource, GuardSource, ReversedArms, HighClz, NarrowLow, ArmEffect, LivePhi }
+
+priv fn arm_pair_ctz_graph(form: PairCtzCase, invert: bool, reorder: bool) -> Function {
+    let f = Function.new(0)
+    let source = f.input(.Parameter(0), 8)
+    let other = f.input(.Parameter(1), 8)
+    let low = f.push(.Truncate, 4, [source], 0, f.one_origin(0x10))
+    let distance = f.push(.Constant, 8, [], if form is .Shift { 31 } else { 32 }, f.one_origin(0x11))
+    let shifted = f.push(.Shr, 8, [if form is .HighSource { other } else { source }, distance], 0, f.one_origin(0x12))
+    let high = f.push(.Truncate, 4, [shifted], 0, f.one_origin(0x13))
+    let check = if form is .GuardSource { f.push(.Truncate, 4, [other], 0, NOWHERE) } else { low }
+    let zero = f.push(.Constant, 4, [], 0, f.one_origin(0x14))
+    let condition = f.push(if invert { .Ne } else { .Eq }, 1, if reorder { [zero, check] } else { [check, zero] }, 0, f.one_origin(0x15))
+    let low_count = if form is .NarrowLow {
+        let narrow = f.push(.Truncate, 2, [source], 0, NOWHERE)
+        let count = f.push(.TrailingZeros, 2, [narrow], 0, NOWHERE)
+        f.push(.ZeroExtend, 4, [count], 0, f.one_origin(0x16))
+    } else { f.push(.TrailingZeros, 4, [low], 0, f.one_origin(0x16)) }
+    let high_count = f.push(if form is .HighClz { .LeadingZeros } else { .TrailingZeros }, 4, [high], 0, f.one_origin(0x17))
+    let offset = f.push(.Constant, 4, [], if form is .Offset { 31 } else { 32 }, f.one_origin(0x18))
+    let large_count = f.push(.Add, 4, if reorder { [offset, high_count] } else { [high_count, offset] }, 0, f.one_origin(0x19))
+
+    let passage = BlockId { index: 1 }
+    let join = BlockId { index: 2 }
+    let (on_zero, on_nonzero) = if form is .ReversedArms { (low_count, large_count) } else { (large_count, low_count) }
+    let (yes, no) = if invert { (passage, join) } else { (join, passage) }
+    let before: Vec<BlockId> = if reorder { [passage, ENTRY] } else { [ENTRY, passage] }
+    let arms = if reorder { [on_nonzero, on_zero] } else { [on_zero, on_nonzero] }
+    let phi = f.push(.Phi, 4, arms, 0, f.one_origin(0x1a))
+    let result = f.push(.ZeroExtend, 8, [phi], 0, f.one_origin(0x1b))
+    f.blocks.push(.{ end: .Branch { condition, yes, no }, end_origin: f.one_origin(0x1c) })
+    f.blocks.push(.{ before: [ENTRY], end: .Jump(join), end_origin: f.one_origin(0x1d) })
+    f.blocks.push(.{ before, phis: [phi], end: .Return { value: .Some(result) }, end_origin: f.one_origin(0x1e) })
+    if form is .ArmEffect | .LivePhi {
+        let address = f.push(.Constant, 4, [], 128, NOWHERE)
+        let value = if form is .ArmEffect { low_count } else { phi }
+        let store = f.push(.Store, 0, [address, value], 0, f.one_origin(0x1f))
+        f.mark_volatile(store)
+        let home = if form is .ArmEffect { passage } else { join }
+        f.blocks[home.index].effects.push(store)
+    }
+    f
+}
+
+test "conditional ARM limb counts recover 64-bit CTZ with a defined zero result" {
+    let rules = Rules.new(true)?
+    for (invert, reorder) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = arm_pair_ctz_graph(.Exact, invert, reorder)
+        let compact = f.clone().simplify(rules)
+        let id = result_of(compact)?
+        assert f.faults() == [] && compact.faults() == [] && compact.blocks.len() == 1
+        assert compact.op(id) == .TrailingZeros && compact.width(id) == 8
+        assert compact.width(compact.arg(id, 0)) == 8 && compact.values.len() == 2
+        assert compact.addresses(compact.values[id.index].origin) == [at for at in 0x10u64..0x1e]
+        assert compact.addresses(compact.blocks[0].end_origin) == [0x1e]
+        let world = World.new()
+        assert f.run([0, 0], mut world, 4) == .Returned(.Some(64))
+        assert compact.run([0, 0], mut world, 1) == .Returned(.Some(64))
+        for at in 0u64..64 {
+            let bit = 1u64 << at
+            for value in [bit, std.u64.MAX ^ (bit - 1)] {
+                assert f.run([value, 0], mut world, 4) == .Returned(.Some(at))
+                assert compact.run([value, 0], mut world, 1) == .Returned(.Some(at))
+            }
+        }
+    }
+}
+
+test "conditional ARM limb counts reject mismatched bias, slices, tests, and arms" {
+    let rules = Rules.new(true)?
+    for (form, source, other, actual, full_count) in [
+        (PairCtzCase.Offset, 0u64, 0u64, 63u64, 64u64),
+        (.Shift, 0x1_0000_0000, 0, 33, 32), (.HighSource, 0, 0x1_0000_0000, 32, 64),
+        (.GuardSource, 1, 0, 64, 0), (.ReversedArms, 0, 0, 32, 64),
+        (.HighClz, 0x1_0000_0000, 0, 63, 32), (.NarrowLow, 0x2_0000, 0, 16, 17),
+    ] {
+        let f = arm_pair_ctz_graph(form, false, false)
+        let compact = f.clone().simplify(rules)
+        assert f.faults() == [] && compact.faults() == []
+        assert !compact.values.any({ v => v.op is .TrailingZeros && v.width == 8 })
+        assert actual != full_count
+        let world = World.new()
+        assert f.run([source, other], mut world, 4) == .Returned(.Some(actual))
+        assert compact.run([source, other], mut world, 4) == .Returned(.Some(actual))
+    }
+}
+
+test "conditional ARM limb counts preserve a live phi and an effect on an arm" {
+    let rules = Rules.new(true)?
+    for form in [PairCtzCase.ArmEffect, .LivePhi] {
+        let f = arm_pair_ctz_graph(form, false, false)
+        let compact = f.clone().simplify(rules)
+        assert f.faults() == [] && compact.faults() == []
+        assert compact.values.any({ v => v.op is .TrailingZeros && v.width == 8 }) == (form is .LivePhi)
+        assert compact.values.any({ v => v.op is .Phi && v.width == 4 })
+        for (value, count) in [(0u64, 64u64), (2, 1), (0x4_0000_0000, 34)] {
+            let before = World.new()
+            let after = World.new()
+            before.store(128, 4, 99)
+            after.store(128, 4, 99)
+            before.trace_limit = 2
+            after.trace_limit = 2
+            assert f.run([value, 0], mut before, 4) == .Returned(.Some(count))
+            assert compact.run([value, 0], mut after, 4) == .Returned(.Some(count))
+            let expected = if form is .ArmEffect && value & 0xffff_ffff == 0 { 99 } else { count }
+            assert before.load(128, 4) == expected && after.load(128, 4) == expected
+            assert before.trace == after.trace
+        }
+    }
+}

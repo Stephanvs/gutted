@@ -105,7 +105,48 @@ priv fn wide_unary_negated_upper(f: Function, high: ValueId, source: ValueId, lo
     false
 }
 
-/// Recover a complement or negation from two limbs of one SSA value.
+priv fn paired_absolute_masked_word(f: Function, id: ValueId, op: Op, mask: ValueId) -> Option<ValueId> {
+    if f.op(id) != op { return .None }
+    let (a, c) = wide_unary_pair(f, id)?
+    if a == mask { .Some(c) } else if c == mask { .Some(a) } else { .None }
+}
+
+/// Prove the two limbs of (x ^ sign_mask) - sign_mask. The upper
+/// subtraction must consume the exact borrow from the lower one.
+priv fn paired_absolute_source(f: Function, low: ValueId, high: ValueId) -> Option<ValueId> {
+    if f.op(low) != .Sub || f.op(high) != .Sub || f.width(low) != 4 || f.width(high) != 4 { return .None }
+    let (mixed_low, mask) = wide_unary_pair(f, low)?
+    let (mixed_high, adjustment) = wide_unary_pair(f, high)?
+    let spread = split_shift_low(f, mask, 8)?
+    let sign = split_shift_step(f, spread, 8)?
+    if sign.op != .Sar || sign.count != 63 { return .None }
+    let source = sign.input
+    let low_word = paired_absolute_masked_word(f, mixed_low, .Xor, mask)?
+    let high_word = paired_absolute_masked_word(f, mixed_high, .Xor, mask)?
+    let (_, upper) = split_shift_high(f, high_word, 8)?
+    if split_shift_low(f, low_word, 8) != .Some(source) || upper.input != source { return .None }
+    let borrow = paired_absolute_masked_word(f, adjustment, .Add, mask)?
+    if f.op(borrow) != .ZeroExtend || f.args(borrow).len() != 1 { return .None }
+    let flag = f.arg(borrow, 0)
+    if f.op(flag) != .Less || f.width(flag) != 1 || f.args(flag).len() != 2 ||
+        (f.arg(flag, 0), f.arg(flag, 1)) != (mixed_low, mask) { return .None }
+    .Some(source)
+}
+
+/// Keep origins for the bounded limb expressions, stopping at the retained operand.
+priv fn wide_unary_origins(mut f: Function, bottom: ValueId, top: ValueId, source: ValueId, origin: OriginId) -> Option<OriginId> {
+    let pending: Vec<ValueId> = [bottom, top]
+    let whole = origin
+    for _ in 0..64 {
+        let .Some(id) = pending.try_pop() else { return .Some(whole) }
+        if id == source { continue }
+        whole = f.join_origins(whole, f.values[id.index].origin)
+        for arg in f.args(id) { pending.push(arg) }
+    }
+    .None
+}
+
+/// Recover a complement, negation, or wrapping absolute value from paired limbs.
 priv fn wide_unary(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
     if !(width is 8 | 16) || args.len() != 2 || !(op is .Or | .Add | .Xor) { return .None }
     let f = b.f
@@ -116,38 +157,31 @@ priv fn wide_unary(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: O
     let upper = placed.input
     let low = f.arg(bottom, 0)
     if f.width(low) != width / 2 { return .None }
-    let complement = wide_unary_operand(f, low, true).is_some()
-    let part = wide_unary_operand(f, low, complement)?
-    if f.op(part) != .Truncate { return .None }
-    let source = f.arg(part, 0)
-    if f.width(source) != width { return .None }
     let high = if f.op(upper) is .ZeroExtend | .SignExtend {
         let narrow = f.arg(upper, 0)
         if f.width(narrow) != width / 2 { return .None }
         if f.op(narrow) is .Truncate && f.width(f.arg(narrow, 0)) == width { f.arg(narrow, 0) } else { narrow }
     } else { upper }
+    if width == 8 && paired_absolute_source(f, low, high) is .Some(source) {
+        let whole = wide_unary_origins(mut b.f, bottom, top, source, origin)?
+        return .Some(wrapping_absolute(mut b, source, whole))
+    }
+    let complement = wide_unary_operand(f, low, true).is_some()
+    let part = wide_unary_operand(f, low, complement)?
+    if f.op(part) != .Truncate { return .None }
+    let source = f.arg(part, 0)
+    if f.width(source) != width { return .None }
     if complement {
         if !wide_unary_upper(f, wide_unary_operand(f, high, true)?, source) { return .None }
     } else if !wide_unary_negated_upper(f, high, source, part, low) { return .None }
 
-    // The matched expressions have bounded depth. Keep origins on the
-    // replacement without pulling in the retained operand's own origins.
-    let pending: Vec<ValueId> = [bottom, top]
-    let whole = origin
-    for _ in 0..64 {
-        let .Some(id) = pending.try_pop() else {
-            if !complement { return .Some(b.make(.Sub, width, [b.constant(width, 0, NOWHERE), source], 0, whole)) }
-            let mask = b.constant(width, std.u64.MAX, NOWHERE)
-            if width == 16 {
-                let count = b.constant(16, 64, NOWHERE)
-                let shifted = b.make(.Shl, 16, [mask, count], 0, NOWHERE)
-                mask = b.make(.Or, 16, [shifted, mask], 0, NOWHERE)
-            }
-            return .Some(b.make(.Xor, width, [source, mask], 0, whole))
-        }
-        if id == source { continue }
-        whole = b.f.join_origins(whole, b.f.values[id.index].origin)
-        for arg in b.f.args(id) { pending.push(arg) }
+    let whole = wide_unary_origins(mut b.f, bottom, top, source, origin)?
+    if !complement { return .Some(b.make(.Sub, width, [b.constant(width, 0, NOWHERE), source], 0, whole)) }
+    let mask = b.constant(width, std.u64.MAX, NOWHERE)
+    if width == 16 {
+        let count = b.constant(16, 64, NOWHERE)
+        let shifted = b.make(.Shl, 16, [mask, count], 0, NOWHERE)
+        mask = b.make(.Or, 16, [shifted, mask], 0, NOWHERE)
     }
-    .None
+    .Some(b.make(.Xor, width, [source, mask], 0, whole))
 }
