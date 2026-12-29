@@ -8,8 +8,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 56 | 49 |
-| [x86-64 instructions](#x86-64-instructions) | 14 | 19 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 57 | 50 |
+| [x86-64 instructions](#x86-64-instructions) | 16 | 20 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 15 |
 | [Intel macOS](#intel-macos) | 9 | 3 |
@@ -157,6 +157,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [retype-field](features.tsv#L123) | **Refused** [Rejects stale field references, weak declarations and layout changes](../../core/decompile/source_field_retype_tests.blood#L52) | Ordinary integer fields |
 | [retype-global](features.tsv#L122) | [Selects a uniquely linked address of a declared scalar](../../core/decompile/source_global_retype_tests.blood#L3) | Exact source and storage identity |
 | [retype-global](features.tsv#L122) | **Refused** [Rejects array members and untyped pointers as scalar selections](../../core/decompile/source_global_retype_tests.blood#L20) | Typed global address |
+| [fast-structuring](features.tsv#L179) | [Retains edge copies and volatile effects when a work limit selects explicit transfers](../../core/decompile/shape/structuring_work_tests.blood#L11) | Bounded control-flow layout |
+| [fast-structuring](features.tsv#L179) | [Uses nested control flow for a small graph and explicit jumps when the budget runs out](../../core/decompile/shape/structuring_work_tests.blood#L72) | Configurable graph work |
+| [fast-structuring](features.tsv#L179) | **Refused** [Discards an unchecked layout when flow validation exhausts its budget](../../core/decompile/shape/structuring_work_tests.blood#L91) | Work limit during verification |
 
 ## x86-64 instructions
 
@@ -217,6 +220,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [retype-field](features.tsv#L123) | [Shows the new signedness after re-rendering and the old one after undo](../../core/decompile/source_field_retype_tests.blood#L89) | Declared structure pointer |
 | [retype-global](features.tsv#L122) | [Applies an undoable signedness change across two functions](../../core/requests/source_global_retype_session_tests.blood#L44) | Integer scalar address |
 | [retype-global](features.tsv#L122) | **Refused** [Rejects stale selections, width changes, unchanged declarations and renames](../../core/requests/source_global_retype_session_tests.blood#L70) | Session global edits |
+| [fast-structuring](features.tsv#L179) | [Honors the work budget in decoded source](../../core/decompile/shape/structuring_work_tests.blood#L106) | Explicit transfers at zero budget |
+| [forbid-propagation](features.tsv#L48) | [Materializes a single-use integer expression with linked reads and definition](../../tools/decompile_forbid_propagation_tests.blood#L40) | Pseudocode capture preview |
+| [forbid-propagation](features.tsv#L48) | **Refused** [Rejects stale values, effects and multiple reads](../../tools/decompile_forbid_propagation_tests.blood#L96) | Single-use scalar preview |
 
 ## Linux x86-64
 

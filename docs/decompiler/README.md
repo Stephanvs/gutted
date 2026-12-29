@@ -514,6 +514,8 @@ In JSON, `IrBlock.page` gives the predecessors, operations with their direct inp
 
 [`structure_ir_with_trace`](../../core/decompile/shape/structuring_trace.blood) records how the structurer placed branches, loops, switches and jumps. Read `tree.structuring_trace` alongside the returned IR to resolve the block and table numbers. If the layout fails its control-flow check or reaches the depth limit, the trace lists the explicit transfers used instead. `truncated` reports when the trace reaches its limit of up to 4,096 steps. The limit leaves the C unchanged.
 
+Set [`StructuringOptions.work_limit`](../../core/decompile/shape/structuring_work.blood) to bound the work spent nesting control flow and checking the resulting layout. The limit counts graph visits. A zero or exhausted budget selects explicit jumps and preserves the original edge assignments and effects.
+
 ## Retain an IR listing in Blood
 
 Use [`Session.ir_snapshot`](../../core/requests/ir.blood) to inspect one stage repeatedly. The capture keeps the function, stage and recovery warnings together. Bind a value or block number through that capture's `listing()`. A second capture gets a different identity even if every instruction and value number matches. A handle from the first capture remains valid there and is rejected by the second.
@@ -578,6 +580,8 @@ Capture is limited to 4,000,000 bytes, 250,000 spans and 65,536 associations of 
 [`Decompiler.capture_pseudocode`](../../core/decompile/assertion_render.blood) retains the final executable IR and borrows the engine and program used for the analysis. Use `capture_pseudocode_in` to keep the original byte extent as well. Choose the value and block through `capture.listing()`. Then call `capture.assert_value(value, block, after_effects, width, bits)`. The width is in bytes and the bit pattern is a `gutted.ir.Word`. A count of zero places the assumption just after the block's phi assignments. A count of one places it after the first scheduled effect.
 
 The assumption applies on every visit to that point. A preview can simplify later uses and discard an impossible branch while retaining earlier reads and reachable writes. An assertion on one path into a join changes only the corresponding phi operand. Each preview starts from the original capture and uses the remaining analysis budget. Release the capture before editing the program or its declarations.
+
+[`capture.forbid_propagation`](../../core/decompile/assertion_render.blood) previews a named temporary for one selected 32- or 64-bit integer expression. Select it from the capture’s listing. The expression must be pure and have one use. Loads, calls, shared expressions and changed source graphs are ineligible.
 
 For a reversible edit, [`ListingSnapshot.delete_operation`](../../core/ir/listing_operation_edit.blood) takes a listed operation and the operand to keep. It accepts integer identities such as adding zero or multiplying by one. It refuses to delete calls, memory accesses, divisions and other operations with unproven replacements. `preview()` shows the result and `restore()` recovers the original graph and comments. Each needs fresh selections.
 

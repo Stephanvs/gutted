@@ -1,0 +1,120 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum PropagationFixture { Pure, Memory, Shared }
+
+priv fn propagation_fixture(which: PropagationFixture) -> gutted.model.Program fails { NotFound } {
+    let entry = gutted.model.Address.new(0x1000)
+    let other = gutted.model.Address.new(0x1040)
+    let pure: Vec<u8> = [0x89, 0xf8, 0x01, 0xf0, 0x31, 0xd0, 0xc3] // mov eax, edi; add eax, esi; xor eax, edx; ret
+    let bytes: Vec<u8> = match which {
+        .Pure => pure.clone(),
+        .Memory => [0x8b, 0x07, 0x01, 0xf0, 0x31, 0xd0, 0xc3], // mov eax, [rdi]; add eax, esi; xor eax, edx; ret
+        .Shared => [0x89, 0xf8, 0x01, 0xf0, 0x89, 0x01, 0x31, 0xd0, 0xc3], // store the sum through RCX before XOR
+    }
+    while bytes.len() < 0x40 { bytes.push(0x90) }
+    bytes.append_copy(pure)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let pointer = gutted.model.Type.Pointer(word.clone())
+    let prototype = gutted.model.Prototype { result: word.clone(), parameters: [
+        .{ name: "left", of: word.clone() }, .{ name: "right", of: word.clone() }, .{ name: "mask", of: word.clone() },
+    ] }
+    let at_entry = prototype.clone()
+    if which is .Memory { at_entry.parameters[0].of = pointer.clone() }
+    if which is .Shared { at_entry.parameters.push(.{ name: "destination", of: pointer.clone() }) }
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(entry))
+    facts.say(.Function(other))
+    facts.say(.Prototype { at: entry, prototype: move at_entry })
+    facts.say(.Prototype { at: other, prototype: move prototype })
+    mapped_register_call(move bytes, move facts)?
+}
+
+priv fn propagation_operation(capture: gutted.decompile.PseudocodeCapture, op: gutted.ir.Op) -> Option<gutted.ir.SnapshotValueId> {
+    let listing = capture.listing()
+    let f = listing.function()
+    let index = f.values.find_index({ value => value.op == op })?
+    listing.select_value(.{ index: index.to_u32() })
+}
+
+test "native forbid propagation materializes the selected scalar with its def use and source graph" {
+    provide { std.sys.Host } {
+        let (p, spec) = register_call_machine(false)?
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        d.style.width = 36
+        let program = propagation_fixture(.Pure)?
+        let capture = d.capture_pseudocode(gutted.model.Lens.new(program), 0x1000).ok() ?? fail NotFound {}
+        let selection = propagation_operation(capture, .Add) ?? fail NotFound {}
+        let id = selection.value()
+        let snapshot = capture.id()
+        let (ordinary, notes) = d.source_render(mut gutted.model.Lens.new(program), 0x1000).ok() ?? fail NotFound {}
+        assert notes.is_empty()
+        let selected: Option<gutted.decompile.SourceSelection> = for span in ordinary.text().spans {
+            let at = ordinary.select(span.from) ?? continue
+            if at.source().value == id && at.source().role == .Operation { break .Some(at) }
+        } else { .None }
+        let source = selected ?? fail NotFound {}
+        let previous = ordinary.slice(source, false, 3)? ?? fail NotFound {}
+        assert previous.graph.nodes.len() == 3
+
+        let (preview, warnings) = capture.forbid_propagation(selection).ok() ?? fail NotFound {}
+        assert warnings.is_empty() && preview.id() != ordinary.id() && preview.text() != ordinary.text()
+        let f = capture.listing().function()
+        let origin = f.first_address(f.values[id.index].source_origin()) ?? fail NotFound {}
+        let definition: Option<gutted.model.Span> = .None
+        let use: Option<gutted.model.Span> = .None
+        for span in preview.text().spans {
+            let marked = preview.select(span.from) ?? continue
+            if marked.source().value != id { continue }
+            assert span.at == .Some(gutted.model.Address.new(origin))
+            if marked.source().role == .Definition { assert definition.is_none(); definition = .Some(span) }
+            if marked.source().role == .Read { assert use.is_none(); use = .Some(span) }
+        }
+        let def = definition ?? fail NotFound {}
+        let read = use ?? fail NotFound {}
+        assert def.ink == .Name && read.ink == .Name && def.from < read.from
+        assert preview.text().text[def.from..def.to] == preview.text().text[read.from..read.to]
+        let kept = preview.select(read.from) ?? fail NotFound {}
+        let graph = preview.slice(kept, false, 3)? ?? fail NotFound {}
+        assert graph.graph == previous.graph
+        assert (try preview.slice(source, false, 3)).err() == .Some(.OtherRender)
+        assert capture.id() == snapshot && f.op(id) == .Add && f.faults().is_empty()
+        let registers = d.convention.arguments
+        for (a, b, mask) in [(0u32, 1u32, 7u32), (0xffff_ffff, 1, 0x10), (0x7fff_ffff, 12, 0x1234)] {
+            let inputs = [if input == .Register(registers[0]) { a.to_u64() } else if input == .Register(registers[1]) { b.to_u64() }
+                else if input == .Register(registers[2]) { mask.to_u64() } else { 0x8000u64 } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 32) == .Returned(.Some((a.wrapping_add(b) ^ mask).to_u64()))
+            assert world.calls.is_empty() && world.trace.is_empty()
+        }
+        let (unchanged, again) = d.source_render(mut gutted.model.Lens.new(program), 0x1000).ok() ?? fail NotFound {}
+        assert again == notes && unchanged.text() == ordinary.text()
+    }
+}
+
+test "native forbid propagation refuses stale selections effects and multiple reads" {
+    provide { std.sys.Host } {
+        let (p, spec) = register_call_machine(false)?
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let pure = propagation_fixture(.Pure)?
+        let old = d.capture_pseudocode(gutted.model.Lens.new(pure), 0x1000).ok() ?? fail NotFound {}
+        let old_selection = propagation_operation(old, .Add) ?? fail NotFound {}
+        for address in [0x1000u64, 0x1040] {
+            let current = d.capture_pseudocode(gutted.model.Lens.new(pure), address).ok() ?? fail NotFound {}
+            let current_selection = propagation_operation(current, .Add) ?? fail NotFound {}
+            assert current_selection.value() == old_selection.value() && current.id() != old.id()
+            assert current.forbid_propagation(old_selection).err() is .Some(.Selection(.OtherSnapshot))
+        }
+        for which in [PropagationFixture.Memory, .Shared] {
+            let program = propagation_fixture(which)?
+            let capture = d.capture_pseudocode(gutted.model.Lens.new(program), 0x1000).ok() ?? fail NotFound {}
+            let add = propagation_operation(capture, .Add) ?? fail NotFound {}
+            assert capture.forbid_propagation(add).err() == .Some(.UnsupportedValue)
+            if which is .Memory {
+                let load = propagation_operation(capture, .Load) ?? fail NotFound {}
+                assert capture.forbid_propagation(load).err() == .Some(.UnsupportedValue)
+            }
+        }
+    }
+}

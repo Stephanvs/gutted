@@ -33,6 +33,7 @@ pub struct Shaper {
     pending: Vec<u32>
     trace_limit: Option<u64> = .None
     trace: StructuringTrace = .{}
+    work: StructuringWork = .{}
 }
 
 /// Statements before the transfer, and the transfer itself. Only a branch or switch needs a test.
@@ -49,15 +50,43 @@ priv const NOWHERE_ELSE: u32 = gutted.ir.NOT_THERE
 /// Deeper than this, statements go on at the top level, behind a label.
 priv const DEEPEST: u32 = 60
 
-priv fn shape(move e: Expresser, trace_steps: Option<u64>) -> (Tree, gutted.ir.Function) {
+priv fn shape(move e: Expresser, options: StructuringOptions) -> (Tree, gutted.ir.Function) {
     let count = e.plan.f.blocks.len()
     let s = Shaper {
         plain: [PlainBlock {} for _ in 0..count], case_values: Map.new(), opposite: Map.new()
         e: move e, children: [[] for _ in 0..count], entries: Vec.filled(count, 0), loops: [[] for _ in 0..count]
         inside: Vec.filled(count, NOWHERE_ELSE), outside: Vec.filled(count, NOWHERE_ELSE), postponed: Vec.filled(count, false), sizes: Vec.filled(count, 1), level: 0, pending: [],
-        trace_limit: if trace_steps is .Some(limit) { .Some(std.num.min(limit, MAX_STRUCTURING_STEPS)) } else { .None },
+        trace_limit: if options.trace_steps is .Some(limit) { .Some(std.num.min(limit, MAX_STRUCTURING_STEPS)) } else { .None },
+        work: StructuringWork { left: options.work_limit },
     }
     let flat = s.explicit_body()
+    let body = if s.nested_body(flat) is .Some(nested) { move nested } else {
+        if s.trace_limit is .Some(limit) {
+            let outcome: StructuringOutcome = if s.work.exhausted { .ExplicitAfterWorkLimit }
+                else if s.too_deep { .ExplicitAfterDepthLimit } else { .ExplicitAfterFlowCheck }
+            reset_structuring_trace(mut s.trace, s.e.plan.f, s.e.plan.order, outcome, limit)
+        }
+        move flat
+    }
+    s.e.tree.body = move body
+    // The end of the function returns by itself.
+    let count = s.e.tree.body.len()
+    if count > 0 && s.e.tree.statements[s.e.tree.body[count - 1].index] is .Return(.None) { s.e.tree.body.truncate(count - 1) }
+    s.e.tree.records = std.mem.take(mut s.e.typing.records)
+    let Shaper { e: finished, trace_limit, trace, .. } = move s
+    let Expresser { tree, plan, projected_origins, .. } = move finished
+    let Plan { f, .. } = move plan
+    if trace_limit.is_some() { tree.structuring_trace = .Some(move trace) }
+    for (id, parts) in projected_origins {
+        let origin = tree.expressions[id.index].origin
+        for part in parts { origin = f.join_origins(origin, part) }
+        tree.expressions[id.index].origin = origin
+    }
+    (move tree, move f)
+}
+
+priv fn Shaper.nested_body(mut s: Shaper, flat: [StatementId]) -> Option<Vec<StatementId>> {
+    if !reserve_structuring_cfg(s.e.plan, mut s.work) { return .None }
     let first_new = s.e.tree.expressions.len()
     s.first_layout_statement = s.e.tree.statements.len()
     for block in s.e.plan.order.clone() {
@@ -79,41 +108,23 @@ priv fn shape(move e: Expresser, trace_steps: Option<u64>) -> (Tree, gutted.ir.F
     let top = Around { after: NOWHERE_ELSE, break_to: NOWHERE_ELSE, continue_to: NOWHERE_ELSE }
     let body = s.place_block(0, top)
     while s.pending.try_pop() is .Some(block) {
+        if s.work.exhausted { return .None }
         body.push(s.e.tree.state(.Label(block)))
         body.append_copy(s.place_block(block, top))
     }
+    if s.work.exhausted { return .None }
     // Without the labels, more statements are neighbors, and then more jumps can go.
     for _ in 0u32..2 { body = s.drop_labels(body) }
-    if !s.too_deep && same_flow(s.e.tree, flat, body, first_new, s.opposite) {
-        if recover_branch_counter_loops(mut s.e.tree, body) is .Some(recovered) && same_flow(s.e.tree, flat, recovered, first_new, s.opposite) {
-            body = move recovered
-        }
-        // These local rewrites can move a pure assignment across another statement or a test.
-        s.only_loops = true
-        body = s.refine(Set.new(), body)
-        test_at_foot(mut s.e, body)
-    } else {
-        body = move flat
-        if s.trace_limit is .Some(limit) {
-            let outcome: StructuringOutcome = if s.too_deep { .ExplicitAfterDepthLimit } else { .ExplicitAfterFlowCheck }
-            reset_structuring_trace(mut s.trace, s.e.plan.f, s.e.plan.order, outcome, limit)
-        }
+    if s.too_deep || !same_flow_with_work(s.e.tree, flat, body, first_new, s.opposite, mut s.work) { return .None }
+    if recover_branch_counter_loops(mut s.e.tree, body) is .Some(recovered) {
+        if same_flow_with_work(s.e.tree, flat, recovered, first_new, s.opposite, mut s.work) { body = move recovered }
+        if s.work.exhausted { return .None }
     }
-    s.e.tree.body = move body
-    // The end of the function returns by itself.
-    let count = s.e.tree.body.len()
-    if count > 0 && s.e.tree.statements[s.e.tree.body[count - 1].index] is .Return(.None) { s.e.tree.body.truncate(count - 1) }
-    s.e.tree.records = std.mem.take(mut s.e.typing.records)
-    let Shaper { e: finished, trace_limit, trace, .. } = move s
-    let Expresser { tree, plan, projected_origins, .. } = move finished
-    let Plan { f, .. } = move plan
-    if trace_limit.is_some() { tree.structuring_trace = .Some(move trace) }
-    for (id, parts) in projected_origins {
-        let origin = tree.expressions[id.index].origin
-        for part in parts { origin = f.join_origins(origin, part) }
-        tree.expressions[id.index].origin = origin
-    }
-    (move tree, move f)
+    // These local rewrites can move a pure assignment across another statement or a test.
+    s.only_loops = true
+    body = s.refine(Set.new(), body)
+    test_at_foot(mut s.e, body)
+    .Some(move body)
 }
 
 priv fn Shaper.record_decision(mut s: Shaper, decision: StructuringDecision) {
@@ -267,6 +278,7 @@ priv fn Shaper.place_block(mut s: Shaper, block: u32, around: Around) -> Vec<Sta
     // The next one is on top.
     let items: Vec<Item> = [Item { block, around, has_label: false }]
     while items.try_pop() is .Some(item) {
+        if !spend_structuring_work(mut s.work, 1) { return out }
         // The start of a loop has a label of its own.
         if item.has_label && s.loops[item.block].is_empty() { out.push(s.e.tree.state(.Label(item.block))) }
         if s.loops[item.block].is_empty() { s.place_one(item.block, item.around, mut out, mut items) } else { s.place_loop(item.block, item.around, mut out, mut items) }
@@ -291,10 +303,12 @@ priv fn Shaper.place_loop(mut s: Shaper, block: u32, around: Around, mut out: Ve
     let inside: Vec<Item> = []
     s.place_one(block, inner, mut body, mut inside)
     while inside.try_pop() is .Some(item) {
+        if s.work.exhausted { break }
         if item.has_label && s.loops[item.block].is_empty() { body.push(s.e.tree.state(.Label(item.block))) }
         body.append_copy(s.place_block(item.block, item.around))
     }
     s.level -= 1
+    if s.work.exhausted { return }
     let whole = s.tidy(move body)
     let loop_at = s.finish_loop(move whole)
     out.push(loop_at)
@@ -468,6 +482,7 @@ priv fn Shaper.switch_statement(
     if !placed.contains(other) { order.push(other) }
     let cases: Vec<Case> = []
     for at in 0..order.len() {
+        if !spend_structuring_work(mut s.work, 1) { break }
         let arm = order[at]
         let labels = case_values.lookup(arm) ?? []
         let next = if at + 1 < order.len() { order[at + 1] } else { around.after }
