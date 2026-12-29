@@ -10,13 +10,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 21 | 5 |
 | [x86-64 instructions](#x86-64-instructions) | 5 | 4 |
-| [Linux x86-64](#linux-x86-64) | 16 | 2 |
+| [Linux x86-64](#linux-x86-64) | 16 | 3 |
 | [Windows x64](#windows-x64) | 6 | 3 |
 | [Intel macOS](#intel-macos) | 4 | 0 |
 | [ARM64 instructions](#arm64-instructions) | 5 | 2 |
 | [Apple Silicon](#apple-silicon) | 7 | 0 |
-| [Linux ARM64](#linux-arm64) | 11 | 2 |
-| [Windows ARM64](#windows-arm64) | 5 | 3 |
+| [Linux ARM64](#linux-arm64) | 12 | 3 |
+| [Windows ARM64](#windows-arm64) | 5 | 4 |
 | [Linux i386](#linux-i386) | 8 | 2 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 3 |
 | [Linux ARM32](#linux-arm32) | 7 | 0 |
@@ -103,6 +103,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bitfields](features.tsv#L133) | [Names a full unsigned field after zero-extending a byte or halfword](../../tools/decompile_full_bitfield_tests.blood#L39) | Declared field at a fixed offset |
 | [bitfields](features.tsv#L133) | [Names a full signed field after extending it to a 32-bit or 64-bit result](../../tools/decompile_signed_whole_field_tests.blood#L41) | Declared signed byte and halfword |
 | [bitfields](features.tsv#L133) | **Refused** [Keeps the underlying read when its sign or width disagrees with the declaration](../../tools/decompile_signed_whole_field_tests.blood#L72) | Also checks volatile and untrusted input |
+| [parameter-recovery](features.tsv#L150) | [Recovers the high dword of a declared stack argument](../../tools/decompile_sysv_stack_part_tests.blood#L29) | Emulated seventh integer argument and optimized IR |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Keeps padding separate from a four-byte argument in an eight-byte slot](../../tools/decompile_sysv_stack_part_tests.blood#L50) | Reads above the seventh integer |
 
 ## Windows x64
 
@@ -167,6 +169,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [variadic-arguments](features.tsv#L154) | [Recovers stack-passed string operands at two fortified snprintf calls](../../core/requests/fortified_tests.blood#L3) | Two literal formats in one unoptimized executable |
 | [override-call-type](features.tsv#L160) | [Packs narrow stack arguments and aligns the following double](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L137) | Fixed arguments with independent integer and floating banks |
+| [parameter-recovery](features.tsv#L150) | [Splits one load across three naturally aligned parameters](../../core/decompile/arm64_apple_packed_frame_tests.blood#L94) | Two consecutive bytes and a halfword |
+| [parameter-recovery](features.tsv#L150) | [Keeps a padding byte independent of its two neighboring parameters](../../core/decompile/arm64_apple_packed_frame_tests.blood#L115) | One four-byte load |
+| [parameter-recovery](features.tsv#L150) | [Preserves a write to the gap between two parameters before a wider load](../../core/decompile/arm64_apple_packed_frame_tests.blood#L133) | One byte store followed by a four-byte read |
 
 ## Linux ARM64
 
@@ -187,6 +192,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects an unwritten ninth float and variadic edits](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L78) | Also checks the original fall-through |
 | [override-call-type](features.tsv#L160) | [Reads spilled scalars in signature order and keeps later register arguments](../../core/decompile/call_type_aarch64_linux_stack_tests.blood#L123) | Direct BL on little-endian LP64 ELF |
 | [parameter-recovery](features.tsv#L150) | [Distinguishes reads of an incoming argument from reads of padding](../../tools/decompile_source_parameter_use_tests.blood#L192) | The ninth integer occupies four bytes |
+| [parameter-recovery](features.tsv#L150) | [Recovers the upper word of an integer beside a spilled floating-point parameter](../../tools/decompile_aapcs64_stack_part_tests.blood#L33) | Fixed scalar signature with two stack slots |
+| [volatile-memory](features.tsv#L60) | [Keeps two reads of a volatile incoming argument through a stack adjustment](../../tools/decompile_aapcs64_stack_part_tests.blood#L143) | One unused read and one live read |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Keeps reads crossing the end of a parameter in memory](../../tools/decompile_aapcs64_stack_part_tests.blood#L117) | Unaligned four-byte and eight-byte reads |
 
 ## Windows ARM64
 
@@ -203,6 +211,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines variadic entries and calls](../../tools/decompile_arm64_windows_tests.blood#L80) | Windows ARM64 needs a different variadic layout |
 | [override-call-type](features.tsv#L160) | [Changes one call to pass a ninth integer at SP and restores the original source on undo](../../core/requests/retype_call_aarch64_windows_stack_tests.blood#L40) | Loaded native PE with two calls to the same function |
 | [override-call-type](features.tsv#L160) | [Recovers the first spilled fixed float at a direct call](../../core/decompile/call_type_aarch64_windows_stack_tests.blood#L113) | Native Windows ARM64 convention |
+| [parameter-recovery](features.tsv#L150) | [Recovers smaller reads inside declared mixed stack arguments](../../core/requests/arm64_windows_stack_part_tests.blood#L54) | Two offsets in a native PE function |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Keeps padding independent of a four-byte parameter](../../core/requests/arm64_windows_stack_part_tests.blood#L92) | Native Windows ARM64 stack slots |
 
 ## Linux i386
 

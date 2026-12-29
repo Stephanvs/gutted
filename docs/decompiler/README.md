@@ -24,6 +24,8 @@ Use `gut comment gcd "Greatest common divisor" --position header` to annotate th
 
 The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64, little-endian AArch64 and Linux RISC-V with the ILP32, ILP32F, ILP32D, LP64, LP64F or LP64D ABI. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
+A read from part of a declared stack parameter can still refer to that parameter. For example, on [System V x86-64](../../tools/decompile_sysv_stack_part_tests.blood), reading four bytes at `RSP + 12` gives the high half of an eight-byte argument at `RSP + 8`. If the declaration gives that argument only four bytes, the same read comes from padding. Gutted keeps that read separate.
+
 ### ARM64 on Windows, Linux and Apple Silicon
 
 In the [Windows ARM64 example](../../samples/bin/windows-aarch64/control_flow-O2.exe), run `gut decompile 0x14000118c --entry` to see the loop in `gcd`. The [stage comparison](../../tools/decompile_check_tests.blood) checks this function and seven others against the original instructions.
@@ -31,6 +33,8 @@ In the [Windows ARM64 example](../../samples/bin/windows-aarch64/control_flow-O2
 Fixed scalar signatures use separate banks for integer and floating-point values. Windows ARM64 passes its first eight integers and pointers in x0 through x7 and its first eight floating-point values in the low lanes of v0 through v7. A Windows `long` occupies four bytes. The first spilled argument starts at the entry stack pointer. The Windows compiler specification accepts `__stdcall` as an alias for `__cdecl`. Gutted declines declared variadic signatures and hybrid ARM64EC or ARM64X layouts.
 
 On Apple Silicon, signed and unsigned byte and halfword arguments in registers extend to 32 bits. The same rule applies to returned values. Plain `char` uses sign extension. Spilled fixed arguments follow their natural alignment, so consecutive bytes can occupy adjoining stack addresses. Linux and Windows use eight-byte slots for these arguments. [Inspect their locations](../types/README.md#inspect-parameter-locations) with `gut argument-storage`.
+
+On [Apple Silicon](../../core/decompile/arm64_apple_packed_frame_tests.blood), a single load can include two or more packed arguments. Gutted reconstructs each argument at its declared width and keeps intervening padding independent. On [Linux ARM64](../../tools/decompile_aapcs64_stack_part_tests.blood) and [Windows ARM64](../../core/requests/arm64_windows_stack_part_tests.blood), an ordinary read inside an argument can recover its value even when floating-point and integer spills alternate. Writes, volatile accesses and loads crossing a slot boundary stay in memory.
 
 ### Linux i386
 
