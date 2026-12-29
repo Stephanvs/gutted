@@ -8,11 +8,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 21 | 5 |
-| [x86-64 instructions](#x86-64-instructions) | 5 | 5 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 22 | 5 |
+| [x86-64 instructions](#x86-64-instructions) | 6 | 5 |
 | [Linux x86-64](#linux-x86-64) | 16 | 3 |
-| [Windows x64](#windows-x64) | 6 | 3 |
-| [Intel macOS](#intel-macos) | 4 | 0 |
+| [Windows x64](#windows-x64) | 8 | 5 |
+| [Intel macOS](#intel-macos) | 6 | 1 |
 | [ARM64 instructions](#arm64-instructions) | 5 | 3 |
 | [Apple Silicon](#apple-silicon) | 7 | 0 |
 | [Linux ARM64](#linux-arm64) | 12 | 3 |
@@ -51,6 +51,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [loops](features.tsv#L175) | **Refused** [Keeps a jump that must run a final store before the loop test](../../core/decompile/loop_foot_continue_tests.blood#L65) | Volatile store in the loop |
 | [parameter-recovery](features.tsv#L150) | [Tracks a live incoming value through a phi without a printed entry read](../../core/decompile/source_parameters_tests.blood#L33) | Retained source and IR |
 | [type-propagation](features.tsv#L118) | [Checks the offset, width and index expression before sharing memory type evidence](../../core/decompile/memory_type_propagation_tests.blood#L62) | Multiple independent indices remain unresolved |
+| [stack-variables](features.tsv#L97) | [Preserves returned data that a scratch register saved on the stack](../../core/decompile/padding_observed_spill_tests.blood#L13) | One private slot with a direct store and read |
 
 ## x86-64 instructions
 
@@ -74,6 +75,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | [Interleaves low or high elements separately in each 128-bit lane](../../tools/decompile_vpunpck_x86_tests.blood#L15) | Byte through quadword elements with two register sources or one 16-byte load |
 | [intrinsics-sse](features.tsv#L206) | [Clamps signed and unsigned sums and differences to each lane’s limits](../../tools/decompile_x86_saturation_tests.blood#L3) | Legacy XMM register and 16-byte memory operands |
 | [intrinsics-sse](features.tsv#L206) | **Refused** [Rejects other vector encodings and malformed operands in the legacy saturation rule](../../core/decompile/x86_packed_saturation_tests.blood#L44) | Separate rules are needed for other register classes |
+| [stack-variables](features.tsv#L97) | [Recovers the unchanged half of a pushed register after a four-byte overwrite](../../tools/decompile_x64_scratch_push_tests.blood#L3) | Both halves of RAX on System V and Windows x64 |
 
 ## Linux x86-64
 
@@ -109,6 +111,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bitfields](features.tsv#L133) | **Refused** [Keeps the underlying read when its sign or width disagrees with the declaration](../../tools/decompile_signed_whole_field_tests.blood#L72) | Also checks volatile and untrusted input |
 | [parameter-recovery](features.tsv#L150) | [Recovers the high dword of a declared stack argument](../../tools/decompile_sysv_stack_part_tests.blood#L29) | Emulated seventh integer argument and optimized IR |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Keeps padding separate from a four-byte argument in an eight-byte slot](../../tools/decompile_sysv_stack_part_tests.blood#L50) | Reads above the seventh integer |
+| [stack-aliasing](features.tsv#L43) | [Keeps an allocation push visible when the caller uses its remaining bytes](../../tools/decompile_x64_scratch_push_tests.blood#L53) | An address-taken four-byte local followed by an upper-word read |
 
 ## Windows x64
 
@@ -130,6 +133,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Reads a fifth double after the four home slots](../../core/decompile/call_type_windows_stack_tests.blood#L111) | One initialized stack slot |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a short write and a write inside the home area](../../core/decompile/call_type_windows_stack_tests.blood#L164) | Checks the fifth argument |
 | [override-call-type](features.tsv#L160) | [Excludes a nonreturning branch from the stack proof at a later call](../../core/decompile/call_type_windows_probe_flow_tests.blood#L23) | Both the ordinary call and its requested override stop |
+| [parameter-recovery](features.tsv#L150) | [Gives a declared stack parameter its name without labeling adjacent padding or home space](../../tools/decompile_win64_stack_payload_names_tests.blood#L3) | Two four-byte arguments beyond the 32-byte home space |
+| [volatile-memory](features.tsv#L60) | [Keeps both reads and the write to a volatile stack argument in order](../../tools/decompile_win64_stack_payload_tests.blood#L80) | An explicitly qualified parameter |
+| [realigned-frames](features.tsv#L98) | [Recovers a stack argument through the saved frame pointer after realignment](../../tools/decompile_win64_realigned_input_tests.blood#L138) | Validated PE x64 with one alignment mask |
+| [stack-aliasing](features.tsv#L43) | **Refused** [Keeps realigned writes that might overwrite an incoming argument or home space](../../tools/decompile_win64_realigned_input_tests.blood#L142) | Tests all possible entry alignments for a 64-byte mask |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Does not widen a read using a suggested parameter declaration](../../tools/decompile_win64_stack_payload_tests.blood#L109) | Partial overwrite of an incoming slot |
 
 ## Intel macOS
 
@@ -142,6 +150,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Edits one allocation call in loaded Mach-O and checks sibling and undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O2 Mach-O sample |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [override-call-type](features.tsv#L160) | [Reads mixed stack values at two frame depths using the Intel macOS convention](../../core/decompile/call_type_sysv64_stack_bias_tests.blood#L149) | Synthetic caller with four stack arguments |
+| [realigned-frames](features.tsv#L98) | [Recovers stack arguments through a saved frame pointer after realignment](../../tools/decompile_intel_realigned_incoming_tests.blood#L72) | Mach-O x86_64 with one alignment mask |
+| [stack-aliasing](features.tsv#L43) | **Refused** [Keeps memory operations when a spill may alias or the entry alignment is unknown](../../tools/decompile_intel_realigned_incoming_tests.blood#L76) | Requires validated native machine metadata |
+| [volatile-memory](features.tsv#L60) | [Retains an observable read across stack realignment](../../tools/decompile_intel_realigned_incoming_tests.blood#L83) | One volatile stack argument |
 
 ## ARM64 instructions
 

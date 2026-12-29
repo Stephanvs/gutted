@@ -1,0 +1,157 @@
+namespace gutted.tools.decompile
+
+priv const WIN64_PAYLOAD_SP: u64 = 0x5000_0008
+priv const WIN64_PAYLOAD_WORD: u64 = 0xaabb_ccdd_1122_3344
+
+priv fn win64_payload_program(move bytes: Vec<u8>, first_width: u8, qualified: bool = false, result_width: u8 = 4) -> gutted.model.Program {
+    let word = gutted.model.Type.Integer { signed: false, size: 4 }
+    let first = gutted.model.Type.Integer { signed: false, size: first_width }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "r$i", of: word.clone() } for i in 0u64..4]
+    parameters.push(.{ name: "first", of: if qualified { .Const(.Volatile(move first)) } else { move first } })
+    parameters.push(.{ name: "second", of: .Integer { signed: false, size: 8 } })
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: result_width }, parameters: move parameters,
+    } }])
+}
+
+priv fn win64_payload_machine(p: gutted.processors.Processor, bytes: [u8], slot: i64) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let rax = p.register_named("RAX") ?? fail NotFound {}
+    e.state.write(.{ space: ram, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(.{ space: ram, offset: WIN64_PAYLOAD_SP, size: 8 }, 0x2000)?
+    e.state.set(.{ space: ram, offset: WIN64_PAYLOAD_SP + slot.to_u64(), size: 8 }, WIN64_PAYLOAD_WORD)?
+    e.state.set(rsp, WIN64_PAYLOAD_SP)?
+    e.jump(p, 0x1000)
+    e.finish_at(0x2000)
+    assert e.run(p, 16) == .Finished
+    assert e.state.get(rsp) == .Some(WIN64_PAYLOAD_SP + 8)
+    e.state.get(rax) ?? fail NotFound {}
+}
+
+test "Windows x64 entry payloads bind narrow low and interior reads to the declared slots" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-x86_64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for (displacement, slot, shift, sibling) in [(40u8, 40i64, 0u64, 48i64), (50, 48, 16, 40)] {
+            // movzx eax, word ptr [rsp + displacement]; ret.
+            let bytes: Vec<u8> = [0x0f, 0xb7, 0x44, 0x24, displacement, 0xc3]
+            let program = win64_payload_program(bytes.clone(), 8)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == []
+            assert f.values.any({ v => v.op == .Input && f.inputs[v.number] == .Stack(slot) && v.width == 8 })
+            assert !f.inputs.contains(.Stack(sibling))
+            if displacement.to_i64() != slot { assert !f.inputs.contains(.Stack(displacement.to_i64())) }
+            let inputs = [if input == .Stack(slot) { WIN64_PAYLOAD_WORD } else { 0u64 } for input in f.inputs]
+            let machine = win64_payload_machine(opened.processor, bytes, slot)?
+            assert machine == ((WIN64_PAYLOAD_WORD >> shift) & 0xffff)
+            assert f.run(inputs, mut gutted.ir.World.new(), 16) == .Returned(.Some(machine))
+        }
+    }
+}
+
+test "Windows x64 entry payloads retain reads that cross home space or payload padding" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-x86_64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let cases: Vec<(Vec<u8>, u64, u8)> = [
+            ([0x8b, 0x44, 0x24, 42, 0xc3], 42, 4), // mov eax, [rsp + 42]; ret
+            ([0x48, 0x8b, 0x44, 0x24, 36, 0xc3], 36, 8), // mov rax, [rsp + 36]; ret
+        ]
+        for (bytes, offset, width) in cases {
+            let program = win64_payload_program(bytes.clone(), 4, false, width)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == [] && !f.inputs.any({ input => input is .Stack(_) })
+            let inputs = [if input is .StackPointer { WIN64_PAYLOAD_SP } else { 0u64 } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 2
+            world.store(WIN64_PAYLOAD_SP + offset, 8, WIN64_PAYLOAD_WORD)
+            let machine = win64_payload_machine(opened.processor, bytes, offset.to_i64())?
+            assert machine == (WIN64_PAYLOAD_WORD & gutted.ir.mask_of(width))
+            assert f.run(inputs, mut world, 16) == .Returned(.Some(machine))
+            assert world.trace.len() == 1 && world.trace[0].address == WIN64_PAYLOAD_SP + offset && world.trace[0].width == width
+        }
+    }
+}
+
+test "Windows x64 entry payloads preserve volatile writes and both reads in instruction order" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-x86_64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let program = win64_payload_program([
+            0x48, 0x83, 0xec, 0x20, // sub rsp, 32
+            0x66, 0xc7, 0x44, 0x24, 0x4a, 0x78, 0x56, // mov word ptr [rsp + 74], 0x5678
+            0x44, 0x8b, 0x54, 0x24, 0x4a, // mov r10d, [rsp + 74] (unused)
+            0x0f, 0xb7, 0x44, 0x24, 0x4a, // movzx eax, word ptr [rsp + 74]
+            0x48, 0x83, 0xc4, 0x20, // add rsp, 32
+            0xc3,                   // ret
+        ], 8, true)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults() == [] && !f.inputs.any({ input => input is .Stack(_) })
+        let inputs = [if input is .StackPointer { WIN64_PAYLOAD_SP } else { 0u64 } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 4
+        world.store(WIN64_PAYLOAD_SP + 40, 8, WIN64_PAYLOAD_WORD)
+        assert f.run(inputs, mut world, 16) == .Returned(.Some(0x5678))
+        assert [(event.op, event.address, event.width, event.instruction) for event in world.trace] == [
+            (gutted.ir.Op.Store, WIN64_PAYLOAD_SP + 42, 2u8, .Some(0x1004u64)),
+            (.Load, WIN64_PAYLOAD_SP + 42, 4, .Some(0x100b)),
+            (.Load, WIN64_PAYLOAD_SP + 42, 2, .Some(0x1010)),
+        ]
+        assert world.trace.all({ event => event.access == .Volatile })
+    }
+}
+
+test "Windows x64 entry proof distinguishes a partial overwrite from a suggested payload" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-x86_64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let bytes: Vec<u8> = [
+            0xc6, 0x44, 0x24, 42, 0x56, // mov byte ptr [rsp + 42], 0x56
+            0x0f, 0xb7, 0x44, 0x24, 42, // movzx eax, word ptr [rsp + 42]
+            0xc3,
+        ]
+        let entry = gutted.model.Address.new(0x1000)
+        let declared = win64_payload_program(bytes.clone(), 8)
+        let provided = declared.prototype_at(entry) ?? fail NotFound {}
+        let hinted = gutted.model.Program.new(bytes.clone(), [("file", .Loaded), ("analysis", .Suggested)])
+        let file = hinted.layer_of("file") ?? fail NotFound {}
+        let analysis = hinted.layer_of("analysis") ?? fail NotFound {}
+        let code = gutted.model.Draft.new()
+        let size = bytes.len()
+        code.say(.Region { at: entry, mapped: .{ name: "code", size, file_size: size, file_offset: 0, access: .{ execute: true } } })
+        let _ = hinted.absorb(file, .Whole, move code)
+        let prototype = gutted.model.Draft.new()
+        prototype.say(.Prototype { at: entry, prototype: provided.value.to_owned() })
+        let _ = hinted.absorb(analysis, .Whole, move prototype)
+
+        let expected = win64_payload_machine(opened.processor, bytes, 40)?
+        assert expected == 0x1156
+        for (trusted, program) in [(true, move declared), (false, move hinted)] {
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults() == [] && !f.inputs.contains(.Stack(40))
+            assert f.inputs.contains(.Stack(42)) == !trusted
+            let inputs = [match input {
+                .StackPointer => WIN64_PAYLOAD_SP,
+                .Stack(42) => (WIN64_PAYLOAD_WORD >> 16) & 0xffff,
+                _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 4
+            world.store(WIN64_PAYLOAD_SP + 40, 8, WIN64_PAYLOAD_WORD)
+            assert f.run(inputs, mut world, 16) == .Returned(.Some(expected))
+            if trusted {
+                assert [(event.op, event.address, event.width) for event in world.trace] == [
+                    (gutted.ir.Op.Store, WIN64_PAYLOAD_SP + 42, 1u8), (.Load, WIN64_PAYLOAD_SP + 42, 2),
+                ]
+            } else {
+                assert world.trace.is_empty()
+            }
+        }
+    }
+}

@@ -26,6 +26,10 @@ The [decompiler](../design/decompiler.md) uses the program's calling convention 
 
 A read from part of a declared stack parameter can still refer to that parameter. For example, on [System V x86-64](../../tools/decompile_sysv_stack_part_tests.blood), reading four bytes at `RSP + 12` gives the high half of an eight-byte argument at `RSP + 8`. If the declaration gives that argument only four bytes, the same read comes from padding. Gutted keeps that read separate.
 
+On [Windows x64](../../tools/decompile_win64_stack_payload_names_tests.blood), the return address and 32 bytes of home space put the fifth argument at `RSP + 40` on entry. If it occupies four bytes, a read at `RSP + 44` does not use its name.
+
+Some functions save `RBP` and align `RSP` to a wider boundary. On [Windows x64](../../tools/decompile_win64_realigned_input_tests.blood) and [Intel macOS](../../tools/decompile_intel_realigned_incoming_tests.blood), Gutted can still recover incoming arguments through the saved frame pointer. If a spill can overwrite an argument at any valid entry alignment, the read stays in memory.
+
 ### ARM64 on Windows, Linux and Apple Silicon
 
 In the [Windows ARM64 example](../../samples/bin/windows-aarch64/control_flow-O2.exe), run `gut decompile 0x14000118c --entry` to see the loop in `gcd`. The [stage comparison](../../tools/decompile_check_tests.blood) checks this function and seven others against the original instructions.

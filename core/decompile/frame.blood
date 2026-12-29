@@ -29,11 +29,12 @@ priv fn i386_stack_transfer(part: I386StackArgument, offset: i64, width: u8) -> 
 /// else can reach. Such an object starts at the address and ends before the next one of its kind, or before
 /// the registers that the function saved. Everything inside stays in memory.
 priv fn promote_stack(
-    mut f: gutted.ir.Function, convention: Convention, saved: [i64], keep_lanes: bool = false,
+    mut f: gutted.ir.Function, convention: Convention, saved: [i64],
     wide_stack: [WideStack] = [], cdecl_stack: [I386StackArgument] = [], entry: Option<BoundSignature> = .None,
 ) -> bool {
     let order = f.order()
-    if promote_x64_realigned_frame(mut f, convention, order) is .Some(changed) { return changed }
+    let stack_payloads: [StackPayload] = if entry is .Some(signature) { signature.stack_payloads } else { [] }
+    if promote_x64_realigned_frame(mut f, convention, order, stack_payloads) is .Some(changed) { return changed }
     if is_i386_cdecl(convention) && i386_realigned_frame(f, order) is .Some(frame) {
         return promote_realigned_slots(mut f, order, frame)
     }
@@ -45,25 +46,16 @@ priv fn promote_stack(
     if select_stack_pairs(mut f, order, aligned_stack, i386_stack) { return true }
     let wide_spills = if rv32 || arm32 && private_arm32_spill_block(f, order) { aligned_wide_spills(f, order) } else { [] }
     let check_red_zone = x64_leaf_red_zone_spills(f, convention, order)
-    let payloads_in_memory = if entry is .Some(signature) {
-        retained_payload_ranges(f, order, signature.stack_payloads, signature.packed_stack)
-    } else { [] }
+    let packed = entry is .Some(signature) && signature.packed_stack
+    let payloads_in_memory = retained_payload_ranges(f, order, stack_payloads, packed)
     let retained = retained_stack_ranges(f, order, i386_stack, spills, aligned_stack, wide_spills, check_red_zone, payloads_in_memory)
     if retained == [ALL_STACK_SLOTS] { return false }
-    // An A32 scratch register store may overwrite a slot that is read later.
-    if !arm32 { drop_padding(mut f, convention, order, retained, keep_lanes, i386_stack, spills, aligned_stack, wide_spills) }
     let (values, _) = f.live_values(order)
     let objects = frame_objects(f, order, values, saved, retained, i386_stack, aligned_stack, arm32)
     let accesses: Vec<(u32, i64, u32)> = []
     let pairs: Set<i64> = Set.new()
     let word = convention.word_size.to_i64()
     let first = convention.stack_arguments.to_i64()
-    let win64_payloads: Map<i64, u8> = Map.new()
-    if convention.shared_slots && word == 8 && first == 40 && entry is .Some(signature) {
-        for (input, width) in signature.arguments {
-            if input is .Stack(offset) && width <= 8 { win64_payloads.insert(offset, width) }
-        }
-    }
     for block in order {
         for effect in f.blocks[block.index].effects {
             let .Some((offset, size)) = slot_of(f, effect, objects) else { continue }
@@ -72,22 +64,19 @@ priv fn promote_stack(
                 if pairs.insert(i386_stack[at].offset) { accesses.push((STACK, i386_stack[at].offset, 8)) }
                 continue
             }
-            // Win64 arguments occupy eight-byte slots, but only the declared payload belongs to the argument.
-            // Grow each place down to the argument's start while keeping the actual access width.
-            let start = offset
-            if offset >= first && (word == 4 || !win64_payloads.is_empty()) {
-                let slot = offset - (offset - first) % word
-                if word == 4 || win64_payloads.lookup(slot) is .Some(payload) && offset - slot + size.to_i64() <= payload.to_i64() {
-                    start = slot
-                }
+            if size == 8 && x64_scratch_word(f, convention, effect, offset) {
+                accesses.push((STACK, offset, 4))
+                accesses.push((STACK, offset + 4, 4))
+                continue
             }
+            let start = if word == 4 && offset >= first { offset - (offset - first) % word } else { offset }
             accesses.push((STACK, start, size + (offset - start).to_u32()))
             if size == 8 && has_wide_spill(spills, offset) { let _ = pairs.insert(offset) }
         }
     }
     if accesses.is_empty() { return false }
     let places = new_places(accesses, false, f.blocks.len(), word)
-    if entry is .Some(signature) { split_stack_payloads(mut places, signature.stack_payloads, objects) }
+    if !stack_payloads.is_empty() { split_stack_payloads(mut places, stack_payloads, objects) }
     if pairs.len() != 0 { merge_i386_stack_words(mut places, pairs) }
     if !wide_stack.is_empty() { seed_wide_arguments(mut places, mut f, wide_stack) }
     if (rv32 || arm32) && entry is .Some(signature) {
@@ -862,31 +851,4 @@ priv fn incoming_index_limit(f: gutted.ir.Function, positions: [u32], join: u32,
         }
     }
     largest
-}
-
-/// Removes stores of registers that hold nothing to the frame. Compilers push any register to make room.
-priv fn drop_padding(
-    mut f: gutted.ir.Function, convention: Convention, order: [gutted.ir.BlockId], retained: [(i64, i64)], keep_lanes: bool,
-    i386_stack: [I386StackArgument], spills: [i64], aligned_stack: [WideStack], wide_spills: [i64],
-) {
-    for block in order {
-        let effects = std.mem.take(mut f.blocks[block.index].effects)
-        for effect in effects {
-            let is_padding = f.op(effect) is .Store && !retains_memory_access(f, effect) &&
-                frame_offset(f, f.arg(effect, 0)) is .Some(offset) &&
-                !has_wide_spill(spills, offset) && !has_wide_spill(wide_spills, floor_to(offset, 8)) &&
-                !i386_stack.any({ part => part.offset <= offset && offset < part.offset + 8 }) &&
-                !aligned_stack.any({ part => part.offset <= offset && offset < wide_stack_end(part) }) &&
-                (retained.is_empty() || slot_of(f, effect, retained).is_some()) &&
-                is_nothing(f, convention, f.arg(effect, 1), keep_lanes)
-            if !is_padding { f.blocks[block.index].effects.push(effect) }
-        }
-    }
-}
-
-priv fn is_nothing(f: gutted.ir.Function, convention: Convention, id: gutted.ir.ValueId, keep_lanes: bool) -> bool {
-    if !(f.op(id) is .Input) { return false }
-    let .Register(register) = f.inputs[f.values[id.index].number] else { return false }
-    if keep_lanes && f.width(id) is 4 | 8 && convention.float_arguments.contains(register) { return false }
-    !preserves_register(convention, register, f.width(id).to_u32()) && !convention.arguments.contains(register)
 }

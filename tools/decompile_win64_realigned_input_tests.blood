@@ -1,0 +1,157 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum Win64RealignedCase { Private, Aliased, VolatileArgument, Padding, UnknownMachine, LegacyMachine, NoncontiguousMask }
+
+priv fn win64_realigned_input_bytes(which: Win64RealignedCase) -> Vec<u8> {
+    let displacement: u8 = if which is .Aliased { 112 } else { 0 }
+    let mask: u8 = if which is .NoncontiguousMask { 0xd0 } else { 0xc0 }
+    let code: Vec<u8> = [
+        0x55, 0x53,                          // push rbp; push rbx
+        0x48, 0x83, 0xec, 8,                 // sub rsp, 8
+        0x48, 0x8d, 0x6c, 0x24, 16,          // lea rbp, [rsp+16]
+        0x48, 0x83, 0xec, 32,                // sub rsp, 32
+        0x48, 0x83, 0xe4, mask,              // and rsp, mask
+        0x48, 0x89, 0x54, 0x24, displacement, // mov [rsp+disp], rdx
+        0x48, 0x89, 0x4d, 16,                // mov [rbp+16], rcx (first home slot)
+    ]
+    if which is .Padding { code.append_copy([0x0f, 0xb6, 0x5d, 50]) } // movzx ebx, byte [rbp+50]
+    else { code.append_copy([0x48, 0x8b, 0x5d, 48]) } // mov rbx, [rbp+48] (fifth argument)
+    code.append_copy([
+        0x48, 0x89, 0xd8,                    // mov rax, rbx
+        0x48, 0x33, 0x44, 0x24, displacement, // xor rax, [rsp+disp]
+        0x48, 0x33, 0x45, 16,                // xor rax, [rbp+16]
+        0x48, 0x33, 0x45, 56,                // xor rax, [rbp+56] (sixth argument)
+    ])
+    if which is .Padding {
+        code.append_copy([
+            0x89, 0x55, 52,        // mov [rbp+52], edx
+            0x44, 0x8b, 0x55, 52,  // mov r10d, [rbp+52]
+            0x4c, 0x31, 0xd0,      // xor rax, r10
+        ])
+    }
+    code.append_copy([
+        0x48, 0x8d, 0x65, 0xf8, // lea rsp, [rbp-8]
+        0x5b, 0x5d, 0xc3,       // pop rbx; pop rbp; ret
+    ])
+    move code
+}
+
+priv fn win64_realigned_input_machine(
+    p: gutted.processors.Processor, code: [u8], sp: u64, arguments: [u64],
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let rbp = p.register_named("RBP") ?? fail NotFound {}
+    let rbx = p.register_named("RBX") ?? fail NotFound {}
+    let rax = p.register_named("RAX") ?? fail NotFound {}
+    e.state.write(.{ space: ram, offset: 0x1000, size: code.len().to_u32() }, code)?
+    e.state.set(.{ space: ram, offset: sp, size: 8 }, 0x2000)?
+    e.state.set(rsp, sp)?
+    e.state.set(rbp, 0x1234_5678)?
+    e.state.set(rbx, 0x8765_4321)?
+    let registers = ["RCX", "RDX", "R8", "R9"]
+    for i in 0..registers.len() {
+        let reg = p.register_named(registers[i]) ?? fail NotFound {}
+        e.state.set(reg, arguments[i])?
+    }
+    for i in 4u64..arguments.len() {
+        e.state.set(.{ space: ram, offset: sp + (i + 1) * 8, size: 8 }, arguments[i])?
+    }
+    e.jump(p, 0x1000)
+    e.finish_at(0x2000)
+    assert e.run(p, 64) == .Finished
+    assert e.state.get(rsp) == .Some(sp + 8) && e.state.get(rbp) == .Some(0x1234_5678)
+    assert e.state.get(rbx) == .Some(0x8765_4321)
+    e.state.get(rax) ?? fail NotFound {}
+}
+
+priv fn win64_realigned_input_run(
+    f: gutted.ir.Function, abi: gutted.decompile.Convention, sp: u64, arguments: [u64],
+) -> gutted.ir.Outcome {
+    let inputs = [match place {
+        .StackPointer => sp,
+        .Register(offset) => if abi.arguments.find_index({ lane => lane == offset }) is .Some(i) { arguments[i] } else { 0u64 },
+        .Stack(40) => arguments[4],
+        .Stack(48) => arguments[5],
+        _ => 0u64,
+    } for place in f.inputs]
+    let world = gutted.ir.World.new()
+    for i in 4u64..arguments.len() { world.store(sp + (i + 1) * 8, 8, arguments[i]) }
+    f.run(inputs, mut world, 8)
+}
+
+priv fn win64_realigned_input_check(which: Win64RealignedCase) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/windows-x86_64/control_flow-O2.exe", "")?
+    assert opened.convention.machine == .Some(.{ container: .Pe, number: 0x8664, bits: 64 })
+    let abi = opened.convention.clone()
+    if which is .UnknownMachine { abi.machine = .None }
+    if which is .LegacyMachine { abi.machine = .Some(.{ container: .Pe, number: 0x8664, bits: 64, detail: 1 }) }
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+    let code = win64_realigned_input_bytes(which)
+    let word: gutted.model.Type = .Integer { signed: false, size: 8 }
+    let fifth: gutted.model.Type = if which is .VolatileArgument { .Volatile(word.clone()) }
+        else if which is .Padding { .Integer { signed: false, size: 4 } } else { word.clone() }
+    let program = code_fragment(code.clone(), [
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+            result: word.clone(), parameters: [.{ name: "value$i", of: if i == 4 { fifth.clone() } else { word.clone() } } for i in 0u64..8],
+        } },
+    ])
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+    let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+    assert troubles.is_empty() && before.faults() == [] && after.faults() == []
+    let fifth_promoted = which is .Private | .Padding
+    let sixth_promoted = which is .Private | .Padding | .VolatileArgument
+    assert after.inputs.contains(.Stack(40)) == fifth_promoted && after.inputs.contains(.Stack(48)) == sixth_promoted
+    assert !after.inputs.contains(.Stack(8)) && !after.inputs.contains(.Stack(42)) && !after.inputs.contains(.Stack(44))
+    let stores = [after.first_address(value.source_origin()) for value in after.values if value.op == .Store]
+    let loads = [after.first_address(value.source_origin()) for value in after.values if value.op == .Load]
+    assert stores.contains(.Some(0x1013)) && stores.contains(.Some(0x1018))
+    assert loads.contains(.Some(0x1023)) && loads.contains(.Some(0x1028))
+    assert loads.contains(.Some(0x101c)) == !fifth_promoted && loads.contains(.Some(0x102c)) == !sixth_promoted
+    if which is .VolatileArgument {
+        assert after.values.any({ v => v.op == .Load && v.access == .Volatile &&
+            after.first_address(v.source_origin()) == .Some(0x101c) })
+    }
+    if which is .Padding {
+        assert after.values.any({ v => v.op == .Input && v.width == 4 && after.inputs[v.number] == .Stack(40) })
+        assert stores.contains(.Some(0x1030)) && loads.contains(.Some(0x1033))
+    }
+
+    let arguments = [0x1122_3344_5566_7788u64, 0x9988_7766_5544_3322, 2, 3, 0xabcdef01_2345_6789, 0x8877_6655_4433_2211, 6, 7]
+    for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+        let expected = if which is .Aliased && (sp & 63) == 8 { arguments[0] ^ arguments[5] }
+            else if which is .Aliased && (sp & 63) == 40 { arguments[4] ^ arguments[5] }
+            else if which is .Padding {
+                arguments[0] ^ arguments[1] ^ ((arguments[4] >> 16) & 0xff) ^ arguments[5] ^ (arguments[1] & 0xffff_ffff)
+            } else { arguments[0] ^ arguments[1] ^ arguments[4] ^ arguments[5] }
+        assert win64_realigned_input_machine(opened.processor, code, sp, arguments)? == expected
+        assert win64_realigned_input_run(before, d.convention, sp, arguments) == .Returned(.Some(expected))
+        assert win64_realigned_input_run(after, d.convention, sp, arguments) == .Returned(.Some(expected))
+    }
+}
+
+test "Windows x64 binds RBP-relative stack parameters across a 64-byte realignment" {
+    provide { std.sys.Host } { win64_realigned_input_check(.Private)? }
+}
+
+test "Windows x64 keeps realigned writes that can hit home space or a stack parameter" {
+    provide { std.sys.Host } { win64_realigned_input_check(.Aliased)? }
+}
+
+test "Windows x64 keeps realigned argument reads when platform identity or the mask is unverified" {
+    provide { std.sys.Host } {
+        for which in [Win64RealignedCase.UnknownMachine, .LegacyMachine, .NoncontiguousMask] { win64_realigned_input_check(which)? }
+    }
+}
+
+test "Windows x64 realignment separates volatile payloads and spill padding" {
+    provide { std.sys.Host } {
+        win64_realigned_input_check(.VolatileArgument)?
+        win64_realigned_input_check(.Padding)?
+    }
+}

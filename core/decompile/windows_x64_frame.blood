@@ -1,0 +1,82 @@
+namespace gutted.decompile
+
+/// Use the Microsoft entry alignment only for the native PE x64 register and memory model.
+priv fn win64_realigned_frame_pointer(
+    p: gutted.processors.Processor, machine: Option<gutted.library.Machine>, abi: Convention,
+) -> Option<u64> {
+    if machine != .Some(.{ container: .Pe, number: 0x8664, bits: 64 }) ||
+        p.id != "x86:LE:64:default" || p.is_big_endian() || !windows_x64_stack_payload_abi(abi) ||
+        abi.result != 0 || !abi.kept.contains(0x28) { return .None }
+    let spaces = p.spaces()
+    if abi.registers.index.to_u64() >= spaces.len() { return .None }
+    let memory = spaces[p.code_space().index]
+    let registers = spaces[abi.registers.index]
+    if memory.kind != .Memory || memory.name != "ram" || memory.layout != .Flat || memory.pointer_size != 8 ||
+        memory.word_size != 1 || registers.kind != .Register || registers.name != "register" ||
+        registers.layout != .Flat || registers.pointer_size != 4 || registers.word_size != 1 { return .None }
+    let context = p.context_variables()
+    let mode = context.find_index({ variable => variable.name == "longMode" })?
+    if p.default_context(0).get(context[mode]) != 1 ||
+        find_all(p, abi.registers, "RCX RDX R8 R9")? != abi.arguments ||
+        !register_is(p, abi.registers, "RSP", 0x20) || !register_is(p, abi.registers, "RAX", 0) ||
+        !register_is(p, abi.registers, "RBP", 0x28) { return .None }
+    .Some(0x28)
+}
+
+/// A declared stack argument can be read from its incoming value if no local
+/// store can reach it. Keep the aligned frame and caller-provided home space
+/// as memory, including accesses that can alias at just one RSP residue.
+priv fn promote_win64_realigned_inputs(
+    mut f: gutted.ir.Function, order: [gutted.ir.BlockId], frame: RealignedFrame, payloads: [StackPayload],
+) -> bool {
+    if payloads.is_empty() || frame.earliest < -MOST_REALIGNED_DISTANCE { return false }
+    let offsets = realigned_addresses(f, order, frame) ?? return false
+    let reads: Vec<(gutted.ir.ValueId, i64, StackPayload)> = []
+    let writes: Vec<(i64, i64)> = []
+    let accesses = 0u64
+    for block in order {
+        for effect in f.blocks[block.index].effects {
+            let op = f.op(effect)
+            if op is .Call | .Named { return false }
+            let width = memory_access_width(f, effect) ?? continue
+            if width == 0 || accesses >= MOST_REALIGNED_ACCESSES { return false }
+            accesses += 1
+            let (start, aligned) = match offsets[f.settled(f.arg(effect, 0)).index] {
+                .Entry(offset) => (offset, false),
+                .Aligned(offset) => (offset, true),
+                .Other => return false,
+            }
+            let size = width.to_i64()
+            if start < -MOST_REALIGNED_DISTANCE || start > MOST_REALIGNED_DISTANCE - size { return false }
+            if op == .Store {
+                if aligned { writes.push((frame.earliest + start, frame.latest + start + size)) }
+                else { writes.push((start, start + size)) }
+            } else if !aligned && !retains_memory_access(f, effect) {
+                let at = payloads.partition_point { part => part.offset <= start }
+                if at == 0 { continue }
+                let part = payloads[at - 1]
+                if !part.volatile && part.offset >= 40 && start + size <= part.offset + part.width.to_i64() {
+                    reads.push((effect, start, part))
+                }
+            }
+        }
+    }
+
+    let removed: Set<gutted.ir.ValueId> = Set.new()
+    for (read, start, part) in reads {
+        let end = part.offset + part.width.to_i64()
+        if writes.any({ range => range.0 < end && part.offset < range.1 }) { continue }
+        let value = f.input(.Stack(part.offset), part.width)
+        let origin = f.values[read.index].origin
+        if start != part.offset {
+            let count = f.push(.Constant, part.width, [], (start - part.offset).to_u64() * 8, gutted.ir.NOWHERE)
+            value = f.push(.Shr, part.width, [value, count], 0, origin)
+        }
+        let result = resized(mut f, value, f.width(read), origin)
+        f.redirect(read, result)
+        let _ = removed.insert(read)
+    }
+    if removed.is_empty() { return false }
+    for block in order { f.blocks[block.index].effects.retain({ id => !removed.contains(id) }) }
+    true
+}
