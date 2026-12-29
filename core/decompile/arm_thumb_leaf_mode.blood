@@ -1,0 +1,121 @@
+namespace gutted.decompile
+
+priv fn thumb_leaf_address(at: u64) -> bool { at <= 0xffff_fffe && at % 2 == 0 }
+
+priv fn thumb_leaf_context(mut lens: gutted.model.Lens, p: gutted.processors.Processor, at: u64, entry: bool) -> Option<gutted.processors.Context> {
+    if !thumb_leaf_address(at) { return .None }
+    arm_default_context_for_mode(mut lens, p, at, 1, entry)
+}
+
+/// The first halfword's high five bits identify a Thumb-2 wide instruction.
+priv fn thumb_leaf_width(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 2 { return .None }
+    let width: u64 = if bytes[1] >> 3 >= 0x1d { 4 } else { 2 }
+    if bytes.len() < width { .None } else { .Some(width) }
+}
+
+/// Thumb-2 stores the high instruction halfword first, with little-endian bytes in each halfword.
+priv fn thumb_leaf_vfp_pop(bytes: [u8]) -> Option<u64> {
+    if bytes.len() != 4 { return .None }
+    let encoded = arm_a32_word(bytes)
+    arm_a32_vfp_pop((encoded << 16) | (encoded >> 16))
+}
+
+priv fn thumb_leaf_span(mut lens: gutted.model.Lens, at: u64, width: u64, context: gutted.processors.Context) -> bool {
+    let first = gutted.model.Address.new(at)
+    let span = gutted.model.Extent.new(first, width) ?? return false
+    let last = span.last()
+    if last.offset() > 0xffff_ffff { return false }
+    let mapped = lens.region_at(first) ?? return false
+    if !mapped.value.access.execute || !mapped.extent.contains(last) { return false }
+    for offset in 0..width {
+        let byte = gutted.model.Address.new(at + offset)
+        if offset != 0 && !lens.modes_at(byte).is_empty() { return false }
+        if lens.decode_range_at(byte) is .Some(range) &&
+            (!range.extent.contains(first) || !range.extent.contains(last)) { return false }
+        if !lens.decode_kind_agrees(byte, .Thumb) { return false }
+        if !arm_given_code_span(mut lens, byte, span, context) { return false }
+    }
+    !lens.is_exhausted()
+}
+
+/// Decodes one Thumb leaf instruction with the listing's context, span, and p-code checks.
+/// The function's link proof establishes the destination of a terminal exchange.
+pub fn decode_thumb_leaf_instruction(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, at: u64, entry: bool, bytes: [u8],
+    mut instruction: gutted.processors.Instruction, mut targets: Vec<gutted.pcode.Address>, mut code: gutted.pcode.Code,
+) -> Option<(gutted.processors.Context, gutted.processors.Flow)> {
+    let context = thumb_leaf_context(mut lens, p, at, entry)?
+    let width = thumb_leaf_width(bytes)?
+    if !thumb_leaf_span(mut lens, at, width, context) ||
+        !(try p.decode(bytes[..width], at, context, mut instruction)).is_ok() { return .None }
+    let flow = p.flow(mut instruction, mut targets)
+    code.clear()
+    p.write_pcode(mut instruction, mut code)
+    if !thumb_leaf_instruction(p, instruction, at, bytes[..width], flow, code, 0) { return .None }
+    .Some((move context, flow))
+}
+
+/// A leaf may return through BX LR or a supported stack reload into PC.
+/// The existing link proof checks the raw target captured by the exchange.
+priv fn thumb_leaf_instruction(
+    p: gutted.processors.Processor, instruction: gutted.processors.Instruction, at: u64, bytes: [u8],
+    flow: gutted.processors.Flow, code: gutted.pcode.Code, first: u32,
+) -> bool {
+    if instruction.length().to_u64() != bytes.len() || !instruction.changes().is_empty() || flow.delay_slot != .None { return false }
+    let halfword = bytes[0].to_u32() | bytes[1].to_u32() << 8
+    let wide = bytes.len() == 4
+    let second = if wide { bytes[2].to_u32() | bytes[3].to_u32() << 8 } else { 0u32 }
+    // IT updates predicate context. SETEND and CPS change processor state.
+    if halfword & 0xff00 == 0xbf00 && halfword & 15 != 0 { return false }
+    if !wide && (halfword & 0xfff7 == 0xb650 || halfword & 0xffe0 == 0xb660) { return false }
+    // Narrow MOV to PC preserves Thumb mode. MOV.W can emit a PC write with no terminal operation.
+    if (!wide && halfword & 0xff87 == 0x4687) || (wide && halfword & 0xffef == 0xea4f && second & 0x0f00 == 0x0f00) { return false }
+    let direct = !wide && halfword == 0x4770
+    // POP.W needs at least one other register and excludes SP and LR from this form.
+    let reload = if wide {
+        (halfword == 0xe8bd && second & 0xe000 == 0x8000 && second & 0x1fff != 0) ||
+            (halfword == 0xf85d && second == 0xfb04) // ldr.w pc,[sp],#4
+    } else { halfword & 0xff00 == 0xbd00 }
+    if direct || reload {
+        return thumb_leaf_exchange(p, code, first, flow, direct)
+    }
+    if !(flow.kind is .Next | .Jump | .ConditionalJump) { return false }
+    if flow.kind.continues() && flow.next != .Some(at + bytes.len()) { return false }
+    let switch = p.register_named("TB") ?? return false
+    let pc = p.register_named("pc") ?? return false
+    for op in code.ops.view_of()[first.to_u64()..] {
+        if op.opcode is .Call | .CallIndirect | .CallOther | .Unimplemented | .Return | .BranchIndirect { return false }
+        if op.output is .Some(out) && (thumb_leaf_overlaps(out, switch) || thumb_leaf_overlaps(out, pc)) { return false }
+    }
+    true
+}
+
+priv fn thumb_leaf_exchange(p: gutted.processors.Processor, code: gutted.pcode.Code, first: u32, flow: gutted.processors.Flow, direct: bool) -> bool {
+    if !(flow.kind is .End | .ComputedJump) || flow.next.is_some() || code.ops.len() <= first.to_u64() { return false }
+    let last = (code.ops.len() - 1).to_u32()
+    if !(code.ops[last].opcode is .Return | .BranchIndirect) { return false }
+    let .Some(exchange) = arm_exchange(p, code, last) else { return false }
+    if direct { return exchange.first == first && p.register_named("lr") == .Some(exchange.source) }
+    if exchange.first <= first { return false }
+    let pc = p.register_named("pc") ?? return false
+    let switch = p.register_named("TB") ?? return false
+    if exchange.source != pc && !(p.spaces()[exchange.source.space.index].kind is .Unique) { return false }
+    let loaded = false
+    for i in first..exchange.first {
+        let op = code.ops[i]
+        if !(op.opcode is .Copy | .Load | .IntAdd | .IntSub | .IntAnd) { return false }
+        if op.output is .Some(out) {
+            if thumb_leaf_overlaps(out, switch) { return false }
+            let raw_load = op.opcode == .Load && out == exchange.source
+            if thumb_leaf_overlaps(out, pc) && (!raw_load || loaded) { return false }
+            if thumb_leaf_overlaps(out, exchange.source) { loaded = raw_load }
+        }
+    }
+    loaded
+}
+
+priv fn thumb_leaf_overlaps(a: gutted.pcode.Varnode, b: gutted.pcode.Varnode) -> bool {
+    a.space == b.space && a.offset < b.offset.saturating_add(b.size.to_u64()) &&
+        b.offset < a.offset.saturating_add(a.size.to_u64())
+}

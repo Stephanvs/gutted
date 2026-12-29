@@ -1,0 +1,87 @@
+namespace gutted.tools.decompile
+
+// Decoder-level documentation and regression: processor selection stays v8;
+// the per-instruction context (not the processor's default) selects Thumb.
+priv fn thumb_return_pcode(p: gutted.processors.Processor, bytes: [u8]) -> gutted.pcode.Code fails { NotFound, gutted.processors.Refusal } {
+    let variables = p.context_variables()
+    let thumb = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[thumb], 1)
+    let instruction = gutted.processors.Instruction.new()
+    p.decode(bytes, 0x1000, context, mut instruction)?
+    assert instruction.length().to_u64() == bytes.len()
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn thumb_exchange_pcode(p: gutted.processors.Processor, code: gutted.pcode.Code, raw: gutted.pcode.Varnode, end_op: gutted.pcode.Opcode) fails { NotFound } {
+    assert code.ops.len() >= 5
+    let at = code.ops.len() - 5
+    let (bit, mode, switch, align, end) = (code.ops[at], code.ops[at + 1], code.ops[at + 2], code.ops[at + 3], code.ops[at + 4])
+    assert bit.opcode == .IntAnd && mode.opcode == .IntNotEqual && switch.opcode == .CallOther && align.opcode == .IntAnd && end.opcode == end_op
+    let bits = code.inputs(bit)
+    let modes = code.inputs(mode)
+    let switched = code.inputs(switch)
+    let aligned = code.inputs(align)
+    let destination = code.inputs(end)
+    let pc = p.register_named("pc") ?? fail NotFound {}
+    assert bits.len() == 2 && bits[0] == raw && bits[1].space == gutted.pcode.CONSTANT && bits[1].offset == 1
+    assert modes.len() == 2 && bit.output == .Some(modes[0]) && modes[1].space == gutted.pcode.CONSTANT && modes[1].offset == 0
+    assert switched.len() == 2 && switched[0].space == gutted.pcode.CONSTANT
+    assert p.user_operation(switched[0].offset) == .Some("setISAMode") && mode.output == .Some(switched[1])
+    assert aligned.len() == 2 && aligned[0] == raw && aligned[1].space == gutted.pcode.CONSTANT && aligned[1].offset == 0xffff_fffe
+    assert align.output == .Some(pc) && destination.len() == 1 && destination[0] == pc
+}
+
+test "Thumb BX and POP returns expose their unmodified interworking targets" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let pc = p.register_named("pc") ?? fail NotFound {}
+        let bx = thumb_return_pcode(p, [0x70, 0x47])? // 4770 bx lr
+        thumb_exchange_pcode(p, bx, lr, .Return)?
+        let returns: Vec<Vec<u8>> = [
+            [0x00u8, 0xbd],             // bd00 pop {pc}
+            [0x10, 0xbd],               // bd10 pop {r4,pc}
+            [0xbd, 0xe8, 0x10, 0x80],   // e8bd 8010 pop.w {r4,pc}
+            [0x5d, 0xf8, 0x04, 0xfb],   // f85d fb04 ldr.w pc,[sp],#4
+        ]
+        for bytes in returns {
+            let code = thumb_return_pcode(p, bytes)?
+            let at = code.ops.len() - 5
+            let source = code.inputs(code.ops[at])[0]
+            // POP16 / POP.W may load PC, while LDR.W uses a unique temporary.
+            let loads = [op for op in code.ops[..at] if op.opcode == .Load && op.output == .Some(source)]
+            assert loads.len() == 1 && source.size == 4
+            if bytes.len() == 2 || bytes[0] == 0xbd { assert source == pc }
+            thumb_exchange_pcode(p, code, source, .Return)?
+        }
+        let wrong = thumb_return_pcode(p, [0x00, 0x47])? // 4700 bx r0
+        thumb_exchange_pcode(p, wrong, p.register_named("r0") ?? fail NotFound {}, .BranchIndirect)?
+    } }
+}
+
+test "Thumb MOV to PC is not an interworking exchange" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let pc = p.register_named("pc") ?? fail NotFound {}
+        let mov = thumb_return_pcode(p, [0xf7, 0x46])? // 46f7 mov pc,lr
+        assert mov.ops.len() == 3 && mov.ops[1].opcode == .IntAnd && mov.ops[2].opcode == .Return
+        let mask = mov.inputs(mov.ops[1])
+        assert mask.len() == 2 && mask[0] == lr && mask[1].space == gutted.pcode.CONSTANT && mask[1].offset == 0xffff_fffe
+        assert mov.ops[1].output == .Some(pc) && mov.inputs(mov.ops[2]).to_vec() == [pc]
+        assert !mov.ops.any({ op => op.opcode == .CallOther })
+        let unrelated = thumb_return_pcode(p, [0x87, 0x46])? // 4687 mov pc,r0
+        assert unrelated.ops[unrelated.ops.len() - 1].opcode == .BranchIndirect
+        assert !unrelated.ops.any({ op => op.opcode == .CallOther })
+        // This decoded MOV.W form has a PC write but no terminal p-code;
+        // mode-sensitive listing must refuse it rather than invent fallthrough.
+        let wide = thumb_return_pcode(p, [0x4f, 0xea, 0x0e, 0x0f])? // ea4f 0f0e mov.w pc,lr
+        assert wide.ops.any({ op => op.opcode == .Copy && op.output == .Some(pc) && wide.inputs(op).to_vec() == [lr] })
+        assert !wide.ops.any({ op => op.opcode is .Return | .BranchIndirect | .CallOther })
+        let ordinary = thumb_return_pcode(p, [0xbd, 0xe8, 0x10, 0x40])? // pop.w {r4,lr}
+        assert !ordinary.ops.any({ op => op.opcode is .Return | .BranchIndirect })
+    } }
+}

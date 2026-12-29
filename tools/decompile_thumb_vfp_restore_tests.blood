@@ -1,0 +1,133 @@
+namespace gutted.tools.decompile
+
+priv fn thumb_vfp_capture_bytes(halfwords: [u16], inserted: Option<u16>) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..halfwords.len() {
+        if i + 3 == halfwords.len() && inserted is .Some(store) {
+            bytes.push(store.to_u8())
+            bytes.push((store >> 8).to_u8())
+        }
+        bytes.push(halfwords[i].to_u8())
+        bytes.push((halfwords[i] >> 8).to_u8())
+    }
+    move bytes
+}
+
+priv fn run_thumb_vfp_capture(
+    f: gutted.ir.Function, registers: [(gutted.pcode.Varnode, u64)], given: A32RealFpInputs, mut world: gutted.ir.World,
+) -> gutted.ir.Outcome {
+    for i in 0..given.stack.len() { world.store(A32_REAL_FP_STACK + 4 * i, 4, given.stack[i]) }
+    let inputs = [match input {
+        .Parameter(index) => given.arguments[index],
+        .StackPointer => A32_REAL_FP_STACK,
+        .Stack(offset) => world.load(A32_REAL_FP_STACK.wrapping_add(offset.to_u64()), 8),
+        .Register(offset) => {
+            let bits = 0u64
+            for (reg, value) in registers {
+                if offset >= reg.offset && offset - reg.offset < reg.size.to_u64() {
+                    bits = value >> (8 * (offset - reg.offset))
+                    break
+                }
+            }
+            bits
+        },
+    } for input in f.inputs]
+    f.run(inputs, mut world, 96)
+}
+
+test "Thumb stacked VFP transport proves intact returns and retains a corrupted d8 restore" {
+    // Both stacked returns from arm_fp_transport.c, compiled as Thumb-2 with the VFP PCS at -O0.
+    let captures: Vec<(u64, u8, [u16; 45], u64)> = [
+        (0x201a2, 4, [
+            0xb580, 0x466f, 0xed2d, 0x8b02, 0xb090, 0xed97, 0x8a02, 0xed8d,
+            0x0a0f, 0xedcd, 0x0a0e, 0xed8d, 0x1a0d, 0xedcd, 0x1a0c, 0xed8d,
+            0x2a0b, 0xedcd, 0x2a0a, 0xed8d, 0x3a09, 0xedcd, 0x3a08, 0xed8d,
+            0x4a07, 0xedcd, 0x4a06, 0xed8d, 0x5a05, 0xedcd, 0x5a04, 0xed8d,
+            0x6a03, 0xedcd, 0x6a02, 0xed8d, 0x7a01, 0xedcd, 0x7a00, 0xed97,
+            0x0a02, 0xb010, 0xecbd, 0x8b02, 0xbd80,
+        ], 0x7fc1_2345),
+        (0x201fc, 8, [
+            0xb580, 0x466f, 0xed2d, 0x8b02, 0xb090, 0xed97, 0x8b02, 0xed8d,
+            0x0a0f, 0xedcd, 0x0a0e, 0xed8d, 0x1a0d, 0xedcd, 0x1a0c, 0xed8d,
+            0x2a0b, 0xedcd, 0x2a0a, 0xed8d, 0x3a09, 0xedcd, 0x3a08, 0xed8d,
+            0x4a07, 0xedcd, 0x4a06, 0xed8d, 0x5a05, 0xedcd, 0x5a04, 0xed8d,
+            0x6a03, 0xedcd, 0x6a02, 0xed8d, 0x7a01, 0xedcd, 0x7a00, 0xed97,
+            0x0b02, 0xb010, 0xecbd, 0x8b02, 0xbd80,
+        ], 0x7ff8_1234_5678_9abc),
+    ]
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p, 0x0500_0400)?
+        let d0 = p.register_named("d0") ?? fail NotFound {}
+        let d8 = p.register_named("d8") ?? fail NotFound {}
+        let r7 = p.register_named("r7") ?? fail NotFound {}
+        let mode = p.context_variables().find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+        let replacement = 0x5000u64
+        for (entry, width, halfwords, expected) in captures {
+            let known = gutted.model.Prototype {
+                result: .Float(width), parameters: [.{ name: "a$i", of: .Float(4) } for i in 0u64..16],
+            }
+            known.parameters.push(.{ name: "tail", of: .Float(width) })
+            let arguments = Vec.filled(16, 0x3f80_0000u64)
+            arguments.push(expected)
+            let given = A32RealFpInputs {
+                core: [replacement, 0, 0, 0], doubles: Vec.filled(8, 0x3f80_0000_3f80_0000u64),
+                stack: if width == 4 { [expected] } else { [expected & 0xffff_ffff, expected >> 32] },
+                arguments: move arguments,
+            }
+            let registers = a32_real_fp_registers(p, given)?
+            registers.push((r7, 0x8765_4320))
+            let context = p.default_context(entry)
+            context.set(p.context_variables()[mode], 1)
+            // Insert a store after deallocating the locals, at the incoming d8 save or saved LR.
+            for inserted in [Option<u16>.None, .Some(0x9001), .Some(0x9003)] {
+                let corrupt_fp = inserted == .Some(0x9001)
+                let corrupt_link = inserted == .Some(0x9003)
+                let code = thumb_vfp_capture_bytes(halfwords, inserted)
+                let restored_d8 = if corrupt_fp { replacement << 32 | (A32_REAL_FP_D8 & 0xffff_ffff) } else { A32_REAL_FP_D8 }
+                let vpop_at = entry + code.len() - 6
+                let emu = gutted.emulate.Emulator.new(p, .{})
+                let ram = p.code_space()
+                emu.state.write(.{ space: ram, offset: entry, size: code.len().to_u32() }, code)?
+                for (register, value) in registers { emu.state.set(register, value)? }
+                for i in 0..given.stack.len() {
+                    emu.state.set(.{ space: ram, offset: A32_REAL_FP_STACK + 4 * i, size: 4 }, given.stack[i])?
+                }
+                emu.jump_with(p, entry, context)
+                emu.finish_at(if corrupt_link { replacement } else { A32_REAL_FP_STOP })
+                assert emu.run(p, 96) == .Finished && emu.state.get(d8) == .Some(restored_d8)
+                assert emu.state.get(r7) == .Some(0x8765_4320)
+                assert (emu.state.get(d0) ?? fail NotFound {}) & gutted.ir.mask_of(width) == expected
+
+                let size = code.len()
+                let start = gutted.model.Address.new(entry)
+                let program = a32_mode_program(move code, [a32_mode_fact(entry, 1),
+                    .DecodeRange { at: start, mapping: .{ size, kind: .Thumb } },
+                    .Prototype { at: start, prototype: known.clone() }], entry)
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let optimized = d.at_stage(mut gutted.model.Lens.new(program), entry, mut troubles, .Optimized)
+                if corrupt_link {
+                    assert optimized.is_none() && troubles == [gutted.decompile.Trouble {
+                        at: vpop_at + 4, what: "the ARM transfer does not have a proved return destination",
+                    }]
+                    continue
+                }
+                let f = optimized ?? fail NotFound {}
+                assert f.faults().is_empty() && troubles.is_empty() && f.float_result == .Some(width)
+                let world = gutted.ir.World.new()
+                world.trace_limit = 64
+                assert run_thumb_vfp_capture(f, registers, given, mut world) == .Returned(.Some(expected))
+                let pops = [event for event in world.trace if event.instruction == .Some(vpop_at)]
+                if corrupt_fp {
+                    assert pops.len() == 1 && pops[0].op is .Load && pops[0].access == .PreserveRead
+                    assert pops[0].address == A32_REAL_FP_STACK - 16 && pops[0].width == 8 && pops[0].value.low == restored_d8
+                } else {
+                    assert pops.is_empty() && !register_restore_effects(f, .Store).contains(entry + 4)
+                    assert !f.values.any({ v => v.op is .Input && f.inputs[v.number] == .Register(d8.offset) })
+                    let rendered = d.pseudocode(mut gutted.model.Lens.new(program), entry)
+                    assert rendered.troubles.is_empty() && rendered.text.text.contains("return tail;")
+                }
+            }
+        }
+    } }
+}
