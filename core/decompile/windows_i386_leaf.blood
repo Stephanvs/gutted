@@ -1,8 +1,14 @@
 namespace gutted.decompile
 
 priv fn windows_i386_leaf_signature(known: gutted.model.Prototype, abi: WindowsI386Abi) -> bool {
-    known.convention == windows_i386_prototype_name(abi) && !known.variadic && known.result is .Integer { size: 4, .. } &&
-        known.parameters.len() <= MOST_PARAMETERS && known.parameters.all({ parameter => parameter.of is .Integer { size: 4, .. } })
+    if known.convention != windows_i386_prototype_name(abi) || known.variadic || known.parameters.len() > MOST_PARAMETERS { return false }
+    if abi == .Thiscall {
+        // The prototype must identify its receiver explicitly. A missing receiver must not shift a stack pointer argument into ECX.
+        if known.parameters.is_empty() || known.parameters[0].name != "this" || !(known.parameters[0].of is .Pointer(_)) { return false }
+        return (known.result is .Integer { size: 4, .. } | .Pointer(_)) &&
+            known.parameters[1..].all({ parameter => parameter.of is .Integer { size: 4, .. } })
+    }
+    known.result is .Integer { size: 4, .. } && known.parameters.all({ parameter => parameter.of is .Integer { size: 4, .. } })
 }
 
 priv fn windows_i386_leaf_declaration(
@@ -22,7 +28,8 @@ priv fn windows_i386_leaf(
 ) -> bool {
     if !(mode is .Decompile(_)) || address > std.u32.MAX.to_u64() { return false }
     let parameters = bound.arguments.len()
-    let register_words = if abi == .Fastcall { std.num.min(parameters, 2) } else { 0 }
+    let register_abi = abi is .Fastcall | .Thiscall
+    let register_words = if abi == .Fastcall { std.num.min(parameters, 2) } else if abi == .Thiscall { std.num.min(parameters, 1) } else { 0 }
     let stack_words = parameters - register_words
     if bound.result != 0 || bound.width != 4 || bound.result_high.is_some() || bound.floating_result { return false }
     for i in 0..parameters {
@@ -31,10 +38,10 @@ priv fn windows_i386_leaf(
     }
     let at = address
     let frame = WindowsI386Frame.Start
-    let eax = false
+    let initialized: u8 = if register_words == 2 { 6 } else if register_words == 1 { 2 } else { 0 }
     let tested_eax = false
     let branched = false
-    let alternative: Option<(u64, WindowsI386Frame)> = .None
+    let alternative: Option<(u64, WindowsI386Frame, u8)> = .None
     let covered: Set<u64> = Set.new()
     let end = address
     let bytes: [u8; 15] = [0; 15]
@@ -54,17 +61,17 @@ priv fn windows_i386_leaf(
         let flow = p.flow(mut instruction, mut targets)
         if flow.delay_slot != .None || !instruction.changes().is_empty() { return false }
         let code = bytes[..width]
+        let eax = initialized & 1 != 0
         if flow.kind == .End {
             // Each stack argument occupies a dword. The immediate excludes the return address.
             let bare = code == b"\xc3" && (abi == .Cdecl || stack_words == 0)
             let callee_pop = abi != .Cdecl && code.len() == 3 && code[0] == 0xc2 &&
                 (code[1].to_u64() | code[2].to_u64() << 8) == 4 * stack_words
             if !(bare || callee_pop) || !eax || !(frame is .Frameless | .Restored) || flow.next.is_some() || !targets.is_empty() { return false }
-            if alternative is .Some((target, saved_frame)) {
+            if alternative is .Some((target, saved_frame, saved_registers)) {
                 at = target
                 frame = saved_frame
-                // The branch reads ZF from TEST EAX,EAX, so EAX was already initialized.
-                eax = true
+                initialized = saved_registers
                 tested_eax = false
                 alternative = .None
                 continue
@@ -80,7 +87,7 @@ priv fn windows_i386_leaf(
             let target = next + code[1].to_u64()
             if target > std.u32.MAX.to_u64() || targets[0].space != p.code_space() || targets[0].offset != target ||
                 outside_lifted_function(mode, mut lens, address, target) { return false }
-            alternative = .Some((target, frame))
+            alternative = .Some((target, frame, initialized))
             branched = true
             tested_eax = false
             at = next
@@ -100,10 +107,12 @@ priv fn windows_i386_leaf(
             if abi != .Cdecl && code == b"\x85\xc0" {
                 if !eax { return false }
                 tested_eax = true
+            } else if register_abi && windows_i386_scratch_instruction(code, initialized) is .Some(after) {
+                initialized = after
             } else {
-                if !windows_i386_eax_instruction(code, frame == .Established, eax, stack_words, register_words) &&
+                if !windows_i386_eax_instruction(code, frame == .Established, eax, stack_words, initialized) &&
                     !(eax && windows_i386_eax_immediate(p, mut instruction, code)) { return false }
-                eax = true
+                initialized |= 1
             }
         }
         at = next
@@ -153,21 +162,18 @@ priv fn windows_i386_eax_immediate(p: gutted.processors.Processor, mut instructi
     written
 }
 
-priv fn windows_i386_eax_instruction(code: [u8], framed: bool, eax: bool, stack_words: u64, registers: u64) -> bool {
+priv fn windows_i386_eax_instruction(code: [u8], framed: bool, eax: bool, stack_words: u64, initialized: u8) -> bool {
     // MOV EAX, imm32 and XOR EAX, EAX both define the full result without an input.
     if code.len() == 5 && code[0] == 0xb8 || code == b"\x31\xc0" || code == b"\x33\xc0" { return true }
     if code == b"\x0f\xc8" { return eax }
-    // Alternative MOV encodings and LEA EAX,[ECX+EDX] do not read memory.
-    if code == b"\x89\xc8" { return registers >= 1 }
-    if code == b"\x89\xd0" || code == b"\x8d\x04\x11" || code == b"\x8d\x04\x0a" { return registers == 2 }
     // MOV, ADD, SUB, AND, OR, XOR or IMUL with EAX and a declared entry argument.
     let opcode = if code.starts_with(b"\x0f\xaf") { 2u64 }
         else if code[0] is 0x8b | 0x03 | 0x2b | 0x23 | 0x0b | 0x33 { 1u64 }
         else { return false }
     if code[0] != 0x8b && !eax { return false }
     let rest = code[opcode..]
-    if rest == b"\xc1" { return registers >= 1 }
-    if rest == b"\xc2" { return registers == 2 }
+    if rest == b"\xc1" { return initialized & 2 != 0 }
+    if rest == b"\xc2" { return initialized & 4 != 0 }
     let offset = if framed && rest.len() == 2 && rest[0] == 0x45 { rest[1].to_u64() }
         else if !framed && rest.len() == 3 && rest[0] == 0x44 && rest[1] == 0x24 { rest[2].to_u64() }
         else { return false }

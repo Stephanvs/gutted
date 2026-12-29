@@ -17,9 +17,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Apple Silicon](#apple-silicon) | 7 | 4 |
 | [Linux ARM64](#linux-arm64) | 14 | 13 |
 | [Windows ARM64](#windows-arm64) | 7 | 9 |
-| [Linux i386](#linux-i386) | 9 | 10 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 6 |
-| [Linux ARM32](#linux-arm32) | 10 | 12 |
+| [Linux i386](#linux-i386) | 9 | 13 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 7 |
+| [Linux ARM32](#linux-arm32) | 10 | 14 |
 
 ## Shared analysis and rendering
 
@@ -449,6 +449,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines missing or partial words, unknown writes and earlier calls](../../tools/decompile_i386_longer_words_tests.blood#L69) | Longer i386 outgoing word witness |
 | [extended-floats](features.tsv#L199) | [Converts an exact integer before x87 negation or absolute value](../../tools/decompile_i386_x87_integer_sign_tests.blood#L23) | Proved exact integer to declared float or double conversion |
 | [extended-floats](features.tsv#L199) | **Refused** [Retains excess precision and a later ten-byte store](../../tools/decompile_i386_x87_integer_sign_tests.blood#L69) | Boundary and observable extended store cases |
+| [parameter-recovery](features.tsv#L150) | [Recovers three outgoing words across an acyclic branch](../../tools/decompile_i386_reserved_branch_tests.blood#L76) | Reservation and push local call fixture |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects incomplete, clobbered, competing or opaque outgoing stores](../../tools/decompile_i386_reserved_branch_tests.blood#L113) | Acyclic local call witness |
+| [extended-floats](features.tsv#L199) | [Renders exact zero, one and negative-zero x87 constants at declared width](../../tools/decompile_i386_x87_constant_return_tests.blood#L16) | Declared i386 x87 result |
+| [extended-floats](features.tsv#L199) | **Refused** [Keeps extended precision when an m80 store observes the result](../../tools/decompile_i386_x87_constant_return_tests.blood#L45) | Observable ten-byte store |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Leaves cycles and competing calls outside the single-call argument proof](../../core/decompile/i386_outgoing_paths_tests.blood#L38) | Single-call acyclic stack preparation |
 
 ## Windows x86 (32-bit)
 
@@ -462,13 +467,16 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-x86](features.tsv#L223) | [Decompiles an explicitly declared stdcall leaf with a callee-pop return](../../core/requests/windows_i386_stdcall_leaf_tests.blood#L48) | PE32 fixed signature and matching cleanup |
 | [target-x86](features.tsv#L223) | [Uses ECX and EDX for a fastcall leaf and pops its stack argument](../../core/requests/windows_i386_fastcall_leaf_tests.blood#L11) | Validated named compiler register bank |
 | [target-x86](features.tsv#L223) | **Refused** [Declines wrong cleanup and undeclared arguments in a fastcall leaf](../../core/requests/windows_i386_fastcall_leaf_tests.blood#L43) | Bounded PE32 leaf subset |
-| [target-x86](features.tsv#L223) | [Compares lifted stdcall and fastcall leaves against machine execution](../../core/requests/windows_i386_leaf_machine_tests.blood#L65) | Fixed PE32 leaf fixtures |
-| [target-x86](features.tsv#L223) | [Verifies cleanup independently on both forward paths](../../core/requests/windows_i386_leaf_machine_tests.blood#L83) | TEST EAX,EAX followed by a short JZ or JNZ |
-| [target-x86](features.tsv#L223) | **Refused** [Declines paths that rejoin before cleanup](../../core/requests/windows_i386_leaf_machine_tests.blood#L205) | The two return paths must stay disjoint |
+| [target-x86](features.tsv#L223) | [Compares lifted stdcall and fastcall leaves against machine execution](../../core/requests/windows_i386_leaf_machine_tests.blood#L63) | Fixed PE32 leaf fixtures |
+| [target-x86](features.tsv#L223) | [Verifies cleanup independently on both forward paths](../../core/requests/windows_i386_leaf_machine_tests.blood#L81) | TEST EAX,EAX followed by a short JZ or JNZ |
+| [target-x86](features.tsv#L223) | **Refused** [Declines paths that rejoin before cleanup](../../core/requests/windows_i386_leaf_machine_tests.blood#L203) | The two return paths must stay disjoint |
 | [target-x86](features.tsv#L223) | [Accepts a bare stdcall return for an empty argument list](../../core/requests/windows_i386_stdcall_leaf_tests.blood#L68) | A fixed PE32 integer declaration |
-| [target-x86](features.tsv#L223) | [Checks EAX immediate arithmetic and cleanup against machine execution](../../core/requests/windows_i386_leaf_machine_tests.blood#L105) | Declared PE32 leaf cases |
-| [target-x86](features.tsv#L223) | **Refused** [Declines EAX immediate arithmetic near misses](../../core/requests/windows_i386_leaf_machine_tests.blood#L161) | Bounded PE32 leaf subset |
-| [target-x86](features.tsv#L223) | [Verifies immediate arithmetic on the alternate path of a leaf](../../core/requests/windows_i386_leaf_machine_tests.blood#L141) | PE32 short conditional branch |
+| [target-x86](features.tsv#L223) | [Checks EAX immediate arithmetic and cleanup against machine execution](../../core/requests/windows_i386_leaf_machine_tests.blood#L103) | Declared PE32 leaf cases |
+| [target-x86](features.tsv#L223) | **Refused** [Declines EAX immediate arithmetic near misses](../../core/requests/windows_i386_leaf_machine_tests.blood#L159) | Bounded PE32 leaf subset |
+| [target-x86](features.tsv#L223) | [Verifies immediate arithmetic on the alternate path of a leaf](../../core/requests/windows_i386_leaf_machine_tests.blood#L139) | PE32 short conditional branch |
+| [target-x86](features.tsv#L223) | [Carries fastcall copies and scaled LEA values through scratch registers](../../core/requests/windows_i386_scratch_machine_tests.blood#L10) | Declared PE32 leaf cases |
+| [target-x86](features.tsv#L223) | **Refused** [Rejects unproved scratch-register reads and bad cleanup](../../core/requests/windows_i386_scratch_machine_tests.blood#L52) | Bounded PE32 leaf subset |
+| [target-x86](features.tsv#L223) | [Tracks a declared thiscall receiver through LEA](../../core/requests/windows_i386_scratch_machine_tests.blood#L25) | Validated PE32 entry declaration |
 
 ## Linux ARM32
 
@@ -510,6 +518,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [soft-float-helpers](features.tsv#L84) | **Refused** [Requires authoritative compatible aliases and ABI for bounded integers](../../core/decompile/runtime_arm_eabi_i2f_range_tests.blood#L93) | Imported EABI helper declaration |
 | [soft-float-helpers](features.tsv#L84) | [Recovers exact integer-to-float casts after decoded byte and halfword extensions](../../tools/decompile_arm32_eabi_i2f_range_tests.blood#L3) | Base PCS with a declared word input and rejection of pointer inputs |
 | [indirect-return](features.tsv#L29) | **Refused** [Keeps an indirect exit when the restored link has uncertain mode or IT context](../../tools/decompile_thumb_return_link_tests.blood#L179) | Thumb LDM with BX r12 |
+| [indirect-return](features.tsv#L29) | [Restores PC from a larger post-indexed Thumb frame](../../tools/decompile_thumb_return_link_tests.blood#L236) | Proved incoming link and exact frame size |
+| [indirect-return](features.tsv#L29) | **Refused** [Requires a saved link and exact size for a larger post-indexed return](../../tools/decompile_thumb_return_link_tests.blood#L263) | Thumb LDR.W PC return proof |
+| [parameter-recovery](features.tsv#L150) | [Proves an aligned outgoing pair on every A32 branch](../../tools/decompile_arm32_branch_stack_call_tests.blood#L46) | Validated A32 local call |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects partial or wrongly extended outgoing words](../../tools/decompile_arm32_branch_stack_call_tests.blood#L74) | A32 branch stack argument proof |
+| [parameter-recovery](features.tsv#L150) | [Shows contiguous VFP scalar spills alongside live core registers](../../tools/decompile_arm32_vfp_scalar_arguments_tests.blood#L15) | Validated fixed-signature VFP locations |
+| [parameter-recovery](features.tsv#L150) | [Keeps raw precision through a typed tail call with mixed spilled arguments](../../tools/decompile_arm32_vfp_scalar_arguments_tests.blood#L68) | Fixed-signature VFP arguments |
 
 ## Reproduce the checks
 

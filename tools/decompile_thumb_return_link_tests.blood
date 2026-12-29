@@ -187,3 +187,106 @@ test "Thumb BX r12 refuses conflicting mode and IT context" {
         assert_a32_mode_refused(d, wrong_mode, 0x1000, 0x1014)
     } }
 }
+
+priv const THUMB_POSTINDEX_RETURN: u64 = 0x1010
+priv const THUMB_POSTINDEX_SP: u64 = 0x8000
+
+priv fn thumb_postindex_fixture(frame: u16, restore: u16, overwrite: bool = false, in_it: bool = false) -> Vec<u8> {
+    let bytes = arm_call_bound_thumb_bytes([
+        0xb080 | (frame >> 2), // sub sp,#frame
+        0xf8cd, 0xe000, // str.w lr,[sp]
+        0x4686, // mov lr,r0
+        0x2800, 0xd000, // cmp r0,#0; beq 0x100e
+        if overwrite { 0x9000 } else { 0x3007 }, // str r0,[sp] or adds r0,#7
+        if in_it { 0xbf08 } else { 0xbf00 }, // it eq or nop
+        0xf85d, restore,
+    ])
+    if in_it { bytes.append_copy([0x70, 0x47]) } // bx lr on the skipped arm
+    move bytes
+}
+
+priv fn thumb_postindex_machine(p: gutted.processors.Processor, bytes: [u8], frame: u64, value: u64, link: u64) -> u64
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 1)
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(r0, value)?
+    e.state.set(sp, THUMB_POSTINDEX_SP)?
+    e.state.set(lr, link)?
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(THUMB_POSTINDEX_RETURN)
+    assert e.run(p, 16) == .Finished && e.context().get(variables[mode]) == 1
+    let slot = gutted.pcode.Varnode { space, offset: THUMB_POSTINDEX_SP - frame, size: 4 }
+    assert e.state.get(sp) == .Some(slot.offset) && e.state.get(slot) == .Some(link)
+    assert e.state.get(lr) == .Some(value)
+    e.finish_at(link & ~1u64)
+    assert e.run(p, 16) == .Finished && e.program_counter() == (link & ~1u64)
+    assert e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(sp) == .Some(THUMB_POSTINDEX_SP) && e.state.get(slot) == .Some(link)
+    e.state.get(r0) ?? fail NotFound {}
+}
+
+test "Thumb LDR.W PC returns across modes after unwinding a larger frame" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for frame in [12u16, 252] {
+                let bytes = thumb_postindex_fixture(frame, 0xfb00 | frame)
+                let program = thumb_return_program(bytes.clone())
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                assert f.blocks.any({ block => block.end is .Return { .. } &&
+                    f.first_address(block.end_origin) == .Some(THUMB_POSTINDEX_RETURN) })
+                for (value, expected) in [(0u64, 0u64), (0xffff_fffd, 4)] {
+                    for link in [0x2000u64, 0x2003] {
+                        let world = gutted.ir.World.new()
+                        let inputs = thumb_capture_inputs(d, f, [value], THUMB_POSTINDEX_SP, lr.offset, link, mut world)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                        assert thumb_postindex_machine(p, bytes, frame.to_u64(), value, link)? == expected
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb LDR.W PC larger post-index requires the saved link and exact frame size" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for (restore, overwrite) in [(0xfb10u16, false), (0xfb0c, true)] {
+            let program = thumb_return_program(thumb_postindex_fixture(12, restore, overwrite))
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_POSTINDEX_RETURN, what: "the ARM transfer does not have a proved return destination",
+            }]
+        }
+    } }
+}
+
+test "Thumb LDR.W PC larger post-index rejects wrong addressing and context" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for restore in [0xfb00u16, 0xfb0e, 0xf90c, 0xff0c] {
+            let program = thumb_return_program(thumb_postindex_fixture(12, restore))
+            assert_a32_mode_refused(d, program, 0x1000, THUMB_POSTINDEX_RETURN)
+        }
+        let in_it = thumb_return_program(thumb_postindex_fixture(12, 0xfb0c, false, true))
+        assert_a32_mode_refused(d, in_it, 0x1000, THUMB_POSTINDEX_RETURN)
+        let wrong_mode = a32_mode_program(thumb_postindex_fixture(12, 0xfb0c),
+            [a32_mode_fact(0x1000, 1), a32_mode_fact(THUMB_POSTINDEX_RETURN, 0)])
+        assert_a32_mode_refused(d, wrong_mode, 0x1000, THUMB_POSTINDEX_RETURN)
+    } }
+}
