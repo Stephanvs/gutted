@@ -10,8 +10,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 60 | 55 |
 | [x86-64 instructions](#x86-64-instructions) | 17 | 22 |
-| [Linux x86-64](#linux-x86-64) | 24 | 20 |
-| [Windows x64](#windows-x64) | 10 | 15 |
+| [Linux x86-64](#linux-x86-64) | 25 | 22 |
+| [Windows x64](#windows-x64) | 10 | 16 |
 | [Intel macOS](#intel-macos) | 9 | 3 |
 | [ARM64 instructions](#arm64-instructions) | 9 | 18 |
 | [Apple Silicon](#apple-silicon) | 7 | 8 |
@@ -327,6 +327,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [realigned-frames](features.tsv#L98) | **Refused** [Keeps a reload when a branch supplies too few bytes](../../tools/decompile_sysv_x64_frameless_mask_tests.blood#L213) | Aligned spill merge |
 | [variadic-arguments](features.tsv#L154) | [Reads arguments in both register banks after a bare glibc errno conversion](../../core/decompile/sysv_errno_printf_tests.blood#L57) | Imported printf with a validated AL bound |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines errno conversion without an import or sufficient AL bound](../../core/decompile/sysv_errno_printf_tests.blood#L80) | System V x64 printf refinement |
+| [adjust-variadic-arguments](features.tsv#L155) | [Sets the number of unnamed integer registers at one decoded call without changing its declaration](../../core/decompile/sysv_integer_variadic_count_tests.blood#L39) | Transient direct call with exact zero AL |
+| [adjust-variadic-arguments](features.tsv#L155) | **Refused** [Refuses unknown or nonzero vector counts and unavailable integer values](../../core/decompile/sysv_integer_variadic_count_tests.blood#L61) | No partial call edits |
+| [realigned-frames](features.tsv#L98) | [Promotes a private allocated spill across a verified leaf call](../../tools/decompile_sysv_x64_realigned_call_tests.blood#L109) | Realigned frame with a saved base pointer |
+| [realigned-frames](features.tsv#L98) | **Refused** [Keeps a possibly observed or overwritten spill in memory](../../tools/decompile_sysv_x64_realigned_call_tests.blood#L113) | Return-address and leaf side effects |
 
 ## Windows x64
 
@@ -374,6 +378,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Recovers a fifth argument from one full store or a pair on distinct paths](../../core/decompile/call_type_windows_split_fifth_tests.blood#L201) | One eight-byte Win64 slot |
 | [override-call-type](features.tsv#L160) | [Proves adjacent spilled arguments independently across branches](../../core/decompile/call_type_windows_adjacent_stack_tests.blood#L103) | Full and split stack slots |
 | [override-call-type](features.tsv#L160) | **Refused** [Requires complete stack arguments within the allocated frame](../../core/decompile/call_type_windows_adjacent_stack_tests.blood#L146) | Adjacent mixed-width stores |
+| [return-recovery](features.tsv#L151) | [Forwards a mixed scalar result after a verified void call](../../core/decompile/windows_x64_serial_float_result_tests.blood#L96) | Two stack arguments |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects a later clobber or an untrusted void helper](../../core/decompile/windows_x64_serial_float_result_tests.blood#L140) | Serial call result |
 
 ## Intel macOS
 

@@ -1,0 +1,87 @@
+namespace gutted.decompile
+
+/// A local register-only leaf cannot read or write the caller's allocated spill.
+/// Check the exact caller return before attaching that evidence to its direct call.
+priv fn prove_sysv_realigned_leaf_call(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, mut l: Lifter, order: [gutted.ir.BlockId],
+) {
+    if p.id != "x86:LE:64:default" || order.len() != 2 || l.listing.instructions.is_empty() ||
+        l.listing.instructions.len() > 64 || !l.listing.troubles.is_empty() || !l.f.unmodeled.is_empty() ||
+        !(l.f.blocks[order[1].index].end is .Return { .. }) || address_masks(l.f, order, 8).is_empty() ||
+        !lens.begin_best_effort(16_384, 16_384) { return }
+    let proved = sysv_realigned_leaf_call(mut lens, p, mut l, order[1]).is_some()
+    if lens.end_best_effort() && proved { l.f.calls[0].sysv_frame_leaf = true }
+}
+
+priv fn sysv_realigned_leaf_call(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, mut l: Lifter, block: gutted.ir.BlockId,
+) -> Option<()> {
+    let site = l.f.calls[0]
+    let target = site.target?
+    if site.is_jump || site.overridden { return .None }
+    let first = gutted.model.Address.new(l.f.address)
+    let next = l.f.address
+    let last = next
+    for ins in l.listing.instructions {
+        if !ins.decoded || ins.address != next || ins.length == 0 || next > std.u64.MAX - ins.length.to_u64() ||
+            !lens.mode_agrees(gutted.model.Address.new(next), "longMode", 1) { return .None }
+        last = next
+        next += ins.length.to_u64()
+    }
+    if target >= l.f.address && target < next || next - last != 1 ||
+        !unused_leaf_executable(mut lens, p, first, next - l.f.address, first, true) { return .None }
+    let ret: [u8; 1] = [0; 1]
+    if lens.read(gutted.model.Address.new(last), mut ret) != 1 || ret[0] != 0xc3 { return .None }
+    let call = l.listing.instructions[l.listing.by_address.lookup(site.instruction)?]
+    if call.length != 5 { return .None }
+    let bytes: [u8; 5] = [0; 5]
+    if lens.read(gutted.model.Address.new(site.instruction), mut bytes) != 5 || bytes[0] != 0xe8 { return .None }
+    let bits = bytes[1].to_u64() | bytes[2].to_u64() << 8 | bytes[3].to_u64() << 16 | bytes[4].to_u64() << 24
+    if (site.instruction + 5).wrapping_add(gutted.ir.signed(bits, 4).to_u64()) != target { return .None }
+
+    let abi = l.convention.clone()
+    let rbp = abi.x64_sysv_frame_pointer?
+    let rsp = read_place(mut l.places, mut l.f, block, abi.registers.index, abi.stack_pointer.to_i64(), 8, gutted.ir.NOWHERE)
+    let restored = read_place(mut l.places, mut l.f, block, abi.registers.index, rbp.to_i64(), 8, gutted.ir.NOWHERE)
+    close_places(mut l.places, mut l.f)
+    let offsets = lift_stack_addresses(l.f, 8)
+    if offsets[rsp.index] != .At(8) || l.f.op(restored) != .Load || l.f.width(restored) != 8 ||
+        offsets[l.f.arg(restored, 0).index] != .At(-8) { return .None }
+    let effects = l.f.blocks[block.index].effects
+    let saved = effects.get_cloned(0)?
+    if l.f.op(saved) != .Store || retains_memory_access(l.f, saved) || offsets[l.f.arg(saved, 0).index] != .At(-8) { return .None }
+    let value = l.f.arg(saved, 1)
+    if l.f.width(value) != 8 || l.f.op(value) != .Input || l.f.inputs[l.f.values[value.index].number] != .Register(rbp) { return .None }
+    for effect in effects[1..] {
+        if l.f.op(effect) != .Store { continue }
+        if offsets[l.f.arg(effect, 0).index] is .At(at) {
+            let width = l.f.width(l.f.arg(effect, 1)).to_i64()
+            if at < 8 && at.saturating_add(width) > -8 { return .None }
+        }
+    }
+    let invoke = effects.find_index({ id => l.f.op(id) == .Call })?
+    let count = l.f.args(effects[invoke]).len()
+    let _ = x64_register_leaf_body(p, abi, mut lens, target, count, [], true, 16)?
+    .Some(())
+}
+
+/// The decoded call writes its eight-byte return word immediately below the
+/// pre-call RSP. Keep it as an effect and only promote slots above that word.
+priv fn sysv_realigned_call_floor(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], offsets: [RealignedAddress], frame: RealignedFrame,
+) -> Option<(gutted.ir.ValueId, i64)> {
+    if f.calls.len() != 1 || !f.calls[0].sysv_frame_leaf || order.len() != 1 || frame.alignment < 16 { return .None }
+    let site = f.calls[0]
+    let effects = f.blocks[order[0].index].effects
+    let at = effects.find_index({ id => f.op(id) == .Call })?
+    if at == 0 || effects[at + 1..].any({ id => f.op(id) == .Call }) || site.instruction > std.u64.MAX - 5 { return .None }
+    let push = effects[at - 1]
+    if f.op(push) != .Store || retains_memory_access(f, push) ||
+        f.first_address(f.values[push.index].source_origin()) != .Some(site.instruction) { return .None }
+    let value = f.arg(push, 1)
+    if f.width(value) != 8 || f.constant(value) != .Some(site.instruction + 5) { return .None }
+    let .Aligned(start) = offsets[f.arg(push, 0).index] else { return .None }
+    if start < LOWEST_REALIGNED_OFFSET - frame.earliest || start > -8 ||
+        (start + 8) % 16 != 0 || frame.latest + start + 8 > -8 { return .None }
+    .Some((push, start + 8))
+}
