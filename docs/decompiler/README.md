@@ -642,7 +642,15 @@ The `returns` setting controls whether execution continues after the call. Use `
 
 To keep the override in the [edit journal](../../core/model/call_type_tests.blood), wrap the fact in `Edit.Say`. Use `Edit.Withdraw(.CallType(key))` to reveal lower layers again or `Edit.Deny(.CallType(key))` to hide their overrides. Recover the function again after editing.
 
-This applies to unambiguous direct calls on System V x86-64. Use fixed integer or pointer arguments that each fit one register and an integer, pointer or void result. A conflicting convention, split value, stack argument, floating-point type or variadic signature produces a warning and leaves the ordinary binding in use. Indirect calls and tail jumps do not use this override.
+Use fixed integer or pointer arguments that each fit one register and an integer, pointer or void result. Gutted checks the processor and calling convention before accepting an override.
+
+| Target | Argument registers |
+|---|---|
+| System V x86-64 on Linux and Intel macOS | RDI, RSI, RDX, RCX, R8, R9 |
+| [Windows x64](../../core/decompile/call_type_windows_tests.blood) | RCX, RDX, R8, R9 |
+| [Linux ARM64](../../core/decompile/call_type_aarch64_linux_tests.blood) with little-endian LP64 ELF | x0 through x7 |
+
+Indirect calls and tail jumps do not use this override. A conflicting convention, split value, stack argument, floating-point type or variadic signature makes the edit fail. If such a declaration already exists in the project, Gutted reports a warning and uses the ordinary binding.
 
 ## Inspect calls and recovery quality
 
