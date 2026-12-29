@@ -8,7 +8,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 46 | 36 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 48 | 39 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 13 |
 | [Linux x86-64](#linux-x86-64) | 23 | 17 |
 | [Windows x64](#windows-x64) | 10 | 14 |
@@ -125,6 +125,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [switch-from-comparisons](features.tsv#L189) | **Refused** [Declines conflicting ranges, effects and defaults](../../core/decompile/switch_range_chain_tests.blood#L127) | Consecutive range dispatch |
 | [offset-references](features.tsv#L141) | [Links an interior address to the global and its scalar record member](../../core/decompile/global_record_members_tests.blood#L29) | Authoritative struct with natural layout |
 | [offset-references](features.tsv#L141) | **Refused** [Leaves addresses numeric for conflicting or unsupported record layouts](../../core/decompile/global_record_members_tests.blood#L79) | Global member address proof |
+| [rename-field](features.tsv#L115) | [Renames a declared member while retaining instruction and type links](../../core/decompile/source_field_tests.blood#L66) | One retained source render |
+| [rename-field](features.tsv#L115) | **Refused** [Declines proposed names that conflict or fail to reprint](../../core/decompile/source_field_tests.blood#L109) | Render-local member selection |
+| [rename-field](features.tsv#L115) | [Distinguishes bit fields in a common storage unit](../../core/decompile/source_field_tests.blood#L129) | Unique declared record |
+| [quick-rename](features.tsv#L112) | [Applies a suggested local name from a call and restores the original spelling](../../core/decompile/source_quick_name_tests.blood#L33) | One retained source render |
+| [quick-rename](features.tsv#L112) | **Refused** [Declines conflicting or colliding suggestions and stale selections](../../core/decompile/source_quick_name_tests.blood#L68) | Unique recovered local only |
+| [rename-field](features.tsv#L115) | [Updates the same member in a linked global address](../../core/decompile/source_field_tests.blood#L93) | One declaration in the retained render |
+| [quick-rename](features.tsv#L112) | **Refused** [Prevents a suggested local name from hiding a linked global](../../core/decompile/source_quick_name_tests.blood#L57) | Global array name visible in the function |
 
 ## x86-64 instructions
 

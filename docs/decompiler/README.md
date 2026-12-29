@@ -531,6 +531,10 @@ To format one switch, call [`select_switch`](../../core/decompile/source_switch.
 
 To annotate a unique local declaration, call [`select_local_comment`](../../core/decompile/source_local_comment.blood) on a linked name and pass the selection to `set_local_comment(selection, .Some(text))`. Comments stay in the current render and can contain up to 4,096 bytes. The writer escapes comment delimiters and line breaks. After an edit, select the name again and pass `.None` to remove the comment.
 
+Use [`select_local`](../../core/decompile/source_local_comment.blood) or `select_quick_name` to choose a local by its name. Call `suggest_quick_name(mut lens, selected)` to preview a name inferred from the current declarations. Apply it with `set_quick_name(mut lens, selected, true)`. Select the new spelling and pass `false` to restore the previous one. Conflicting suggestions and names that shadow a linked global are unavailable.
+
+For a declared structure field or bit field, call [`select_field`](../../core/decompile/source_slice.blood) on a member reference and pass the result to `rename_field(selected, spelling)`. The change follows that member throughout this render, including linked addresses such as `&record.count`. Both rename operations keep the saved program unchanged and invalidate previous selections on success.
+
 Capture is limited to 4,000,000 bytes, 250,000 spans and 65,536 associations of each kind. A lower output limit still applies. A slice returns at most 10,000 nodes and edges combined. Invalid windows and over-budget queries return `.None` without partial results. A selection from another render raises `.OtherRender`.
 
 ## Preview an assumption or edit
