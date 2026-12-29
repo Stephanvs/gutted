@@ -1,0 +1,129 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_STACKED_CALL: u64 = 0x1008
+priv const THUMB_STACKED_NEXT: u64 = 0x100c
+priv const THUMB_STACKED_RETURN: u64 = 0x1010
+
+@derive(Copy)
+priv enum ThumbStackedCallCase { Disjoint, PaddedCallee, UnbalancedCallee, Overlap, Overwrite, UndeclaredStack, WideCaller, WideCallee }
+
+priv fn thumb_stacked_call_fixture(example: ThumbStackedCallCase, postindex: u16 = 0xfb08) -> (gutted.model.Program, Vec<u8>) {
+    let overlap = example is .Overlap
+    let bytes = arm_call_bound_thumb_bytes([
+        if overlap { 0xb082 } else { 0xb084 }, // sub sp,#8 or #16
+        0xf8cd, if overlap { 0xe000 } else { 0xe008 }, // str.w lr,[sp] or [sp,#8]
+        if overlap { 0xbf00 } else { 0x9200 }, // nop or str r2,[sp]
+        0xf000, 0xf83a, // bl 0x1080 from 0x1008
+        if example is .Overwrite { 0x9002 } else { 0xbf00 }, // str r0,[sp,#8] or nop
+        if overlap { 0xbf00 } else { 0xb002 }, // nop or add sp,#8
+        0xf85d, postindex, // ldr.w pc,[sp],#8 in the accepted case
+    ])
+    while bytes.len() < ARM_CALL_BOUND_LEFT - ARM_CALL_BOUND_ENTRY { bytes.push(0) }
+    if example is .PaddedCallee | .UnbalancedCallee {
+        bytes.append_copy(arm_call_bound_thumb_bytes([
+            0xb082, 0xf8cd, 0xe000, // sub sp,#8; str.w lr,[sp]
+            0x9802, // ldr r0,[sp,#8] reads the fifth argument
+            0xf85d, if example is .UnbalancedCallee { 0xfb04 } else { 0xfb08 },
+        ]))
+    } else { bytes.append_copy(arm_call_bound_thumb_bytes([0x9800, 0x4770])) } // ldr r0,[sp]; bx lr
+    let caller = arm_call_bound_prototype(4)
+    let callee = arm_call_bound_prototype(if example is .UndeclaredStack | .WideCallee { 4 } else { 5 })
+    if example is .WideCaller { caller.parameters[0].of = .Integer { size: 8, signed: false } }
+    if example is .WideCallee { callee.parameters[0].of = .Integer { size: 8, signed: false } }
+    let program = a32_mode_program(bytes.clone(), [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1), a32_mode_fact(ARM_CALL_BOUND_LEFT, 1),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, bytes.len(), .Thumb),
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: move caller },
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_LEFT), prototype: move callee },
+    ])
+    (move program, move bytes)
+}
+
+priv fn thumb_stacked_call_machine(p: gutted.processors.Processor, bytes: [u8], incoming: [u64], lifted: [u64], link: u64) -> u64
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let registers: Vec<gutted.pcode.Varnode> = []
+    for i in 0u64..4 { registers.push(p.register_named("r$i") ?? fail NotFound {}) }
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_CALL_BOUND_ENTRY)
+    context.set(variables[mode], 1)
+    e.state.write(.{ space, offset: ARM_CALL_BOUND_ENTRY, size: bytes.len().to_u32() }, bytes)?
+    for i in 0u64..4 { e.state.set(registers[i], incoming[i])? }
+    e.state.set(sp, ARM_CALL_BOUND_STACK)?
+    e.state.set(lr, link)?
+    e.state.set(r4, 0x1357_9bdf)?
+    e.jump_with(p, ARM_CALL_BOUND_ENTRY, context)
+    e.finish_at(ARM_CALL_BOUND_LEFT)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    let callee_sp = ARM_CALL_BOUND_STACK - 16
+    assert e.state.get(sp) == .Some(callee_sp) && e.state.get(lr) == .Some(THUMB_STACKED_NEXT | 1)
+    for i in 0u64..4 { assert e.state.get(registers[i]) == .Some(lifted[i]) }
+    assert e.state.get(.{ space, offset: callee_sp, size: 4 }) == .Some(lifted[4])
+    e.finish_at(THUMB_STACKED_NEXT)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(sp) == .Some(callee_sp) && e.state.get(r0) == .Some(lifted[4])
+    e.finish_at(link & ~1u64)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK) && e.state.get(r4) == .Some(0x1357_9bdf)
+    assert e.state.get(.{ space, offset: ARM_CALL_BOUND_STACK - 8, size: 4 }) == .Some(link)
+    e.state.get(r0) ?? fail NotFound {}
+}
+
+test "Thumb stacked BL returns through a padded LDR.W PC frame" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for example in [ThumbStackedCallCase.Disjoint, .PaddedCallee] {
+                let (program, bytes) = thumb_stacked_call_fixture(example)
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_LEFT, mut troubles, .Optimized) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty() && f.calls.len() == 1
+                assert arm_call_bound_site(f, THUMB_STACKED_CALL, ARM_CALL_BOUND_LEFT, 5, -12)
+                assert f.blocks.any({ block => block.end is .Return { .. } && f.first_address(block.end_origin) == .Some(THUMB_STACKED_RETURN) })
+                for (value, link) in [(0x89ab_cdefu64, ARM_CALL_BOUND_LINK), (0xffff_fffd, ARM_CALL_BOUND_LINK & ~1u64)] {
+                    let words = [0x12u64, 0x34, value, 0x56]
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(ARM_CALL_BOUND_LEFT, [4u8, 4, 4, 4, 4])
+                    let inputs = thumb_capture_inputs(d, f, words, ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    let result = f.run(inputs, mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == [0x12u64, 0x34, value, 0x56, value]
+                    let call = world.calls[0]
+                    assert result == .Returned(.Some(call.answer & 0xffff_ffff))
+                    let leaf_world = gutted.ir.World.new()
+                    let leaf_inputs = thumb_capture_inputs(d, leaf, call.arguments, ARM_CALL_BOUND_STACK - 16,
+                        lr.offset, THUMB_STACKED_NEXT | 1, mut leaf_world)
+                    assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(value))
+                    assert thumb_stacked_call_machine(p, bytes, words, call.arguments, link)? == value
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb stacked BL padded return still needs a disjoint live link and a balanced declared callee" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for example in [ThumbStackedCallCase.Overlap, .Overwrite, .UndeclaredStack, .UnbalancedCallee, .WideCaller, .WideCallee] {
+                let (program, _) = thumb_stacked_call_fixture(example)
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+                assert troubles == [gutted.decompile.Trouble { at: THUMB_STACKED_RETURN, what: "the ARM transfer does not have a proved return destination" }]
+            }
+            for postindex in [0xfb06u16, 0xf908] {
+                let (program, _) = thumb_stacked_call_fixture(.Disjoint, postindex)
+                assert_a32_mode_refused(d, program, ARM_CALL_BOUND_ENTRY, THUMB_STACKED_RETURN)
+            }
+        }
+    } }
+}

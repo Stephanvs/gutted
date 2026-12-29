@@ -24,6 +24,7 @@ priv struct Listing {
     mode_refused: bool = false
     thumb_mode: bool = false
     thumb_calls: Map<u64, u64> = Map.new()
+    arm_blx_calls: Map<u64, u64> = Map.new()
     thumb_contexts: Map<u64, gutted.processors.Context> = Map.new()
 }
 
@@ -164,10 +165,11 @@ priv fn list_code(
                 if in_it { let _ = thumb_it_slots.insert(at) }
                 thumb_it = move next_it
             } else if flow.kind is .Call {
-                let direct = lower_thumb_bl(p, instruction, at, bytes[..available], flow, targets, mut listing.code, first)
-                if direct is .Some(target) && target != address &&
-                    thumb_leaf_context(mut lens, p, target, true).is_some() && thumb_it_outside(mut lens, target) {
+                let direct = lower_thumb_call(mut lens, p, instruction, at, bytes[..available], context,
+                    flow, targets, mut listing.code, first)
+                if direct is .Some((target, exchange)) && target != address && (!exchange || mode is .Decompile(_)) {
                     listing.thumb_calls.insert(at, target)
+                    if exchange { listing.arm_blx_calls.insert(at, target) }
                 } else {
                     refuse_arm_a32(mut listing, at)
                     return listing
@@ -199,6 +201,17 @@ priv fn list_code(
                 refuse_arm_a32(mut listing, next)
                 return listing
             }
+        } else if arm && count >= 4 && arm_a32_blx_encoding(arm_a32_word(bytes[..count])) {
+            if jumps.contains(at) || !(mode is .Decompile(_)) {
+                refuse_arm_a32(mut listing, at)
+                return listing
+            }
+            let .Some(target) = lower_arm_a32_blx(mut lens, p, instruction, at, arm_a32_word(bytes[..count]), context,
+                flow, targets, mut listing.code, first) else {
+                refuse_arm_a32(mut listing, at)
+                return listing
+            }
+            listing.arm_blx_calls.insert(at, target)
         } else if arm {
             if !prepare_arm_a32_instruction(p, instruction, bytes[..count], flow, mut listing.code, first) || jumps.contains(at) {
                 refuse_arm_a32(mut listing, at)
@@ -410,16 +423,23 @@ priv fn lift(
         link_parameter_ranges(mut lens, l.f.address, bound)
     } else { [] }
     if link is .Some(register) && !exits.is_empty() {
-        let arm32_entry = entry is .Some(bound) && bound.arm32_direct_integer_prototype
+        let arm32_entry = entry is .Some(bound) && match bound.arm32_direct_prototype {
+            .Some(.Integer) => true,
+            .Some(.WideInteger) | .Some(.NarrowInteger) => !l.listing.thumb_mode && l.listing.arm_blx_calls.is_empty(),
+            .Some(.Pointer(_)) => l.listing.arm_blx_calls.is_empty(),
+            .None => false,
+        }
         l.finish_indirect_exits(mut lens, p, register, exits, outside, incoming, arm32_entry)
     }
-    if l.listing.thumb_mode && l.listing.troubles.is_empty() {
-        // A no-return path can finish without ever running the saved-link proof.
-        if l.f.calls.find_index({ call => call.preserved_frame_from.is_none() }) is .Some(index) {
+    let requires_arm_call_proof = l.listing.thumb_mode || !l.listing.arm_blx_calls.is_empty()
+    if requires_arm_call_proof && l.listing.troubles.is_empty() {
+        // A path can finish without ever running the saved-link proof.
+        if l.f.calls.find_index({ call => call.preserved_frame_from.is_none() &&
+            (l.listing.thumb_mode || l.listing.arm_blx_calls.contains(call.instruction)) }) is .Some(index) {
             refuse_arm_a32(mut l.listing, l.f.calls[index].instruction)
         }
     }
-    if l.listing.thumb_mode && !l.listing.troubles.is_empty() {
+    if requires_arm_call_proof && !l.listing.troubles.is_empty() {
         troubles.append_cloned(l.listing.troubles)
         return .None
     }
@@ -1046,9 +1066,21 @@ priv fn Lifter.finish_indirect_exits(
             }
         }
     }
-    for exit in exits {
-        if proven.contains(exit.target) { l.f.blocks[exit.block.index].end_origin = exit.origin }
-        else if arm32 { l.stop_arm_transfer(exit.block, exit.instruction) }
+    let balanced: Vec<bool> = if !l.listing.arm_blx_calls.is_empty() {
+        let stacks: Vec<gutted.ir.ValueId> = []
+        for exit in exits {
+            stacks.push(read_place(mut l.places, mut l.f, exit.block, l.convention.registers.index,
+                l.convention.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE))
+        }
+        close_places(mut l.places, mut l.f)
+        let offsets = lift_stack_addresses(l.f, 4, true)
+        [offsets[stack.index] == .At(0) for stack in stacks]
+    } else { [] }
+    for i in 0..exits.len() {
+        let exit = exits[i]
+        if proven.contains(exit.target) && (balanced.is_empty() || balanced[i]) {
+            l.f.blocks[exit.block.index].end_origin = exit.origin
+        } else if arm32 { l.stop_arm_transfer(exit.block, exit.instruction) }
         else {
             l.call(exit.block, .None, .Some(exit.target), exit.instruction, true, exit.origin)
             l.read_return(exit.block)
@@ -1831,8 +1863,9 @@ priv fn Lifter.call_sizes(
                 troubles.push(Trouble { at: op.address.offset, what: "the x87 call result needs an authoritative prototype" })
                 return .None
             }
-            bound.arm32_direct_integer_prototype = is_arm32_aapcs(l.convention) &&
-                owner == target && authoritative_declaration(strength) && arm32_call_signature(known, bound)
+            if is_arm32_aapcs(l.convention) && owner == target && authoritative_declaration(strength) {
+                bound.arm32_direct_prototype = arm32_call_signature(known, bound)
+            }
             signature_accesses(l.convention, bound, mut accesses)
             if bound.variadic {
                 for at in bound.integer_slots..l.convention.arguments.len() {
@@ -1928,11 +1961,11 @@ priv fn Lifter.call(
         }
     }
     let witnessed_text_word = false
-    if target.is_some() && !is_last && is_open && is_i386_cdecl(l.convention) && l.consumed.lookup(instruction) is .Some(word) {
+    if !is_last && is_open && is_i386_cdecl(l.convention) && l.consumed.lookup(instruction) is .Some(word) {
         witnessed_text_word = word == .Text
         // Keep the signature open: these are witnessed words, not an arity.
         for at in 0..i386_word_count(word) {
-            l.read_arguments(mut args, [(.Stack(4 + at.to_i64() * 4), 4u8)], block, stack, origin)
+            l.read_arguments(mut args, [(.Stack(4 + at.to_i64() * 4), i386_word_width(word, at))], block, stack, origin)
         }
     }
     if is_open {

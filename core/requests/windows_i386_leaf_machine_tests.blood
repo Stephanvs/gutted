@@ -1,0 +1,170 @@
+namespace gutted
+
+priv const WINDOWS_I386_MACHINE_STACK: u64 = 0x710000
+priv const WINDOWS_I386_MACHINE_RETURN: u64 = 0x720000
+
+priv fn windows_i386_machine_prototype(fastcall: bool) -> gutted.model.Prototype {
+    let prototype = windows_i386_add_prototype(if fastcall { "__fastcall" } else { "__stdcall" })
+    if fastcall { prototype.parameters.push(.{ name: "c", of: .Integer { signed: true, size: 4 } }) }
+    prototype
+}
+
+/// Observe the real return PC and ESP independently of the decompiler's call abstraction.
+priv fn windows_i386_machine_run(session: Session, size: u64, fastcall: bool, words: [u64]) -> (u64, u64)
+fails { NotFound, gutted.emulate.MemoryFull } {
+    let p = session.knowledge.processor ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let ram = p.code_space()
+    let stack = WINDOWS_I386_MACHINE_STACK
+    let code: Vec<u8> = []
+    for _ in 0..size { code.push(0) }
+    assert session.program.read(at(WINDOWS_I386_ADD), mut code) == size
+    let e = gutted.emulate.Emulator.new(p, .{})
+    e.state.write(.{ space: ram, offset: WINDOWS_I386_ADD, size: 0 }, code)?
+    e.state.set(esp, stack)?
+    e.state.set(.{ space: ram, offset: stack, size: 4 }, WINDOWS_I386_MACHINE_RETURN)?
+    for (name, value) in [("EBX", 0x1111u64), ("EBP", 0x2222), ("ESI", 0x3333), ("EDI", 0x4444)] {
+        let register = p.register_named(name) ?? fail NotFound {}
+        e.state.set(register, value)?
+    }
+    let registers = if fastcall { 2u64 } else { 0u64 }
+    if fastcall {
+        e.state.set(p.register_named("ECX") ?? fail NotFound {}, words[0])?
+        e.state.set(p.register_named("EDX") ?? fail NotFound {}, words[1])?
+    }
+    for i in registers..words.len() { e.state.set(.{ space: ram, offset: stack + 4 + 4 * (i - registers), size: 4 }, words[i])? }
+    e.jump(p, WINDOWS_I386_ADD)
+    e.finish_at(WINDOWS_I386_MACHINE_RETURN)
+    assert e.run(p, 32) == .Finished && e.program_counter() == WINDOWS_I386_MACHINE_RETURN
+    for (name, value) in [("EBX", 0x1111u64), ("EBP", 0x2222), ("ESI", 0x3333), ("EDI", 0x4444)] {
+        let register = p.register_named(name) ?? fail NotFound {}
+        assert e.state.get(register) == .Some(value)
+    }
+    (e.state.get(eax) ?? fail NotFound {}, (e.state.get(esp) ?? fail NotFound {}) - stack)
+}
+
+priv fn windows_i386_machine_ir_run(f: gutted.ir.Function, fastcall: bool, words: [u64]) -> gutted.ir.Outcome {
+    let registers = if fastcall { 2u64 } else { 0u64 }
+    let stack = WINDOWS_I386_MACHINE_STACK
+    let values = [match input {
+        .Register(4) if fastcall => words[0],
+        .Register(8) if fastcall => words[1],
+        .Stack(4) => words[registers],
+        .Stack(8) if !fastcall => words[1],
+        .Parameter(i) => words[i.to_u64()],
+        .StackPointer => stack,
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(stack, 4, WINDOWS_I386_MACHINE_RETURN)
+    for i in registers..words.len() { world.store(stack + 4 + 4 * (i - registers), 4, words[i]) }
+    f.run(values, mut world, 100)
+}
+
+test "Windows i386 machine agrees with lifted stdcall and fastcall leaves" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // stdcall uses a frame and subtracts the second stack word from the first.
+        // fastcall subtracts EDX from ECX and adds its sole stack word.
+        for (fastcall, code, eax, esp_delta) in [
+            (false, b"\x55\x89\xe5\x8b\x45\x08\x2b\x45\x0c\x5d\xc2\x08\x00".to_vec(), 12u64, 12u64),
+            (true, b"\x89\xc8\x2b\xc2\x03\x44\x24\x04\xc2\x04\x00".to_vec(), 17, 8),
+        ] {
+            let words: Vec<u64> = if fastcall { [19, 7, 5] } else { [19, 7] }
+            let session = windows_i386_leaf_session(.Some(windows_i386_machine_prototype(fastcall)), .Some((0, code.clone())))?
+            assert windows_i386_machine_run(session, code.len(), fastcall, words)? == (eax, esp_delta)
+            let (_, f, warnings) = inspect_ir(session, "0x401530", .Optimized)?
+            assert warnings.is_empty() && f.calls.is_empty()
+            assert windows_i386_machine_ir_run(f, fastcall, words) == .Returned(.Some(eax))
+        }
+    } }
+}
+
+test "Windows i386 machine agrees with both verified callee cleanup paths" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // The zero path selects its own RET; the fastcall path also replaces EAX with EDX.
+        for (fastcall, code, zero_result, esp_delta) in [
+            (false, b"\x8b\x44\x24\x04\x85\xc0\x74\x03\xc2\x08\x00\xc2\x08\x00".to_vec(), 0u64, 12u64),
+            (true, b"\x89\xc8\x85\xc0\x74\x03\xc2\x04\x00\x89\xd0\xc2\x04\x00".to_vec(), 7, 8),
+        ] {
+            let session = windows_i386_leaf_session(.Some(windows_i386_machine_prototype(fastcall)), .Some((0, code.clone())))?
+            let reply = session.ask(windows_i386_leaf_request(code.len()), asker("two proved i386 returns"))?
+            assert reply.answer is .Pseudocode { warnings, .. } && warnings.is_empty()
+            let (_, f, warnings) = inspect_ir(session, "0x401530", .Optimized)?
+            assert warnings.is_empty() && f.calls.is_empty()
+            let words: Vec<u64> = if fastcall { [1, 7, 5] } else { [1, 7] }
+            assert windows_i386_machine_run(session, code.len(), fastcall, words)? == (1, esp_delta)
+            assert windows_i386_machine_ir_run(f, fastcall, words) == .Returned(.Some(1))
+            words[0] = 0
+            assert windows_i386_machine_run(session, code.len(), fastcall, words)? == (zero_result, esp_delta)
+            assert windows_i386_machine_ir_run(f, fastcall, words) == .Returned(.Some(zero_result))
+        }
+    } }
+}
+
+test "Windows i386 machine can reach both cleanup paths and leaf recovery refuses them" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // TEST selects the second RET when the first declared input is zero.
+        for (fastcall, code, good_delta, bad_delta) in [
+            (false, b"\x8b\x44\x24\x04\x85\xc0\x74\x03\xc2\x08\x00\xc2\x04\x00".to_vec(), 12u64, 8u64),
+            (true, b"\x89\xc8\x85\xc0\x74\x03\xc2\x04\x00\xc2\x08\x00".to_vec(), 8, 12),
+        ] {
+            let session = windows_i386_leaf_session(.Some(windows_i386_machine_prototype(fastcall)), .Some((0, code.clone())))?
+            let inputs: Vec<u64> = if fastcall { [1, 7, 5] } else { [1, 7] }
+            assert windows_i386_machine_run(session, code.len(), fastcall, inputs)? == (1, good_delta)
+            inputs[0] = 0
+            assert windows_i386_machine_run(session, code.len(), fastcall, inputs)? == (0, bad_delta)
+            windows_i386_leaf_refusal(mut session, "integer leaf instructions", code.len())?
+            let refusal = (try session.ir_snapshot("0x401530", .Lift)).err() ?? fail NotFound {}
+            assert refusal.reason == .CannotDecompile
+        }
+    } }
+}
+
+test "Windows i386 machine branching leaf refuses rejoined cleanup paths" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // Both paths reach the same RET. The two-path proof only admits disjoint arms.
+        let code = b"\x89\xc8\x85\xc0\x74\x02\x89\xd0\xc2\x04\x00"
+        let session = windows_i386_leaf_session(.Some(windows_i386_machine_prototype(true)), .Some((0, code.to_vec())))?
+        assert windows_i386_machine_run(session, code.len(), true, [1, 7, 5])? == (7, 8)
+        assert windows_i386_machine_run(session, code.len(), true, [0, 7, 5])? == (0, 8)
+        windows_i386_leaf_refusal(mut session, "integer leaf instructions", code.len())?
+    } }
+}
+
+test "Windows i386 machine leaf recovery refuses weak and foreign entry declarations" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (fastcall, code) in [
+            (false, b"\x8b\x44\x24\x04\xc2\x08\x00".to_vec()),
+            (true, b"\x89\xc8\xc2\x04\x00".to_vec()),
+        ] {
+            let session = windows_i386_leaf_session(.None, .Some((0, code.clone())))?
+            let spec = (if fastcall { session.knowledge.windows_i386_fastcall } else { session.knowledge.convention }) ?? fail NotFound {}
+            let processor = session.knowledge.processor ?? fail NotFound {}
+            let engine = gutted.decompile.Decompiler.for_convention(processor, spec)?
+            let target = at(WINDOWS_I386_ADD)
+            let other = at(WINDOWS_I386_ADD + 0x10)
+            let prototype = windows_i386_machine_prototype(fastcall)
+            let foreign = gutted.model.Draft.new()
+            foreign.say(.Thunk { at: target, to: other })
+            foreign.say(.Prototype { at: other, prototype: prototype.clone() })
+            tell(mut session, PERSON, move foreign)
+            for weak in [false, true] {
+                if weak {
+                    let suggestion = gutted.model.Draft.new()
+                    suggestion.say(.Prototype { at: target, prototype: prototype.clone() })
+                    tell(mut session, ASSISTANT, move suggestion)
+                }
+                let warnings: Vec<gutted.decompile.Trouble> = []
+                let f = engine.at_stage(mut gutted.model.Lens.new(session.program), WINDOWS_I386_ADD, mut warnings, .Lift)
+                assert f.is_none() && warnings.any({ warning => warning.what.contains("explicit fixed") })
+            }
+            let exact = gutted.model.Draft.new()
+            exact.say(.Prototype { at: target, prototype: move prototype })
+            tell(mut session, PERSON, move exact)
+            let warnings: Vec<gutted.decompile.Trouble> = []
+            let f = engine.at_stage(mut gutted.model.Lens.new(session.program), WINDOWS_I386_ADD, mut warnings, .Lift)
+            assert f.is_some() && warnings.is_empty()
+        }
+    } }
+}

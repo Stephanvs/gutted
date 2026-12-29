@@ -1,32 +1,57 @@
 namespace gutted.decompile
 
-/// T1 BL has a signed, halfword-aligned displacement from the next instruction.
-/// Refuse wraparound and the distinct BLX encoding.
-priv fn thumb_bl_address(at: u64, bytes: [u8]) -> Option<u64> {
+/// BL uses the next instruction's address. BLX aligns that PC base down to a word.
+priv fn thumb_bl_address(at: u64, bytes: [u8], exchange: bool = false) -> Option<u64> {
     if bytes.len() != 4 || !thumb_leaf_address(at) || at > 0xffff_fffa { return .None }
     let word = arm_a32_word(bytes)
     let first = word & 0xffff
     let second = word >> 16
-    if first & 0xf800 != 0xf000 || second & 0xd000 != 0xd000 { return .None }
+    if first & 0xf800 != 0xf000 { return .None }
+    if exchange {
+        if second & 0xd001 != 0xc000 { return .None }
+    } else if second & 0xd000 != 0xd000 { return .None }
     let sign = first >> 10 & 1
     let i1 = 1 ^ (second >> 13 & 1) ^ sign
     let i2 = 1 ^ (second >> 11 & 1) ^ sign
     let encoded = sign << 24 | i1 << 23 | i2 << 22 | (first & 0x3ff) << 12 | (second & 0x7ff) << 1
-    let to = (at + 4).to_i64() + encoded.to_i64() - (sign << 25).to_i64()
-    if to < 0 || !thumb_leaf_address(to.to_u64()) { .None } else { .Some(to.to_u64()) }
+    let pc = if exchange { (at + 4) & ~3u64 } else { at + 4 }
+    let to = pc.to_i64() + encoded.to_i64() - (sign << 25).to_i64()
+    if to < 0 || (if exchange { !arm_a32_address(to.to_u64()) } else { !thumb_leaf_address(to.to_u64()) }) {
+        .None
+    } else { .Some(to.to_u64()) }
 }
 
-/// Keep the tagged link and direct call. Selecting Thumb in a Thumb BL is an identity.
-priv fn lower_thumb_bl(
-    p: gutted.processors.Processor, instruction: gutted.processors.Instruction, at: u64, bytes: [u8],
+/// Check the first instruction against the Thumb mode specified at the call target.
+priv fn thumb_call_target_context(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, at: u64,
+) -> Option<gutted.processors.Context> {
+    let context = thumb_leaf_context(mut lens, p, at, true)?
+    let bytes: [u8; 4] = [0; 4]
+    let count = lens.read(gutted.model.Address.new(at), mut bytes)
+    let width = thumb_leaf_width(bytes[..count])?
+    if !thumb_leaf_span(mut lens, at, width, context) || !thumb_it_outside(mut lens, at) { return .None }
+    .Some(move context)
+}
+
+/// Keep the tagged link and direct call. A BLX callee must prove the return to Thumb.
+priv fn lower_thumb_call(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, instruction: gutted.processors.Instruction,
+    at: u64, bytes: [u8], context: gutted.processors.Context,
     flow: gutted.processors.Flow, targets: [gutted.pcode.Address], mut code: gutted.pcode.Code, first: u32,
-) -> Option<u64> {
-    let target = thumb_bl_address(at, bytes)?
+) -> Option<(u64, bool)> {
+    let (target, exchange) = if thumb_bl_address(at, bytes) is .Some(target) { (target, false) }
+        else { (thumb_bl_address(at, bytes, true)?, true) }
     let next = at + 4
     let space = p.code_space()
-    if instruction.length() != 4 || !instruction.changes().is_empty() || flow.delay_slot != .None ||
-        flow.kind != .Call || flow.next != .Some(next) || targets != [.{ space, offset: target }] ||
+    if instruction.length() != 4 || flow.delay_slot != .None || flow.kind != .Call ||
+        flow.next != .Some(next) || targets != [.{ space, offset: target }] ||
         code.ops.len() != first.to_u64() + 4 { return .None }
+    let changes = instruction.changes()
+    if exchange {
+        let declared = arm_a32_context(mut lens, p, target, true)?
+        if !arm_blx_context_matches(p, changes, target, context, declared) ||
+            !immutable_leaf_code(mut lens, target, 4, 4) || never_returns(mut lens, target) { return .None }
+    } else if !changes.is_empty() || thumb_call_target_context(mut lens, p, target).is_none() { return .None }
     let lr = p.register_named("lr")?
     let tb = p.register_named("TB")?
     let link = code.ops[first]
@@ -39,14 +64,15 @@ priv fn lower_thumb_bl(
     let constant = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: 1 }
     let destination = gutted.pcode.Varnode { space, size: 4, offset: target }
     let switch_args = code.inputs(switch)
+    let mode_value = if exchange { 0u64 } else { 1 }
     if lr.size != 4 || tb.size != 1 || link.opcode != .IntOr || link.output != .Some(lr) ||
         code.inputs(link) != [.{ offset: next, ..constant }, constant] ||
-        mode.opcode != .Copy || mode.output != .Some(tb) || code.inputs(mode) != [.{ size: 1, ..constant }] ||
+        mode.opcode != .Copy || mode.output != .Some(tb) || code.inputs(mode) != [.{ offset: mode_value, size: 1, ..constant }] ||
         switch.opcode != .CallOther || switch.output.is_some() || switch_args.len() != 2 || switch_args[1] != tb ||
         switch_args[0].space != gutted.pcode.CONSTANT || switch_args[0].size != 4 ||
         p.user_operation(switch_args[0].offset) != .Some("setISAMode") ||
         call.opcode != .Call || call.output.is_some() || code.inputs(call) != [destination] { return .None }
     code.truncate(first.to_u64() + 1)
     code.push(.Call, call.address, 1, .None, [destination])
-    .Some(target)
+    .Some((target, exchange))
 }

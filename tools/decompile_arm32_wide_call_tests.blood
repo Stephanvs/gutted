@@ -1,0 +1,179 @@
+namespace gutted.tools.decompile
+
+priv const A32_WIDE_CALL_SITE: u64 = 0x1024
+priv const A32_WIDE_CALL_RETURN: u64 = 0x102c
+priv const A32_WIDE_CALL_TARGET: u64 = 0x1080
+priv const A32_WIDE_CALL_STACK: u64 = 0x8000
+priv const A32_WIDE_CALL_LINK: u64 = 0x3000
+priv const A32_WIDE_CALL_HOLE: u64 = 0xdeaf_beef
+
+@derive(Copy)
+priv enum A32WideCallCase { Aligned, MissingHigh, Misaligned, RegisterHole, StackPadding, UnknownWrite, MixedPointer, Predicated }
+
+priv fn a32_wide_call_fixture(scenario: A32WideCallCase) -> (gutted.model.Program, Vec<u8>) {
+    let frame = if scenario is .Misaligned { 12u32 } else { 16u32 }
+    let incoming = frame + 8
+    let bytes = a32_real_fp_bytes([
+        0xe92d_4010,                           // push {r4,lr}
+        0xe24d_d000 | frame,                   // sub sp,sp,#frame
+        0xe59d_c000 | incoming,                // ldr ip,[sp,#incoming]
+        0xe58d_c000,                           // str ip,[sp]
+        0xe59d_c000 | (incoming + 8),          // ldr ip,[sp,#incoming+8]
+        0xe58d_c008,                           // str ip,[sp,#8]
+        0xe59d_c000 | (incoming + 12),         // ldr ip,[sp,#incoming+12]
+        if scenario is .MissingHigh { 0xe1a0_0000 } else { 0xe58d_c00c }, // str ip,[sp,#12] or nop
+        if scenario is .UnknownWrite { 0xe581_0000 } else { 0xe1a0_0000 }, // str r0,[r1] or nop
+        0xeb00_0015,                           // bl 0x1080
+        0xe28d_d000 | frame,                   // add sp,sp,#frame
+        0xe8bd_8010,                           // pop {r4,pc}
+    ])
+    while bytes.len() < A32_WIDE_CALL_TARGET - 0x1000 { bytes.push(0) }
+    let body: Vec<u32> = match scenario {
+        .MixedPointer => [0xe1a0_0000, 0xe12f_ff1e], // mov r0,r0; bx lr
+        .Predicated => [0xe350_0000, 0x1020_0002, 0xe12f_ff1e], // cmp r0,#0; eorne r0,r0,r2; bx lr
+        _ => [
+            if scenario is .StackPadding { 0xe59d_c004 } else { 0xe59d_c000 }, // ldr ip,[sp,#4] or ldr ip,[sp]
+            0xe020_000c, // eor r0,r0,ip
+            if scenario is .RegisterHole { 0xe020_0001 } else { 0xe020_0002 }, // eor r0,r0,r1 or eor r0,r0,r2
+            0xe080_0003, // add r0,r0,r3
+            0xe59d_c008, // ldr ip,[sp,#8]
+            0xe020_000c, // eor r0,r0,ip
+            0xe59d_c00c, // ldr ip,[sp,#12]
+            0xe080_000c, // add r0,r0,ip
+            0xe12f_ff1e, // bx lr
+        ],
+    }
+    bytes.append_copy(a32_real_fp_bytes(body))
+    let signature = a32_link_certificate_signature(4)
+    signature.parameters[1].of = .Integer { size: 8, signed: false }
+    signature.parameters[3].of = .Integer { size: 8, signed: true }
+    if scenario is .MixedPointer {
+        let pointer = gutted.model.Type.Pointer(.Void)
+        signature.parameters[0].of = pointer.clone()
+        signature.result = move pointer
+    }
+    let program = a32_mode_program(bytes.clone(), [
+        a32_mode_fact(0x1000, 0), a32_mode_fact(A32_WIDE_CALL_TARGET, 0),
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: signature.clone() },
+        .Prototype { at: gutted.model.Address.new(A32_WIDE_CALL_TARGET), prototype: move signature },
+    ])
+    (move program, move bytes)
+}
+
+priv fn a32_wide_call_registers(words: [u64]) -> [u64; 4] {
+    [words[0], A32_WIDE_CALL_HOLE, words[1] & 0xffff_ffff, words[1] >> 32]
+}
+
+priv fn a32_wide_call_stack(words: [u64]) -> [u64; 4] {
+    [words[2], A32_WIDE_CALL_HOLE, words[3] & 0xffff_ffff, words[3] >> 32]
+}
+
+priv fn a32_wide_call_inputs(
+    d: gutted.decompile.Decompiler, f: gutted.ir.Function, words: [u64], stack: u64, link: u64, mut world: gutted.ir.World,
+) -> Vec<u64> {
+    let registers = a32_wide_call_registers(words)
+    let cells = a32_wide_call_stack(words)
+    for i in 0u64..4 { world.store(stack + i * 4, 4, cells[i]) }
+    [match input {
+        .Parameter(index) => words[index],
+        .StackPointer => stack,
+        .Stack(offset) => world.load(stack.wrapping_add(offset.to_u64()), 8),
+        .Register(offset) if d.convention.link_register == .Some(offset) => link,
+        .Register(offset) => if d.convention.arguments.find_index({ reg => reg == offset }) is .Some(i) { registers[i] } else { 0x0123_4567u64 },
+    } for input in f.inputs]
+}
+
+priv fn a32_wide_call_machine(
+    p: gutted.processors.Processor, bytes: [u8], words: [u64], expected: u64,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 0)
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    let registers = a32_wide_call_registers(words)
+    let cells = a32_wide_call_stack(words)
+    for i in 0u64..4 {
+        let reg = p.register_named("r$i") ?? fail NotFound {}
+        e.state.set(reg, registers[i])?
+        e.state.set(.{ space, offset: A32_WIDE_CALL_STACK + i * 4, size: 4 }, cells[i])?
+    }
+    e.state.set(r4, 0x0123_4567)?
+    e.state.set(sp, A32_WIDE_CALL_STACK)?
+    e.state.set(lr, A32_WIDE_CALL_LINK)?
+    // Arithmetic and logical shifts read the incoming carry and overflow flags.
+    for name in ["CY", "OV"] { e.state.set(p.register_named(name) ?? fail NotFound {}, 0)? }
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(A32_WIDE_CALL_TARGET)
+    assert e.run(p, 32) == .Finished && e.state.get(lr) == .Some(A32_WIDE_CALL_SITE + 4)
+    assert e.state.get(sp) == .Some(A32_WIDE_CALL_STACK - 24)
+    for i in 0u64..4 {
+        let reg = p.register_named("r$i") ?? fail NotFound {}
+        assert e.state.get(reg) == .Some(registers[i])
+        if i != 1 { assert e.state.get(.{ space, offset: A32_WIDE_CALL_STACK - 24 + i * 4, size: 4 }) == .Some(cells[i]) }
+    }
+    e.finish_at(A32_WIDE_CALL_LINK)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 0
+    assert e.state.get(r0) == .Some(expected) && e.state.get(r4) == .Some(0x0123_4567) && e.state.get(sp) == .Some(A32_WIDE_CALL_STACK)
+    assert e.state.get(.{ space, offset: A32_WIDE_CALL_STACK - 4, size: 4 }) == .Some(A32_WIDE_CALL_LINK)
+}
+
+test "A32 wide local call preserves the saved link across aligned register and stack pairs" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            let (program, bytes) = a32_wide_call_fixture(.Aligned)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            let leaf = d.at_stage(mut gutted.model.Lens.new(program), A32_WIDE_CALL_TARGET, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty() && f.calls.len() == 1
+            let call = register_call_instruction(f, A32_WIDE_CALL_SITE) ?? fail NotFound {}
+            assert f.calls[0].target == .Some(A32_WIDE_CALL_TARGET) && f.calls[0].preserved_frame_from == .Some(-8)
+            assert [f.width(arg) for arg in f.args(call)] == [4u8, 8, 4, 8]
+            assert f.blocks.any({ block => block.end is .Return { .. } && f.first_address(block.end_origin) == .Some(A32_WIDE_CALL_RETURN) })
+            for words in [
+                [0x1289_2c45u64, 0x6ab7_cde8_55aa_9076, 0x8080_107e, 0xffcc_aac5_0011_4fa2],
+                [0xffff_ffffu64, 0xffff_0000_1234_5678, 0x4000_f380, 0x8000_0042_7777_5555],
+            ] {
+                let register_result = ((words[0] ^ words[2] ^ (words[1] & 0xffff_ffff)) + (words[1] >> 32)) & 0xffff_ffff
+                let expected = ((register_result ^ (words[3] & 0xffff_ffff)) + (words[3] >> 32)) & 0xffff_ffff
+                let world = gutted.ir.World.new()
+                world.counted.insert(A32_WIDE_CALL_TARGET, [4, 8, 4, 8])
+                let inputs = a32_wide_call_inputs(d, f, words, A32_WIDE_CALL_STACK, A32_WIDE_CALL_LINK, mut world)
+                let outcome = f.run(inputs, mut world, 32)
+                assert world.calls.len() == 1 && world.calls[0].arguments == words
+                assert outcome == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+                let leaf_world = gutted.ir.World.new()
+                let leaf_inputs = a32_wide_call_inputs(d, leaf, world.calls[0].arguments, A32_WIDE_CALL_STACK - 24,
+                    A32_WIDE_CALL_SITE + 4, mut leaf_world)
+                assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(expected))
+                a32_wide_call_machine(p, bytes, words, expected)?
+            }
+        }
+    } }
+}
+
+test "A32 wide local call refuses invalid stack words registers and leaf forms" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for scenario in [A32WideCallCase.MissingHigh, .Misaligned, .RegisterHole, .StackPadding, .UnknownWrite, .MixedPointer, .Predicated] {
+                let (program, _) = a32_wide_call_fixture(scenario)
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+                assert f.faults().is_empty() && f.calls.len() == 1 && f.calls[0].target == .Some(A32_WIDE_CALL_TARGET)
+                assert f.calls[0].preserved_frame_from.is_none()
+                assert troubles == [gutted.decompile.Trouble { at: A32_WIDE_CALL_RETURN, what: "the ARM transfer does not have a proved return destination" }]
+                assert f.blocks.any({ block => block.end is .Stop }) && f.blocks.all({ block => !(block.end is .Return { .. }) })
+            }
+        }
+    } }
+}

@@ -1,17 +1,29 @@
 namespace gutted.decompile
 
 @derive(Copy, Eq)
-priv enum I386Word { Absent, Raw(u8), Text }
+priv enum I386Word { Absent, Raw(u16), Text }
 
-priv fn i386_word_count(word: I386Word) -> u64 {
-    match word { .Absent => 0, .Raw(count) => count.to_u64(), .Text => 1 }
+/// The four nibbles describe the exact low-byte width of each witnessed slot.
+priv fn i386_word_width(word: I386Word, at: u64) -> u8 {
+    if at >= 4 { return 0 }
+    match word {
+        .Absent => 0,
+        .Text => if at == 0 { 4 } else { 0 },
+        .Raw(widths) => ((widths >> (at * 4).to_u16()) & 0xf).to_u8(),
+    }
 }
 
-/// Positive evidence only: up to four live full entry-stack words, starting
-/// at the first word without gaps. This is neither a prototype nor an arity.
-priv fn consumed_i386_word_count(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> u8 {
+priv fn i386_word_count(word: I386Word) -> u64 {
+    let count = 0u64
+    while count < 4 && i386_word_width(word, count) != 0 { count += 1 }
+    count
+}
+
+/// Positive evidence only: up to four live entry-stack inputs starting at the
+/// first word without gaps. Narrow inputs retain their original widths.
+priv fn consumed_i386_word_widths(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> u16 {
     let (live, _) = f.live_values(f.order())
-    let seen = [false, false, false, false]
+    let seen = [0u8, 0, 0, 0]
     for id in live {
         if !lens.step() { return 0 }
         let value = f.values[id.index]
@@ -19,18 +31,56 @@ priv fn consumed_i386_word_count(mut lens: gutted.model.Lens, f: gutted.ir.Funct
         if !(value.op is .Input) { continue }
         let .Stack(offset) = f.inputs[value.number] else { continue }
         if offset < 4 { continue }
-        if offset > 16 || offset % 4 != 0 || value.width != 4 { return 0 }
-        seen[((offset - 4) / 4).to_u64()] = true
+        if offset > 16 || offset % 4 != 0 || !(value.width is 1 | 2 | 4) { return 0 }
+        let at = ((offset - 4) / 4).to_u64()
+        seen[at] = std.num.max(seen[at], value.width)
     }
-    let count = 0u8
+    let widths = 0u16
     let gap = false
-    for found in seen {
-        if found {
+    for at in 0..4u64 {
+        if seen[at] != 0 {
             if gap { return 0 }
-            count += 1
+            widths |= seen[at].to_u16() << (at * 4).to_u16()
         } else { gap = true }
     }
-    count
+    widths
+}
+
+/// Promotion may widen an input to include bytes preceding a high-byte load.
+/// For a mixed-width witness require an exact low-part load for every word.
+/// Reject writes or shifted accesses that overlap a narrow word.
+priv fn i386_narrow_reads(mut lens: gutted.model.Lens, f: gutted.ir.Function, widths: u16) -> bool {
+    let word = I386Word.Raw(widths)
+    let matched = [false, false, false, false]
+    let narrow = false
+    for at in 0..i386_word_count(word) {
+        if i386_word_width(word, at) < 4 { narrow = true }
+    }
+    if !narrow { return true }
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            if !lens.step() { return false }
+            if f.op(id) is .Call | .Named { return false }
+            let bytes = memory_access_width(f, id) ?? continue
+            let offset = frame_offset(f, f.arg(id, 0)) ?? {
+                if f.op(id) == .Store { return false }
+                continue
+            }
+            if offset >= 20 || offset < -16 { continue }
+            let end = offset + bytes.to_i64()
+            for at in 0..i386_word_count(word) {
+                let size = i386_word_width(word, at)
+                let start = 4 + at.to_i64() * 4
+                if offset >= start + 4 || end <= start { continue }
+                if size < 4 && (f.op(id) != .Load || offset != start || bytes > size) { return false }
+                if f.op(id) == .Load && offset == start && bytes == size { matched[at] = true }
+            }
+        }
+    }
+    for at in 0..i386_word_count(word) {
+        if !matched[at] { return false }
+    }
+    true
 }
 
 /// Inspect the callee without following further calls. A format can expose
@@ -48,6 +98,7 @@ priv fn consumed_i386_word(
     for pass in 0..2 {
         let .Some((f, _)) = lift(mut lens, p, abi, target, jumps, extra, .Discover(2048), .None, mut troubles, false, false, resolved) else { return .Absent }
         if !troubles.is_empty() || lens.is_exhausted() { return .Absent }
+        let before = f.clone().simplify(rules)
         let .Some(promoted) = stack_stages(move f, abi, rules, mut saved, mut troubles, .Final, mut shown) else { return .Absent }
         note_missing_code(promoted, mut troubles)
         if !troubles.is_empty() || lens.is_exhausted() || i386_probe_switch(mut lens, promoted, mut jumps, switch_size_limit) { return .Absent }
@@ -55,9 +106,9 @@ priv fn consumed_i386_word(
             extra = variadic_layouts(mut lens, promoted, abi)
             if !extra.is_empty() { continue }
         }
-        let count = consumed_i386_word_count(mut lens, promoted)
-        if count == 0 { return .Absent }
-        return if count == 1 && consumes_i386_string_word(mut lens, promoted) { .Text } else { .Raw(count) }
+        let widths = consumed_i386_word_widths(mut lens, promoted)
+        if widths == 0 || !i386_narrow_reads(mut lens, before, widths) { return .Absent }
+        return if widths == 4 && consumes_i386_string_word(mut lens, promoted) { .Text } else { .Raw(widths) }
     }
     .Absent
 }
@@ -89,7 +140,10 @@ priv fn consumed_i386_calls(
     for site in calls {
         if !lens.step() { return Map.new() }
         let .Some(target) = site.target else { continue }
-        if site.is_jump || target == f.address || duplicates.contains(site.instruction) || resolved.lookup(site.instruction).is_some() { continue }
+        if site.is_jump || target == f.address || duplicates.contains(site.instruction) { continue }
+        if resolved.lookup(site.instruction) is .Some(expected) {
+            if resolved.len() != 1 || expected != target { continue }
+        }
         let at = gutted.model.Address.new(target)
         if !lens.function_at(at) || prototype_at(mut lens, at).is_some() { continue }
         let mapped = lens.region_at(at) ?? continue
@@ -149,7 +203,9 @@ priv fn proved_i386_word(mut lens: gutted.model.Lens, f: gutted.ir.Function, roo
 }
 
 /// Fail closed if any site or dependency cannot be proved within the budget.
-priv fn proved_i386_words(mut lens: gutted.model.Lens, f: gutted.ir.Function, sites: Map<u64, I386Word>) -> bool {
+priv fn proved_i386_words(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, sites: Map<u64, I386Word>, indirect: Option<u64> = .None,
+) -> bool {
     let seen: Set<u64> = Set.new()
     let ok = true
     for block in f.order() {
@@ -160,9 +216,12 @@ priv fn proved_i386_words(mut lens: gutted.model.Lens, f: gutted.ir.Function, si
             let site = f.calls[value.number]
             let word = sites.lookup(site.instruction) ?? continue
             let args = f.args(id)
-            if !seen.insert(site.instruction) || args.len() != i386_word_count(word) { ok = false; break }
-            for arg in args {
-                if f.width(arg) != 4 || !proved_i386_word(mut lens, f, arg) { ok = false; break }
+            let first = if indirect == .Some(site.instruction) && site.target.is_none() { 1u64 } else { 0u64 }
+            if site.target.is_none() && first == 0 || !seen.insert(site.instruction) ||
+                args.len() != first + i386_word_count(word) { ok = false; break }
+            for at in 0..i386_word_count(word) {
+                let arg = args[first + at]
+                if f.width(arg) != i386_word_width(word, at) || !proved_i386_word(mut lens, f, arg) { ok = false; break }
             }
             if !ok { break }
         }
@@ -170,6 +229,108 @@ priv fn proved_i386_words(mut lens: gutted.model.Lens, f: gutted.ir.Function, si
     }
     if seen.len() != sites.len() { ok = false }
     ok && !lens.is_exhausted()
+}
+
+/// Check the raw synthetic argument reads against their reaching stores before
+/// stack promotion. A partial write, opaque write or uncertified call is a
+/// barrier. In pair-recovery mode only the two synthetic reads are redirected;
+/// real memory transfers, including wide transfers, remain unchanged.
+priv fn i386_raw_witness(
+    mut lens: gutted.model.Lens, move f: gutted.ir.Function, sites: Map<u64, I386Word>,
+    indirect: Option<u64>, recover_pair: bool,
+) -> Option<gutted.ir.Function> {
+    let needed = indirect.is_some() || recover_pair
+    for at in sites.keys_view() {
+        let word = sites.lookup(at) ?? return .None
+        for i in 0..i386_word_count(word) { if i386_word_width(word, i) < 4 { needed = true } }
+    }
+    if !needed { return .Some(move f) }
+    if recover_pair {
+        // Register lifting creates a separate, effect-free entry block before
+        // the first decoded instruction. Admit only that straight-line shape.
+        if sites.len() != 1 || f.blocks.len() != 2 || indirect.is_some() { return .None }
+        let entry = f.blocks[gutted.ir.ENTRY.index]
+        let .Jump(body) = entry.end else { return .None }
+        if !entry.before.is_empty() || !entry.effects.is_empty() || !entry.phis.is_empty() ||
+            body.index != 1 || f.blocks[body.index].before != [gutted.ir.ENTRY] ||
+            !(f.blocks[body.index].end is .Return { .. }) { return .None }
+    }
+    let offsets = lift_stack_addresses(f, 4)
+    if recover_pair && !private_link_slot(f, offsets, []) { return .None }
+    let uses: Vec<u32> = if recover_pair { count_uses(f) } else { [] }
+    let budget = MOST_INSTRUCTIONS
+    let guarded: Set<u64> = Set.new()
+    let pair_call: Option<gutted.ir.ValueId> = .None
+    let redirects: Vec<(gutted.ir.ValueId, gutted.ir.ValueId)> = []
+    for block in f.order() {
+        let effects = f.blocks[block.index].effects
+        for at in 0..effects.len() {
+            if !lens.step() { return .None }
+            let call = effects[at]
+            if f.op(call) != .Call { continue }
+            let site = f.calls[f.values[call.index].number]
+            let word = sites.lookup(site.instruction) ?? continue
+            let narrow = false
+            for i in 0..i386_word_count(word) { if i386_word_width(word, i) < 4 { narrow = true } }
+            if !narrow && indirect != .Some(site.instruction) && !recover_pair { continue }
+            if !guarded.insert(site.instruction) { return .None }
+            if recover_pair {
+                if site.target.is_none() || site.is_jump || word != .Raw(0x44) || pair_call.is_some() { return .None }
+                pair_call = .Some(call)
+            }
+            let first = if site.target.is_none() && indirect == .Some(site.instruction) { 1u64 } else { 0u64 }
+            if site.target.is_none() && first == 0 { return .None }
+            let args = f.args(call)
+            if args.len() != first + i386_word_count(word) { return .None }
+            let previous: Option<i64> = .None
+            for i in 0..i386_word_count(word) {
+                if !lens.step() { return .None }
+                let read = f.settled(args[first + i])
+                let width = i386_word_width(word, i)
+                if f.op(read) != .Load || f.width(read) != width || retains_memory_access(f, read) { return .None }
+                if recover_pair && (uses[read.index] != 1 ||
+                    f.addresses(f.values[read.index].source_origin()) != [site.instruction]) { return .None }
+                let address = f.settled(f.arg(read, 0))
+                if f.width(address) != 4 { return .None }
+                let .At(slot) = offsets[address.index] else { return .None }
+                if slot < -I386_FRAME_LIMIT || slot > -width.to_i64() { return .None }
+                if recover_pair {
+                    if i == 0 && (slot > -8 || slot % 4 != 0) { return .None }
+                    if i == 1 && previous != .Some(slot - 4) { return .None }
+                    previous = .Some(slot)
+                }
+                let store = reaching_stack_store(f, offsets, block, at, slot, width, mut budget, Set.new(), !recover_pair) ?? return .None
+                if retains_memory_access(f, store) { return .None }
+                // A containing store at an earlier address is not proof on
+                // i386: its single wide access can cross address zero while
+                // this separately addressed load wraps to zero independently.
+                let written = f.arg(store, 0)
+                if f.width(written) != 4 || offsets[written.index] != .At(slot) { return .None }
+                if recover_pair {
+                    let source = f.arg(store, 1)
+                    if f.width(source) != 4 { return .None }
+                    redirects.push((read, source))
+                }
+            }
+        }
+    }
+    for at in sites.keys_view() {
+        let word = sites.lookup(at) ?? return .None
+        let narrow = false
+        for i in 0..i386_word_count(word) { if i386_word_width(word, i) < 4 { narrow = true } }
+        if (narrow || indirect == .Some(at) || recover_pair) && !guarded.contains(at) { return .None }
+    }
+    if lens.is_exhausted() { return .None }
+    if recover_pair {
+        if redirects.len() != 2 || redirects[0].0 == redirects[1].0 { return .None }
+        let removed = [redirects[0].0, redirects[1].0]
+        // Only this call uses the synthetic reads. Leave the other loads and
+        // their scheduling intact, with no pending SSA redirects.
+        f.set_args(pair_call?, [redirects[0].1, redirects[1].1])
+        for block in f.order() { f.blocks[block.index].effects.retain({ id => id != removed[0] && id != removed[1] }) }
+        if !f.faults().is_empty() { return .None }
+    }
+    .Some(move f)
 }
 
 /// Try the same caller with the witnessed argument words at each selected site.
@@ -181,10 +342,49 @@ priv fn lift_consumed_i386(
     wide_stack: [WideStack], i386_stack: [I386StackArgument], switch_size_limit: u64,
 ) -> Option<(gutted.ir.Function, Vec<i64>, Vec<Trouble>, Vec<(str, gutted.ir.Function)>)> {
     if sites.is_empty() || lens.is_exhausted() { return .None }
+    // Re-lift the selected computed call as computed, while adding exactly the
+    // same stack reads. This retains the real pointer operand and call clobbers.
+    // Check the pointer again after stack promotion, before accepting the
+    // resolved lift. Only one selected resolved site is supported per probe.
+    let indirect: Option<(u64, u64)> = .None
+    for at in sites.keys_view() {
+        if resolved.lookup(at) is .Some(target) {
+            if indirect.is_some() || resolved.len() != 1 { return .None }
+            indirect = .Some((at, target))
+        }
+    }
+    if indirect is .Some((at, target)) {
+        let calls = resolved.clone()
+        let _ = calls.remove(at)
+        let probe_issues: Vec<Trouble> = []
+        let (raw, alternatives) = lift(mut lens, p, abi, address, jumps, extra, .Decompile(.None), entry,
+            mut probe_issues, keep_reads, keep_divisions, calls, sites)?
+        if !alternatives.is_empty() || !probe_issues.is_empty() || lens.is_exhausted() { return .None }
+        let raw = i386_raw_witness(mut lens, move raw, sites, .Some(at), false)?
+        let probe_slots: Vec<i64> = []
+        let probe_stages: Vec<(str, gutted.ir.Function)> = []
+        let probe = stack_stages(move raw, home, rules, mut probe_slots, mut probe_issues, .Final, mut probe_stages,
+            wide_stack, i386_stack)?
+        note_missing_code(probe, mut probe_issues)
+        if !probe_issues.is_empty() || !proved_i386_words(mut lens, probe, sites, .Some(at)) { return .None }
+        let targets = constant_call_targets(mut lens, probe, abi)
+        if targets.lookup(at) != .Some(target) || lens.is_exhausted() { return .None }
+        let check = jumps.clone()
+        if i386_probe_switch(mut lens, probe, mut check, switch_size_limit) { return .None }
+    }
     let issues: Vec<Trouble> = []
     let (lifted, alternatives) = lift(mut lens, p, abi, address, jumps, extra, .Decompile(.None), entry,
         mut issues, keep_reads, keep_divisions, resolved, sites)?
     if !alternatives.is_empty() || lens.is_exhausted() { return .None }
+    let indirect_at: Option<u64> = if indirect is .Some((at, _)) { .Some(at) } else { .None }
+    let lifted = i386_raw_witness(mut lens, move lifted, sites, indirect_at, false)?
+    let original: Option<gutted.ir.Function> = .None
+    if indirect_at.is_none() && sites.len() == 1 {
+        for at in sites.keys_view() {
+            if sites.lookup(at) == .Some(I386Word.Raw(0x44)) { original = .Some(lifted.clone()) }
+        }
+    }
+    let lift_issues = issues.clone()
     let slots: Vec<i64> = []
     let shown: Vec<(str, gutted.ir.Function)> = []
     let promoted = stack_stages(move lifted, home, rules, mut slots, mut issues, stages, mut shown, wide_stack, i386_stack)?
@@ -192,7 +392,20 @@ priv fn lift_consumed_i386(
         promoted.inputs.any({ input => input is .Stack(_) }) && promoted.values.any({ v => v.access == .PreserveRead }) {
         mark_volatile_parameters(mut lens, mut promoted, abi)
     }
-    if !proved_i386_words(mut lens, promoted, sites) { return .None }
+    if !proved_i386_words(mut lens, promoted, sites) {
+        if lens.is_exhausted() { return .None }
+        let .Some(original) = move original else { return .None }
+        let alternate = i386_raw_witness(mut lens, move original, sites, .None, true)?
+        slots.clear()
+        shown.clear()
+        issues = move lift_issues
+        promoted = stack_stages(move alternate, home, rules, mut slots, mut issues, stages, mut shown, wide_stack, i386_stack)?
+        if entry is .Some(bound) && bound.arguments.any({ item => item.0 is .Stack(_) }) &&
+            promoted.inputs.any({ input => input is .Stack(_) }) && promoted.values.any({ v => v.access == .PreserveRead }) {
+            mark_volatile_parameters(mut lens, mut promoted, abi)
+        }
+        if !proved_i386_words(mut lens, promoted, sites) { return .None }
+    }
     let check = jumps.clone()
     if i386_probe_switch(mut lens, promoted, mut check, switch_size_limit) { return .None }
     .Some((move promoted, move slots, move issues, move shown))

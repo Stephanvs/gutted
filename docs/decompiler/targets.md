@@ -17,9 +17,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Apple Silicon](#apple-silicon) | 7 | 2 |
 | [Linux ARM64](#linux-arm64) | 12 | 6 |
 | [Windows ARM64](#windows-arm64) | 5 | 7 |
-| [Linux i386](#linux-i386) | 8 | 2 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 3 |
-| [Linux ARM32](#linux-arm32) | 7 | 0 |
+| [Linux i386](#linux-i386) | 9 | 8 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 5 |
+| [Linux ARM32](#linux-arm32) | 10 | 8 |
 
 ## Shared analysis and rendering
 
@@ -324,6 +324,18 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [x87-stack](features.tsv#L196) | [Tracks the occupied x87 slots before and after each decoded instruction](../../tools/decompile_i386_x87_depth_tests.blood#L3) | One block with a known packed entry state |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Leaves an incomplete outgoing word out of a tentative argument list](../../tools/decompile_i386_consumed_tests.blood#L272) | A second argument with only part of its slot written |
 | [x87-stack](features.tsv#L196) | **Refused** [Stops assigning depths after an unsupported state change or a stack fault](../../tools/decompile_i386_x87_depth_tests.blood#L29) | Includes MMX instructions, underflow and overflow |
+| [parameter-recovery](features.tsv#L150) | [Keeps narrow arguments witnessed through a balanced local callee](../../tools/decompile_i386_narrow_consumed_tests.blood#L3) | GCC cdecl, incomplete signature retains a warning |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects shifted entry reads and callee writes as narrow witnesses](../../tools/decompile_i386_narrow_consumed_tests.blood#L37) | Local callee proof |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Stops narrow witnesses at earlier calls and unknown stores](../../tools/decompile_i386_narrow_consumed_tests.blood#L88) | Unknown local call arguments |
+| [indirect-calls](features.tsv#L162) | [Retains and rechecks an argument witness for a resolved local indirect call](../../tools/decompile_i386_indirect_witness_tests.blood#L3) | Resolved local target with a checked stack witness |
+| [indirect-calls](features.tsv#L162) | **Refused** [Leaves dynamic or call-clobbered indirect targets unresolved](../../tools/decompile_i386_indirect_witness_tests.blood#L33) | Local indirect-call fixture |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects different predecessor stores as a unique narrow argument witness](../../tools/decompile_i386_predecessor_witness_tests.blood#L3) | The witness requires one reaching store |
+| [parameter-recovery](features.tsv#L150) | [Accepts a common dominating store as a narrow argument witness](../../tools/decompile_i386_predecessor_witness_tests.blood#L32) | The witness requires one reaching store |
+| [x87-stack](features.tsv#L196) | [Preserves ordered and unordered selection through an x87 conditional move](../../tools/decompile_i386_x87_fcmov_depth_tests.blood#L43) | Finite exact ST0 results, signed zero and NaN selection also exercised |
+| [parameter-recovery](features.tsv#L150) | [Recovers two stack arguments without splitting a live eight-byte load](../../tools/decompile_i386_adjacent_words_tests.blood#L19) | One direct call with separate full-word stores |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects a high word that can wrap independently of a wide store](../../tools/decompile_i386_narrow_store_wrap_tests.blood#L26) | 32-bit stack addresses near zero |
+| [extended-floats](features.tsv#L199) | [Checks the significand and exponent on the same incoming branch](../../tools/decompile_i386_x87_split_return_tests.blood#L3) | A decoded shared ST0 return |
+| [x87-stack](features.tsv#L196) | **Refused** [Rejects a conditional move with an empty source or destination](../../tools/decompile_i386_x87_fcmov_depth_tests.blood#L3) | Tracked x87 stack depth |
 
 ## Windows x86 (32-bit)
 
@@ -333,7 +345,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-x86](features.tsv#L223) | [Recovers an explicitly declared cdecl integer addition in C and IR](../../core/requests/windows_i386_leaf_tests.blood#L35) | PE32 add with two incoming stack words and a matched EBP frame |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines unsupported conventions, variadic declarations and uncertain sizes](../../core/requests/windows_i386_storage_tests.blood#L58) | No generic slot guesses after an unknown argument |
 | [target-x86](features.tsv#L223) | **Refused** [Rejects a GCC layout relabeled with the wrong machine metadata](../../tools/decompile_i386_convention_tests.blood#L44) | The default Windows specification alone does not establish cdecl |
-| [target-x86](features.tsv#L223) | **Refused** [Refuses a cdecl leaf with callee cleanup, a nested call or an incomplete frame](../../core/requests/windows_i386_leaf_tests.blood#L79) | A bounded straight-line instruction subset |
+| [target-x86](features.tsv#L223) | **Refused** [Refuses a cdecl leaf with callee cleanup, a nested call or an incomplete frame](../../core/requests/windows_i386_leaf_tests.blood#L139) | A bounded straight-line instruction subset |
+| [target-x86](features.tsv#L223) | [Decompiles an explicitly declared stdcall leaf with a callee-pop return](../../core/requests/windows_i386_stdcall_leaf_tests.blood#L48) | PE32 fixed signature and matching cleanup |
+| [target-x86](features.tsv#L223) | [Uses ECX and EDX for a fastcall leaf and pops its stack argument](../../core/requests/windows_i386_fastcall_leaf_tests.blood#L11) | Validated named compiler register bank |
+| [target-x86](features.tsv#L223) | **Refused** [Declines wrong cleanup and undeclared arguments in a fastcall leaf](../../core/requests/windows_i386_fastcall_leaf_tests.blood#L43) | Bounded PE32 leaf subset |
+| [target-x86](features.tsv#L223) | [Compares lifted stdcall and fastcall leaves against machine execution](../../core/requests/windows_i386_leaf_machine_tests.blood#L65) | Fixed PE32 leaf fixtures |
+| [target-x86](features.tsv#L223) | [Verifies cleanup independently on both forward paths](../../core/requests/windows_i386_leaf_machine_tests.blood#L83) | TEST EAX,EAX followed by a short JZ or JNZ |
+| [target-x86](features.tsv#L223) | **Refused** [Declines paths that rejoin before cleanup](../../core/requests/windows_i386_leaf_machine_tests.blood#L124) | The two return paths must stay disjoint |
+| [target-x86](features.tsv#L223) | [Accepts a bare stdcall return for an empty argument list](../../core/requests/windows_i386_stdcall_leaf_tests.blood#L68) | A fixed PE32 integer declaration |
 
 ## Linux ARM32
 
@@ -349,6 +368,24 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-arm](features.tsv#L225) | [Uses ELF mapping symbols to reject A32 branch targets in Thumb code or data in executable and relocatable images](../../tools/decompile_arm32_elf_mapping_tests.blood#L98) | Little-endian fixture with A32 source branches |
 | [vector-lanes](features.tsv#L106) | [Preserves independent 32-bit lane wraparound and the selected lane of an A32 D-register store](../../tools/decompile_arm32_neon_tests.blood#L102) | Two D-register operations under the base calling convention |
 | [volatile-memory](features.tsv#L60) | [Preserves the address, width, value and order of a Thumb volatile load and store across IR stages](../../tools/decompile_thumb_checker_tests.blood#L249) | One 32-bit volatile pointer under the base calling convention |
+| [indirect-return](features.tsv#L29) | [Calls a declared Thumb leaf from A32 and resumes in A32](../../tools/decompile_arm32_blx_tests.blood#L132) | Validated local call and saved-link proof |
+| [indirect-return](features.tsv#L29) | **Refused** [Rejects contradictory target spans or an unproved continuation](../../tools/decompile_arm32_blx_tests.blood#L163) | A32-to-Thumb local calls |
+| [indirect-return](features.tsv#L29) | [Returns through a saved link across a narrow declared local call](../../tools/decompile_arm32_narrow_call_tests.blood#L94) | Register and stack argument extension must be proven |
+| [indirect-return](features.tsv#L29) | **Refused** [Declines wrong extension or incomplete stack preparation](../../tools/decompile_arm32_narrow_call_tests.blood#L131) | Narrow A32 local calls |
+| [indirect-return](features.tsv#L29) | [Returns through the saved link across aligned wide register and stack pairs](../../tools/decompile_arm32_wide_call_tests.blood#L127) | Validated A32 local callee and fixed declarations |
+| [indirect-return](features.tsv#L29) | **Refused** [Declines invalid wide stack words, registers and callee shapes](../../tools/decompile_arm32_wide_call_tests.blood#L163) | Wide A32 local calls |
+| [indirect-return](features.tsv#L29) | [Calls an aligned A32 leaf from Thumb and restores the tagged link](../../tools/decompile_thumb_blx_tests.blood#L92) | Proved interworking and outgoing stack argument |
+| [indirect-return](features.tsv#L29) | **Refused** [Requires one reaching saved-link write across predecessors](../../tools/decompile_thumb_blx_alternate_saves_tests.blood#L3) | Distinct reaching saves remain unproved |
+| [soft-float-helpers](features.tsv#L84) | [Shows an imported unsigned integer to double conversion](../../tools/decompile_arm32_eabi_float_tests.blood#L3) | Validated ARM base PCS import and declared prototype, machine call remains in IR |
+| [soft-float-helpers](features.tsv#L84) | **Refused** [Keeps a float widening helper call when input or ABI evidence is insufficient](../../core/decompile/runtime_arm_eabi_f2d_tests.blood#L47) | Only proved normal binary32 values and signed zero are rewritten |
+| [indirect-return](features.tsv#L29) | **Refused** [Requires saved-link proof for compiler-style EABI helper calls](../../tools/decompile_arm32_eabi_proof_tests.blood#L3) | Imported helper identity alone does not prove a safe return |
+| [undefined-values](features.tsv#L66) | [Keeps a post-call warning when an EABI helper clobbers a caller-saved register](../../tools/decompile_arm32_eabi_clobber_tests.blood#L3) | Checks caller-saved versus preserved registers and import provenance |
+| [parameter-recovery](features.tsv#L150) | [Recovers a halfword between pairs across alignment gaps](../../tools/decompile_arm32_mixed_boundary_call_tests.blood#L135) | A32 base and VFP conventions with exact extension |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects a missing extension or a pair with a missing word](../../tools/decompile_arm32_mixed_boundary_call_tests.blood#L174) | The caller must supply every required word on all paths |
+| [multi-register-returns](features.tsv#L152) | [Carries both r0 and r1 through a call with a verified saved link](../../tools/decompile_arm32_pair_result_call_tests.blood#L78) | A local integer leaf returning 64 bits |
+| [multi-register-returns](features.tsv#L152) | **Refused** [Declines an unproved high result word](../../tools/decompile_arm32_pair_result_call_tests.blood#L114) | Includes hidden registers and undeclared stack inputs |
+| [soft-float-helpers](features.tsv#L84) | [Casts an exactly representable high integer to single precision](../../tools/decompile_arm32_eabi_i2f_exact_tests.blood#L3) | Known imported base-convention helper and exact value |
+| [indirect-return](features.tsv#L29) | [Recovers a pointer result with a constant offset from a declared argument](../../tools/decompile_arm32_pointer_call_tests.blood#L134) | A validated local leaf with a saved link |
 
 ## Reproduce the checks
 

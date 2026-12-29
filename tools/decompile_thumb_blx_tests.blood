@@ -1,0 +1,147 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_BLX_SITE: u64 = 0x1006
+priv const THUMB_BLX_NEXT: u64 = 0x100a
+priv const THUMB_BLX_RETURN: u64 = 0x100e
+priv const THUMB_BLX_TARGET: u64 = 0x1040
+
+@derive(Copy)
+priv enum ThumbBlxCase {
+    Returning, InferredMode, AmbiguousMode, HiddenData, NoReturnDeclaration, NoReturnBody,
+    UnknownReturn, UnalignedSp, Overwrite, UnbalancedCaller
+}
+
+priv fn thumb_blx_fixture(example: ThumbBlxCase) -> (gutted.model.Program, Vec<u8>) fails { NotFound } {
+    let unaligned = example is .UnalignedSp
+    let bytes = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        if unaligned { 0xb081 } else { 0xb082 }, // sub sp,#4 or #8
+        0x9200, // str r2,[sp]
+        0xf000, 0xe81c, // blx 0x1040 from 0x1006, where Align(PC,4) == 0x1008
+        if example is .Overwrite { 0x9003 } else { 0x3007 }, // str r0,[sp,#12] or adds r0,#7
+        if unaligned { 0xb001 } else if example is .UnbalancedCaller { 0xb003 } else { 0xb002 }, // add sp,#4, #12 or #8
+    ])
+    if example is .UnbalancedCaller { bytes.append_copy(arm_call_bound_thumb_bytes([0xf85d, 0xfb08])) } // ldr.w pc,[sp],#8
+    else { bytes.append_copy(arm_call_bound_thumb_bytes([0xbd10])) } // pop {r4,pc}
+    let caller_size = bytes.len()
+    while bytes.len() < THUMB_BLX_TARGET - 0x1000 { bytes.push(0) }
+    bytes.append_copy(a32_real_fp_bytes([
+        0xe59d_0000, // ldr r0,[sp]
+        if example is .NoReturnBody { 0xeaff_fffe } // b .
+        else if example is .UnknownReturn { 0xe12f_ff10 } // bx r0
+        else { 0xe12f_ff1e }, // bx lr
+    ]))
+    let target = gutted.model.Address.new(THUMB_BLX_TARGET)
+    let evidence: gutted.model.ModeEvidence = if example is .InferredMode { gutted.model.ModeEvidence.Inferred } else { .Specified }
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(0x1000, 1), a32_mode_fact(THUMB_BLX_TARGET, 0, evidence),
+        thumb_test_range(0x1000, caller_size, .Thumb),
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: arm_call_bound_prototype(4) },
+        .Prototype { at: target, prototype: arm_call_bound_prototype(5) },
+    ]
+    if example is .HiddenData { facts.push(thumb_test_range(THUMB_BLX_TARGET + 2, 2, .Data)) }
+    else { facts.push(thumb_test_range(THUMB_BLX_TARGET, 8, .A32)) }
+    if example is .NoReturnDeclaration { facts.push(.Returns { at: target, returns: false }) }
+    let program = a32_mode_program(bytes.clone(), move facts)
+    if example is .HiddenData | .AmbiguousMode {
+        let draft = gutted.model.Draft.new()
+        if example is .HiddenData { draft.say(thumb_test_range(THUMB_BLX_TARGET, 8, .A32)) }
+        else { draft.say(a32_mode_fact(THUMB_BLX_TARGET, 1)) }
+        let person = program.layer_of("person") ?? fail NotFound {}
+        let _ = program.absorb(person, .Whole, move draft)
+    }
+    (move program, move bytes)
+}
+
+priv fn thumb_blx_machine(p: gutted.processors.Processor, bytes: [u8], incoming: [u64], outgoing: [u64], link: u64) -> u64
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let registers: Vec<gutted.pcode.Varnode> = []
+    for i in 0u64..4 { registers.push(p.register_named("r$i") ?? fail NotFound {}) }
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 1)
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    for i in 0u64..4 { e.state.set(registers[i], incoming[i])? }
+    e.state.set(sp, ARM_CALL_BOUND_STACK)?
+    e.state.set(lr, link)?
+    e.state.set(r4, 0x1357_9bdf)?
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(THUMB_BLX_TARGET)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 0
+    let callee_sp = ARM_CALL_BOUND_STACK - 16
+    assert e.state.get(sp) == .Some(callee_sp) && e.state.get(lr) == .Some(THUMB_BLX_NEXT | 1)
+    for i in 0u64..4 { assert e.state.get(registers[i]) == .Some(outgoing[i]) }
+    assert e.state.get(.{ space, offset: callee_sp, size: 4 }) == .Some(outgoing[4])
+    e.finish_at(THUMB_BLX_NEXT)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(r0) == .Some(outgoing[4]) && e.state.get(sp) == .Some(callee_sp)
+    e.finish_at(link & ~1u64)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK) && e.state.get(r4) == .Some(0x1357_9bdf)
+    assert e.state.get(.{ space, offset: ARM_CALL_BOUND_STACK - 4, size: 4 }) == .Some(link)
+    e.state.get(r0) ?? fail NotFound {}
+}
+
+test "Thumb BLX calls an aligned A32 leaf and restores the tagged link after a fifth argument" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            let (program, bytes) = thumb_blx_fixture(.Returning)?
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let caller = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_BLX_TARGET, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && caller.faults().is_empty() && leaf.faults().is_empty() && caller.calls.len() == 1
+            assert arm_call_bound_site(caller, THUMB_BLX_SITE, THUMB_BLX_TARGET, 5, -12)
+            assert caller.blocks.any({ block => block.end is .Return { .. } && caller.first_address(block.end_origin) == .Some(THUMB_BLX_RETURN) })
+            for (value, link) in [(0x89ab_cdefu64, ARM_CALL_BOUND_LINK), (0xffff_fffd, ARM_CALL_BOUND_LINK & ~1u64)] {
+                let words = [0x12u64, 0x34, value, 0x56]
+                let world = gutted.ir.World.new()
+                world.counted.insert(THUMB_BLX_TARGET, [4u8, 4, 4, 4, 4])
+                let inputs = thumb_capture_inputs(d, caller, words, ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                let result = caller.run(inputs, mut world, 32)
+                assert world.calls.len() == 1 && world.calls[0].arguments == [0x12u64, 0x34, value, 0x56, value]
+                let call = world.calls[0]
+                assert result == .Returned(.Some(((call.answer & 0xffff_ffff) + 7) & 0xffff_ffff))
+                let leaf_world = gutted.ir.World.new()
+                let leaf_inputs = thumb_capture_inputs(d, leaf, call.arguments, ARM_CALL_BOUND_STACK - 16,
+                    lr.offset, THUMB_BLX_NEXT | 1, mut leaf_world)
+                assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(value))
+                assert thumb_blx_machine(p, bytes, words, call.arguments, link)? == ((value + 7) & 0xffff_ffff)
+            }
+        }
+    } }
+}
+
+test "Thumb BLX refuses ambiguous mode and no-return targets or an unproved saved link" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for example in [ThumbBlxCase.InferredMode, .AmbiguousMode, .HiddenData, .NoReturnDeclaration] {
+                let (program, _) = thumb_blx_fixture(example)?
+                if example is .HiddenData {
+                    let lens = gutted.model.Lens.new(program)
+                    let at = gutted.model.Address.new(THUMB_BLX_TARGET + 2)
+                    assert lens.decode_range_at(at) is .Some(range) && range.value.kind == .A32
+                    assert !lens.decode_kind_agrees(at, .A32)
+                }
+                assert_a32_mode_refused(d, program, 0x1000, THUMB_BLX_SITE)
+            }
+            for example in [ThumbBlxCase.NoReturnBody, .UnknownReturn, .UnalignedSp, .Overwrite, .UnbalancedCaller] {
+                let (program, _) = thumb_blx_fixture(example)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                assert d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift).is_none()
+                assert troubles == [gutted.decompile.Trouble { at: THUMB_BLX_RETURN, what: "the ARM transfer does not have a proved return destination" }]
+            }
+        }
+    } }
+}

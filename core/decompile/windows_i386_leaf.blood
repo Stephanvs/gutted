@@ -1,27 +1,42 @@
 namespace gutted.decompile
 
-priv fn windows_i386_leaf_parameters(
-    address: u64, declaration: Option<(gutted.model.Address, gutted.model.Prototype, gutted.model.Strength)>,
-) -> Option<u64> {
-    let (owner, known, strength) = declaration?
-    if owner != gutted.model.Address.new(address) || !authoritative_declaration(strength) || known.convention != "__cdecl" ||
-        known.variadic || !(known.result is .Integer { size: 4, .. }) || known.parameters.len() > MOST_PARAMETERS ||
-        !known.parameters.all({ parameter => parameter.of is .Integer { size: 4, .. } }) { return .None }
-    .Some(known.parameters.len())
+priv fn windows_i386_leaf_signature(known: gutted.model.Prototype, abi: WindowsI386Abi) -> bool {
+    known.convention == windows_i386_prototype_name(abi) && !known.variadic && known.result is .Integer { size: 4, .. } &&
+        known.parameters.len() <= MOST_PARAMETERS && known.parameters.all({ parameter => parameter.of is .Integer { size: 4, .. } })
+}
+
+priv fn windows_i386_leaf_declaration(
+    address: u64, declaration: Option<(gutted.model.Address, gutted.model.Prototype, gutted.model.Strength)>, abi: WindowsI386Abi,
+) -> bool {
+    let (owner, known, strength) = declaration ?? return false
+    owner == gutted.model.Address.new(address) && authoritative_declaration(strength) && windows_i386_leaf_signature(known, abi)
 }
 
 @derive(Copy, Eq)
 priv enum WindowsI386Frame { Start, Pushed, Established, Restored, Frameless }
 
 /// Each permitted instruction preserves ESP except for the matched frame save and restore.
-/// The bare near return consumes one return address. Only declared entry words may feed EAX.
+/// The near return consumes one return address and any arguments the callee must remove.
 priv fn windows_i386_leaf(
-    mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, mode: LiftMode, parameters: u64,
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, mode: LiftMode, bound: BoundSignature, abi: WindowsI386Abi,
 ) -> bool {
     if !(mode is .Decompile(_)) || address > std.u32.MAX.to_u64() { return false }
+    let parameters = bound.arguments.len()
+    let register_words = if abi == .Fastcall { std.num.min(parameters, 2) } else { 0 }
+    let stack_words = parameters - register_words
+    if bound.result != 0 || bound.width != 4 || bound.result_high.is_some() || bound.floating_result { return false }
+    for i in 0..parameters {
+        let expected: gutted.ir.Input = if i < register_words { .Register(4 + 4 * i) } else { .Stack(4 + 4 * (i - register_words).to_i64()) }
+        if bound.arguments[i] != (expected, 4) { return false }
+    }
     let at = address
     let frame = WindowsI386Frame.Start
     let eax = false
+    let tested_eax = false
+    let branched = false
+    let alternative: Option<(u64, WindowsI386Frame)> = .None
+    let covered: Set<u64> = Set.new()
+    let end = address
     let bytes: [u8; 15] = [0; 15]
     let instruction = gutted.processors.Instruction.new()
     let targets: Vec<gutted.pcode.Address> = []
@@ -32,15 +47,47 @@ priv fn windows_i386_leaf(
         let width = instruction.length().to_u64()
         if width == 0 || width > count { return false }
         let next = at + width
+        if next - 1 > std.u32.MAX.to_u64() { return false }
+        // The two paths must stay disjoint, including their instruction bytes.
+        for byte in at..next { if !covered.insert(byte) { return false } }
+        end = std.num.max(end, next)
         let flow = p.flow(mut instruction, mut targets)
-        if flow.delay_slot != .None || !targets.is_empty() || !instruction.changes().is_empty() { return false }
+        if flow.delay_slot != .None || !instruction.changes().is_empty() { return false }
         let code = bytes[..width]
-        if code == b"\xc3" {
-            return eax && (frame is .Frameless | .Restored) && flow.kind == .End && flow.next.is_none() &&
-                immutable_leaf_code(mut lens, address, next - address, 1) &&
-                lens.file_address(gutted.model.Address.new(address)).is_some() && lens.file_address(gutted.model.Address.new(at)).is_some()
+        if flow.kind == .End {
+            // Each stack argument occupies a dword. The immediate excludes the return address.
+            let bare = code == b"\xc3" && (abi == .Cdecl || stack_words == 0)
+            let callee_pop = abi != .Cdecl && code.len() == 3 && code[0] == 0xc2 &&
+                (code[1].to_u64() | code[2].to_u64() << 8) == 4 * stack_words
+            if !(bare || callee_pop) || !eax || !(frame is .Frameless | .Restored) || flow.next.is_some() || !targets.is_empty() { return false }
+            if alternative is .Some((target, saved_frame)) {
+                at = target
+                frame = saved_frame
+                // The branch reads ZF from TEST EAX,EAX, so EAX was already initialized.
+                eax = true
+                tested_eax = false
+                alternative = .None
+                continue
+            }
+            return immutable_leaf_code(mut lens, address, end - address, 1) &&
+                lens.file_address(gutted.model.Address.new(address)).is_some() && lens.file_address(gutted.model.Address.new(end - 1)).is_some()
         }
-        if flow.kind != .Next || flow.next != .Some(next) || next > std.u32.MAX.to_u64() || outside_lifted_function(mode, mut lens, address, next) { return false }
+        if flow.next != .Some(next) || next > std.u32.MAX.to_u64() || outside_lifted_function(mode, mut lens, address, next) { return false }
+        if flow.kind == .ConditionalJump {
+            // Admit one forward short JZ or JNZ whose fallthrough and target each return.
+            if abi == .Cdecl || branched || !tested_eax || code.len() != 2 || !(code[0] is 0x74 | 0x75) ||
+                code[1] == 0 || code[1] >= 128 || targets.len() != 1 { return false }
+            let target = next + code[1].to_u64()
+            if target > std.u32.MAX.to_u64() || targets[0].space != p.code_space() || targets[0].offset != target ||
+                outside_lifted_function(mode, mut lens, address, target) { return false }
+            alternative = .Some((target, frame))
+            branched = true
+            tested_eax = false
+            at = next
+            continue
+        }
+        if flow.kind != .Next || !targets.is_empty() { return false }
+        tested_eax = false
         if frame == .Start && code == b"\x55" {
             frame = .Pushed
         } else if frame == .Pushed && (code == b"\x89\xe5" || code == b"\x8b\xec") {
@@ -50,27 +97,37 @@ priv fn windows_i386_leaf(
         } else {
             if frame == .Start { frame = .Frameless }
             if !(frame is .Frameless | .Established) { return false }
-            if !windows_i386_eax_instruction(code, frame == .Established, eax, parameters) { return false }
-            eax = true
+            if abi != .Cdecl && code == b"\x85\xc0" {
+                if !eax { return false }
+                tested_eax = true
+            } else {
+                if !windows_i386_eax_instruction(code, frame == .Established, eax, stack_words, register_words) { return false }
+                eax = true
+            }
         }
         at = next
     }
     false
 }
 
-priv fn windows_i386_eax_instruction(code: [u8], framed: bool, eax: bool, parameters: u64) -> bool {
+priv fn windows_i386_eax_instruction(code: [u8], framed: bool, eax: bool, stack_words: u64, registers: u64) -> bool {
     // MOV EAX, imm32 and XOR EAX, EAX both define the full result without an input.
     if code.len() == 5 && code[0] == 0xb8 || code == b"\x31\xc0" || code == b"\x33\xc0" { return true }
     if code == b"\x0f\xc8" { return eax }
-    // MOV, ADD, SUB, AND, OR, XOR or IMUL with EAX and an entry stack word.
+    // Alternative MOV encodings and LEA EAX,[ECX+EDX] do not read memory.
+    if code == b"\x89\xc8" { return registers >= 1 }
+    if code == b"\x89\xd0" || code == b"\x8d\x04\x11" || code == b"\x8d\x04\x0a" { return registers == 2 }
+    // MOV, ADD, SUB, AND, OR, XOR or IMUL with EAX and a declared entry argument.
     let opcode = if code.starts_with(b"\x0f\xaf") { 2u64 }
         else if code[0] is 0x8b | 0x03 | 0x2b | 0x23 | 0x0b | 0x33 { 1u64 }
         else { return false }
     if code[0] != 0x8b && !eax { return false }
     let rest = code[opcode..]
+    if rest == b"\xc1" { return registers >= 1 }
+    if rest == b"\xc2" { return registers == 2 }
     let offset = if framed && rest.len() == 2 && rest[0] == 0x45 { rest[1].to_u64() }
         else if !framed && rest.len() == 3 && rest[0] == 0x44 && rest[1] == 0x24 { rest[2].to_u64() }
         else { return false }
     let first = if framed { 8u64 } else { 4u64 }
-    offset >= first && offset < 128 && (offset - first) % 4 == 0 && (offset - first) / 4 < parameters
+    offset >= first && offset < 128 && (offset - first) % 4 == 0 && (offset - first) / 4 < stack_words
 }

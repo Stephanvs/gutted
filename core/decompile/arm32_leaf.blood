@@ -1,6 +1,6 @@
 namespace gutted.decompile
 
-/// Check a bounded local leaf in the caller's instruction mode and the
+/// Check a bounded local leaf in the mode selected by the call and the
 /// call site's exact outgoing stack extent.
 priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter) -> Map<u64, i64> {
     let limits: Map<u64, i64> = Map.new()
@@ -31,13 +31,18 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         let site = l.f.calls[i]
         let target = site.target ?? continue
         let bound = l.callees.get_view(target) ?? continue
-        if site.is_jump || target == l.f.address || !bound.arm32_direct_integer_prototype { continue }
+        let prototype = bound.arm32_direct_prototype ?? continue
+        if site.is_jump || target == l.f.address { continue }
         let index = l.listing.by_address.lookup(site.instruction) ?? continue
         let decoded = l.listing.instructions[index]
         if decoded.length != 4 || !immutable_leaf_code(mut lens, site.instruction, 4) { continue }
+        let exchange = l.listing.arm_blx_calls.lookup(site.instruction) == .Some(target)
+        let wide = prototype is .WideInteger
+        let narrow = prototype is .NarrowInteger
+        if exchange && !(prototype is .Integer) || thumb && (wide || narrow) { continue }
         if thumb {
             if l.listing.thumb_calls.lookup(site.instruction) != .Some(target) { continue }
-        } else {
+        } else if !exchange {
             if arm_a32_context(mut lens, p, site.instruction, false).is_none() { continue }
             let bytes: [u8; 4] = [0; 4]
             if lens.read(gutted.model.Address.new(site.instruction), mut bytes) != 4 { continue }
@@ -49,7 +54,8 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         }
         let body = leaves.lookup(target) ?? {
             if leaves.len() >= 8 { break }
-            let checked = arm32_private_leaf(mut lens, p, l.convention, target, bound, thumb)
+            let callee_thumb = if exchange { !thumb } else { thumb }
+            let checked = arm32_private_leaf(mut lens, p, l.convention, target, bound, callee_thumb)
             if checked is .Some(end) && !arm32_callee_disjoint(caller, leaves, target, end) {
                 let _ = lens.end_best_effort()
                 return Map.new()
@@ -58,14 +64,77 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
             checked
         }
         if body.is_none() { continue }
+        if (narrow || wide && bound.arguments.any({ item => item.0 is .Stack(_) })) &&
+            !arm32_call_arguments_proved(l.f, offsets, l.convention, bound, i, base) { continue }
         let end = 0i64
-        for (place, _) in bound.arguments {
-            if place is .Stack(offset) { end = std.num.max(end, offset + 4) }
+        for (place, width) in bound.arguments {
+            if place is .Stack(offset) { end = std.num.max(end, offset + std.num.max(4i64, width.to_i64())) }
         }
         limits.insert(i, base + end)
     }
     if !lens.end_best_effort() { return Map.new() }
     move limits
+}
+
+/// A stack payload needs a reaching store for each word. A narrow argument
+/// also needs the prescribed upper bits in its physical register or stack word.
+priv fn arm32_call_arguments_proved(
+    f: gutted.ir.Function, offsets: [StackAddress], abi: Convention, bound: BoundSignature, call: u64, base: i64,
+) -> bool {
+    let budget = 4 * (f.values.len() + f.blocks.len())
+    for index in 0..f.blocks.len().to_u32() {
+        let block = gutted.ir.BlockId { index }
+        let effects = f.blocks[index].effects
+        for at in 0..effects.len() {
+            let effect = effects[at]
+            let value = f.values[effect.index]
+            if value.op != .Call || value.number != call { continue }
+            let args = f.args(effect)
+            if args.len() != bound.arguments.len() { return false }
+            for i in 0..bound.arguments.len() {
+                let (place, width) = bound.arguments[i]
+                let extension = bound.extensions.lookup(i)
+                if place is .Register(_) && extension is .Some(kind) {
+                    // The raw call reads the low payload from the full ABI lane.
+                    let payload = f.settled(args[i])
+                    if f.op(payload) != .Truncate || f.width(payload) != width ||
+                        !arm32_argument_extended(f, f.arg(payload, 0), width, kind) { return false }
+                }
+                let .Stack(offset) = place else { continue }
+                for word in 0..std.num.max(4u64, width.to_u64()) / 4 {
+                    let slot = base + offset + 4 * word.to_i64()
+                    if slot > -4 { return false }
+                    let store = reaching_stack_store(f, offsets, block, at, slot, 4, mut budget) ?? return false
+                    if retains_memory_access(f, store) { return false }
+                    let stored = f.settled(f.arg(store, 1))
+                    if extension is .Some(kind) && !arm32_argument_extended(f, stored, width, kind) { return false }
+                    let source = f.values[stored.index]
+                    // A prologue save cannot witness an outgoing argument.
+                    if source.op == .Input && f.inputs[source.number] is .Register(reg) &&
+                        (abi.kept.contains(reg) || abi.link_register == .Some(reg)) { return false }
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn arm32_argument_extended(
+    f: gutted.ir.Function, input: gutted.ir.ValueId, payload: u8, extension: RegisterExtension,
+) -> bool {
+    let word = f.settled(input)
+    if f.width(word) != 4 || !(payload is 1 | 2) { return false }
+    let op = match extension { .Sign => gutted.ir.Op.SignExtend, .Zero => gutted.ir.Op.ZeroExtend, .Box => return false }
+    if f.op(word) == op && f.width(f.arg(word, 0)) == payload { return true }
+    let mask = gutted.ir.mask_of(payload)
+    if extension is .Zero && f.op(word) == .And &&
+        f.args(word).any({ id => f.constant(f.settled(id)) is .Some(bits) && bits & ~mask == 0 }) { return true }
+    let budget = MOST_ADDRESS_PARTS
+    let constant = volatile_address(f, word, mut budget) ?? return false
+    let expected = if extension is .Sign { gutted.ir.signed(constant, payload).to_u64() & 0xffff_ffff }
+        else { constant & mask }
+    constant == expected
 }
 
 /// Index both halves of each wide instruction. Synthetic tail blocks have no bytes.
@@ -94,39 +163,71 @@ priv fn arm32_callee_disjoint(caller: Set<u64>, leaves: Map<u64, Option<u64>>, e
     true
 }
 
-/// Accept only authoritative fixed signatures whose representations are full words.
-priv fn arm32_integer_type(of: gutted.model.Type, void_ok: bool, depth: u64 = 0) -> bool {
-    if depth >= 64 { return false }
+@derive(Copy)
+priv enum Arm32CallValue { Integer, NarrowInteger { size: u8, signed: bool }, WideInteger, Pointer, Void }
+
+priv fn arm32_call_value(of: gutted.model.Type, depth: u64 = 0) -> Option<Arm32CallValue> {
+    if depth >= 64 { return .None }
     match of {
-        .Integer { size: 4, .. } => true,
-        .Void => void_ok,
-        .Const { of: inner } => arm32_integer_type(inner, void_ok, depth + 1),
-        _ => false,
+        .Integer { size: 4, .. } => .Some(.Integer),
+        .Integer { size, signed } if size is 1 | 2 => .Some(.NarrowInteger { size, signed }),
+        .Integer { size: 8, .. } => .Some(.WideInteger),
+        .Pointer { .. } => .Some(.Pointer),
+        .Void => .Some(.Void),
+        .Const { of: inner } => arm32_call_value(inner, depth + 1),
+        _ => .None,
     }
 }
 
 /// Mark the exact bound signature used by the lifter while its source is known.
-priv fn arm32_call_signature(known: gutted.model.Prototype, bound: BoundSignature) -> bool {
-    if known.variadic || !arm32_integer_type(known.result, true) || known.parameters.len() > 16 { return false }
-    for parameter in known.parameters { if !arm32_integer_type(parameter.of, false) { return false } }
-    if bound.variadic || bound.has_float_parameters || bound.floating_result || bound.result_high.is_some() ||
-        bound.x87_result.is_some() || !bound.high.is_empty() || !bound.wide_stack.is_empty() || !bound.extensions.is_empty() ||
-        bound.result_extension.is_some() || !(bound.width is 0 | 4) { return false }
-    for (place, width) in bound.arguments {
-        if width != 4 { return false }
-        match place {
-            .Register(_) => {},
-            .Stack(offset) if offset >= 0 && offset <= 64 && offset % 4 == 0 => {},
-            _ => return false,
+priv fn arm32_call_signature(known: gutted.model.Prototype, bound: BoundSignature) -> Option<Arm32CallPrototype> {
+    if known.variadic || known.parameters.len() > 16 || known.parameters.len() != bound.arguments.len() { return .None }
+    let result = arm32_call_value(known.result)?
+    if bound.variadic || bound.has_float_parameters || bound.floating_result ||
+        bound.x87_result.is_some() || bound.result_extension.is_some() { return .None }
+    if result is .WideInteger {
+        if bound.width != 8 || bound.result != 0x20 || bound.result_high != .Some(0x24) { return .None }
+    } else if bound.result_high.is_some() || !(bound.width is 0 | 4) { return .None }
+    let pointers = 0u16
+    let wide = false
+    let narrow = false
+    for i in 0..bound.arguments.len() {
+        let (place, width) = bound.arguments[i]
+        match (arm32_call_value(known.parameters[i].of)?, width) {
+            (.Integer, 4) => {},
+            (.NarrowInteger { size, signed }, width) if width == size => {
+                let extension = bound.extensions.lookup(i)?
+                if extension is .Box || (extension is .Sign) != signed { return .None }
+                narrow = true
+            },
+            (.WideInteger, 8) => wide = true,
+            (.Pointer, 4) => pointers |= 1u16 << i.to_u16(),
+            _ => return .None,
+        }
+        if width >= 4 && bound.extensions.contains(i) { return .None }
+        let high = bound.high.lookup(i)
+        let alignment = std.num.max(4i64, width.to_i64())
+        match (place, width) {
+            (.Register(offset), 8) if (offset is 0x20 | 0x28) && high == .Some(.Register(offset + 4)) => {},
+            (.Register(_), 1 | 2 | 4) if high.is_none() => {},
+            (.Stack(offset), _) if high.is_none() && offset >= 0 && offset <= 64 && offset % alignment == 0 => {},
+            _ => return .None,
         }
     }
-    true
+    match result {
+        .WideInteger if pointers == 0 && !narrow => .Some(.WideInteger),
+        .Integer | .Void if pointers == 0 =>
+            // Narrow arguments always require extension checks, even with aligned pairs.
+            .Some(if narrow { .NarrowInteger } else if wide { .WideInteger } else { .Integer }),
+        .Pointer if !wide && !narrow && pointers != 0 && bound.width == 4 => .Some(.Pointer(pointers)),
+        _ => .None,
+    }
 }
 
 priv fn arm32_private_leaf(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, target: u64, bound: BoundSignature, thumb: bool,
 ) -> Option<u64> {
-    if !bound.arm32_direct_integer_prototype { return .None }
+    let prototype = bound.arm32_direct_prototype?
     let entry = if thumb { thumb_leaf_context(mut lens, p, target, true) }
         else { arm_a32_context(mut lens, p, target, true) }
     if entry.is_none() { return .None }
@@ -149,17 +250,38 @@ priv fn arm32_private_leaf(
     let terminal = listing.code.ops[end]
     if !(terminal.opcode is .Return | .BranchIndirect) { return .None }
     let exchange = arm_exchange(p, listing.code, end)?
+    let pointer = prototype is .Pointer(_)
+    let predicated = listing.code.ops.any({ op => op.opcode == .BranchIf })
+    if predicated && (thumb || !(prototype is .Integer)) { return .None }
     for i in 0..listing.code.ops.len().to_u32() {
         let op = listing.code.ops[i]
+        // The memory proof tracks local saves in instruction order.
+        if predicated && (op.opcode is .Load | .Store) || pointer && op.opcode == .Store { return .None }
+        if op.opcode == .BranchIf {
+            if !arm32_leaf_guard(p, listing, i) { return .None }
+            continue
+        }
         if !arm32_leaf_opcode(op.opcode, i == exchange.first + 2, i == end) { return .None }
-        if op.output is .Some(output) && !arm32_leaf_varnode(p, output) { return .None }
-        for input in listing.code.inputs(op) { if !arm32_leaf_varnode(p, input) { return .None } }
+        if op.output is .Some(output) {
+            if !arm32_leaf_varnode(p, output) { return .None }
+            if predicated && i != end - 1 && output.space == abi.registers && !arm32_predicated_leaf_register(output) { return .None }
+        }
+        for input in listing.code.inputs(op) {
+            if !arm32_leaf_varnode(p, input) { return .None }
+            if predicated && i < exchange.first && input.space == abi.registers && !arm32_predicated_leaf_register(input) { return .None }
+        }
     }
     let issues: Vec<Trouble> = []
     let (leaf, link, order, exits) = lift_registers(mut lens, p, abi, target, move listing, Map.new(), .Some(bound.clone()), mut issues)?
     if !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() || leaf.f.values.len() > 8192 ||
-        leaf.f.blocks.len() > 1024 || order.len() != 2 || exits.len() != 1 ||
+        leaf.f.blocks.len() > 1024 || !predicated && order.len() != 2 || exits.len() != 1 ||
+        order.any({ block => leaf.f.blocks[block.index].end is .Stop }) ||
         !(leaf.f.blocks[exits[0].block.index].end is .Return { .. }) { return .None }
+    if bound.result_high.is_some() {
+        // Require the lifted result that makes both physical words live.
+        let value = leaf.f.blocks[exits[0].block.index].end.reads()?
+        if leaf.f.width(value) != 8 { return .None }
+    }
     let stack = read_place(mut leaf.places, mut leaf.f, exits[0].block, abi.registers.index,
         abi.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE)
     close_places(mut leaf.places, mut leaf.f)
@@ -174,7 +296,61 @@ priv fn arm32_private_leaf(
         if !restored.contains(roots[0]) { return .None }
     }
     if !word_leaf_effects(leaf.f, order, abi, bound, offsets, register, leaf.places, exits[0].block) { return .None }
+    if prototype is .Pointer(pointers) && !arm32_leaf_pointer_result(leaf.f, bound, offsets, exits[0].block, pointers) { return .None }
     .Some(next)
+}
+
+/// A predicate can omit the remaining operations of its own instruction.
+priv fn arm32_leaf_guard(p: gutted.processors.Processor, listing: Listing, i: u32) -> bool {
+    let op = listing.code.ops[i]
+    let at = op.address.offset
+    let index = listing.by_address.lookup(at) ?? return false
+    let item = listing.instructions[index]
+    let next = at + 4
+    if op.address.space != p.code_space() || op.output.is_some() || i < item.first || i + 1 >= item.end || op.index != i - item.first ||
+        item.next != .Some(next) || !listing.by_address.contains(next) { return false }
+    let inputs = listing.code.inputs(op)
+    if inputs.len() != 2 { return false }
+    let condition = inputs[1]
+    if condition.size != 1 || !arm32_leaf_varnode(p, condition) ||
+        p.spaces()[condition.space.index].kind is .Register && !arm32_predicated_leaf_register(condition) { return false }
+    let to = inputs[0]
+    if to.space == p.code_space() { return to.offset == next }
+    to.space == gutted.pcode.CONSTANT && to.offset == (item.end - i).to_u64()
+}
+
+/// Guarded code can use caller-saved core registers, flags and decoder scratch.
+/// An incoming preserved register must never flow to a join through a copy.
+priv fn arm32_predicated_leaf_register(v: gutted.pcode.Varnode) -> bool {
+    let end = v.offset + v.size.to_u64()
+    end <= 0x30 || v.offset >= 0x50 && end <= 0x54 || v.offset >= 0x60
+}
+
+/// Follow a returned pointer back to a declared argument through constant
+/// adjustments. The effect proof already restricts loads to declared bytes.
+priv fn arm32_leaf_pointer_result(
+    f: gutted.ir.Function, bound: BoundSignature, offsets: [StackAddress], exit: gutted.ir.BlockId, pointers: u16,
+) -> bool {
+    let .Return { value: .Some(returned) } = f.blocks[exit.index].end else { return false }
+    let value = returned
+    for _ in 0..f.values.len() {
+        value = f.settled(value)
+        if f.width(value) != 4 { return false }
+        if stack_adjustment(f, value, true) is .Some((base, _)) { value = base; continue }
+        let place: gutted.ir.Input = match f.op(value) {
+            .Input => f.inputs[f.values[value.index].number],
+            .Load => {
+                let .At(offset) = offsets[f.arg(value, 0).index] else { return false }
+                .Stack(offset)
+            },
+            _ => return false,
+        }
+        for i in 0..bound.arguments.len() {
+            if pointers & (1u16 << i.to_u16()) != 0 && bound.arguments[i].0 == place { return true }
+        }
+        return false
+    }
+    false
 }
 
 /// Admit only core integer operations and the exact terminal exchange.

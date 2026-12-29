@@ -1,0 +1,233 @@
+namespace gutted.tools.decompile
+
+priv const A32_BLX_SITE: u64 = 0x1010
+priv const A32_BLX_NEXT: u64 = 0x1014
+priv const A32_BLX_RETURN: u64 = 0x1018
+priv const A32_BLX_TARGET: u64 = 0x1042
+priv const A32_BLX_STACK: u64 = 0x8000
+priv const A32_BLX_LINK: u64 = 0x2001
+
+@derive(Copy)
+priv enum A32BlxCase {
+    Valid, SpillLink, NoMode, InferredMode, A32Target, HiddenData, InIt, ThumbContinuation, ClobberR4,
+    InferredPrototype, PointerCaller, PointerTarget, WideCaller, WideTarget, BalancedExits, UnbalancedExit, ChangedTag
+}
+
+priv fn a32_blx_pointer_signature(argument: u64) -> gutted.model.Prototype {
+    let signature = a32_link_certificate_signature(2)
+    let pointer = gutted.model.Type.Pointer(.Character { size: 1 })
+    signature.parameters[argument].of = pointer.clone()
+    signature.result = move pointer
+    move signature
+}
+
+priv fn a32_blx_fixture(example: A32BlxCase) -> (gutted.model.Program, Vec<u8>) fails { NotFound } {
+    let bytes: Vec<u8> = [
+        0x10,0x40,0x2d,0xe9,      // push {r4,lr}
+        0x00,0x20,0xa0,0xe1,      // mov r2,r0
+        0x01,0x00,0xa0,0xe1,      // mov r0,r1
+        0x02,0x10,0xa0,0xe1,      // mov r1,r2
+        0x0a,0x00,0x00,0xfb,      // blx 0x1042
+    ]
+    if example is .BalancedExits | .UnbalancedExit | .ChangedTag {
+        bytes.append_copy(a32_real_fp_bytes([
+            0xe350_0000, // cmp r0,#0
+            0x0a00_0000, // beq 0x1020
+            0xe8bd_8010, // pop {r4,pc}
+            0xe59d_e004, // ldr lr,[sp,#4]
+            if example is .UnbalancedExit { 0xe28d_d004 } else { 0xe28d_d008 }, // add sp,#4 or #8
+            if example is .ChangedTag { 0xe3ce_e001 } else { 0xe1a0_0000 }, // bic lr,lr,#1 or nop
+            0xe12f_ff1e, // bx lr
+        ]))
+    } else {
+        bytes.append_copy([0x07,0x00,0x80,0xe2, 0x10,0x80,0xbd,0xe8]) // add r0,r0,#7; pop {r4,pc}
+    }
+    let caller_size = bytes.len()
+    while bytes.len() < A32_BLX_TARGET - 0x1002 { bytes.push(0) }
+    if example is .InIt { bytes.append_copy([0x08,0xbf]) }
+    else { bytes.append_copy([0x00,0xbf]) }
+    bytes.append_copy([0x41,0xf2,0x34,0x23]) // movw r3,#0x1234
+    if example is .SpillLink { bytes.append_copy([0x00,0xb5, 0x08,0x46, 0x00,0xbd]) } // push {lr}; mov r0,r1; pop {pc}
+    else { bytes.append_copy([0x08,0x46, 0x70,0x47]) } // mov r0,r1; bx lr
+    if example is .ClobberR4 { bytes[A32_BLX_TARGET - 0x1000 + 3] = 0x24 }
+    let target = gutted.model.Address.new(A32_BLX_TARGET)
+    let thumb_start = A32_BLX_TARGET - 2
+    let thumb_size = bytes.len() - (thumb_start - 0x1000)
+    let caller = if example is .PointerCaller { a32_blx_pointer_signature(0) } else { a32_link_certificate_signature(2) }
+    let callee = if example is .PointerTarget { a32_blx_pointer_signature(1) } else { a32_link_certificate_signature(2) }
+    if example is .WideCaller { caller.parameters[0].of = .Integer { size: 8, signed: false } }
+    if example is .WideTarget { callee.parameters[0].of = .Integer { size: 8, signed: false } }
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(0x1000, 0),
+        thumb_test_range(0x1000, caller_size, .A32),
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: move caller },
+    ]
+    if !(example is .NoMode) {
+        facts.push(a32_mode_fact(A32_BLX_TARGET, if example is .A32Target { 0 } else { 1 },
+            if example is .InferredMode { .Inferred } else { .Specified }))
+    }
+    if example is .ThumbContinuation { facts.push(a32_mode_fact(A32_BLX_NEXT, 1)) }
+    if example is .HiddenData { facts.push(thumb_test_range(A32_BLX_TARGET + 2, 2, .Data)) }
+    else { facts.push(thumb_test_range(thumb_start, thumb_size, .Thumb)) }
+    if !(example is .InferredPrototype) {
+        facts.push(.Prototype { at: target, prototype: move callee })
+    }
+    let program = a32_mode_program(bytes.clone(), move facts)
+    if example is .HiddenData | .InferredPrototype {
+        let draft = gutted.model.Draft.new()
+        let name = if example is .HiddenData { "person" } else { "flow" }
+        if example is .HiddenData { draft.say(thumb_test_range(thumb_start, thumb_size, .Thumb)) }
+        else { draft.say(.Prototype { at: target, prototype: a32_link_certificate_signature(2) }) }
+        let layer = program.layer_of(name) ?? fail NotFound {}
+        let _ = program.absorb(layer, .Whole, move draft)
+    }
+    (move program, move bytes)
+}
+
+priv fn a32_blx_machine(
+    p: gutted.processors.Processor, bytes: [u8], arguments: [u64], lifted: [u64],
+    final_sp: u64 = A32_BLX_STACK, final_mode: u32 = 1,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r1 = p.register_named("r1") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(r0, arguments[0])?
+    e.state.set(r1, arguments[1])?
+    e.state.set(r4, 0x55cc_1133)?
+    e.state.set(sp, A32_BLX_STACK)?
+    e.state.set(lr, A32_BLX_LINK)?
+    e.state.set(p.register_named("CY") ?? fail NotFound {}, 0)?
+    e.jump_with(p, 0x1000, p.default_context(0x1000))
+    e.finish_at(A32_BLX_TARGET)
+    assert e.run(p, 20) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(lr) == .Some(A32_BLX_NEXT) && e.state.get(sp) == .Some(A32_BLX_STACK - 8)
+    assert e.state.get(r0) == .Some(lifted[0]) && e.state.get(r1) == .Some(lifted[1])
+    e.finish_at(A32_BLX_NEXT)
+    assert e.run(p, 20) == .Finished && e.context().get(variables[mode]) == 0
+    assert e.state.get(r0) == .Some(lifted[1]) && e.state.get(r4) == .Some(0x55cc_1133)
+    e.finish_at(A32_BLX_LINK & ~1u64)
+    assert e.run(p, 20) == .Finished && e.context().get(variables[mode]) == final_mode
+    assert e.state.get(sp) == .Some(final_sp) && e.state.get(r4) == .Some(0x55cc_1133)
+    assert e.state.get(.{ space, offset: A32_BLX_STACK - 4, size: 4 }) == .Some(A32_BLX_LINK)
+    e.state.get(r0) ?? fail NotFound {}
+}
+
+priv fn a32_blx_inputs(d: gutted.decompile.Decompiler, f: gutted.ir.Function, arguments: [u64], stack: u64, link: u64) -> Vec<u64> {
+    [match input {
+        .StackPointer => stack,
+        .Parameter(index) => arguments[index],
+        .Register(offset) if d.convention.link_register == .Some(offset) => link,
+        .Register(offset) => if d.convention.arguments.find_index({ register => register == offset }) is .Some(index) { arguments[index] } else { 0u64 },
+        .Stack(_) => 0u64,
+    } for input in f.inputs]
+}
+
+test "A32 BLX calls a declared halfword-aligned Thumb leaf and resumes in A32" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for example in [A32BlxCase.Valid, .SpillLink] {
+                let (program, bytes) = a32_blx_fixture(example)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), A32_BLX_TARGET, mut troubles, .Optimized) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty() && f.calls.len() == 1
+                assert f.calls[0].target == .Some(A32_BLX_TARGET) && f.calls[0].instruction == A32_BLX_SITE &&
+                    f.calls[0].preserved_frame_from == .Some(-8) && !f.calls[0].is_jump
+                assert f.blocks.any({ block => block.end is .Return { .. } && f.first_address(block.end_origin) == .Some(A32_BLX_RETURN) })
+                for arguments in [[0x35u64, 0xab], [0xffff_fffd, 0x8000_0042]] {
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(A32_BLX_TARGET, [4u8, 4])
+                    let result = f.run(a32_blx_inputs(d, f, arguments, A32_BLX_STACK, A32_BLX_LINK), mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == [arguments[1], arguments[0]]
+                    let called = world.calls[0]
+                    assert result == .Returned(.Some(((called.answer & 0xffff_ffff) + 7) & 0xffff_ffff))
+                    let leaf_inputs = a32_blx_inputs(d, leaf, called.arguments, A32_BLX_STACK - 8, A32_BLX_NEXT)
+                    let replay = leaf.run(leaf_inputs, mut gutted.ir.World.new(), 32)
+                    assert replay == .Returned(.Some(arguments[0]))
+                    assert a32_blx_machine(p, bytes, arguments, called.arguments)? == ((arguments[0] + 7) & 0xffff_ffff)
+                }
+            }
+        }
+    } }
+}
+
+test "A32 BLX refuses contradictory target spans and unproved continuation" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for example in [A32BlxCase.NoMode, .InferredMode, .A32Target, .HiddenData, .InIt, .ThumbContinuation] {
+                let (program, _) = a32_blx_fixture(example)?
+                if example is .HiddenData {
+                    let lens = gutted.model.Lens.new(program)
+                    let at = gutted.model.Address.new(A32_BLX_TARGET + 2)
+                    assert lens.decode_range_at(at) is .Some(range) && range.value.kind == .Thumb
+                    assert !lens.decode_kind_agrees(at, .Thumb)
+                }
+                assert_a32_mode_refused(d, program, 0x1000, if example is .ThumbContinuation { A32_BLX_NEXT } else { A32_BLX_SITE })
+            }
+            for example in [A32BlxCase.ClobberR4, .InferredPrototype] {
+                let (program, _) = a32_blx_fixture(example)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                assert d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift).is_none()
+                assert troubles == [gutted.decompile.Trouble { at: A32_BLX_RETURN, what: "the ARM transfer does not have a proved return destination" }]
+            }
+        }
+    } }
+}
+
+test "A32 BLX requires word integer caller and Thumb callee declarations" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for example in [A32BlxCase.PointerCaller, .PointerTarget, .WideCaller, .WideTarget] {
+                let (program, _) = a32_blx_fixture(example)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                assert d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift).is_none()
+                assert troubles == [gutted.decompile.Trouble { at: A32_BLX_RETURN, what: "the ARM transfer does not have a proved return destination" }]
+            }
+        }
+    } }
+}
+
+test "A32 BLX checks the stack and mode bit on both return paths" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for example in [A32BlxCase.BalancedExits, .UnbalancedExit, .ChangedTag] {
+                let (program, bytes) = a32_blx_fixture(example)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let lifted = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift)
+                if example is .BalancedExits {
+                    let f = lifted ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+                    assert arm_call_bound_site(f, A32_BLX_SITE, A32_BLX_TARGET, 2, -8)
+                    for at in [0x101cu64, 0x102c] {
+                        assert f.blocks.any({ block => block.end is .Return { .. } && f.first_address(block.end_origin) == .Some(at) })
+                    }
+                } else {
+                    assert lifted.is_none()
+                    assert troubles == [gutted.decompile.Trouble { at: 0x102c, what: "the ARM transfer does not have a proved return destination" }]
+                }
+
+                // Both alternatives reach the same physical stop. SP and the mode bit
+                // distinguish the valid machine return from the malformed one.
+                assert a32_blx_machine(p, bytes, [0x35, 0x51], [0x51, 0x35])? == 0x35
+                let final_sp = if example is .UnbalancedExit { A32_BLX_STACK - 4 } else { A32_BLX_STACK }
+                let final_mode = if example is .ChangedTag { 0u32 } else { 1 }
+                assert a32_blx_machine(p, bytes, [0, 0x51], [0x51, 0], final_sp, final_mode)? == 0
+            }
+        }
+    } }
+}

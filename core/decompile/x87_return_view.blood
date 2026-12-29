@@ -5,9 +5,15 @@ pub const X87_RETURN_PRECISION: str = "the C return rounds to its declared type.
 @derive(Copy, Eq)
 priv enum X87Byte { Zero, Source(u64), Unknown }
 
+@derive(Copy)
+priv struct X87ReturnEdge { join: gutted.ir.BlockId, index: u32 }
+
 /// Trace one byte through the bit operations that split and rejoin the
 /// significand and exponent. The source must supply each of the ten bytes.
-priv fn x87_byte(f: gutted.ir.Function, id: gutted.ir.ValueId, source: gutted.ir.ValueId, byte: u64, mut budget: u64) -> X87Byte {
+priv fn x87_byte(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, source: gutted.ir.ValueId, byte: u64, mut budget: u64,
+    edge: Option<X87ReturnEdge>,
+) -> X87Byte {
     if budget == 0 { return .Unknown }
     budget -= 1
     let id = f.settled(id)
@@ -15,7 +21,12 @@ priv fn x87_byte(f: gutted.ir.Function, id: gutted.ir.ValueId, source: gutted.ir
     if id == source { return .Source(byte) }
     match f.op(id) {
         .Constant => if byte >= 8 || ((f.constant(id) ?? 0) >> (byte * 8)).to_u8() == 0 { .Zero } else { .Unknown },
-        .Truncate | .ZeroExtend => x87_byte(f, f.arg(id, 0), source, byte, mut budget),
+        .Phi => {
+            let .Some(incoming) = edge else { return .Unknown }
+            if !f.blocks[incoming.join.index].phis.contains(id) || incoming.index.to_u64() >= f.args(id).len() { return .Unknown }
+            x87_byte(f, f.arg(id, incoming.index), source, byte, mut budget, .None)
+        },
+        .Truncate | .ZeroExtend => x87_byte(f, f.arg(id, 0), source, byte, mut budget, edge),
         .Shl | .Shr => {
             let shift = f.constant(f.settled(f.arg(id, 1))) ?? return .Unknown
             if shift % 8 != 0 { return .Unknown }
@@ -23,7 +34,7 @@ priv fn x87_byte(f: gutted.ir.Function, id: gutted.ir.ValueId, source: gutted.ir
             let count = shift / 8
             if f.op(id) == .Shl && byte < count { return .Zero }
             let from = if f.op(id) == .Shl { byte - count } else { byte + count }
-            x87_byte(f, f.arg(id, 0), source, from, mut budget)
+            x87_byte(f, f.arg(id, 0), source, from, mut budget, edge)
         },
         .And => {
             let a = f.settled(f.arg(id, 0))
@@ -32,24 +43,26 @@ priv fn x87_byte(f: gutted.ir.Function, id: gutted.ir.ValueId, source: gutted.ir
             if byte >= 8 { return .Zero }
             match (mask >> (byte * 8)).to_u8() {
                 0 => .Zero,
-                0xFF => x87_byte(f, value, source, byte, mut budget),
+                0xFF => x87_byte(f, value, source, byte, mut budget, edge),
                 _ => .Unknown,
             }
         },
         .Or => {
-            let a = x87_byte(f, f.arg(id, 0), source, byte, mut budget)
-            let b = x87_byte(f, f.arg(id, 1), source, byte, mut budget)
+            let a = x87_byte(f, f.arg(id, 0), source, byte, mut budget, edge)
+            let b = x87_byte(f, f.arg(id, 1), source, byte, mut budget, edge)
             if a == .Zero { b } else if b == .Zero || a == b { a } else { .Unknown }
         },
         _ => .Unknown,
     }
 }
 
-priv fn x87_exact_storage(f: gutted.ir.Function, value: gutted.ir.ValueId, source: gutted.ir.ValueId) -> bool {
+priv fn x87_exact_storage(
+    f: gutted.ir.Function, value: gutted.ir.ValueId, source: gutted.ir.ValueId, edge: Option<X87ReturnEdge> = .None,
+) -> bool {
     if f.width(value) != 16 || f.width(source) != 16 { return false }
     let budget: u64 = 160
     for byte in 0..10u64 {
-        if x87_byte(f, value, source, byte, mut budget) != .Source(byte) { return false }
+        if x87_byte(f, value, source, byte, mut budget, edge) != .Source(byte) { return false }
     }
     true
 }
@@ -65,12 +78,13 @@ priv fn x87_widened_input(f: gutted.ir.Function, wide: gutted.ir.ValueId, size: 
 /// on this edge. Earlier effects, including stores, remain in their order.
 priv fn nominal_x87_edge(
     f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, returned: gutted.ir.ValueId, size: u8,
+    edge: Option<X87ReturnEdge> = .None,
 ) -> Option<(gutted.ir.ValueId, gutted.ir.OriginId)> {
     let block = f.blocks[at.index]
     if block.effects.is_empty() { return .None }
     let tail = block.effects.len() - 1
     let last = block.effects[tail]
-    if !x87_exact_storage(f, returned, last) { return .None }
+    if !x87_exact_storage(f, returned, last, edge) { return .None }
     let operation = f.extended_float(last)?
     let origin = view.join_origins(f.values[returned.index].origin, f.values[last.index].origin)
     if operation == .FloatFromInt {
@@ -100,19 +114,23 @@ priv fn nominal_x87_edge(
     .Some((value, origin))
 }
 
-/// A shared return can use a narrower phi if every incoming edge supplies
-/// its own exact widening and cannot continue to another destination.
+/// A shared return can use a narrower phi when each incoming edge supplies all ten
+/// bytes from its own exact conversion. Every part uses the same predecessor index.
 priv fn nominal_x87_join(
     f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, returned: gutted.ir.ValueId, size: u8,
 ) -> Option<gutted.ir.ValueId> {
     let finish = f.blocks[at.index]
-    if finish.phis != [returned] || finish.before.len() < 2 || f.width(returned) != 16 { return .None }
+    if finish.phis.is_empty() || finish.before.len() < 2 || f.width(returned) != 16 { return .None }
+    let direct = finish.phis.contains(returned)
+    if direct && f.args(returned).len() != finish.before.len() { return .None }
     let values: Vec<gutted.ir.ValueId> = []
     let origin = view.join_origins(f.values[returned.index].origin, finish.end_origin)
     for i in 0..finish.before.len() {
         let from = finish.before[i]
         if from == at || f.blocks[from.index].end != .Jump(at) { return .None }
-        let (input, part) = nominal_x87_edge(f, mut view, from, f.arg(returned, i.to_u32()), size)?
+        let edge = X87ReturnEdge { join: at, index: i.to_u32() }
+        let value = if direct { f.arg(returned, edge.index) } else { returned }
+        let (input, part) = nominal_x87_edge(f, mut view, from, value, size, .Some(edge))?
         values.push(input)
         origin = view.join_origins(origin, part)
         origin = view.join_origins(origin, f.blocks[from.index].end_origin)

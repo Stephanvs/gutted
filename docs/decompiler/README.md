@@ -50,13 +50,15 @@ Open `samples/bin/linux-x86/control_flow-O2` and run `gut decompile 0x118f0`. Th
 
 Gutted recognizes GCC cdecl in 32-bit x86 ELF files. Each pointer, `float` or integer argument up to 32 bits occupies one four-byte stack slot. A declared `double` or 64-bit integer takes two slots, even when it starts four bytes past an eight-byte boundary. Integer results use AL, AX, EAX or the EDX:EAX pair. A returned pointer uses EAX, and a void declaration ignores writes to EAX. With a declaration such as `const unsigned *at(const unsigned *p, unsigned index)`, the decompiler can show `return p + index;` for an address calculation scaled by four. A `volatile` pointee keeps the individual reads and writes visible.
 
-For a local call without a declaration, Gutted can show up to four [consecutive stack words](../../tools/decompile_i386_consumed_tests.blood). The callee must read complete words starting at `ESP + 4`, and the caller must supply each one on every path. A missing slot or a partially written word prevents recovery. The call keeps a warning because these reads cannot prove the full signature. The check leaves stored declarations unchanged and skips requests with `--size`.
+For a local call without a declaration, Gutted can show up to four [consecutive stack arguments](../../tools/decompile_i386_consumed_tests.blood) starting at `ESP + 4`. A callee that reads the [low byte or halfword](../../tools/decompile_i386_narrow_consumed_tests.blood) of a slot can establish that width. The caller must supply the required bytes on every path. Shifted narrow reads, conflicting stores or missing slots prevent recovery. For a [resolved indirect call](../../tools/decompile_i386_indirect_witness_tests.blood), Gutted rechecks that the target stays the same when it adds the arguments.
+
+Two separately stored words can supply a [direct call](../../tools/decompile_i386_adjacent_words_tests.blood) even when a separate instruction reads them together. Gutted keeps that eight-byte read intact, including when a 32-bit address wraps. The call keeps a warning because the observed reads cannot prove the full signature. These checks leave stored declarations unchanged and skip requests with `--size`.
 
 In the sample, one such call displays `function_11a70("cut ")` because its callee passes the word to `snprintf` as a string. A [repeated argument](../../core/i386_multi_text_machine_tests.blood) can appear as a string when every use is a narrow string input. Passing it to both `%s` and `%d` leaves its type uncertain.
 
 A fixed declaration can name a `float`, `double` or ten-byte floating-point result in ST0. For example, the [x87 fixtures](../../tools/roundtrip/i386_x87.c) return sums and products through ST0. When a function widens an already rounded `float` sum for return, Gutted can print `return x + y;`. If a value may carry extra precision, check the [x87 operands and result widths](#distinguish-x87-precision-from-storage) before relying on the C expression.
 
-The same check applies to functions with several return paths. If each path widens an already rounded value of the declared type, the C view can show the original choices and stores. If even one path could return extra precision, the output keeps the ST0 conversions and a warning. The executable IR always retains the machine result.
+The same check applies to functions with several return paths. If each path widens an already rounded value of the declared type, the C view can show the original choices and stores. If even one path could return extra precision, the output keeps the ST0 conversions and a warning. The executable IR always retains the machine result. When a branch splits ST0 into its [significand and exponent](../../tools/decompile_i386_x87_split_return_tests.blood), both parts must come from the same incoming path. A [conditional move](../../tools/decompile_i386_x87_fcmov_depth_tests.blood) requires occupied source and destination registers and keeps the unordered comparison result.
 
 An x87 [`FILD` return](../../tools/decompile_i386_x87_forwarding_tests.blood) can appear as `return (float)value;` when the signed input is 16 bits. Every such integer is exactly representable. For a signed 32-bit input, `double` is exact, but `float` can lose precision. In that case the output keeps the extended value and warns about rounding.
 
@@ -76,9 +78,13 @@ gut argument-storage 0x401530
 gut decompile 0x401530 --entry --size 11
 ```
 
-The two inputs occupy `[ESP + 0x4]` and `[ESP + 0x8]` on entry. The C view returns `b + a`. The decompiler checks the compiler specification, the declared stack words, the frame setup and restore, and a bare near return. It accepts a limited set of straight-line integer instructions with a 32-bit result in EAX. Calls, branches and callee cleanup are outside this subset.
+The two inputs occupy `[ESP + 0x4]` and `[ESP + 0x8]` on entry. The C view returns `b + a`. This straight-line `__cdecl` leaf uses a bare near return. Gutted checks the compiler specification, frame setup and restore, and an explicit fixed declaration at the entry. The supported leaves take 32-bit integers and return a 32-bit integer in EAX.
 
 `gut argument-storage` also handles fixed scalar `__stdcall` declarations, including the imported `Sleep` function. A stack location alone cannot establish how the function returns or who removes the arguments.
+
+With [`__stdcall`](../../core/requests/windows_i386_stdcall_leaf_tests.blood), all arguments go on the stack. [`__fastcall`](../../core/requests/windows_i386_fastcall_leaf_tests.blood) uses ECX and EDX for the first two arguments and stack slots for the rest. Each return must remove four bytes per stack argument, including unread arguments. A bare return works when no arguments use the stack.
+
+Both conventions allow one [forward short `JZ` or `JNZ`](../../core/requests/windows_i386_leaf_machine_tests.blood) immediately after `TEST EAX,EAX`. Each path must restore the frame and return independently. Calls and rejoined paths remain unsupported.
 
 ### Realigned x86 stack frames
 
@@ -124,7 +130,7 @@ On little-endian ARM, a Thumb function can start at any halfword boundary. Gutte
 
 A Thumb function can use narrow instructions and Thumb-2 instructions, including conditional integer operations and memory accesses in an `IT` block. In [`thumb_store_branch`](../../tools/roundtrip/arm_thumb_leaf.c), the selector determines which array elements the function writes and whether it returns early. The checker verifies the predicate at each instruction, including when execution resumes after a watched memory access. It refuses a branch into the middle of an `IT` block, an incomplete block or a nested `IT`.
 
-Gutted checks that `BX LR`, a supported `POP` into `PC` or `LDR.W PC,[SP],#4` returns to the incoming link. A conditional `BX LR` must end its `IT` block and have a valid fallthrough. Transfers to a different instruction set and arbitrary writes to the program counter remain unsupported.
+Gutted checks that `BX LR`, a supported `POP` into `PC` or a [post-indexed load of PC](../../tools/decompile_thumb_stacked_call_return_tests.blood) returns to the incoming link. A conditional `BX LR` must end its `IT` block and have a valid fallthrough. Only the verified [direct calls](#direct-calls-on-arm32) below can switch instruction sets.
 
 Run `blood run gutted.tools.roundtrip.main -- --jobs=4 arm_thumb_leaf i386_pointers arm_fp_transport arm_fp_mixed` to compare recovered functions with their C originals. The integer examples cover ARMv5TE Thumb and ARMv7 Thumb-2. The ARMv7 floating-point examples pass values through registers and the stack under both calling conventions. The mixed examples also check that a 32-bit unsigned result wraps before conversion to double.
 
@@ -132,9 +138,13 @@ The comparison tool runs serially by default. Put `--jobs=N` before the fixture 
 
 ### Direct calls on ARM32
 
-Gutted recognizes an unconditional `BL` from A32 to A32 or from Thumb to Thumb when the caller and callee have fixed declarations with 32-bit integer arguments and an integer or void result. Each call target must be a local, straight-line leaf in read-only executable memory. Its instructions must stay separate from the caller and any other callee. The analysis checks the branch displacement, return address, preserved registers and stack pointer. It also checks that no outgoing argument or intervening store can replace the caller’s saved link.
+For an unconditional `BL`, Gutted can follow a local leaf in the same instruction set. A direct `BLX` can switch from [A32 to Thumb](../../tools/decompile_arm32_blx_tests.blood) or [Thumb to A32](../../tools/decompile_thumb_blx_tests.blood) with fixed word-sized integer arguments and an integer or void result. Gutted checks the displacement, mode at both ends, saved link, stack balance and preserved registers. The leaf must occupy read-only executable bytes separate from the caller and other callees.
 
-Run `blood run gutted.tools.roundtrip.main -- a32_nonleaf` to compare [six- and seven-argument callers](../../tools/roundtrip/a32_nonleaf.c) with their C originals under both calling conventions. Calls through function pointers, instruction-set changes and nested callees remain outside this return proof.
+A32 callers can combine [extended narrow integers and aligned 64-bit arguments](../../tools/decompile_arm32_mixed_boundary_call_tests.blood). Each narrow argument needs the required sign or zero extension and each stacked pair needs both words. A [64-bit return](../../tools/decompile_arm32_pair_result_call_tests.blood) requires both `r0` and `r1` to come from permitted inputs. A [pointer result](../../tools/decompile_arm32_pointer_call_tests.blood) can derive from a declared pointer argument with a constant offset. The checks reject unknown stores that could replace the saved link.
+
+Run `blood run gutted.tools.roundtrip.main -- a32_nonleaf` to compare [six- and seven-argument callers](../../tools/roundtrip/a32_nonleaf.c) with their C originals under both calling conventions. Calls through function pointers and nested callees remain outside this return proof.
+
+For imported ARM base-convention helpers, a matching declaration can turn a [32-bit integer to double conversion](../../tools/decompile_arm32_eabi_i2d_tests.blood) into a cast. A [conversion to single precision](../../tools/decompile_arm32_eabi_i2f_exact_tests.blood) requires an exactly representable constant. A [single widened to double](../../tools/decompile_arm32_eabi_f2d_tests.blood) must be a known normal value or signed zero. The machine call and its register effects remain in the executable IR.
 
 ### Linux RV32
 
