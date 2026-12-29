@@ -31,6 +31,8 @@ pub struct Shaper {
     too_deep: bool = false
     /// Blocks that would be too deep inside of statements where they belong.
     pending: Vec<u32>
+    trace_limit: Option<u64> = .None
+    trace: StructuringTrace = .{}
 }
 
 /// Statements before the transfer, and the transfer itself. Only a branch or switch needs a test.
@@ -47,12 +49,13 @@ priv const NOWHERE_ELSE: u32 = gutted.ir.NOT_THERE
 /// Deeper than this, statements go on at the top level, behind a label.
 priv const DEEPEST: u32 = 60
 
-priv fn shape(move e: Expresser) -> (Tree, gutted.ir.Function) {
+priv fn shape(move e: Expresser, trace_steps: Option<u64>) -> (Tree, gutted.ir.Function) {
     let count = e.plan.f.blocks.len()
     let s = Shaper {
         plain: [PlainBlock {} for _ in 0..count], case_values: Map.new(), opposite: Map.new()
         e: move e, children: [[] for _ in 0..count], entries: Vec.filled(count, 0), loops: [[] for _ in 0..count]
-        inside: Vec.filled(count, NOWHERE_ELSE), outside: Vec.filled(count, NOWHERE_ELSE), postponed: Vec.filled(count, false), sizes: Vec.filled(count, 1), level: 0, pending: []
+        inside: Vec.filled(count, NOWHERE_ELSE), outside: Vec.filled(count, NOWHERE_ELSE), postponed: Vec.filled(count, false), sizes: Vec.filled(count, 1), level: 0, pending: [],
+        trace_limit: if trace_steps is .Some(limit) { .Some(std.num.min(limit, MAX_STRUCTURING_STEPS)) } else { .None },
     }
     let flat = s.explicit_body()
     let first_new = s.e.tree.expressions.len()
@@ -91,21 +94,30 @@ priv fn shape(move e: Expresser) -> (Tree, gutted.ir.Function) {
         test_at_foot(mut s.e, body)
     } else {
         body = move flat
+        if s.trace_limit is .Some(limit) {
+            let outcome: StructuringOutcome = if s.too_deep { .ExplicitAfterDepthLimit } else { .ExplicitAfterFlowCheck }
+            reset_structuring_trace(mut s.trace, s.e.plan.f, s.e.plan.order, outcome, limit)
+        }
     }
     s.e.tree.body = move body
     // The end of the function returns by itself.
     let count = s.e.tree.body.len()
     if count > 0 && s.e.tree.statements[s.e.tree.body[count - 1].index] is .Return(.None) { s.e.tree.body.truncate(count - 1) }
     s.e.tree.records = std.mem.take(mut s.e.typing.records)
-    let Shaper { e: finished, .. } = move s
+    let Shaper { e: finished, trace_limit, trace, .. } = move s
     let Expresser { tree, plan, projected_origins, .. } = move finished
     let Plan { f, .. } = move plan
+    if trace_limit.is_some() { tree.structuring_trace = .Some(move trace) }
     for (id, parts) in projected_origins {
         let origin = tree.expressions[id.index].origin
         for part in parts { origin = f.join_origins(origin, part) }
         tree.expressions[id.index].origin = origin
     }
     (move tree, move f)
+}
+
+priv fn Shaper.record_decision(mut s: Shaper, decision: StructuringDecision) {
+    if s.trace_limit is .Some(limit) { record_structuring_step(mut s.trace, limit, decision) }
 }
 
 /// Keep a direct transcription as a reference and as a fallback. Only the transfers differ between the two
@@ -284,7 +296,17 @@ priv fn Shaper.place_loop(mut s: Shaper, block: u32, around: Around, mut out: Ve
     }
     s.level -= 1
     let whole = s.tidy(move body)
-    out.push(s.finish_loop(move whole))
+    let loop_at = s.finish_loop(move whole)
+    out.push(loop_at)
+    if s.trace_limit.is_some() {
+        let condition: StructuringLoopTest = match s.e.tree.statements[loop_at.index] {
+            .While { condition: .Some(_), .. } => .AtHead,
+            .DoWhile { .. } => .AtFoot,
+            _ => .Unconditional,
+        }
+        let exit: Option<gutted.ir.BlockId> = if follow == NOWHERE_ELSE { .None } else { .Some(.{ index: follow }) }
+        s.record_decision(.Loop { head: .{ index: block }, follow: exit, condition })
+    }
     push_items(mut items, behind, around)
 }
 
@@ -337,25 +359,30 @@ priv fn Shaper.place_one(mut s: Shaper, block: u32, around: Around, mut out: Vec
     let next = Around { after: if joins.is_empty() { around.after } else { joins[0] }, ..around }
     match s.e.plan.f.blocks[block].end {
         .Jump(to) => {
-            if s.is_own(to.index) { s.place_next(to.index, next, mut items) } else { out.append_copy(s.go_to(to.index, next)) }
+            if s.is_own(to.index) { s.place_next(to.index, next, mut items) } else { out.append_copy(s.go_to(block, to.index, next)) }
         },
         .Branch { yes, no, .. } => {
             let .Some(check) = s.plain[block].check else { return }
             // The way with less behind it goes into the `if`. If it leaves, the other one simply follows.
             let is_swapped = s.is_own(yes.index) && (!s.is_own(no.index) || s.sizes[yes.index] > s.sizes[no.index])
             let (small, large) = if is_swapped { (no.index, yes.index) } else { (yes.index, no.index) }
-            let first = s.go_to(small, next)
+            let first = s.go_to(block, small, next)
+            let first_statement = out.len()
             if s.is_own(large) && s.leaves(first) {
                 out.append_copy(s.branch(if is_swapped { s.negate(check) } else { check }, move first, []))
                 s.place_next(large, next, mut items)
             } else {
-                let second = s.go_to(large, next)
+                let second = s.go_to(block, large, next)
                 out.append_copy(if is_swapped { s.branch(check, move second, move first) } else { s.branch(check, move first, move second) })
             }
+            if s.trace_limit.is_some() && first_statement < out.len() && s.e.tree.statements[out[first_statement].index] is .If { .. } {
+                s.record_decision(.If { block: .{ index: block }, yes, no })
+            }
         },
-        .Switch { other, .. } => {
+        .Switch { table, other, .. } => {
             let .Some(on) = s.plain[block].check else { return }
             out.push(s.switch_statement(block, on, other.index, layout, next))
+            s.record_decision(.Switch { block: .{ index: block }, table, other })
         },
         .Return { .. } | .Stop => {},
     }
@@ -453,7 +480,7 @@ priv fn Shaper.switch_statement(
             s.level -= 1
             list
         } else {
-            s.go_to(arm, Around { after: around.after, ..inner })
+            s.go_to(block, arm, Around { after: around.after, ..inner })
         }
         // Control never gets to a default when the cases are all there is.
         if arm == other && f.blocks[arm].end is .Stop && s.e.plan.blocks[arm].is_empty() { continue }
@@ -466,12 +493,12 @@ priv fn Shaper.switch_statement(
 }
 
 /// What a jump becomes.
-priv fn Shaper.go_to(mut s: Shaper, block: u32, around: Around) -> Vec<StatementId> {
+priv fn Shaper.go_to(mut s: Shaper, from: u32, block: u32, around: Around) -> Vec<StatementId> {
     if s.is_own(block) {
         s.postponed[block] = true
         if s.level >= DEEPEST {
             s.pending.push(block)
-            return [s.e.tree.state(.GoTo(block))]
+            return s.place_jump(from, block, block)
         }
         s.level += 1
         let list = s.place_block(block, around)
@@ -483,7 +510,13 @@ priv fn Shaper.go_to(mut s: Shaper, block: u32, around: Around) -> Vec<Statement
     if to == after { return [] }
     if to == around.continue_to { return [s.e.tree.state(.Continue)] }
     if around.break_to != NOWHERE_ELSE && to == s.skip_empty(around.break_to) { return [s.e.tree.state(.Break)] }
-    [s.e.tree.state(.GoTo(to))]
+    s.place_jump(from, block, to)
+}
+
+priv fn Shaper.place_jump(mut s: Shaper, from: u32, block: u32, target: u32) -> Vec<StatementId> {
+    let id = s.e.tree.state(.GoTo(target))
+    s.record_decision(.Jump { from: .{ index: from }, edge_target: .{ index: block }, label: .{ index: target } })
+    [id]
 }
 
 /// What the steps of a block do.

@@ -416,6 +416,8 @@ A compiler can replace `x / 7` with a multiplication by `0x24924925`, a correcti
 
 For [signed 64-bit division](../../core/decompile/x86_signed_high_sign_correction_machine_tests.blood), a compiler can take the upper half of a signed product and subtract the sign mask of the input. Gutted recovers a positive divisor when the multiplier and optional right shift prove that the calculation rounds toward zero.
 
+Gutted combines [consecutive divisions](../../core/ir/consecutive_constant_divisions_tests.blood) such as `(n / 3) / 5` into `n / 15`. Both operations must have the same width and signedness, and the product must fit. An intermediate quotient with another use stays visible.
+
 Two [equally scaled values](../../core/decompile/x86_factor_equal_scales_machine_tests.blood) such as `3 * a - 3 * b` can become `3 * (a - b)` when each product has a single use. The rewrite preserves the original arithmetic width and the order of memory reads.
 
 On ARM64, [an all-ones or zero mask](../../core/decompile/aarch64_guarded_word_tests.blood) can select a register value or zero. A 32-bit mask used with a 64-bit register leaves its upper bits clear, so Gutted keeps that bitwise operation.
@@ -488,6 +490,8 @@ In `gcd`, block 4 takes inputs from blocks 1 and 3. Its branch at `0x1001f4e` te
 
 In JSON, `IrBlock.page` gives the predecessors, operations with their direct inputs and `live` flags, terminator, successors and warnings. In `days_in_month`, `terminator.Switch` at `0x1001d81` uses `v148` to select one of twelve cases. The default destination is block 19. The case list preserves every mapping, while `successors` lists each destination once. Inspection is limited to 10,000 items and 2 MiB per block.
 
+[`structure_ir_with_trace`](../../core/decompile/shape/structuring_trace.blood) records how the structurer placed branches, loops, switches and jumps. Read `tree.structuring_trace` alongside the returned IR to resolve the block and table numbers. If the layout fails its control-flow check or reaches the depth limit, the trace lists the explicit transfers used instead. `truncated` reports when the trace reaches its limit of up to 4,096 steps. The limit leaves the C unchanged.
+
 ## Retain an IR listing in Blood
 
 Use [`Session.ir_snapshot`](../../core/requests/ir.blood) to inspect one stage repeatedly. The capture keeps the function, stage and recovery warnings together. Bind a value or block number through that capture's `listing()`. A second capture gets a different identity even if every instruction and value number matches. A handle from the first capture remains valid there and is rejected by the second.
@@ -512,6 +516,8 @@ To see why a type was chosen, call [`Session.ir_types`](../../core/requests/ir_t
 ## Follow a value through the C
 
 [`Session.source_render`](../../core/requests/source_render.blood) returns the C text, its links, recovery warnings and the SSA values behind individual tokens. A host with an engine and a program lens can use [`Decompiler.source_render`](../../core/decompile/source_slice.blood) directly. Both keep the presentation IR that produced the text.
+
+Call [`Decompiler.input_storage_overlaps`](../../core/decompile/input_overlap.blood) for pairs of live inputs that occupy some of the same register or caller-stack bytes. Each result includes a witness block, the first shared byte and the extent. The query skips synthetic parameters and merged variable groups. An empty list means no conflict was found within this scope. `.None` means the input or requested work exceeded the analysis bounds.
 
 For the x86-64 `control_flow-O0` sample, select the remainder operation in `gcd` and inspect its operands.
 

@@ -8,7 +8,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 48 | 40 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 50 | 43 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 14 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 14 |
@@ -134,6 +134,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [quick-rename](features.tsv#L112) | **Refused** [Prevents a suggested local name from hiding a linked global](../../core/decompile/source_quick_name_tests.blood#L57) | Global array name visible in the function |
 | [split-combined-elements](features.tsv#L135) | [Shows disjoint array copies as assignments after one base evaluation](../../core/decompile/split_array_copy_tests.blood#L77) | Optional C view within one declared array |
 | [split-combined-elements](features.tsv#L135) | **Refused** [Keeps copies intact when aliasing or intervening effects are uncertain](../../core/decompile/split_array_copy_tests.blood#L118) | Disjoint element copy proof |
+| [divide-by-constant](features.tsv#L68) | [Combines consecutive same-width divisions after proving the divisor product](../../core/ir/consecutive_constant_divisions_tests.blood#L194) | Exhaustive accepted signed and unsigned byte cases |
+| [divide-by-constant](features.tsv#L68) | **Refused** [Retains a shared quotient and ordered divisions](../../core/ir/consecutive_constant_divisions_tests.blood#L114) | Consecutive constant divisions |
+| [ir-structuring-view](features.tsv#L13) | [Records ordered branch, switch and loop placement with original block IDs](../../core/decompile/shape/structuring_trace_tests.blood#L45) | Bounded trace for prepared IR |
+| [ir-structuring-view](features.tsv#L13) | [Shows the explicit transfers after a failed layout check](../../core/decompile/shape/structuring_trace_tests.blood#L115) | Rejected control flow with an unsplit phi |
+| [ir-structuring-view](features.tsv#L13) | [Truncates the trace without changing source output](../../core/decompile/shape/structuring_trace_tests.blood#L66) | Caller-selected step limit |
+| [overlapping-variables](features.tsv#L104) | [Reports intersecting register or stack bytes and a witness block](../../core/decompile/input_overlap_tests.blood#L12) | Independent live physical inputs |
+| [overlapping-variables](features.tsv#L104) | **Refused** [Excludes adjacent ranges and independent address spaces](../../core/decompile/input_overlap_tests.blood#L31) | Register and caller-stack inputs |
+| [overlapping-variables](features.tsv#L104) | **Refused** [Refuses invalid or over-budget reports without partial results](../../core/decompile/input_overlap_tests.blood#L50) | Physical storage query limits |
 
 ## x86-64 instructions
 
