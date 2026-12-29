@@ -52,7 +52,7 @@ With a fixed prototype, the base convention passes a `float` like a 32-bit word 
 
 Run `blood run gutted.tools.roundtrip.main -- arm_fp_transport arm_fp_arithmetic arm_fp_mixed` to build the decompiler once and compare all three suites at both optimization levels. The [transport suite](../../tools/roundtrip/compare_arm_fp_transport.c) checks exact bits, including signed zeros and NaN payloads. The [arithmetic suite](../../tools/roundtrip/arm_fp_arithmetic.c) covers single and double precision. The mixed suite exercises a single-precision sum before widening, unsigned conversion to double, and an argument after sixteen single-precision values.
 
-The A32 and Thumb machine checker accepts declared scalar transfers with up to 32 parameters, including at most 16 non-floating parameters. It checks the recovered types and calling convention against the prototype, then verifies the stack, saved registers and initialized argument slots. Floating-point arithmetic and changes to the floating-point control register remain outside this check. Dedicated tests compare captured arithmetic instructions with the intermediate representation.
+The A32 and Thumb machine checker accepts declared scalar transfers with up to 32 parameters, including at most 16 non-floating parameters. It checks the recovered types and calling convention against the prototype, then verifies the stack, saved registers and initialized argument slots. For a leaf with two same-precision arguments and one scalar addition, subtraction or multiplication, it also compares machine execution and each IR stage with an independent calculation. This check uses exactly representable multiples of a quarter from −32 to 32 and requires the default floating-point control register. It does not cover arbitrary rounding modes, subnormal inputs or NaN arithmetic.
 
 The [stack selection example](../../tools/roundtrip/rv32_wide.c) can compile to a choice of two addresses followed by a load. Gutted recovers a choice between the two 64-bit arguments when both addresses refer to declared, nonvolatile parameter slots and neither address escapes. The `rv32_wide` suite checks this case.
 
@@ -64,17 +64,25 @@ The [byte scans](../../tools/roundtrip/i386_scans.c) exercise both A32 calling c
 
 Run `blood run gutted.tools.roundtrip.main -- i386` to compare recovered integer functions with the originals on both A32 variants. The `i386_pointers` and `rv32` suites also exercise A32 memory access, loops and stack arguments.
 
-The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a call can remain unresolved. Fixed signatures accept one-, two-, four- and eight-byte integers, 32-bit pointers, `float` and `double`. Aggregate and variadic signatures remain unsupported here.
+The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a direct call needs the [local call checks](#direct-calls-on-arm32). Fixed signatures accept one-, two-, four- and eight-byte integers, 32-bit pointers, `float` and `double`. Aggregate and variadic signatures remain unsupported here.
 
 ### ARM32 in Thumb mode
 
 On little-endian ARM, a Thumb function can start at any halfword boundary. Gutted uses the function symbol or an explicit mode fact to select Thumb. It checks both halves of a wide instruction and stops at a conflicting mode, data region or split instruction. ELF mapping symbols such as `$t`, `$a` and `$d` must describe the bytes actually mapped at the address. For symbols with extended section indices, Gutted checks the index table linked to their symbol table.
 
-A Thumb leaf can use narrow instructions and Thumb-2 instructions, including conditional integer operations and memory accesses in an `IT` block. In [`thumb_store_branch`](../../tools/roundtrip/arm_thumb_leaf.c), the selector determines which array elements the function writes and whether it returns early. The checker verifies the predicate at each instruction, including when execution resumes after a watched memory access. It refuses a branch into the middle of an `IT` block, an incomplete block or a nested `IT`.
+A Thumb function can use narrow instructions and Thumb-2 instructions, including conditional integer operations and memory accesses in an `IT` block. In [`thumb_store_branch`](../../tools/roundtrip/arm_thumb_leaf.c), the selector determines which array elements the function writes and whether it returns early. The checker verifies the predicate at each instruction, including when execution resumes after a watched memory access. It refuses a branch into the middle of an `IT` block, an incomplete block or a nested `IT`.
 
 Gutted checks that `BX LR`, a supported `POP` into `PC` or `LDR.W PC,[SP],#4` returns to the incoming link. A conditional `BX LR` must end its `IT` block and have a valid fallthrough. Transfers to a different instruction set and arbitrary writes to the program counter remain unsupported.
 
-Run `blood run gutted.tools.roundtrip.main -- arm_thumb_leaf i386_pointers arm_fp_transport` to compare recovered functions with their C originals. The integer examples cover ARMv5TE Thumb and ARMv7 Thumb-2. The ARMv7 floating-point examples pass values through registers and the stack under both calling conventions.
+Run `blood run gutted.tools.roundtrip.main -- --jobs=4 arm_thumb_leaf i386_pointers arm_fp_transport arm_fp_mixed` to compare recovered functions with their C originals. The integer examples cover ARMv5TE Thumb and ARMv7 Thumb-2. The ARMv7 floating-point examples pass values through registers and the stack under both calling conventions. The mixed examples also check that a 32-bit unsigned result wraps before conversion to double.
+
+The comparison tool runs serially by default. Put `--jobs=N` before the fixture names to run up to 16 suites at once. Omit the names to run all suites. Workers share a single build of each tool and keep their inputs and outputs in separate temporary directories. The report groups results by fixture in a stable order. Any failed suite makes the command fail.
+
+### Direct calls on ARM32
+
+Gutted recognizes an unconditional `BL` from A32 to A32 or from Thumb to Thumb when the caller and callee have fixed declarations with 32-bit integer arguments and an integer or void result. Each call target must be a local, straight-line leaf in read-only executable memory. Its instructions must stay separate from the caller and any other callee. The analysis checks the branch displacement, return address, preserved registers and stack pointer. It also checks that no outgoing argument or intervening store can replace the caller’s saved link.
+
+Run `blood run gutted.tools.roundtrip.main -- a32_nonleaf` to compare [six- and seven-argument callers](../../tools/roundtrip/a32_nonleaf.c) with their C originals under both calling conventions. Calls through function pointers, instruction-set changes and nested callees remain outside this return proof.
 
 ### Linux RV32
 
