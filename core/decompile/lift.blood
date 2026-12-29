@@ -368,7 +368,7 @@ priv struct Lifter {
     result_high: Option<u64> = .None
     /// A declared float can use the integer bank on RISC-V.
     float_result_register: Option<u64> = .None
-    /// A declared 32-bit ABI result uses only its bytes at the low end of the return register.
+    /// A declared scalar result may occupy only the low end of the return register.
     integer_result_width: Option<u8> = .None
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
@@ -454,7 +454,7 @@ priv fn lift(
 priv fn lift_registers(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
     move listing: Listing, extra: Map<u64, VariadicLayout>, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
-    consumed: Map<u64, I386Word> = Map.new(),
+    consumed: Map<u64, I386Word> = Map.new(), speculative_unknown_calls: bool = false,
 ) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
@@ -476,14 +476,16 @@ priv fn lift_registers(
     l.find_ends(mut lens)
     let order = l.f.order()
     let accesses: Vec<(u32, i64, u32)> = []
-    l.call_sizes(order, mut lens, mut accesses, mut troubles)?
+    l.call_sizes(order, mut lens, mut accesses, mut troubles, speculative_unknown_calls)?
     if entry is .Some(signature) {
         signature_accesses(l.convention, signature, mut accesses)
-        l.result_high = signature.result_high
-        if signature.floating_result {
+        let windows = native_windows_arm64(convention)
+        let use_result = !windows || signature.exact_entry_prototype
+        if use_result { l.result_high = signature.result_high }
+        if signature.floating_result && use_result {
             l.f.float_result = .Some(if signature.x87_result.is_some() { 10 } else { signature.width })
             l.float_result_register = .Some(signature.result)
-        } else if convention.word_size == 4 {
+        } else if convention.word_size == 4 || windows && use_result {
             l.integer_result_width = .Some(signature.width)
         }
     }
@@ -922,15 +924,24 @@ priv fn private_link_slot(
     !roots.any({ id => offsets[id.index] is .At(_) || !selected.is_empty() && selected[f.settled(id).index] })
 }
 
-/// Each path must reach the same store before any other overlapping write.
-/// A saved register needs an exact store. An argument can occupy part of one.
+/// A register restore or a copied value needs the same definition on every path.
 priv fn reaching_stack_store(
     f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, width: u8, mut budget: u64,
     outside: Set<gutted.ir.ValueId> = Set.new(), allow_containing: bool = false,
 ) -> Option<gutted.ir.ValueId> {
+    let writes = reaching_stack_stores(f, offsets, block, before, slot, width, mut budget, outside, allow_containing)?
+    if writes.len() == 1 { .Some(writes[0]) } else { .None }
+}
+
+/// Stop at the first overlapping store on each path. Every such store must
+/// cover the requested bytes. Different paths can supply different arguments.
+priv fn reaching_stack_stores(
+    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, width: u8, mut budget: u64,
+    outside: Set<gutted.ir.ValueId>, allow_containing: bool,
+) -> Option<Vec<gutted.ir.ValueId>> {
     let open: Vec<(gutted.ir.BlockId, u64)> = [(block, before)]
     let seen: Set<gutted.ir.BlockId> = Set.new()
-    let save: Option<gutted.ir.ValueId> = .None
+    let writes: Vec<gutted.ir.ValueId> = []
     while open.try_pop() is .Some((at, limit)) {
         if budget == 0 { return .None }
         budget -= 1
@@ -957,9 +968,9 @@ priv fn reaching_stack_store(
             let size = f.width(f.arg(effect, 1)).to_i64()
             if start > std.i64.MAX - size || f.width(address) == 4 && start + size > I386_FRAME_LIMIT { return .None }
             if start >= slot + width.to_i64() || start + size <= slot { continue }
-            if start > slot || start + size < slot + width.to_i64() || save.is_some() && save != .Some(effect) { return .None }
+            if start > slot || start + size < slot + width.to_i64() { return .None }
             if !allow_containing && (start != slot || size != width.to_i64()) { return .None }
-            save = .Some(effect)
+            writes.push(effect)
             found = true
             break
         }
@@ -967,7 +978,7 @@ priv fn reaching_stack_store(
         if body.before.is_empty() { return .None }
         for predecessor in body.before { open.push((predecessor, f.blocks[predecessor.index].effects.len())) }
     }
-    save
+    if writes.is_empty() { .None } else { .Some(move writes) }
 }
 
 priv fn reloaded_links(
@@ -1706,6 +1717,7 @@ priv fn signature_accesses(abi: Convention, bound: BoundSignature, mut accesses:
 /// Validate only reachable calls, before any prototype can size a register or a stack load.
 priv fn Lifter.call_sizes(
     mut l: Lifter, order: [gutted.ir.BlockId], mut lens: gutted.model.Lens, mut accesses: Vec<(u32, i64, u32)>, mut troubles: Vec<Trouble>,
+    speculative_unknown_calls: bool = false,
 ) -> Option<()> {
     let registers = l.convention.registers.index
     let untyped = false
@@ -1739,9 +1751,13 @@ priv fn Lifter.call_sizes(
                 untyped = true
                 continue
             }
-            let bound = match move bind_signature(l.convention, known) {
+            let bound = match move bind_signature(l.convention, known, .Callee) {
                 .Ok(abi) => move abi,
                 .Err(reason) => {
+                    // A provisional fallthrough may disappear after a proved
+                    // no-return edit. Keep the call as an untyped barrier in
+                    // this proof only. Final lifting still reports the error.
+                    if speculative_unknown_calls { untyped = true; continue }
                     troubles.push(Trouble { at: op.address.offset, what: "in the call to ${target.offset_text()}, $reason" })
                     return .None
                 },

@@ -10,9 +10,10 @@ priv fn x64_scratch_word(f: gutted.ir.Function, abi: Convention, id: gutted.ir.V
 }
 
 /// A local passed by address stays in memory. In the source view, omit the
-/// allocation push when ordinary stores initialize the part passed to a call.
+/// allocation push when ordinary stores initialize the declared pointees a call may read.
 /// The executable IR still has the push, including the bytes past that local.
-priv fn hide_x64_frame_reservations(mut lens: gutted.model.Lens, mut f: gutted.ir.Function, abi: Convention) {
+priv fn hide_x64_frame_reservations(d: Decompiler, mut lens: gutted.model.Lens, mut f: gutted.ir.Function) {
+    let abi = d.convention
     if f.calls.is_empty() || abi.word_size != 8 || abi.popped != 8 { return }
     let order = f.order()
     let budget = MOST_INSTRUCTIONS
@@ -36,7 +37,7 @@ priv fn hide_x64_frame_reservations(mut lens: gutted.model.Lens, mut f: gutted.i
                 if offset < start || offset > start + 8 - size { break }
                 initialized |= ((1u64 << size.to_u64()) - 1) << (offset - start).to_u64()
             }
-            if initialized != 0 && x64_initialized_local(f, order, start, initialized, mut budget) {
+            if initialized != 0 && x64_initialized_local(d, mut lens, f, order, start, initialized, mut budget) {
                 let _ = hidden.insert(push)
             }
         }
@@ -45,7 +46,8 @@ priv fn hide_x64_frame_reservations(mut lens: gutted.model.Lens, mut f: gutted.i
 }
 
 priv fn x64_initialized_local(
-    f: gutted.ir.Function, order: [gutted.ir.BlockId], start: i64, initialized: u64, mut budget: u64,
+    d: Decompiler, mut lens: gutted.model.Lens, f: gutted.ir.Function, order: [gutted.ir.BlockId],
+    start: i64, initialized: u64, mut budget: u64,
 ) -> bool {
     let passed = false
     for block in order {
@@ -54,13 +56,8 @@ priv fn x64_initialized_local(
             budget -= 1
             if f.op(effect) == .Named { return false }
             if f.op(effect) == .Call {
-                for arg in f.args(effect) {
-                    let offset = frame_offset(f, arg) ?? continue
-                    if start <= offset && offset < start + 8 {
-                        if initialized & (1u64 << (offset - start).to_u64()) == 0 { return false }
-                        passed = true
-                    }
-                }
+                let covered = x64_initialized_call_pointees(d, mut lens, f, effect, start, initialized, mut budget) ?? return false
+                passed = passed || covered
             } else if f.op(effect) == .Load {
                 let offset = frame_offset(f, f.arg(effect, 0)) ?? return false
                 let end = offset.saturating_add(f.width(effect).to_i64())
@@ -72,4 +69,81 @@ priv fn x64_initialized_local(
         }
     }
     passed
+}
+
+/// Use the declaration that bound this call. Unknown pointees cannot prove
+/// that the stores cover all the bytes read from the pushed word.
+priv fn x64_initialized_call_pointees(
+    d: Decompiler, mut lens: gutted.model.Lens, f: gutted.ir.Function, call: gutted.ir.ValueId,
+    start: i64, initialized: u64, mut budget: u64,
+) -> Option<bool> {
+    let offsets: Vec<(u64, i64)> = []
+    let args = f.args(call)
+    for at in 0..args.len() {
+        let offset = frame_offset(f, args[at]) ?? continue
+        if offset < start + 8 { offsets.push((at, offset)) }
+    }
+    if offsets.is_empty() { return .Some(false) }
+    let site = f.calls[f.values[call.index].number]
+    let known = authoritative_call_prototype(mut lens, f.address, site)?
+    let passed = false
+    for (at, offset) in offsets {
+        let parameter = known.parameters.get_view(at)?
+        let of = model_type(parameter.of, 0).ok()?
+        let size = if of.is_pointer() { of.target().size().to_i64() }
+            else { x64_integer_address_extent(d, mut lens, site, known, at, mut budget)? }
+        if size == 0 { return .None }
+        if offset.saturating_add(size) <= start { continue }
+        if offset < start || size > 8 - (offset - start) { return .None }
+        let bytes = ((1u64 << size.to_u64()) - 1) << (offset - start).to_u64()
+        if initialized & bytes != bytes { return .None }
+        passed = true
+    }
+    .Some(passed)
+}
+
+/// Some fixed signatures transport an address as uintptr_t. Only a small,
+/// straight-line leaf dereferencing that exact register can supply a width.
+priv fn x64_integer_address_extent(
+    d: Decompiler, mut lens: gutted.model.Lens, site: gutted.ir.CallSite, known: gutted.model.Prototype, at: u64,
+    mut budget: u64,
+) -> Option<i64> {
+    let target = site.target?
+    let address = gutted.model.Address.new(target)
+    if known.variadic || !(known.parameters[at].of is .Integer { size: 8, .. }) ||
+        lens.thunk_at(address).is_some() || lens.import_at(address).is_some() || budget < 32 { return .None }
+    let bound = bind_signature(d.convention, known).ok()?
+    let (.Register(register), 8) = bound.arguments[at] else { return .None }
+    let mapping = lens.region_at(address)?
+    if !mapping.value.access.execute || mapping.value.access.write { return .None }
+    budget -= 32
+    let listing = list_code(mut lens, d.processor, target, Map.new(), Map.new(), .Discover(32))
+    if !listing.troubles.is_empty() || listing.instructions.is_empty() || listing.code.ops.is_empty() ||
+        listing.code.ops[listing.code.ops.len() - 1].opcode != .Return { return .None }
+    let next = target
+    for ins in listing.instructions {
+        if !ins.decoded || ins.address != next || ins.length == 0 || next > std.u64.MAX - ins.length.to_u64() { return .None }
+        next += ins.length.to_u64()
+    }
+    let span = gutted.model.Extent.new(address, next - target)?
+    if !mapping.extent.contains(span.last()) || !lens.fixups_in(span).is_empty() { return .None }
+    let issues: Vec<Trouble> = []
+    let (leaf, _, order, _) = lift_registers(mut lens, d.processor, d.convention, target, move listing, Map.new(),
+        .Some(move bound), mut issues)?
+    if !issues.is_empty() || !leaf.listing.troubles.is_empty() || order.len() != 2 || !leaf.f.calls.is_empty() ||
+        !leaf.f.unmodeled.is_empty() || lens.is_exhausted() { return .None }
+    let body = leaf.f.blocks[order[1].index]
+    if !(body.end is .Return { .. }) { return .None }
+    let width = 0u8
+    for effect in body.effects {
+        let size = memory_access_width(leaf.f, effect)?
+        let base = leaf.f.settled(leaf.f.arg(effect, 0))
+        let value = leaf.f.values[base.index]
+        if value.op != .Input || value.width != 8 { return .None }
+        let input = leaf.f.inputs[value.number]
+        if input == .StackPointer && leaf.f.op(effect) == .Load && size == 8 { continue }
+        if input != .Register(register) { return .None }
+        width = std.num.max(width, size)
+    }
+    if width == 0 { .None } else { .Some(width.to_i64()) }
 }
