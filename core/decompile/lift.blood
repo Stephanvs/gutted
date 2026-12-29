@@ -26,6 +26,7 @@ priv struct Decoded {
     first: u32 = 0
     end: u32 = 0
     fusion: Option<ScalarFusion> = .None
+    arm_vfp_pop: Option<u64> = .None
     next: Option<u64> = .None
     /// A conditional jump out of the function needs a separate block for the tail call.
     tail: Option<u32> = .None
@@ -104,7 +105,7 @@ priv fn list_code(
         let first = listing.code.ops.len().to_u32()
         p.write_pcode(mut instruction, mut listing.code)
         if arm {
-            if !arm_a32_instruction(p, instruction, bytes[..count], flow, listing.code, first) || jumps.contains(at) {
+            if !prepare_arm_a32_instruction(p, instruction, bytes[..count], flow, mut listing.code, first) || jumps.contains(at) {
                 refuse_arm_a32(mut listing, at)
                 return listing
             }
@@ -131,7 +132,9 @@ priv fn list_code(
             scalar_fusion(p, mut instruction, bytes[..count], listing.code, first)
         } else { .None }
         listing.by_address.insert(at, listing.instructions.len().to_u32())
-        listing.instructions.push(Decoded { address: at, decoded: true, length: instruction.length(), first, end: listing.code.ops.len().to_u32(), next: flow.next, fusion })
+        let arm_vfp_pop: Option<u64> = if arm && flow.kind is .Next { arm_a32_vfp_pop(arm_a32_word(bytes[..count])) } else { .None }
+        listing.instructions.push(Decoded { address: at, decoded: true, length: instruction.length(), first,
+            end: listing.code.ops.len().to_u32(), next: flow.next, fusion, arm_vfp_pop })
         for target in targets {
             if flow.kind is .Jump | .ConditionalJump && !mode.is_elsewhere(mut lens, address, target.offset) { open.push(target.offset) }
         }
@@ -265,9 +268,9 @@ priv fn lift(
     } else { [] }
     if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(mut lens, p, register, exits, outside, incoming) }
     if mode is .Decompile(_) {
-        if keep_unused_reads {
-            l.preserve_data_reads()
-            release_register_restores(mut l)
+        if keep_unused_reads { l.preserve_data_reads() }
+        if keep_unused_reads || convention.arm32 && l.listing.instructions.any({ item => item.arm_vfp_pop.is_some() }) {
+            release_register_restores(mut l, keep_unused_reads)
         }
         if keep_unused_divisions && p.id.starts_with("x86:LE:") && l.f.values.any({ v => v.op.is_division() }) {
             // A write to EAX still carries the old upper bits of RAX before
@@ -333,6 +336,7 @@ priv fn lift_registers(
     accesses.push((registers, l.convention.result.to_i64(), 1))
     accesses.push((registers, l.convention.stack_pointer.to_i64(), stack_width.to_u32()))
     l.places = new_places(accesses, p.id.contains(":BE:"), l.points.len())
+    if convention.arm32_vfp && entry is .Some(signature) { split_vfp_entry_places(convention, signature, mut l.places) }
     mark_call_clobbers(l.convention, mut l.places)
     write_place(mut l.places, mut l.f, gutted.ir.ENTRY, registers, l.convention.stack_pointer.to_i64(), stack_width.to_u32(), stack_pointer, origin)
     if entry is .Some(signature) && !signature.extensions.is_empty() {
@@ -668,18 +672,26 @@ priv fn incoming_links(
 @derive(Copy, Eq)
 priv enum StackAddress { Pending, At(i64), Other }
 
+/// A32 VFP stack transfers can express their byte count as a pure product.
+priv fn stack_displacement(f: gutted.ir.Function, id: gutted.ir.ValueId, computed: bool) -> Option<u64> {
+    let literal = f.constant(id)
+    if literal.is_some() || !computed { return literal }
+    let left = MOST_ADDRESS_PARTS
+    volatile_address(f, id, mut left)
+}
+
 /// A pre-simplification stack address can have several constant adjustments.
-priv fn stack_adjustment(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Option<(gutted.ir.ValueId, i64)> {
+priv fn stack_adjustment(f: gutted.ir.Function, id: gutted.ir.ValueId, computed: bool = false) -> Option<(gutted.ir.ValueId, i64)> {
     let op = f.op(id)
     if !(op is .Add | .Sub) { return .None }
     let a = f.arg(id, 0)
     let b = f.arg(id, 1)
     let width = f.width(id)
-    if f.constant(b) is .Some(displacement) {
+    if stack_displacement(f, b, computed) is .Some(displacement) {
         let bits = if op is .Sub { 0u64.wrapping_sub(displacement) } else { displacement }
         return .Some((a, gutted.ir.signed(bits, width)))
     }
-    if op is .Add { return .Some((b, gutted.ir.signed(f.constant(a)?, width))) }
+    if op is .Add { return .Some((b, gutted.ir.signed(stack_displacement(f, a, computed)?, width))) }
     .None
 }
 
@@ -699,7 +711,7 @@ priv fn propagate_stack_addresses(
 }
 
 /// Trace the entry SP through constant adjustments and joins that agree on their offset.
-priv fn lift_stack_addresses(f: gutted.ir.Function, width: u8 = 8) -> Vec<StackAddress> {
+priv fn lift_stack_addresses(f: gutted.ir.Function, width: u8 = 8, computed: bool = false) -> Vec<StackAddress> {
     let offsets: Vec<StackAddress> = Vec.filled(f.values.len(), .Pending)
     let users: Map<gutted.ir.ValueId, Vec<(gutted.ir.ValueId, i64)>> = Map.new()
     let work: Vec<gutted.ir.ValueId> = []
@@ -711,7 +723,7 @@ priv fn lift_stack_addresses(f: gutted.ir.Function, width: u8 = 8) -> Vec<StackA
             work.push(id)
         } else if f.op(id) is .Phi {
             for arg in f.args(id) { users.push_entry(arg, (id, 0i64)) }
-        } else if stack_adjustment(f, id) is .Some((base, adjustment)) {
+        } else if stack_adjustment(f, id, computed) is .Some((base, adjustment)) {
             users.push_entry(base, (id, adjustment))
         }
     }
@@ -774,9 +786,10 @@ priv fn reaching_link_save(
                 continue
             }
             if f.op(effect) != .Store || outside.contains(effect) { continue }
-            let .At(start) = offsets[f.arg(effect, 0).index] else { return .None }
+            let address = f.arg(effect, 0)
+            let .At(start) = offsets[address.index] else { return .None }
             let size = f.width(f.arg(effect, 1)).to_i64()
-            if start > std.i64.MAX - size || width == 4 && start + size > I386_FRAME_LIMIT { return .None }
+            if start > std.i64.MAX - size || f.width(address) == 4 && start + size > I386_FRAME_LIMIT { return .None }
             if start >= slot + width.to_i64() || start + size <= slot { continue }
             if start != slot || size != width.to_i64() || (save.is_some() && save != .Some(effect)) { return .None }
             save = .Some(effect)
@@ -792,10 +805,10 @@ priv fn reaching_link_save(
 
 priv fn reloaded_links(
     f: gutted.ir.Function, register: u64, roots: [gutted.ir.ValueId], loads: [gutted.ir.ValueId],
-    riscv: bool, width: u8, outside: Set<gutted.ir.ValueId> = Set.new(), incoming: [(i64, i64)] = [],
+    riscv: bool, width: u8, outside: Set<gutted.ir.ValueId> = Set.new(), incoming: [(i64, i64)] = [], arm32: bool = false,
 ) -> Set<gutted.ir.ValueId> {
     let reloaded: Set<gutted.ir.ValueId> = Set.new()
-    let offsets = lift_stack_addresses(f, width)
+    let offsets = lift_stack_addresses(f, width, arm32)
     let wanted: Set<gutted.ir.ValueId> = Set.new()
     for load in loads { if offsets[f.arg(load, 0).index] is .At(slot) && slot <= -width.to_i64() { let _ = wanted.insert(load) } }
     if wanted.is_empty() { return move reloaded }
@@ -843,7 +856,7 @@ priv fn Lifter.finish_indirect_exits(
     if !loads.is_empty() && (l.f.calls.is_empty() || l.convention.rv32) {
         let safe_above = rv32_call_limits(mut lens, p, l)
         for i in safe_above.keys_view() { l.f.calls[i].preserved_frame_from = safe_above.lookup(i) }
-        let reloaded = reloaded_links(l.f, register, roots, loads, riscv, width, outside, incoming)
+        let reloaded = reloaded_links(l.f, register, roots, loads, riscv, width, outside, incoming, arm32)
         if !reloaded.is_empty() {
             let (checked, _) = incoming_links(l.f, register, roots, reloaded, riscv, width)
             // An RV32 branch can restore its incoming link even if another branch jumps elsewhere.
@@ -1169,7 +1182,13 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
             if p.id.starts_with("x86:LE:") && l.repeated_operand(block, op, args[0]) is .Some(previous) {
                 previous
             } else {
-                load_exact(mut l.f, l.places.big_endian, block, args[0], size, origin)
+                let load = load_exact(mut l.f, l.places.big_endian, block, args[0], size, origin)
+                // A failed restore can change a callee-saved value even when there is no local user.
+                if size == 8 && l.convention.arm32 && l.listing.mode is .Decompile(_) &&
+                    l.listing.by_address.lookup(op.address.offset) is .Some(at) && l.listing.instructions[at].arm_vfp_pop.is_some() {
+                    l.f.values[load.index].access = .PreserveRead
+                }
+                load
             }
         },
         .Load => ordered_effect(mut l.f, block, .Load, width, args, 0, origin),
@@ -1226,6 +1245,23 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         },
     }
     if op.output is .Some(output) && size > 0 { l.write(block, gutted.pcode.Varnode { size, ..output }, value, origin) }
+}
+
+/// Keep declared singles addressable after a D access merges their S lanes.
+priv fn split_vfp_entry_places(abi: Convention, signature: BoundSignature, mut places: Places) {
+    let pairs: Set<u64> = Set.new()
+    for (input, width) in signature.arguments {
+        if width == 4 && input is .Register(offset) && abi.float_arguments.contains(offset) {
+            let _ = pairs.insert(offset & ~7u64)
+        }
+    }
+    if pairs.is_empty() { return }
+    for place in move std.mem.take(mut places.ranges) {
+        if place.space == abi.registers.index && place.size == 8 && pairs.contains(place.offset.to_u64()) {
+            places.ranges.push(.{ size: 4, ..place })
+            places.ranges.push(.{ size: 4, offset: place.offset + 4, ..place })
+        } else { places.ranges.push(place) }
+    }
 }
 
 /// A scalar can be forwarded without a read or copied in smaller pieces.
@@ -1408,6 +1444,9 @@ priv fn Lifter.call(
         l.write_pair(block, result_register, high, call, origin)
     } else if x87_result.is_some() {
         write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), 10, call, origin)
+    } else if l.convention.arm32_vfp && l.convention.float_arguments.contains(result_register) {
+        // A declared double can span the two incoming single-precision places.
+        write_place(mut l.places, mut l.f, block, registers, result_register.to_i64(), result.to_u32(), call, origin)
     } else if extension is .Some(kind) {
         let lane = extended_lane_width(kind, word_size)
         let value = extended_register(mut l.f, call, kind, lane, origin)

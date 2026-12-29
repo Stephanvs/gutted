@@ -49,19 +49,28 @@ priv fn arm_a32_return_candidate(word: u32) -> bool {
     bits & 0x0f7f_f000 == 0x051d_f000 || bits == 0x049d_f004 || bits & 0x0fff_a000 == 0x08bd_8000
 }
 
+/// An unconditional VPOP of one callee-saved D register.
+priv fn arm_a32_vfp_pop(word: u32) -> Option<u64> {
+    if word & 0xffff_0fff != 0xecbd_0b02 { return .None }
+    let lane = (word >> 12) & 15
+    if lane < 8 { return .None }
+    .Some(ARM32_D8 + (lane - 8).to_u64() * 8)
+}
+
 priv fn arm_a32_word(bytes: [u8]) -> u32 {
     bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
 }
 
-priv fn arm_a32_instruction(
+priv fn prepare_arm_a32_instruction(
     p: gutted.processors.Processor, instruction: gutted.processors.Instruction, bytes: [u8],
-    flow: gutted.processors.Flow, code: gutted.pcode.Code, first: u32,
+    flow: gutted.processors.Flow, mut code: gutted.pcode.Code, first: u32,
 ) -> bool {
     if instruction.length() != 4 || bytes.len() < 4 || !instruction.changes().is_empty() || flow.delay_slot != .None ||
         flow.kind is .Unclear | .ComputedCall | .ConditionalComputedCall | .ComputedCallThenEnd { return false }
     let word = arm_a32_word(bytes)
     // BLX immediate has an unconditional encoding and switches to Thumb.
     if word & 0xfe00_0000 == 0xfa00_0000 { return false }
+    if flow.kind is .Next && lower_arm_a32_unsigned_double(p, mut code, first.to_u64(), word) { return true }
     let ops = code.ops.view_of()[first.to_u64()..]
     let terminal = !ops.is_empty() && ops[ops.len() - 1].opcode is .Return | .BranchIndirect
     let deferred = terminal && arm_a32_return_candidate(word)
@@ -86,6 +95,50 @@ priv fn arm_a32_instruction(
             out.offset < switch.offset.saturating_add(switch.size.to_u64()) &&
             switch.offset < out.offset.saturating_add(out.size.to_u64()) { return false }
     }
+    true
+}
+
+/// VCVT.F64.U32 is exact for every uint32_t, regardless of FPSCR rounding mode.
+/// Check the AL encoding and its whole decoder expansion before discarding the rounding read.
+priv fn lower_arm_a32_unsigned_double(
+    p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64, word: u32,
+) -> bool {
+    if word & 0xffbf_0fd0 != 0xeeb8_0b40 || code.ops.len() != first + 4 { return false }
+    let shift = code.ops[first]
+    let low = code.ops[first + 1]
+    let mask = code.ops[first + 2]
+    let convert = code.ops[first + 3]
+    if shift.opcode != .IntRight || low.opcode != .SubPiece || mask.opcode != .IntAnd || convert.opcode != .CallOther { return false }
+    for i in 0u32..4 {
+        let op = code.ops[first + i.to_u64()]
+        if op.index != i || op.address != convert.address { return false }
+    }
+    let dest_index = ((word >> 12 & 15) | (word >> 18 & 16)).to_u64()
+    let source_index = ((word & 15) << 1 | (word >> 5 & 1)).to_u64()
+    let destination = p.register_named("d$dest_index") ?? return false
+    let source = p.register_named("s$source_index") ?? return false
+    let fpscr = p.register_named("fpscr") ?? return false
+    let registers = destination.space
+    if destination.offset != 0x300 + dest_index * 8 || destination.size != 8 || p.spaces()[registers.index].kind != .Register ||
+        source != (gutted.pcode.Varnode { space: registers, offset: 0x300 + source_index * 4, size: 4 }) ||
+        fpscr != (gutted.pcode.Varnode { space: registers, offset: 0xb4, size: 4 }) { return false }
+    let shifted = shift.output ?? return false
+    let byte = low.output ?? return false
+    let rounding = mask.output ?? return false
+    if shifted.size != 4 || shifted.offset % 8 != 0 || p.spaces()[shifted.space.index].kind != .Unique ||
+        byte.size != 1 || rounding.size != 1 || byte.space != shifted.space || rounding.space != shifted.space ||
+        byte.offset == rounding.offset || byte.offset / 8 == shifted.offset / 8 || rounding.offset / 8 == shifted.offset / 8 { return false }
+    let args = code.inputs(convert)
+    if convert.output != .Some(destination) || args.len() != 3 || args[0].space != gutted.pcode.CONSTANT || args[0].size != 4 ||
+        p.user_operation(args[0].offset) != .Some("VectorUnsignedToFloat") || args[1] != source || args[2] != rounding ||
+        code.inputs(shift) != [fpscr, .{ space: gutted.pcode.CONSTANT, size: 4, offset: 22 }] ||
+        code.inputs(low) != [shifted, .{ space: gutted.pcode.CONSTANT, size: 4, offset: 0 }] ||
+        code.inputs(mask) != [byte, .{ space: gutted.pcode.CONSTANT, size: 1, offset: 3 }] { return false }
+
+    let widened = gutted.pcode.Varnode { size: 8, ..shifted }
+    code.truncate(first)
+    code.push(.IntZeroExtend, convert.address, 0, .Some(widened), [source])
+    code.push(.FloatFromInt, convert.address, 1, .Some(destination), [widened])
     true
 }
 

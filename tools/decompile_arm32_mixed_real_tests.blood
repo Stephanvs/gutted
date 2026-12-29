@@ -1,0 +1,234 @@
+namespace gutted.tools.decompile
+
+priv const A32_REAL_FP_STACK: u64 = 0x8000
+priv const A32_REAL_FP_STOP: u64 = 0x4000
+priv const A32_REAL_FP_FRAME: u64 = 0x9876_5430
+priv const A32_REAL_FP_D8: u64 = 0x41b2_3456_89ab_cdef
+
+priv struct A32RealFpCapture {
+    at: u64
+    vfp: bool
+    words: Vec<u32>
+}
+
+priv struct A32RealFpInputs {
+    core: [u64; 4] = [0; 4]
+    doubles: Vec<u64> = []
+    stack: Vec<u64>
+    arguments: Vec<u64>
+}
+
+priv fn a32_real_fp_bytes(words: [u32]) -> Vec<u8> {
+    let code: Vec<u8> = []
+    for word in words {
+        for byte in 0u32..4 { code.push((word >> (8 * byte)).to_u8()) }
+    }
+    move code
+}
+
+/// Physical slots are assigned by the fixtures so binding and execution do not share an allocator.
+priv fn a32_real_fp_registers(
+    p: gutted.processors.Processor, given: A32RealFpInputs,
+) -> Vec<(gutted.pcode.Varnode, u64)> fails { NotFound } {
+    let saved: Vec<(gutted.pcode.Varnode, u64)> = []
+    for i in 0u64..4 { saved.push((p.register_named("r$i") ?? fail NotFound {}, given.core[i])) }
+    for i in 0..given.doubles.len() { saved.push((p.register_named("d$i") ?? fail NotFound {}, given.doubles[i])) }
+    for (name, bits) in [
+        ("sp", A32_REAL_FP_STACK), ("lr", A32_REAL_FP_STOP), ("r11", A32_REAL_FP_FRAME),
+        ("d8", A32_REAL_FP_D8), ("fpscr", 0u64), ("CY", 0u64)
+    ] {
+        saved.push((p.register_named(name) ?? fail NotFound {}, bits))
+    }
+    move saved
+}
+
+priv fn a32_real_fp_machine(
+    p: gutted.processors.Processor, capture: A32RealFpCapture, code: [u8],
+    registers: [(gutted.pcode.Varnode, u64)], stack: [u64],
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    e.state.write(.{ space: ram, offset: capture.at, size: code.len().to_u32() }, code)?
+    for (register, value) in registers { e.state.set(register, value)? }
+    for i in 0..stack.len() {
+        e.state.set(.{ space: ram, offset: A32_REAL_FP_STACK + 4 * i, size: 4 }, stack[i])?
+    }
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(capture.at)
+    context.set(variables[mode], 0)
+    e.jump_with(p, capture.at, context)
+    e.finish_at(A32_REAL_FP_STOP)
+    assert e.run(p, 96) == .Finished
+    for (name, bits) in [("sp", A32_REAL_FP_STACK), ("r11", A32_REAL_FP_FRAME), ("d8", A32_REAL_FP_D8)] {
+        let reg = p.register_named(name) ?? fail NotFound {}
+        assert e.state.get(reg) == .Some(bits)
+    }
+    if capture.vfp {
+        let d0 = p.register_named("d0") ?? fail NotFound {}
+        return e.state.get(d0) ?? fail NotFound {}
+    }
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r1 = p.register_named("r1") ?? fail NotFound {}
+    let low = e.state.get(r0) ?? fail NotFound {}
+    let high = e.state.get(r1) ?? fail NotFound {}
+    low | high << 32
+}
+
+priv fn a32_real_fp_ir(
+    f: gutted.ir.Function, registers: [(gutted.pcode.Varnode, u64)], given: A32RealFpInputs,
+) -> gutted.ir.Outcome {
+    let world = gutted.ir.World.new()
+    for i in 0..given.stack.len() { world.store(A32_REAL_FP_STACK + 4 * i, 4, given.stack[i]) }
+    let inputs = [match input {
+        .Parameter(index) => given.arguments[index],
+        .StackPointer => A32_REAL_FP_STACK,
+        .Stack(offset) => world.load(A32_REAL_FP_STACK.wrapping_add(offset.to_u64()), 8),
+        .Register(offset) => {
+            // A D seed also supplies the high S alias used by the same machine argument.
+            let bits = 0u64
+            for (reg, value) in registers {
+                if offset >= reg.offset && offset - reg.offset < reg.size.to_u64() {
+                    bits = value >> (8 * (offset - reg.offset))
+                    break
+                }
+            }
+            bits
+        },
+    } for input in f.inputs]
+    f.run(inputs, mut world, 96)
+}
+
+priv fn a32_real_fp_check(
+    p: gutted.processors.Processor, capture: A32RealFpCapture, known: gutted.model.Prototype,
+    cases: [(A32RealFpInputs, u64)],
+) needs { gutted.model.Library } fails { gutted.decompile.NoConvention, gutted.ir.BadRule, NotFound, gutted.emulate.MemoryFull } {
+    let d = a32_proved_link_decompiler(p, if capture.vfp { 0x0500_0400 } else { 0x0500_0200 })?
+    let code = a32_real_fp_bytes(capture.words)
+    let program = a32_mode_program(code.clone(), [
+        a32_mode_fact(capture.at, 0),
+        .Prototype { at: gutted.model.Address.new(capture.at), prototype: known.clone() },
+    ], capture.at)
+    let stages: Vec<gutted.ir.Function> = []
+    let view = d.decompile(mut gutted.model.Lens.new(program), capture.at, { _, f => stages.push(f.clone()) })
+    assert view.troubles.is_empty() && view.tree.recovered_prototype().ok() == .Some(known.clone())
+    assert stages.len() > 1
+    for (given, expected) in cases {
+        let registers = a32_real_fp_registers(p, given)?
+        assert a32_real_fp_machine(p, capture, code, registers, given.stack)? == expected
+        for f in stages {
+            assert f.faults().is_empty() && f.float_result == .Some(8) && f.calls.is_empty()
+            assert a32_real_fp_ir(f, registers, given) == .Returned(.Some(expected))
+        }
+    }
+}
+
+priv fn a32_mixed_real_inputs(bits: [u64; 8], vfp: bool) -> A32RealFpInputs {
+    if vfp {
+        return .{
+            core: [bits[0], bits[2], bits[5], bits[6]],
+            doubles: [bits[1] | bits[4] << 32, bits[3]], stack: [bits[7]], arguments: bits.to_vec()
+        }
+    }
+    .{
+        core: [bits[0], bits[1], bits[2], 0xdead_beef],
+        stack: [bits[3] & 0xffff_ffff, bits[3] >> 32, bits[4], bits[5], bits[6], bits[7]], arguments: bits.to_vec()
+    }
+}
+
+test "A32 real mixed arithmetic keeps single rounding and unsigned conversion at O0 and O2" {
+    let number = gutted.model.Type.Integer { size: 4, signed: false }
+    let known = gutted.model.Prototype { result: .Float(8), parameters: [
+        .{ name: "i0", of: number.clone() }, .{ name: "first", of: .Float(4) },
+        .{ name: "i1", of: number.clone() }, .{ name: "wide", of: .Float(8) },
+        .{ name: "fills_hole", of: .Float(4) }, .{ name: "i2", of: number.clone() },
+        .{ name: "i3", of: number.clone() }, .{ name: "i4", of: number.clone() },
+    ] }
+    // Complete function symbol bodies from arm_fp_mixed_98d-*/sample.elf.
+    let captures: Vec<A32RealFpCapture> = [
+        .{ // a32 O0, arm_fp_fill_vfp_hole
+            at: 0x200f4, vfp: false, words: [
+                0xe92d4800, 0xe1a0b00d, 0xe24dd010, 0xee001a10, 0xe59b101c, 0xe59b1018,
+                0xe59b1014, 0xed9b1a04, 0xed9b1b02, 0xe50b0004, 0xed8d0a02, 0xe58d2004,
+                0xed9b0b02, 0xed9d1a02, 0xed9b2a04, 0xee311a02, 0xeeb71ac1, 0xee300b01,
+                0xe51b0004, 0xe59d1004, 0xe0400001, 0xe59b1014, 0xe0800001, 0xe59b1018,
+                0xe0400001, 0xe59b101c, 0xe0800001, 0xee010a10, 0xeeb81b41, 0xee300b01,
+                0xec510b10, 0xe1a0d00b, 0xe8bd8800,
+            ]
+        },
+        .{ // a32 O2, arm_fp_fill_vfp_hole
+            at: 0x200f4, vfp: false, words: [
+                0xee011a10, 0xed9d0a02, 0xe59d3010, 0xee310a00, 0xe59d100c, 0xe59dc014,
+                0xe0822003, 0xe0800001, 0xed9d1b00, 0xe0400002, 0xe080000c, 0xeeb70ac0,
+                0xee310b00, 0xee010a10, 0xeeb81b41, 0xee300b01, 0xec510b10, 0xe12fff1e,
+            ]
+        },
+        .{ // a32hf O0, arm_fp_fill_vfp_hole
+            at: 0x200f4, vfp: true, words: [
+                0xe92d4800, 0xe1a0b00d, 0xe24dd028, 0xe59bc008, 0xe50b0004, 0xed0b0a02,
+                0xe50b100c, 0xed8d1b04, 0xedcd0a03, 0xe58d2008, 0xe58d3004, 0xed9d0b04,
+                0xed1b1a02, 0xed9d2a03, 0xee311a02, 0xeeb71ac1, 0xee300b01, 0xe51b0004,
+                0xe51b100c, 0xe0400001, 0xe59d1008, 0xe0800001, 0xe59d1004, 0xe0400001,
+                0xe59b1008, 0xe0800001, 0xee010a10, 0xeeb81b41, 0xee300b01, 0xe1a0d00b,
+                0xe8bd8800,
+            ]
+        },
+        .{ // a32hf O2, arm_fp_fill_vfp_hole
+            at: 0x200f4, vfp: true, words: [
+                0xee300a20, 0xe59dc000, 0xe0811003, 0xe0800002, 0xe0400001, 0xe080000c,
+                0xeeb70ac0, 0xee310b00, 0xee010a10, 0xeeb81b41, 0xee300b01, 0xe12fff1e,
+            ]
+        },
+    ]
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for capture in captures {
+            // A float half-ULP tie rounds to 1 before adding -1 as double.
+            let halfway: [u64; 8] = [2, 0x3f80_0000, 7, 0xbff0_0000_0000_0000, 0x3380_0000, 11, 13, 7]
+            // The unsigned expression wraps to 0xffff_fffa, then adds 2.125.
+            let wrap: [u64; 8] = [0xffff_ffff, 0xbfa0_0000, 2, 0xbfc0_0000_0000_0000, 0x4060_0000, 5, 9, 1]
+            a32_real_fp_check(p, capture, known, [
+                (a32_mixed_real_inputs(halfway, capture.vfp), 0),
+                (a32_mixed_real_inputs(wrap, capture.vfp), 0x41ef_ffff_ff84_0000),
+            ])?
+        }
+    } }
+}
+
+test "A32 real VFP spill keeps a stack double and restores d8 across its O0 frame" {
+    let known = gutted.model.Prototype {
+        result: .Float(8),
+        parameters: [.{ name: "a$i", of: .Float(4) } for i in 0u64..16]
+    }
+    known.parameters.push(.{ name: "first_stack", of: .Float(8) })
+    let singles = Vec.filled(16, 0x3f80_0000u64)
+    singles[15] = 0xbf80_0000
+    let returned: u64 = 0x3ff0_0000_0000_0001
+    let arguments = singles.clone()
+    arguments.push(returned)
+    let given = A32RealFpInputs {
+        doubles: [singles[2 * i] | singles[2 * i + 1] << 32 for i in 0u64..8],
+        stack: [returned & 0xffff_ffff, returned >> 32], arguments: move arguments
+    }
+    let captures: Vec<A32RealFpCapture> = [
+        .{ // a32hf O0, arm_fp_first_stacked_double
+            at: 0x201e4, vfp: true, words: [
+                0xe92d4800, 0xe1a0b00d, 0xed2d8b02, 0xe24dd040, 0xed9b8b02, 0xed0b0a03,
+                0xed4b0a04, 0xed0b1a05, 0xed4b1a06, 0xed0b2a07, 0xed4b2a08, 0xed8d3a09,
+                0xedcd3a08, 0xed8d4a07, 0xedcd4a06, 0xed8d5a05, 0xedcd5a04, 0xed8d6a03,
+                0xedcd6a02, 0xed8d7a01, 0xedcd7a00, 0xed1b0a03, 0xeeb70ac0, 0xed9d1a00,
+                0xeeb71ac1, 0xee300b01, 0xed9b1b02, 0xee300b01, 0xe24bd008, 0xecbd8b02,
+                0xe8bd8800,
+            ]
+        },
+        .{ // a32hf O2, arm_fp_first_stacked_double
+            at: 0x20134, vfp: true, words: [
+                0xeeb71ae7, 0xeeb70ac0, 0xee300b01, 0xed9d1b00, 0xee310b00, 0xe12fff1e,
+            ]
+        },
+    ]
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for capture in captures { a32_real_fp_check(p, capture, known, [(given.clone(), returned)])? }
+    } }
+}
