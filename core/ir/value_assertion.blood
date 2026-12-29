@@ -1,0 +1,187 @@
+namespace gutted.ir
+
+/// A point in a function snapshot, after its phis and the given number of effects.
+/// Zero is before the first effect. The effect count is just before the terminator.
+@derive(Copy, Eq, Show)
+pub struct AssertionPoint { pub block: BlockId, pub after_effects: u64 = 0 }
+
+/// Equality of one exact SSA value to a raw bit pattern of the specified byte width.
+@derive(Copy, Eq, Show)
+pub struct ValueAssertion {
+    pub point: AssertionPoint
+    pub value: ValueId
+    pub width: u8
+    pub bits: Word
+}
+
+@derive(Eq, Show)
+pub enum AssertionError {
+    InvalidFunction(str)
+    InvalidBlock(BlockId)
+    UnreachableBlock(BlockId)
+    InvalidPoint(AssertionPoint)
+    InvalidValue(ValueId)
+    UnavailableValue(ValueId)
+    WidthMismatch { expected: u8, given: u8 }
+    BitsOutOfRange
+    ContradictsConstant(ValueId)
+    InvalidResult(str)
+}
+
+@derive(Copy)
+priv struct AssertedUse { id: ValueId, bits: Option<Word> }
+
+/// Specialize a copy of this checked function under one assertion. Select both IDs
+/// from this snapshot. The assertion must hold every time execution reaches the point.
+/// Effects stay scheduled, and floating expressions are specialized only for consumers
+/// at or after the point. A phi consumes each operand at its predecessor's terminator.
+pub fn Function.assert_value(f: Function, assertion: ValueAssertion) -> Result<Function, AssertionError> {
+    let faults = f.faults()
+    if !faults.is_empty() { return .Err(.InvalidFunction(faults[0].clone())) }
+    let point = assertion.point
+    if point.block.index >= f.blocks.len() { return .Err(.InvalidBlock(point.block)) }
+    if point.after_effects > f.blocks[point.block.index].effects.len() { return .Err(.InvalidPoint(point)) }
+    let value = assertion.value
+    if value.index >= f.values.len() || f.width(value) == 0 { return .Err(.InvalidValue(value)) }
+    let width = f.width(value)
+    if assertion.width != width { return .Err(.WidthMismatch { expected: width, given: assertion.width }) }
+    if clipped_word(assertion.bits, width) != assertion.bits { return .Err(.BitsOutOfRange) }
+
+    let order = f.order()
+    let place = Vec.filled(f.blocks.len(), NOT_THERE)
+    for i in 0..order.len() { place[order[i].index] = i.to_u32() }
+    if place[point.block.index] == NOT_THERE { return .Err(.UnreachableBlock(point.block)) }
+    let parents = f.dominators(order)
+    let (values, _) = ordered_values(f, order, .Listing)
+    if !assertion_available(f, assertion, order, values, place, parents) { return .Err(.UnavailableValue(value)) }
+    if f.constant(value) is .Some(number) {
+        let literal = Word { low: number }
+        if assertion.bits != literal { return .Err(.ContradictsConstant(value)) }
+        return .Ok(f.clone())
+    }
+
+    let out = f.clone()
+    let variants: Vec<Option<AssertedUse>> = Vec.filled(f.values.len(), .None)
+    let constant = out.assertion_constant(width, assertion.bits, f.values[value.index].origin)
+    variants[value.index] = .Some(AssertedUse { id: constant, bits: .Some(assertion.bits) })
+    for id in values {
+        let v = f.values[id.index]
+        if id == value || v.has_effect() || !f.args(id).any({ arg => variants[arg.index].is_some() }) { continue }
+        let args = [asserted_operand(variants, arg) for arg in f.args(id)]
+        // A known condition is enough to choose a value, even if neither
+        // alternative is constant. Effects in either arm stay scheduled.
+        if v.op == .Select && out.constant(args[0]) is .Some(condition) {
+            let at = if condition != 0 { 1u32 } else { 2u32 }
+            let chosen = f.arg(id, at)
+            let bits: Option<Word> = if f.constant(chosen) is .Some(number) { .Some(.{ low: number }) } else { .None }
+            variants[id.index] = .Some(variants[chosen.index] ?? AssertedUse { id: chosen, bits })
+            continue
+        }
+        let bits = fold_asserted_use(f, id, variants)
+        let replacement = if bits is .Some(known) {
+            let origin = v.origin
+            for arg in args { origin = out.join_origins(origin, out.values[arg.index].origin) }
+            out.assertion_constant(v.width, known, origin)
+        } else {
+            out.push(v.op, v.width, args, v.number, v.origin)
+        }
+        variants[id.index] = .Some(AssertedUse { id: replacement, bits })
+    }
+
+    let reached_from_point = [dominates(parents, place, point.block.index, block.index) for block in order]
+    for block in order {
+        let b = f.blocks[block.index]
+        if reached_from_point[place[block.index]] {
+            let first = if block == point.block { point.after_effects } else { 0 }
+            for i in first..b.effects.len() {
+                let effect = b.effects[i]
+                let args = f.args(effect)
+                if args.any({ arg => variants[arg.index].is_some() }) {
+                    out.set_args(effect, [asserted_operand(variants, arg) for arg in args])
+                }
+            }
+            out.blocks[block.index].end = match b.end {
+                .Branch { condition, yes, no } => .Branch { condition: asserted_operand(variants, condition), yes, no },
+                .Switch { index, table, other } => .Switch { index: asserted_operand(variants, index), table, other },
+                .Return { value: .Some(id) } => .Return { value: .Some(asserted_operand(variants, id)) },
+                end => end,
+            }
+        }
+        for phi in b.phis {
+            let incoming = f.args(phi).to_vec()
+            let changed = false
+            for i in 0..incoming.len() {
+                if reached_from_point[place[b.before[i].index]] && variants[incoming[i].index] is .Some(variant) {
+                    incoming[i] = variant.id
+                    changed = true
+                }
+            }
+            if changed { out.set_args(phi, incoming) }
+        }
+    }
+
+    // A replacement may make a still-observable read's result dead. Keep that read
+    // live for the interpreter and the pseudocode planner.
+    let (_, old_live) = f.live_values(order)
+    let (_, new_live) = out.live_values(order)
+    for id in values {
+        let v = out.values[id.index]
+        if v.op == .Load && v.access == .Ordinary && old_live[id.index] && !new_live[id.index] {
+            out.values[id.index].access = .PreserveRead
+        }
+    }
+    let result_faults = out.faults()
+    if !result_faults.is_empty() { return .Err(.InvalidResult(result_faults[0].clone())) }
+    .Ok(move out)
+}
+
+priv fn assertion_available(
+    f: Function, assertion: ValueAssertion, order: [BlockId], values: [ValueId], place: [u32], parents: [u32],
+) -> bool {
+    let point = assertion.point
+    let available = Vec.filled(f.values.len(), false)
+    for block in order {
+        if !dominates(parents, place, block.index, point.block.index) { continue }
+        let b = f.blocks[block.index]
+        for phi in b.phis { available[phi.index] = true }
+        let count = if block == point.block { point.after_effects } else { b.effects.len() }
+        for i in 0..count { available[b.effects[i].index] = true }
+    }
+    for id in values {
+        let v = f.values[id.index]
+        if v.has_effect() { continue }
+        if v.op.is_division() && v.number != 0 {
+            let home = (v.number - 1).to_u32()
+            if place[home] == NOT_THERE || !dominates(parents, place, home, point.block.index) { continue }
+        }
+        available[id.index] = f.args(id).all({ arg => available[arg.index] })
+    }
+    available[assertion.value.index]
+}
+
+priv fn asserted_operand(variants: [Option<AssertedUse>], id: ValueId) -> ValueId {
+    if variants[id.index] is .Some(variant) { variant.id } else { id }
+}
+
+priv fn fold_asserted_use(f: Function, id: ValueId, variants: [Option<AssertedUse>]) -> Option<Word> {
+    let v = f.values[id.index]
+    let args = f.args(id)
+    let numbers: [Word; 3] = [Word {}; 3]
+    for i in 0..args.len() {
+        let arg = args[i]
+        numbers[i] = if variants[arg.index] is .Some(variant) { variant.bits? } else { Word { low: f.constant(arg)? } }
+    }
+    let from = f.width(args[0])
+    if v.width == 16 || from == 16 { return wide_op(v.op, v.width, from, numbers[0], numbers[1], numbers[2]) }
+    .Some(Word { low: fold(v.op, v.width, from, numbers[0].low, numbers[1].low, numbers[2].low)? })
+}
+
+/// A synthetic bit pattern has no machine literal to edit.
+priv fn Function.assertion_constant(mut f: Function, width: u8, bits: Word, origin: OriginId) -> ValueId {
+    let low = f.push(.Constant, width, [], bits.low, origin)
+    if bits.high == 0 { return low }
+    let high = f.push(.Constant, 16, [], bits.high, origin)
+    let count = f.push(.Constant, 16, [], 64, origin)
+    let top = f.push(.Shl, 16, [high, count], 0, origin)
+    f.push(.Or, 16, [top, low], 0, origin)
+}

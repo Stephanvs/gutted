@@ -1,0 +1,206 @@
+namespace gutted.ir
+
+test "IR operation edits preserve effect order and restore the original rows with fresh handles" {
+    let f = Function.new(0x10)
+    f.instructions = [0x10, 0x14, 0x18, 0x1C, 0x20]
+    let source = f.push(.Constant, 8, [], 64, NOWHERE)
+    let target = f.push(.Constant, 8, [], 96, NOWHERE)
+    let zero = f.push(.Constant, 4, [], 0, NOWHERE)
+    let sum = f.push(.Add, 4, [], 0, f.one_origin(0x14))
+    let load = f.push(.Load, 4, [source], 0, f.one_origin(0x10))
+    f.set_args(sum, [load, zero])
+    f.mark_volatile(load)
+    f.calls.push(CallSite { target: .Some(0x90), instruction: 0x18 })
+    let call = f.push(.Call, 4, [], 0, f.one_origin(0x18))
+    let quotient = f.push(.Div, 4, [call, load], 1, f.one_origin(0x1C))
+    f.values[quotient.index].ordered_division = true
+    let store = f.push(.Store, 0, [target, sum], 0, f.one_origin(0x20))
+    f.blocks.push(.{ effects: [load, call, quotient, store], end: .Return { value: .Some(sum) } })
+    assert f.faults() == []
+    let snapshot = Function.listing_snapshot(move f)
+    let selected = snapshot.operation(sum) ?? fail NotFound {}
+    let replacement = snapshot.operation(load) ?? fail NotFound {}
+    snapshot.set_comment(selected, .Some(.Line("identity row")))?
+    snapshot.set_comment(replacement, .Some(.Line("observed read")))?
+    let before = std.bytes.Bytes.new()
+    snapshot.write_listing(mut before, .Origins, { _ => {} })
+
+    let edit = snapshot.delete_operation(selected, replacement).ok() ?? fail NotFound {}
+    let preview = edit.preview()
+    let edited = preview.function()
+    assert preview.id() != snapshot.id()
+    assert edited.values.len() + 1 == snapshot.function().values.len()
+    assert edited.instructions == snapshot.function().instructions
+    assert edited.faults() == []
+    let new_read = preview.resolve_value(edit.replacement())?
+    let effects = edited.blocks[0].effects
+    assert new_read.index == load.index - 1 && effects[0] == new_read
+    assert [edited.op(id) for id in effects] == [.Load, .Call, .Div, .Store]
+    assert edited.values[effects[2].index].ordered_division
+    assert edited.values[new_read.index].access == .Volatile
+    assert edited.first_address(edited.values[new_read.index].effect_origin) == .Some(0x10)
+    assert edited.calls == snapshot.function().calls
+    assert edited.arg(effects[3], 1) == new_read && edited.blocks[0].end.reads() == .Some(new_read)
+    assert (try preview.resolve_value(replacement)).err() == .Some(.OtherSnapshot)
+    assert preview.comment(edit.replacement())? == .Some(.Line("observed read"))
+    let after = std.bytes.Bytes.new()
+    preview.write_listing(mut after, .Origins, { _ => {} })
+    assert !after.to_str()?.contains("identity row") && !after.to_str()?.contains(" = add")
+
+    let original_world = World.new()
+    let edited_world = World.new()
+    original_world.trace_limit = 2
+    edited_world.trace_limit = 2
+    original_world.store(64, 4, 17)
+    edited_world.store(64, 4, 17)
+    assert snapshot.function().run([], mut original_world, 1) == .Returned(.Some(17))
+    assert edited.run([], mut edited_world, 1) == .Returned(.Some(17))
+    assert original_world.calls == edited_world.calls && edited_world.calls.len() == 1
+    assert original_world.trace == edited_world.trace && edited_world.trace.len() == 2
+
+    assert snapshot.function().blocks[0].end.reads() == .Some(sum)
+    assert snapshot.comment(selected)? == .Some(.Line("identity row"))
+    let restored = edit.restore()
+    assert restored.id() != snapshot.id() && restored.id() != preview.id()
+    assert (try restored.resolve_value(selected)).err() == .Some(.OtherSnapshot)
+    assert (try restored.resolve_value(edit.replacement())).err() == .Some(.OtherSnapshot)
+    let restored_sum = restored.operation(sum) ?? fail NotFound {}
+    assert restored.comment(restored_sum)? == .Some(.Line("identity row"))
+    after.clear()
+    restored.write_listing(mut after, .Origins, { _ => {} })
+    assert after.to_str()? == before.to_str()?
+}
+
+test "IR operation edits can keep a literal operand with a new selection" {
+    let f = Function.new(0)
+    let zero = f.push(.Constant, 1, [], 0, NOWHERE)
+    let seven = f.literal(1, 7, f.one_origin(0x24))
+    let sum = f.push(.Add, 1, [zero, seven], 0, f.one_origin(0x28))
+    f.blocks.push(.{ end: .Return { value: .Some(sum) } })
+    let snapshot = Function.listing_snapshot(move f)
+    let selected = snapshot.operation(sum) ?? fail NotFound {}
+    let operand = snapshot.select_value(seven) ?? fail NotFound {}
+    assert snapshot.operation(seven).is_none()
+    let edit = snapshot.delete_operation(selected, operand).ok() ?? fail NotFound {}
+    let preview = edit.preview()
+    let id = preview.resolve_value(edit.replacement())?
+    assert preview.function().constant_address(id) == .Some(0x24)
+    assert preview.function().blocks[0].end.reads() == .Some(id)
+}
+
+test "IR operation edits rebind each phi edge and conditional terminator" {
+    for switch in [false, true] {
+        let f = Function.new(0)
+        let value = f.input(.Parameter(0), 1)
+        let zero = f.push(.Constant, 1, [], 0, NOWHERE)
+        let choice = f.push(.Or, 1, [value, zero], 0, NOWHERE)
+        let joined = f.push(.Phi, 1, [choice, zero], 0, NOWHERE)
+        let yes = BlockId { index: 1 }
+        let no = BlockId { index: 2 }
+        let merge = BlockId { index: 3 }
+        f.tables.push(Table { values: [7], targets: [yes] })
+        let end: End = if switch { .Switch { index: choice, table: 0, other: no } } else { .Branch { condition: choice, yes, no } }
+        f.blocks.push(.{ end })
+        f.blocks.push(.{ before: [ENTRY], end: .Jump(merge) })
+        f.blocks.push(.{ before: [ENTRY], end: .Jump(merge) })
+        f.blocks.push(.{ before: [yes, no], phis: [joined], end: .Return { value: .Some(joined) } })
+        assert f.faults() == []
+        let snapshot = Function.listing_snapshot(move f)
+        let selected = snapshot.operation(choice) ?? fail NotFound {}
+        let replacement = snapshot.operation(value) ?? fail NotFound {}
+        let edit = snapshot.delete_operation(selected, replacement).ok() ?? fail NotFound {}
+        let result = edit.preview().function()
+        assert result.faults() == []
+        assert result.blocks.len() == 4 && result.blocks[merge.index].before == [yes, no]
+        assert result.targets(ENTRY) == [yes, no] && result.tables == snapshot.function().tables
+        assert result.blocks[0].end.reads() == .Some(value)
+        let phi = result.blocks[merge.index].phis[0]
+        assert result.arg(phi, 0) == value && result.arg(phi, 1) == zero
+        assert result.blocks[merge.index].end.reads() == .Some(phi)
+        let world = World.new()
+        for n in [0u64, 1, 7, 255] {
+            assert result.run([n], mut world, 4) == snapshot.function().run([n], mut world, 4)
+        }
+    }
+}
+
+test "IR operation edits refuse foreign rows, different operands and ordered operations" {
+    let f = Function.new(0)
+    let value = f.input(.Parameter(0), 4)
+    let other = f.input(.Parameter(1), 4)
+    let address = f.input(.Parameter(2), 8)
+    let zero = f.push(.Constant, 4, [], 0, NOWHERE)
+    let one = f.push(.Constant, 4, [], 1, NOWHERE)
+    let hidden = f.push(.Add, 4, [other, zero], 0, NOWHERE)
+    let identity = f.push(.Add, 4, [value, zero], 0, NOWHERE)
+    let different = f.push(.Sub, 4, [value, one], 0, NOWHERE)
+    let divided = f.push(.Div, 4, [different, value], 1, NOWHERE)
+    let ordered = f.push(.Rem, 4, [different, value], 1, NOWHERE)
+    f.values[ordered.index].ordered_division = true
+    let load = f.push(.Load, 4, [address], 0, NOWHERE)
+    let store = f.push(.Store, 0, [address, identity], 0, NOWHERE)
+    f.calls.push(CallSite { target: .Some(44), instruction: 0 })
+    let call = f.push(.Call, 4, [different], 0, NOWHERE)
+    f.names.push("opaque")
+    let named = f.push(.Named, 4, [load], 0, NOWHERE)
+    f.blocks.push(.{ effects: [ordered, load, store, call, named], end: .Return { value: .Some(divided) } })
+    assert f.faults() == []
+    let foreign = Function.listing_snapshot(f.clone())
+    let snapshot = Function.listing_snapshot(move f)
+    let selected = snapshot.operation(identity) ?? fail NotFound {}
+    let original = snapshot.operation(value) ?? fail NotFound {}
+    let foreign_row = foreign.operation(identity) ?? fail NotFound {}
+    let foreign_value = foreign.operation(value) ?? fail NotFound {}
+    let unused = snapshot.select_value(hidden) ?? fail NotFound {}
+    let literal = snapshot.select_value(zero) ?? fail NotFound {}
+    let other_value = snapshot.select_value(other) ?? fail NotFound {}
+    let pointer = snapshot.select_value(address) ?? fail NotFound {}
+    let nonidentity = snapshot.operation(different) ?? fail NotFound {}
+    assert snapshot.delete_operation(foreign_row, original).err() == .Some(.Selection(.OtherSnapshot))
+    assert snapshot.delete_operation(selected, foreign_value).err() == .Some(.Selection(.OtherSnapshot))
+    assert snapshot.delete_operation(unused, original).err() == .Some(.Selection(.NoOperation(hidden)))
+    assert snapshot.delete_operation(literal, original).err() == .Some(.Selection(.NoOperation(zero)))
+    assert snapshot.delete_operation(selected, selected).err() == .Some(.SameValue(identity))
+    assert snapshot.delete_operation(selected, pointer).err() == .Some(.WidthMismatch { expected: 4, given: 8 })
+    assert snapshot.delete_operation(selected, other_value).err() == .Some(.NotIdentity { operation: identity, replacement: other })
+    assert snapshot.delete_operation(nonidentity, original).err() == .Some(.NotIdentity { operation: different, replacement: value })
+    assert snapshot.delete_operation(original, literal).err() == .Some(.Unsupported { value, op: .Input })
+    for (id, op) in [(load, Op.Load), (store, .Store), (call, .Call), (named, .Named)] {
+        let handle = snapshot.operation(id) ?? fail NotFound {}
+        assert snapshot.delete_operation(handle, original).err() == .Some(.ScheduledEffect { value: id, op })
+    }
+    for (id, op) in [(divided, Op.Div), (ordered, .Rem)] {
+        let handle = snapshot.operation(id) ?? fail NotFound {}
+        assert snapshot.delete_operation(handle, original).err() == .Some(.Division { value: id, op })
+    }
+}
+
+test "IR operation edits check the neutral literal across both limbs and refuse malformed stages" {
+    for op in [Op.Mul, .And] {
+        let f = Function.new(0)
+        let x = f.input(.Parameter(0), 16)
+        let literal = f.push(.Constant, 16, [], if op == .Mul { 1 } else { std.u64.MAX }, NOWHERE)
+        let operation = f.push(op, 16, [literal, x], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(operation) } })
+        let snapshot = Function.listing_snapshot(move f)
+        let selected = snapshot.operation(operation) ?? fail NotFound {}
+        let replacement = snapshot.operation(x) ?? fail NotFound {}
+        if op == .And {
+            assert snapshot.delete_operation(selected, replacement).err() == .Some(.Unsupported { value: operation, op })
+            continue
+        }
+        let edit = snapshot.delete_operation(selected, replacement).ok() ?? fail NotFound {}
+        let world = World.new()
+        let argument = Word { high: 12, low: std.u64.MAX }
+        assert edit.preview().function().run_wide([argument], mut world, 1) == .Returned(.Some(argument))
+    }
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 4)
+    let zero = f.push(.Constant, 4, [], 0, NOWHERE)
+    let operation = f.push(.Add, 2, [x, zero], 0, NOWHERE)
+    f.blocks.push(.{ end: .Return { value: .Some(operation) } })
+    let snapshot = Function.listing_snapshot(move f)
+    let selected = snapshot.operation(operation) ?? fail NotFound {}
+    let replacement = snapshot.operation(x) ?? fail NotFound {}
+    assert snapshot.delete_operation(selected, replacement).err() is .Some(.InvalidFunction(_))
+}
