@@ -8,8 +8,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 54 | 47 |
-| [x86-64 instructions](#x86-64-instructions) | 11 | 17 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 56 | 49 |
+| [x86-64 instructions](#x86-64-instructions) | 14 | 19 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 15 |
 | [Intel macOS](#intel-macos) | 9 | 3 |
@@ -153,6 +153,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [containing-record](features.tsv#L127) | [Shows the owning record for an exact member pointer subtraction](../../core/decompile/containing_record_tests.blood#L63) | Opt-in view with original pointer width and qualification |
 | [containing-record](features.tsv#L127) | [Links the parent and field names to the checked declaration](../../core/decompile/containing_record_tests.blood#L93) | Proven scalar member offset |
 | [containing-record](features.tsv#L127) | **Refused** [Retains subtraction for ambiguous members and type mismatches](../../core/decompile/containing_record_tests.blood#L108) | Owner and member layout proof |
+| [retype-field](features.tsv#L123) | [Records a full structure declaration with one changed field and restores it on undo](../../core/decompile/source_field_retype_tests.blood#L8) | Natural integer layout and exact project version |
+| [retype-field](features.tsv#L123) | **Refused** [Rejects stale field references, weak declarations and layout changes](../../core/decompile/source_field_retype_tests.blood#L52) | Ordinary integer fields |
+| [retype-global](features.tsv#L122) | [Selects a uniquely linked address of a declared scalar](../../core/decompile/source_global_retype_tests.blood#L3) | Exact source and storage identity |
+| [retype-global](features.tsv#L122) | **Refused** [Rejects array members and untyped pointers as scalar selections](../../core/decompile/source_global_retype_tests.blood#L20) | Typed global address |
 
 ## x86-64 instructions
 
@@ -208,6 +212,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-sse](features.tsv#L206) | **Refused** [Declines MMX, VEX and nearby operations in the legacy selector](../../core/decompile/x86_horizontal_tests.blood#L44) | SSSE3 horizontal arithmetic |
 | [realigned-frames](features.tsv#L98) | [Promotes a leaf spill through a displaced and aligned stack pointer copy](../../tools/decompile_sysv_x64_frameless_mask_tests.blood#L276) | System V 128-byte red zone |
 | [realigned-frames](features.tsv#L98) | **Refused** [Retains spills that may alias, escape or exceed the red zone](../../tools/decompile_sysv_x64_frameless_mask_tests.blood#L284) | Displaced stack pointer copies |
+| [global-use-snippets](features.tsv#L287) | [Returns linked global occurrences across distinct supplied functions](../../core/decompile/global_use_snippets_tests.blood#L41) | Exact rendered name and instruction |
+| [global-use-snippets](features.tsv#L287) | **Refused** [Reports failed captures or limits instead of an empty successful result](../../core/decompile/global_use_snippets_tests.blood#L74) | Bounded search of supplied functions |
+| [retype-field](features.tsv#L123) | [Shows the new signedness after re-rendering and the old one after undo](../../core/decompile/source_field_retype_tests.blood#L89) | Declared structure pointer |
+| [retype-global](features.tsv#L122) | [Applies an undoable signedness change across two functions](../../core/requests/source_global_retype_session_tests.blood#L44) | Integer scalar address |
+| [retype-global](features.tsv#L122) | **Refused** [Rejects stale selections, width changes, unchanged declarations and renames](../../core/requests/source_global_retype_session_tests.blood#L70) | Session global edits |
 
 ## Linux x86-64
 
