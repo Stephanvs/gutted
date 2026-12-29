@@ -10,14 +10,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared) | 13 | 1 |
 | [x86-64 instructions](#x86-64) | 3 | 0 |
-| [Linux x86-64](#linux-x86_64) | 10 | 1 |
-| [Windows x64](#windows-x86_64) | 6 | 1 |
+| [Linux x86-64](#linux-x86_64) | 11 | 1 |
+| [Windows x64](#windows-x86_64) | 6 | 2 |
 | [Intel macOS](#macos-x86_64) | 4 | 0 |
 | [ARM64 instructions](#arm64) | 2 | 0 |
 | [Apple Silicon](#macos-arm64) | 7 | 0 |
 | [Linux ARM64](#linux-arm64) | 10 | 3 |
 | [Windows ARM64](#windows-arm64) | 5 | 3 |
-| [Linux i386](#linux-x86) | 7 | 1 |
+| [Linux i386](#linux-x86) | 8 | 2 |
 | [Windows x86 (32-bit)](#windows-x86) | 2 | 3 |
 | [Linux ARM32](#linux-arm32) | 7 | 0 |
 
@@ -65,9 +65,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Edits one recursive call and restores source on undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O0 ELF sample |
 | [override-call-type](features.tsv#L160) | [Binds mixed parameters in separate banks and keeps an XMM result across another call](../../core/decompile/call_type_sysv64_float_tests.blood#L87) | Built-in System V bank, both scalar precisions |
 | [parameter-recovery](features.tsv#L150) | [Infers floating parameter types from scalar arithmetic](../../tools/decompile_float_inputs_x86_tests.blood#L27) | Two short instruction fixtures |
+| [parameter-recovery](features.tsv#L150) | [Keeps a spilled 128-bit argument together and assigns the next integer to R9](../../tools/decompile_sysv_partial_wide_location_tests.blood#L22) | Declared parameters and location annotations for a partial read |
 | [realigned-frames](features.tsv#L98) | [Recovers a spill after two pushes and a 64-byte alignment mask](../../tools/decompile_x64_realigned_frame_tests.blood#L61) | All four legal entry residues for one mask |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [stack-aliasing](features.tsv#L43) | [Leaves a spill in memory when it can overlap a stack write](../../core/decompile/realigned_x64_displacement_tests.blood#L45) | One possible alignment can block promotion |
+| [stack-aliasing](features.tsv#L43) | [Keeps both spills in memory if a variable offset can reach either side of the indexed address](../../tools/decompile_x64_red_zone_tests.blood#L64) | A System V leaf with two eight-byte spills below the entry stack pointer |
+| [stack-variables](features.tsv#L97) | [Promotes disjoint spills when the index is bounded between them](../../tools/decompile_x64_red_zone_tests.blood#L60) | A masked index and one remaining store |
 | [variadic-arguments](features.tsv#L154) | [Recovers integer variadic arguments from registers and stack](../../tools/decompile_format_tests.blood#L28) | Byte fixture with declared printf prototype |
 | [vector-lanes](features.tsv#L106) | [Executes AVX half moves with overlapping input and output buffers](../../tools/decompile_avx_half_moves_tests.blood#L3) | Checks both live 64-bit lanes and the cleared upper half |
 | [vector-lanes](features.tsv#L106) | [Computes both unsigned SSE2 byte-distance sums with one source read](../../tools/decompile_psadbw_x86_tests.blood#L25) | Legacy PSADBW with XMM operands |
@@ -89,10 +92,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Uses floating and integer register slots by position and returns a double in XMM0](../../core/decompile/call_type_windows_float_tests.blood#L63) | One of two calls to the same target |
 | [parameter-recovery](features.tsv#L150) | [Infers mixed register and stack parameter slots](../../tools/decompile_mixed_stack_tests.blood#L3) | Two Clang byte fixtures |
 | [parameter-recovery](features.tsv#L150) | [Recovers mixed scalar inputs through stack spills](../../tools/decompile_mixed_spill_tests.blood#L25) | Two Clang byte fixtures |
+| [parameter-recovery](features.tsv#L150) | [Recovers the upper word of the fifth parameter after a register save and a call](../../tools/decompile_win64_stack_part_tests.blood#L54) | Eight-byte fifth parameter and 32-byte home space |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [variadic-arguments](features.tsv#L154) | [Recovers mixed integer and floating variadic slots including stack arguments](../../tools/decompile_win_variadic_tests.blood#L3) | Decoded byte fixture with declared printf prototype |
 | [variadic-arguments](features.tsv#L154) | [Reads a four-byte long after the home space without using padding](../../tools/decompile_format_tests.blood#L57) | Decoded byte fixture with declared printf prototype |
 | [override-call-type](features.tsv#L160) | **Refused** [Declines stack, wide, extended and variadic overrides](../../core/decompile/call_type_windows_tests.blood#L88) | The global declaration remains in effect |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Declines to treat home space and padding as declared argument bytes](../../tools/decompile_win64_stack_part_tests.blood#L79) | Incoming home space and a four-byte fifth parameter |
 
 <a id="macos-x86_64"></a>
 
@@ -182,10 +187,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [float-sign-idioms](features.tsv#L90) | [Renders x87 forwarding negation and absolute value with declared types](../../tools/decompile_i386_x87_forwarding_tests.blood#L11) | Uses short constructed instruction sequences and declared types |
 | [loops](features.tsv#L175) | [Rebuilds a while loop from a compiled i386 ELF function](../../core/request_i386_public_tests.blood#L3) | One optimized sample with known function address |
 | [parameter-recovery](features.tsv#L150) | [Binds cdecl stack float double and integer parameters and checks execution](../../tools/decompile_i386_fp_tests.blood#L114) | Uses an explicitly declared prototype and selected inputs |
+| [parameter-recovery](features.tsv#L150) | [Reads byte and halfword pieces of a declared eight-byte stack argument](../../core/decompile/i386_pair_subword_tests.blood#L3) | Each access fits in a single four-byte word, including at the address wrap |
+| [parameter-recovery](features.tsv#L150) | [Shows consecutive incoming words that both sides of a local call can establish](../../tools/decompile_i386_consumed_tests.blood#L195) | Two initialized arguments and no stored prototype |
 | [prologue-epilogue](features.tsv#L36) | [Distinguishes saved register restore reads from an unrelated load](../../core/i386_restore_tests.blood#L27) | Checks how the lifter classifies reads |
 | [return-recovery](features.tsv#L151) | [Shows narrow C returns on both branches while retaining ST0 in IR](../../tools/decompile_i386_x87_exits_tests.blood#L23) | Uses declared result and parameter types |
 | [return-recovery](features.tsv#L151) | [Prints exact signed integer conversions as C casts while retaining ST0 in executable IR](../../tools/decompile_i386_x87_forwarding_tests.blood#L73) | Signed 16-bit integers to float and signed 32-bit integers to double |
+| [variadic-arguments](features.tsv#L154) | [Recognizes a literal forwarded to more than one narrow string conversion](../../core/i386_multi_text_machine_tests.blood#L47) | A single incoming word with all uses verified |
 | [x87-stack](features.tsv#L196) | [Tracks the occupied x87 slots before and after each decoded instruction](../../tools/decompile_i386_x87_depth_tests.blood#L3) | One block with a known packed entry state |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Leaves an incomplete outgoing word out of a tentative argument list](../../tools/decompile_i386_consumed_tests.blood#L272) | A second argument with only part of its slot written |
 | [x87-stack](features.tsv#L196) | **Refused** [Stops assigning depths after an unsupported state change or a stack fault](../../tools/decompile_i386_x87_depth_tests.blood#L29) | Includes MMX instructions, underflow and overflow |
 
 <a id="windows-x86"></a>
