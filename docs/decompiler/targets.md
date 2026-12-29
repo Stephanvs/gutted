@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 39 | 20 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 40 | 26 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 10 |
-| [Linux x86-64](#linux-x86-64) | 21 | 13 |
+| [Linux x86-64](#linux-x86-64) | 21 | 15 |
 | [Windows x64](#windows-x64) | 10 | 11 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
 | [ARM64 instructions](#arm64-instructions) | 7 | 9 |
@@ -65,8 +65,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [for-loops](features.tsv#L176) | **Refused** [Keeps the original loop when the counter escapes or its step can be bypassed](../../core/decompile/branch_counter_loop_tests.blood#L129) | Two guarded cases |
 | [for-loops](features.tsv#L176) | **Refused** [Keeps a loop whose counter feeds a volatile store](../../core/decompile/branch_counter_loop_tests.blood#L141) | Volatile effect in the loop |
 | [switch-case-cleanup](features.tsv#L190) | [Keeps an edge-specific phi copy before a shared switch tail](../../core/decompile/switch_split_copy_tests.blood#L3) | Constructed split dispatch with distinct effects |
-| [array-access](features.tsv#L130) | [Uses the declared integer element width for combined array writes](../../core/decompile/combined_array_writes_tests.blood#L121) | Requires a checked declared layout |
-| [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves partial ranges, effects and uncertain declarations uncombined](../../core/decompile/combined_array_writes_tests.blood#L141) | Constructed source cases |
+| [array-access](features.tsv#L130) | [Uses the declared integer element width for combined array writes](../../core/decompile/combined_array_writes_tests.blood#L139) | Requires a checked declared layout |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves partial ranges, effects and uncertain declarations uncombined](../../core/decompile/combined_array_writes_tests.blood#L205) | Constructed source cases |
 | [structure-fields](features.tsv#L129) | [Names adjacent scalar fields without splitting a wide read](../../core/decompile/combined_members_tests.blood#L80) | Checked layout and one 16-byte load |
 | [inline-memory-operations](features.tsv#L85) | [Keeps both symbolic addresses in one overlap-safe transfer](../../core/decompile/combined_members_tests.blood#L125) | Different pointer arguments can overlap at runtime |
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Retains separate wide operations for a known partial overlap](../../core/decompile/combined_members_tests.blood#L136) | Known overlapping ranges |
@@ -93,6 +93,18 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Keeps volatile or shared reads and writes separated by another effect](../../core/decompile/wide_frame_copy_tests.blood#L47) | Also declines dynamic and wrapping source addresses |
 | [variadic-arguments](features.tsv#L154) | [Recognizes a complete numbered list of scanf destination pointers](../../core/decompile/scanf_tests.blood#L28) | Contiguous positions with a trusted format |
 | [stack-variables](features.tsv#L97) | [Distinguishes loop-carried scalars from stack addresses that escape a frame](../../core/decompile/volatile_spill_flow_tests.blood#L3) | Cyclic IR with a register or frame address on either input |
+| [divide-by-constant](features.tsv#L68) | [Recovers a negative nonpower divisor from a negated signed quotient](../../core/ir/negative_constant_quotients_tests.blood#L15) | Constructed signed IR |
+| [divide-by-constant](features.tsv#L68) | **Refused** [Keeps shared or ordered division unchanged](../../core/ir/negative_constant_quotients_tests.blood#L71) | Negative quotient rewrite |
+| [bitfields](features.tsv#L133) | [Recovers a bitfield toggle with an exact single-field XOR mask](../../core/decompile/bitfield_toggle_tests.blood#L22) | Checked field layout |
+| [bitfields](features.tsv#L133) | **Refused** [Declines unrelated bits, aliases and observed effects](../../core/decompile/bitfield_toggle_tests.blood#L37) | Constructed bitfield toggle |
+| [switch-from-comparisons](features.tsv#L189) | [Groups short and separated labels with a shared default tail](../../core/decompile/comparison_switch_tests.blood#L159) | Constructed comparison dispatch |
+| [switch-from-comparisons](features.tsv#L189) | **Refused** [Keeps dispatches with unequal phi inputs or an ordered test](../../core/decompile/comparison_switch_tests.blood#L196) | Comparison switch recovery |
+| [inline-memory-operations](features.tsv#L85) | [Renders a uniform packed halfword-array fill over sixteen bytes](../../core/decompile/combined_array_writes_tests.blood#L148) | Checked writable typed array and supported packed constant |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Declines nonuniform bits or storage that is not exactly writable](../../core/decompile/combined_array_writes_tests.blood#L173) | Typed packed fill rule |
+| [variable-locations](features.tsv#L109) | [Selects the exact direct inline stack dereference](../../core/decompile/source_inline_stack_tests.blood#L31) | Ordinary direct loads up to eight bytes |
+| [variable-locations](features.tsv#L109) | **Refused** [Rejects stale or ambiguous inline stack evidence](../../core/decompile/source_inline_stack_tests.blood#L44) | Retained source render |
+| [divide-by-constant](features.tsv#L68) | [Recovers division by negative seven after a signed reciprocal product](../../core/ir/negative_constant_quotients_tests.blood#L147) | Signed arithmetic with a single negated quotient |
+| [divide-by-constant](features.tsv#L68) | **Refused** [Preserves the original volatile read during quotient recovery](../../core/ir/negative_constant_quotients_tests.blood#L102) | One observed read at its original address |
 
 ## x86-64 instructions
 
@@ -202,6 +214,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variadic-arguments](features.tsv#L154) | [Tracks AL through intervening instructions and earlier calls](../../tools/decompile_sysv_al_flow_tests.blood#L95) | System V printf with a proved low byte |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Rejects a floating layout if any incoming AL value is unknown or insufficient](../../tools/decompile_sysv_al_flow_tests.blood#L114) | System V branch joins |
 | [variadic-arguments](features.tsv#L154) | [Checks the AL vector count on direct sibling jumps to printf](../../tools/decompile_sysv_al_flow_tests.blood#L105) | One floating argument with a sufficient or insufficient count |
+| [choose-union-field](features.tsv#L132) | [Preserves an interior array element and trailing scalar during union edits](../../tools/decompile_source_union_tests.blood#L338) | Declared nested union record array |
+| [choose-union-field](features.tsv#L132) | **Refused** [Declines partial, out-of-bounds and ambiguous interior accesses](../../tools/decompile_source_union_tests.blood#L385) | Union array interior selection |
+| [bitfields](features.tsv#L133) | [Renders an exact unsigned field toggle as one compound update](../../tools/decompile_toggle_bitfield_tests.blood#L39) | Decoded x86-64 ordinary load and store |
+| [bitfields](features.tsv#L133) | **Refused** [Keeps uncertain and observed bit updates explicit](../../tools/decompile_toggle_bitfield_tests.blood#L65) | Decoded x86-64 access with insufficient evidence |
 
 ## Windows x64
 

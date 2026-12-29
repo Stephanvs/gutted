@@ -9,11 +9,20 @@ priv fn combined_test_abi() -> Convention {
 priv enum ArrayWriteException { None, DynamicIndex, DynamicValue, AliasPointer, ConstPointer, ConstElement, VolatileElement, Bitfield, Overlap }
 
 @derive(Copy)
+priv struct ArrayWriteHighHalf {
+    bits: u64
+    shift: u64 = 64
+    shifted_first: bool = true
+}
+
+@derive(Copy)
 priv struct ArrayWriteExample {
     offset: i64 = 8
     width: u8 = 8
     element_size: u8 = 4
+    element_count: u64 = 5
     bits: u64 = 0
+    high: Option<ArrayWriteHighHalf> = .None
     exception: ArrayWriteException = .None
     volatile: bool = false
     big_endian: bool = false
@@ -45,7 +54,16 @@ priv fn combined_array_example(example: ArrayWriteExample) -> (gutted.model.Text
     let value = if example.exception is .DynamicValue {
         parameters.push(.{ name: "value", of: move argument_type })
         f.input(.Register(0x30), 8)
-    } else { f.literal(example.width, example.bits, origin) }
+    } else {
+        let low = f.literal(example.width, example.bits, origin)
+        if example.high is .Some(half) {
+            let high = f.literal(example.width, half.bits, origin)
+            let shift = f.literal(example.width, half.shift, origin)
+            let shifted = f.push(.Shl, example.width, [high, shift], 0, origin)
+            let args = if half.shifted_first { [shifted, low] } else { [low, shifted] }
+            f.push(.Or, example.width, args, 0, origin)
+        } else { low }
+    }
     let effects: Vec<gutted.ir.ValueId> = []
     if example.adjacent_writes {
         let previous = f.literal(4, 17, f.one_origin(65))
@@ -71,13 +89,13 @@ priv fn combined_array_example(example: ArrayWriteExample) -> (gutted.model.Text
     }
     let alignment = std.num.max(4u64, example.element_size.to_u64())
     let array_at = alignment
-    let after_array = (array_at + 5 * example.element_size.to_u64() + 3) / 4 * 4
+    let after_array = (array_at + example.element_count * example.element_size.to_u64() + 3) / 4 * 4
     let trailer = if example.exception is .Overlap { after_array - 4 } else { after_array }
     let record_size = (after_array + 4 + alignment - 1) / alignment * alignment
     let program = gutted.model.Program.new([], [("debug", example.record_strength), ("user", .Stated)])
     says(mut program, "debug", 1, [alias_of("BatchPointer", .Pointer(move tag)), .Type(.{ name: "Batch", shape: .Struct { size: record_size, fields: [
         .{ name: "prefix", offset: 0, of: word.clone(), bits: bitfield },
-        .{ name: "items", offset: array_at, of: .Array { of: move element, count: 5 } },
+        .{ name: "items", offset: array_at, of: .Array { of: move element, count: example.element_count } },
         .{ name: "suffix", offset: trailer, of: move word },
     ] } })])
     says(mut program, "user", 1, [.Prototype { at: at(64), prototype: .{ result: .Void, parameters: move parameters } }])
@@ -124,6 +142,52 @@ test "combined array writes use the declared integer element width" {
         let last = width / element_size
         assert listing.text.contains("__builtin_memset((unsigned char *)batch + __builtin_offsetof(struct Batch, items[1]) /* through items[$last] */, 0, $width);")
         assert source.width(source.arg(store, 1)) == width
+    }
+}
+
+test "packed nonzero halfword array fills cover exactly sixteen bytes" {
+    let bits = 0xA5A5_A5A5_A5A5_A5A5u64
+    for shifted_first in [true, false] {
+        let (listing, source, store) = combined_array_example(.{
+            offset: 6, width: 16, element_size: 2, element_count: 10, bits, high: .Some(.{ bits, shifted_first }),
+        })
+        assert listing.text.contains("__builtin_memset((unsigned char *)batch + __builtin_offsetof(struct Batch, items[1]) /* through items[8] */, 165, 16);")
+        assert listing.text.count("__builtin_memset(") == 1
+        let tag = gutted.model.TypeId.of("Batch")
+        assert listing.spans.any({ span => span.at == .Some(at(66)) && span.about == .Some(.Type(tag)) &&
+            listing.text[span.from..span.to] == "items" })
+        let value = source.arg(store, 1)
+        assert source.blocks[0].effects == [store] && source.op(store) == .Store
+        assert source.op(value) == .Or && source.width(value) == 16
+        let world = gutted.ir.World.new()
+        let base = 0x100u64
+        for offset in 0u64..28 { world.write(base + offset, 0x3C) }
+        assert source.run([base], mut world, 1) == .Returned(.None)
+        for offset in 0u64..28 {
+            let expected = if offset >= 6 && offset < 22 { 0xA5u8 } else { 0x3Cu8 }
+            assert world.read(base + offset) == expected
+        }
+    }
+}
+
+test "packed halfword array fills require uniform bits and exact writable storage" {
+    let bits = 0xA5A5_A5A5_A5A5_A5A5u64
+    let mixed = 0xA5A5_A5A5_A5A5_A5A4u64
+    let complete = ArrayWriteExample { offset: 6, width: 16, element_size: 2, element_count: 10, bits, high: .Some(.{ bits }) }
+    let cases: Vec<ArrayWriteExample> = [
+        .{ high: .None, ..complete },
+        .{ high: .Some(.{ bits: 0x5A5A_5A5A_5A5A_5A5A }), ..complete },
+        .{ bits: mixed, high: .Some(.{ bits: mixed }), ..complete },
+        .{ high: .Some(.{ bits, shift: 56 }), ..complete },
+        .{ offset: 7, ..complete }, .{ offset: 10, ..complete },
+        .{ exception: .ConstPointer, ..complete }, .{ exception: .ConstElement, ..complete },
+        .{ exception: .VolatileElement, ..complete }, .{ volatile: true, ..complete }, .{ big_endian: true, ..complete },
+    ]
+    for example in cases {
+        let (listing, source, store) = combined_array_example(example)
+        assert !listing.text.contains("__builtin_memset(")
+        assert source.blocks[0].effects == [store] && source.op(store) == .Store
+        assert source.width(source.arg(store, 1)) == 16 && source.is_volatile(store) == example.volatile
     }
 }
 

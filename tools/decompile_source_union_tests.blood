@@ -304,6 +304,98 @@ test "native x86-64 union edits refuse empty or out-of-bounds aggregate arrays" 
     }
 }
 
+priv fn native_union_interior_program(offset: u8, ambiguous: bool = false) -> gutted.model.Program {
+    let tag = native_union_tag()
+    let sample = gutted.model.TypeId.of("NativeSample")
+    let words = gutted.model.TypeId.of("NativeBits")
+    let word = gutted.model.Type.Integer { size: 8, signed: false }
+    let members: Vec<gutted.model.Field> = [
+        .{ name: "samples", offset: 0, of: .Array { of: .Named(sample), count: 2 } }
+        .{ name: "words", offset: 0, of: .Array { of: .Named(words), count: 2 } }
+        .{ name: "short_view", offset: 0, of: .Array { of: .Named(words), count: 1 } }
+        .{ name: "frozen", offset: 0, of: .Array { of: .Const(.Named(words)), count: 2 } }
+    ]
+    if ambiguous { members.push(.{ name: "also_samples", offset: 0, of: .Array { of: .Named(sample), count: 2 } }) }
+    // movsd xmm1,[rdi+offset]; addsd xmm0,xmm1; movsd [rsi+offset],xmm0; ret
+    code_fragment([0xF2, 0x0F, 0x10, 0x4F, offset, 0xF2, 0x0F, 0x58, 0xC1, 0xF2, 0x0F, 0x11, 0x46, offset, 0xC3], [
+        .Type(.{ name: "NativeSample", shape: .Struct { size: 16, fields: [
+            .{ name: "metadata", offset: 0, of: word.clone() }
+            .{ name: "value", offset: 8, of: .Float(8) }
+        ] } })
+        .Type(.{ name: "NativeBits", shape: .Struct { size: 16, fields: [
+            .{ name: "metadata", offset: 0, of: word.clone() }
+            .{ name: "bits", offset: 8, of: move word }
+        ] } })
+        .Type(.{ name: "NativeEditableWord", shape: .Union { size: 32, fields: move members } })
+        .Prototype { at: gutted.model.Address.new(NATIVE_UNION_ENTRY), prototype: .{ result: .Float(8), parameters: [
+            .{ name: "source", of: .Pointer(.Const(.Named(tag))) }
+            .{ name: "dest", of: .Pointer(.Named(tag)) }
+            .{ name: "addend", of: .Float(8) }
+        ] } }
+    ])
+}
+
+test "native x86-64 union edits preserve the second element and its trailing scalar" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let program = native_union_interior_program(24)
+        let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), NATIVE_UNION_ENTRY) else { fail NotFound {} }
+        assert warnings.is_empty()
+        let original = view.text().to_owned()
+        let ordinary = d.pseudocode(mut gutted.model.Lens.new(program), NATIVE_UNION_ENTRY)
+        assert ordinary.troubles.is_empty() && ordinary.text == original
+        assert original.text.contains("source->samples[1].value") && original.text.contains("dest->samples[1].value =")
+        let tag = native_union_tag()
+        let words = gutted.model.TypeId.of("NativeBits")
+        let load = gutted.model.Address.new(NATIVE_UNION_ENTRY)
+        let store = gutted.model.Address.new(NATIVE_UNION_ENTRY + 9)
+        let accesses = native_union_accesses(original)
+        assert [span.at for span in accesses] == [.Some(load), .Some(store)]
+        let read = view.select_union_field(accesses[0].from) ?? fail NotFound {}
+        let write = view.select_union_field(accesses[1].from) ?? fail NotFound {}
+        let fields = view.union_fields(read).ok() ?? fail NotFound {}
+        assert fields.any({ field => field.name == "words" && field.of == gutted.decompile.CType.integer(8, false) })
+        assert !fields.any({ field => field.name == "short_view" })
+        let revision = view.id()
+        assert view.set_union_field(read, .Some("short_view")) == .Err(.UnavailableEvidence)
+        assert view.set_union_field(write, .Some("frozen")) == .Err(.ReadOnlyField)
+        assert view.text() == original && view.id() == revision
+
+        assert view.set_union_field(read, .Some("words")) == .Ok(true)
+        let edited = view.text()
+        assert edited.text.contains("&source->words[1].bits, 8") && edited.text.contains("dest->samples[1].value =")
+        let path = [span for span in edited.spans if span.ink == .Name && span.at == .Some(load) && span.about is .Some(.Type(_))]
+        assert [(edited.text[span.from..span.to].clone(), span.about) for span in path] ==
+            [("words", .Some(.Type(tag))), ("bits", .Some(.Type(words)))]
+        assert edited.text[path[0].to..path[1].from] == "[1]." && view.select_union_field(path[1].from).is_none()
+        let undo = view.select_union_field(path[0].from) ?? fail NotFound {}
+        assert view.set_union_field(undo, .None) == .Ok(true) && view.text() == original
+
+        let again = view.select_union_field(accesses[1].from) ?? fail NotFound {}
+        assert view.set_union_field(again, .Some("words")) == .Ok(true)
+        assert view.text().text.contains("__builtin_memcpy(&dest->words[1].bits, &(double){")
+        let updated = native_union_accesses(view.text())
+        assert [span.at for span in updated] == [.Some(load), .Some(store)]
+        let restore = view.select_union_field(updated[1].from) ?? fail NotFound {}
+        assert view.set_union_field(restore, .None) == .Ok(true) && view.text() == original
+    }
+}
+
+test "native x86-64 union edits refuse partial, out-of-bounds, and ambiguous interior accesses" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for (offset, ambiguous) in [(20u8, false), (32, false), (24, true)] {
+            let program = native_union_interior_program(offset, ambiguous)
+            let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), NATIVE_UNION_ENTRY) else { fail NotFound {} }
+            assert warnings.is_empty()
+            assert !view.text().text.contains("union NativeEditableWord")
+            assert view.text().spans.all({ span => view.select_union_field(span.from).is_none() })
+        }
+    }
+}
+
 test "native x86-64 union choices require zero-offset member declarations" {
     provide { std.sys.Host } {
         let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
