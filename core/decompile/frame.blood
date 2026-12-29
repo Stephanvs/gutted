@@ -10,10 +10,16 @@ priv struct I386StackArgument { offset: i64, volatile: bool = false }
 @derive(Copy, Eq)
 priv enum I386StackTransfer { Contiguous, Words }
 
-priv fn I386StackArgument.transfer(part: I386StackArgument, offset: i64, width: u8) -> Option<I386StackTransfer> {
+priv fn i386_stack_transfer(part: I386StackArgument, offset: i64, width: u8) -> Option<I386StackTransfer> {
     if part.volatile { return .None }
     if width == 8 && offset == part.offset { return .Some(.Contiguous) }
     if width == 4 && (offset == part.offset || offset == part.offset + 4) { return .Some(.Words) }
+    // A subword read or write wholly inside either word cannot wrap across
+    // address zero and remains within this declared eight-byte argument.
+    if width is 1 | 2 && offset >= part.offset && offset < part.offset + 8 {
+        let within = offset - part.offset
+        if within % 4 + width.to_i64() <= 4 && within + width.to_i64() <= 8 { return .Some(.Words) }
+    }
     .None
 }
 
@@ -38,7 +44,8 @@ priv fn promote_stack(
     let aligned_stack: [WideStack] = if rv32 || arm32 { wide_stack } else { [] }
     if select_stack_pairs(mut f, order, aligned_stack, i386_stack) { return true }
     let wide_spills = if rv32 || arm32 && private_arm32_spill_block(f, order) { aligned_wide_spills(f, order) } else { [] }
-    let retained = retained_stack_ranges(f, order, i386_stack, spills, aligned_stack, wide_spills)
+    let check_red_zone = x64_leaf_red_zone_spills(f, convention, order)
+    let retained = retained_stack_ranges(f, order, i386_stack, spills, aligned_stack, wide_spills, check_red_zone)
     if retained == [ALL_STACK_SLOTS] { return false }
     // An A32 scratch register store may overwrite a slot that is read later.
     if !arm32 { drop_padding(mut f, convention, order, retained, keep_lanes, i386_stack, spills, aligned_stack, wide_spills) }
@@ -48,6 +55,12 @@ priv fn promote_stack(
     let pairs: Set<i64> = Set.new()
     let word = convention.word_size.to_i64()
     let first = convention.stack_arguments.to_i64()
+    let win64_payloads: Map<i64, u8> = Map.new()
+    if convention.shared_slots && word == 8 && first == 40 && entry is .Some(signature) {
+        for (input, width) in signature.arguments {
+            if input is .Stack(offset) && width <= 8 { win64_payloads.insert(offset, width) }
+        }
+    }
     for block in order {
         for effect in f.blocks[block.index].effects {
             let .Some((offset, size)) = slot_of(f, effect, objects) else { continue }
@@ -56,9 +69,15 @@ priv fn promote_stack(
                 if pairs.insert(i386_stack[at].offset) { accesses.push((STACK, i386_stack[at].offset, 8)) }
                 continue
             }
-            // Bytes read from the same four-byte stack slot belong to one incoming argument.
-            // Include the low bytes in the place; the actual access keeps its original width.
-            let start = if word == 4 && offset >= first { offset - (offset - first) % word } else { offset }
+            // Win64 arguments occupy eight-byte slots, but only the declared payload belongs to the argument.
+            // Grow each place down to the argument's start while keeping the actual access width.
+            let start = offset
+            if offset >= first && (word == 4 || !win64_payloads.is_empty()) {
+                let slot = offset - (offset - first) % word
+                if word == 4 || win64_payloads.lookup(slot) is .Some(payload) && offset - slot + size.to_i64() <= payload.to_i64() {
+                    start = slot
+                }
+            }
             accesses.push((STACK, start, size + (offset - start).to_u32()))
             if size == 8 && has_wide_spill(spills, offset) { let _ = pairs.insert(offset) }
         }
@@ -301,11 +320,19 @@ priv fn retains_memory_access(f: gutted.ir.Function, id: gutted.ir.ValueId) -> b
     value.op == .Load && value.access is .PreserveRead | .Volatile || value.op == .Store && value.access == .Volatile
 }
 
+priv fn x64_leaf_red_zone_spills(f: gutted.ir.Function, convention: Convention, order: [gutted.ir.BlockId]) -> bool {
+    if !f.calls.is_empty() || !(convention.x64_sysv_frame_pointer.is_some() || is_sysv64(convention)) { return false }
+    order.any({ block => f.blocks[block.index].effects.any({ id =>
+        f.op(id) == .Store && f.width(f.arg(id, 0)) == 8 && frame_offset(f, f.arg(id, 0)) is .Some(offset) &&
+        offset >= -128 && offset <= -f.width(f.arg(id, 1)).to_i64()
+    }) })
+}
+
 /// Keep observable stack accesses and accesses that may wrap an i386 address in memory,
 /// including direct accesses that overlap them or one another.
 priv fn retained_stack_ranges(
     f: gutted.ir.Function, order: [gutted.ir.BlockId], i386_stack: [I386StackArgument] = [], spills: [i64] = [],
-    aligned_stack: [WideStack] = [], wide_spills: [i64] = [],
+    aligned_stack: [WideStack] = [], wide_spills: [i64] = [], check_red_zone: bool = false,
 ) -> Vec<(i64, i64)> {
     let bounds: Vec<(i64, i64)> = []
     for part in aligned_stack {
@@ -320,8 +347,10 @@ priv fn retained_stack_ranges(
             let address = f.arg(id, 0)
             let address_width = f.width(address)
             let retained = retains_memory_access(f, id)
-            if !retained && address_width != 4 { continue }
+            // An unbounded index can reach red-zone spills before its base.
+            if !retained && address_width != 4 && !(check_red_zone && address_width == 8) { continue }
             if frame_offset(f, address) is .Some(offset) {
+                if !retained && address_width != 4 { continue }
                 if offset >= std.i64.MAX - width.to_i64() { return [ALL_STACK_SLOTS] }
                 let end = offset + width.to_i64()
                 if address_width == 4 {
@@ -339,7 +368,7 @@ priv fn retained_stack_ranges(
                     for i in at..i386_stack.len() {
                         let part = i386_stack[i]
                         if part.offset >= end { break }
-                        let transfer: Option<I386StackTransfer> = if retained { .None } else { part.transfer(offset, width) }
+                        let transfer: Option<I386StackTransfer> = if retained { .None } else { i386_stack_transfer(part, offset, width) }
                         if transfer == .Some(.Contiguous) { contiguous = true }
                         if transfer.is_some() && (transfers[i].is_none() || transfers[i] == transfer) {
                             transfers[i] = transfer
