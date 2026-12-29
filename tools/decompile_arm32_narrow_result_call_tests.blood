@@ -1,0 +1,157 @@
+namespace gutted.tools.decompile
+
+priv const A32_NARROW_RESULT_CALL: u64 = 0x1008
+priv const A32_NARROW_RESULT_NEXT: u64 = 0x100c
+priv const A32_NARROW_RESULT_RETURN: u64 = 0x1010
+priv const A32_NARROW_RESULT_TARGET: u64 = 0x1040
+priv const A32_NARROW_RESULT_SP: u64 = 0x8000
+priv const A32_NARROW_RESULT_LINK: u64 = 0x3000
+priv const A32_NARROW_RESULT_HIDDEN: u64 = 0x5678_807e
+
+@derive(Copy)
+priv enum A32NarrowResultCase { Explicit, Forward, WrongSign, Missing, Hidden, Clobber, UnknownStore }
+
+priv fn a32_narrow_result_extend(size: u8, signed: bool, source: u32 = 0) -> u32 {
+    let opcode = match (size, signed) {
+        (1, true) => 0xe6af_0070u32, // sxtb r0,r0
+        (2, true) => 0xe6bf_0070,    // sxth r0,r0
+        (1, false) => 0xe6ef_0070,   // uxtb r0,r0
+        _ => 0xe6ff_0070,            // uxth r0,r0
+    }
+    opcode | source
+}
+
+priv fn a32_narrow_result_fixture(size: u8, signed: bool, scenario: A32NarrowResultCase) -> (gutted.model.Program, Vec<u8>) {
+    let extension = a32_narrow_result_extend(size, signed)
+    let forward = scenario is .Forward
+    let bytes = a32_real_fp_bytes([
+        0xe92d_4010, // push {r4,lr}
+        if forward { extension } else { 0xe1a0_0000 },
+        0xeb00_000c, // bl 0x1040
+        if forward { 0xe1a0_0000 } else { 0xe280_0007 }, // add r0,r0,#7 when returning a word
+        0xe8bd_8010, // pop {r4,pc}
+    ])
+    while bytes.len() < A32_NARROW_RESULT_TARGET - 0x1000 { bytes.push(0) }
+    if scenario is .Clobber { bytes.append_copy(a32_real_fp_bytes([0xe3a0_4000])) } // mov r4,#0
+    if scenario is .UnknownStore { bytes.append_copy(a32_real_fp_bytes([0xe581_0000])) } // str r0,[r1]
+    let body = match scenario {
+        .Forward | .Missing => 0xe1a0_0000, // mov r0,r0
+        .WrongSign => a32_narrow_result_extend(size, !signed),
+        .Hidden => a32_narrow_result_extend(size, signed, 1),
+        _ => extension,
+    }
+    bytes.append_copy(a32_real_fp_bytes([body, 0xe12f_ff1e]))
+    let caller = a32_link_certificate_signature()
+    let callee = a32_link_certificate_signature()
+    callee.result = .Integer { size, signed }
+    if forward {
+        callee.parameters[0].of = callee.result.clone()
+        caller.result = callee.result.clone()
+    }
+    let program = a32_mode_program(bytes.clone(), [
+        a32_mode_fact(0x1000, 0), a32_mode_fact(A32_NARROW_RESULT_TARGET, 0),
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: move caller },
+        .Prototype { at: gutted.model.Address.new(A32_NARROW_RESULT_TARGET), prototype: move callee },
+    ])
+    (move program, move bytes)
+}
+
+priv fn a32_narrow_result_word(value: u64, size: u8, signed: bool) -> u64 {
+    if signed { gutted.ir.signed(value, size).to_u64() & 0xffff_ffff } else { value & gutted.ir.mask_of(size) }
+}
+
+priv fn a32_narrow_result_machine(
+    p: gutted.processors.Processor, bytes: [u8], value: u64, physical: u64, forward: bool,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r1 = p.register_named("r1") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 0)
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(r0, value)?
+    e.state.set(r1, A32_NARROW_RESULT_HIDDEN)?
+    e.state.set(r4, 0x1234_5678)?
+    e.state.set(sp, A32_NARROW_RESULT_SP)?
+    e.state.set(lr, A32_NARROW_RESULT_LINK)?
+    for flag in ["CY", "OV"] { e.state.set(p.register_named(flag) ?? fail NotFound {}, 0)? }
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(A32_NARROW_RESULT_NEXT)
+    assert e.run(p, 24) == .Finished && e.context().get(variables[mode]) == 0
+    assert e.state.get(r0) == .Some(physical) && e.state.get(sp) == .Some(A32_NARROW_RESULT_SP - 8)
+    e.finish_at(A32_NARROW_RESULT_LINK)
+    assert e.run(p, 24) == .Finished && e.context().get(variables[mode]) == 0
+    assert e.state.get(r0) == .Some(if forward { physical } else { (physical + 7) & 0xffff_ffff })
+    assert e.state.get(sp) == .Some(A32_NARROW_RESULT_SP) && e.state.get(r4) == .Some(0x1234_5678)
+    assert e.state.get(.{ space, offset: A32_NARROW_RESULT_SP - 4, size: 4 }) == .Some(A32_NARROW_RESULT_LINK)
+}
+
+test "A32 narrow local result proves physical extension across a saved LR" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for (size, signed) in [(1u8, true), (2, true), (1, false), (2, false)] {
+                for scenario in [A32NarrowResultCase.Explicit, .Forward] {
+                    let forward = scenario is .Forward
+                    let (program, bytes) = a32_narrow_result_fixture(size, signed, scenario)
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+                    let leaf = d.at_stage(mut gutted.model.Lens.new(program), A32_NARROW_RESULT_TARGET, mut troubles, .Optimized) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty() && f.calls.len() == 1
+                    assert f.calls[0].target == .Some(A32_NARROW_RESULT_TARGET) && f.calls[0].preserved_frame_from == .Some(-8)
+                    let call = register_call_instruction(f, A32_NARROW_RESULT_CALL) ?? fail NotFound {}
+                    let argument = if forward { size } else { 4u8 }
+                    assert f.width(call) == size && [f.width(arg) for arg in f.args(call)] == [argument]
+                    let block = f.blocks.find_index({ block => block.end is .Return { .. } }) ?? fail NotFound {}
+                    let returned = f.blocks[block].end.reads() ?? fail NotFound {}
+                    assert f.width(returned) == argument && f.first_address(f.blocks[block].end_origin) == .Some(A32_NARROW_RESULT_RETURN)
+                    for value in [0x1234_8081u64, 0xa5bc_007e] {
+                        let physical = a32_narrow_result_word(value, size, signed)
+                        let world = gutted.ir.World.new()
+                        world.counted.insert(A32_NARROW_RESULT_TARGET, [argument])
+                        let inputs = thumb_capture_inputs(d, f, [value], A32_NARROW_RESULT_SP, lr.offset, A32_NARROW_RESULT_LINK, mut world)
+                        let outcome = f.run(inputs, mut world, 32)
+                        assert world.calls.len() == 1 && world.calls[0].arguments == [value & gutted.ir.mask_of(argument)]
+                        let answer = world.calls[0].answer
+                        let expected = if forward { answer & gutted.ir.mask_of(size) } else { (a32_narrow_result_word(answer, size, signed) + 7) & 0xffff_ffff }
+                        assert outcome == .Returned(.Some(expected))
+                        let leaf_world = gutted.ir.World.new()
+                        let leaf_inputs = thumb_capture_inputs(d, leaf, world.calls[0].arguments, A32_NARROW_RESULT_SP - 8,
+                            lr.offset, A32_NARROW_RESULT_NEXT, mut leaf_world)
+                        assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(physical & gutted.ir.mask_of(size)))
+                        a32_narrow_result_machine(p, bytes, value, physical, forward)?
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "A32 narrow local result refuses wrong extension hidden input and unproved effects" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for scenario in [A32NarrowResultCase.WrongSign, .Missing, .Hidden, .Clobber, .UnknownStore] {
+                let (program, bytes) = a32_narrow_result_fixture(1, true, scenario)
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+                assert f.faults().is_empty() && f.calls.len() == 1 && f.calls[0].target == .Some(A32_NARROW_RESULT_TARGET)
+                assert f.calls[0].preserved_frame_from.is_none() && f.blocks.all({ block => !(block.end is .Return { .. }) })
+                assert troubles == [gutted.decompile.Trouble { at: A32_NARROW_RESULT_RETURN, what: "the ARM transfer does not have a proved return destination" }]
+                let value = 0x1234_8081u64
+                if scenario is .WrongSign { a32_narrow_result_machine(p, bytes, value, 0x81, false)? }
+                if scenario is .Missing { a32_narrow_result_machine(p, bytes, value, value, false)? }
+                if scenario is .Hidden { a32_narrow_result_machine(p, bytes, value, A32_NARROW_RESULT_HIDDEN & 0xff, false)? }
+            }
+        }
+    } }
+}

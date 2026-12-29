@@ -1,0 +1,106 @@
+namespace gutted.tools.decompile
+
+priv fn i386_x87_sign_program(move code: Vec<u8>, bytes: u8, size: u8) -> gutted.model.Program {
+    code_fragment(move code, [
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: .Float(size), parameters: [
+            .{ name: "value", of: .Integer { signed: true, size: bytes } },
+        ] } },
+    ])
+}
+
+priv fn i386_x87_sign_run(f: gutted.ir.Function, bytes: u8, input: u64, mut world: gutted.ir.World) -> gutted.ir.WideOutcome {
+    let stack: u64 = 0x80000
+    world.store(stack, 4, 0x90000)
+    world.store(stack + 4, bytes, input)
+    let inputs = [gutted.ir.Word { low: match place {
+        .StackPointer => stack,
+        .Parameter(0) | .Stack(4) => input,
+        _ => 0,
+    } } for place in f.inputs]
+    f.run_wide(inputs, mut world, 32)
+}
+
+test "i386 x87 integer sign returns convert before negation or absolute value" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for (load, bytes, size, minimum, exponent) in [
+            (0xDFu8, 2u8, 4u8, 0x8000u64, 0x400Eu64),
+            (0xDB, 4, 8, 0x8000_0000, 0x401E),
+        ] {
+            for negate in [true, false] {
+                let sign = if negate { 0xE0u8 } else { 0xE1u8 }
+                let code: Vec<u8> = [load, 0x44, 0x24, 4, 0xD9, sign, 0xC3] // fild [esp+4]; fchs or fabs; ret
+                let depths = gutted.decompile.x87_stack_depths(opened.processor, code, 0x1000, .Some(0))
+                assert [row.after for row in depths] == [.Some(1), .Some(1), .None]
+                let program = i386_x87_sign_program(move code, bytes, size)
+                let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+                let of = gutted.decompile.CType.floating(size)
+                let tree = source.tree
+                assert source.troubles.is_empty() && tree.result == of && !source.text.text.contains("float80")
+                assert tree.expressions.any({ exp => exp.of == of && exp.form is .Cast(input) &&
+                    tree.expressions[input.index].of == gutted.decompile.CType.integer(bytes, true) })
+                if negate {
+                    assert tree.expressions.any({ exp => exp.form is .Negate(input) && tree.expressions[input.index].of == of })
+                } else {
+                    let name = if size == 4 { "fabsf" } else { "fabs" }
+                    assert tree.expressions.any({ exp => exp.of == of && exp.form is .Call { name: called, arguments, .. } &&
+                        called == name && arguments.len() == 1 && tree.expressions[arguments[0].index].of == of })
+                }
+
+                let sign_of_zero: u64 = if negate { 0x8000 } else { 0 }
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let problems: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut problems, stage) ?? fail NotFound {}
+                    assert problems.is_empty() && f.float_result == .Some(10) && f.faults().is_empty()
+                    for (bits, expected) in [
+                        (0u64, gutted.ir.Word { high: sign_of_zero }),
+                        (minimum, gutted.ir.Word { low: 0x8000_0000_0000_0000, high: exponent }),
+                    ] {
+                        let world = gutted.ir.World.new()
+                        assert i386_x87_sign_run(f, bytes, bits, mut world) == .Returned(.Some(expected))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "i386 x87 integer sign returns retain excess precision and a later m80 store" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let store: Vec<u8> = [
+            0xDF, 0x44, 0x24, 4          // fild word ptr [esp+4]
+            0xD9, 0xE0                   // fchs
+            0xD9, 0xC0                   // fld st(0)
+            0xDB, 0x3D, 0, 0x30, 0, 0    // fstp tbyte ptr [3000]
+            0xC3                          // ret
+        ]
+        let depths = gutted.decompile.x87_stack_depths(opened.processor, store, 0x1000, .Some(0))
+        assert [row.after for row in depths] == [.Some(1), .Some(1), .Some(2), .Some(1), .None]
+        let cases: Vec<(Vec<u8>, u8, u64, gutted.ir.Word)> = [
+            // FILD m32; FCHS. Binary32 cannot represent -16777217.
+            ([0xDB, 0x44, 0x24, 4, 0xD9, 0xE0, 0xC3], 4, 0x0100_0001, .{ low: 0x8000_0080_0000_0000, high: 0xC017 }),
+            // The m80 store consumes the signed extended result before it returns.
+            (move store, 2, 2, .{ low: 0x8000_0000_0000_0000, high: 0xC000 }),
+        ]
+        for (code, bytes, input, expected) in cases {
+            let program = i386_x87_sign_program(code.clone(), bytes, 4)
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.text.text.contains("float80")
+            assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
+            let problems: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut problems, .Optimized) ?? fail NotFound {}
+            assert problems.is_empty() && f.float_result == .Some(10) && f.faults().is_empty()
+            let world = gutted.ir.World.new()
+            world.write(0x2FFF, 0xA5)
+            world.write(0x300A, 0x5A)
+            assert i386_x87_sign_run(f, bytes, input, mut world) == .Returned(.Some(expected))
+            if bytes == 2 {
+                assert world.load(0x3000, 8) == expected.low && world.load(0x3008, 2) == expected.high
+                assert world.read(0x2FFF) == 0xA5 && world.read(0x300A) == 0x5A
+            }
+        }
+    }
+}

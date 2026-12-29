@@ -17,9 +17,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Apple Silicon](#apple-silicon) | 7 | 4 |
 | [Linux ARM64](#linux-arm64) | 14 | 12 |
 | [Windows ARM64](#windows-arm64) | 7 | 8 |
-| [Linux i386](#linux-i386) | 9 | 8 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 5 |
-| [Linux ARM32](#linux-arm32) | 10 | 8 |
+| [Linux i386](#linux-i386) | 9 | 10 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 6 |
+| [Linux ARM32](#linux-arm32) | 10 | 12 |
 
 ## Shared analysis and rendering
 
@@ -413,6 +413,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Rejects a high word that can wrap independently of a wide store](../../tools/decompile_i386_narrow_store_wrap_tests.blood#L26) | 32-bit stack addresses near zero |
 | [extended-floats](features.tsv#L199) | [Checks the significand and exponent on the same incoming branch](../../tools/decompile_i386_x87_split_return_tests.blood#L3) | A decoded shared ST0 return |
 | [x87-stack](features.tsv#L196) | **Refused** [Rejects a conditional move with an empty source or destination](../../tools/decompile_i386_x87_fcmov_depth_tests.blood#L3) | Tracked x87 stack depth |
+| [parameter-recovery](features.tsv#L150) | [Recovers three or four word stores beside a live wide read](../../tools/decompile_i386_longer_words_tests.blood#L33) | Local i386 call witness |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Declines missing or partial words, unknown writes and earlier calls](../../tools/decompile_i386_longer_words_tests.blood#L69) | Longer i386 outgoing word witness |
+| [extended-floats](features.tsv#L199) | [Converts an exact integer before x87 negation or absolute value](../../tools/decompile_i386_x87_integer_sign_tests.blood#L23) | Proved exact integer to declared float or double conversion |
+| [extended-floats](features.tsv#L199) | **Refused** [Retains excess precision and a later ten-byte store](../../tools/decompile_i386_x87_integer_sign_tests.blood#L69) | Boundary and observable extended store cases |
 
 ## Windows x86 (32-bit)
 
@@ -428,8 +432,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-x86](features.tsv#L223) | **Refused** [Declines wrong cleanup and undeclared arguments in a fastcall leaf](../../core/requests/windows_i386_fastcall_leaf_tests.blood#L43) | Bounded PE32 leaf subset |
 | [target-x86](features.tsv#L223) | [Compares lifted stdcall and fastcall leaves against machine execution](../../core/requests/windows_i386_leaf_machine_tests.blood#L65) | Fixed PE32 leaf fixtures |
 | [target-x86](features.tsv#L223) | [Verifies cleanup independently on both forward paths](../../core/requests/windows_i386_leaf_machine_tests.blood#L83) | TEST EAX,EAX followed by a short JZ or JNZ |
-| [target-x86](features.tsv#L223) | **Refused** [Declines paths that rejoin before cleanup](../../core/requests/windows_i386_leaf_machine_tests.blood#L124) | The two return paths must stay disjoint |
+| [target-x86](features.tsv#L223) | **Refused** [Declines paths that rejoin before cleanup](../../core/requests/windows_i386_leaf_machine_tests.blood#L205) | The two return paths must stay disjoint |
 | [target-x86](features.tsv#L223) | [Accepts a bare stdcall return for an empty argument list](../../core/requests/windows_i386_stdcall_leaf_tests.blood#L68) | A fixed PE32 integer declaration |
+| [target-x86](features.tsv#L223) | [Checks EAX immediate arithmetic and cleanup against machine execution](../../core/requests/windows_i386_leaf_machine_tests.blood#L105) | Declared PE32 leaf cases |
+| [target-x86](features.tsv#L223) | **Refused** [Declines EAX immediate arithmetic near misses](../../core/requests/windows_i386_leaf_machine_tests.blood#L161) | Bounded PE32 leaf subset |
+| [target-x86](features.tsv#L223) | [Verifies immediate arithmetic on the alternate path of a leaf](../../core/requests/windows_i386_leaf_machine_tests.blood#L141) | PE32 short conditional branch |
 
 ## Linux ARM32
 
@@ -463,6 +470,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [multi-register-returns](features.tsv#L152) | **Refused** [Declines an unproved high result word](../../tools/decompile_arm32_pair_result_call_tests.blood#L114) | Includes hidden registers and undeclared stack inputs |
 | [soft-float-helpers](features.tsv#L84) | [Casts an exactly representable high integer to single precision](../../tools/decompile_arm32_eabi_i2f_exact_tests.blood#L3) | Known imported base-convention helper and exact value |
 | [indirect-return](features.tsv#L29) | [Recovers a pointer result with a constant offset from a declared argument](../../tools/decompile_arm32_pointer_call_tests.blood#L134) | A validated local leaf with a saved link |
+| [indirect-return](features.tsv#L29) | [Restores a saved link into r12 and returns across modes](../../tools/decompile_thumb_return_link_tests.blood#L142) | Proved saved link and balanced stack |
+| [indirect-return](features.tsv#L29) | **Refused** [Requires the saved link and balanced stack on every path](../../tools/decompile_thumb_return_link_tests.blood#L166) | Thumb BX r12 return proof |
+| [indirect-return](features.tsv#L29) | [Proves physical extension of a narrow local result across a saved link](../../tools/decompile_arm32_narrow_result_call_tests.blood#L95) | Fixed same-mode A32 local call |
+| [indirect-return](features.tsv#L29) | **Refused** [Declines wrong extension, hidden input and unproved effects](../../tools/decompile_arm32_narrow_result_call_tests.blood#L138) | Narrow A32 local result proof |
+| [soft-float-helpers](features.tsv#L84) | [Recovers narrow nonconstant integer to single conversion with its signedness](../../core/decompile/runtime_arm_eabi_i2f_range_tests.blood#L65) | Validated base PCS helper with exact range |
+| [soft-float-helpers](features.tsv#L84) | **Refused** [Requires authoritative compatible aliases and ABI for bounded integers](../../core/decompile/runtime_arm_eabi_i2f_range_tests.blood#L93) | Imported EABI helper declaration |
+| [soft-float-helpers](features.tsv#L84) | [Recovers exact integer-to-float casts after decoded byte and halfword extensions](../../tools/decompile_arm32_eabi_i2f_range_tests.blood#L3) | Base PCS with a declared word input and rejection of pointer inputs |
+| [indirect-return](features.tsv#L29) | **Refused** [Keeps an indirect exit when the restored link has uncertain mode or IT context](../../tools/decompile_thumb_return_link_tests.blood#L179) | Thumb LDM with BX r12 |
 
 ## Reproduce the checks
 

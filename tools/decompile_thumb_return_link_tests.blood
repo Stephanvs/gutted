@@ -84,3 +84,106 @@ test "Thumb listing refuses nonexchange MOV to PC and invalid wide stack returns
         }
     } }
 }
+
+@derive(Copy)
+priv enum ThumbLdmReturnCase { Balanced, ChangedLink, Unbalanced, InIt }
+
+priv fn thumb_ldm_return_bytes(example: ThumbLdmReturnCase) -> Vec<u8> {
+    let bytes = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0x4604, // mov r4,r0
+        0x4686, // mov lr,r0
+        0xe89d, 0x1010, // ldm.w sp,{r4,r12}, without writeback
+        0x2800, 0xd000, // cmp r0,#0; beq 0x1010
+        match example {
+            .ChangedLink => 0x4684, // mov r12,r0
+            .Unbalanced => 0xb081, // sub sp,#4
+            _ => 0x3007, // adds r0,#7
+        },
+        0xb002, // add sp,#8
+        if example is .InIt { 0xbf08 } else { 0xbf00 }, // it eq or nop
+        0x4760, // bx r12
+    ])
+    if example is .InIt { bytes.append_copy([0x70, 0x47]) } // bx lr on the skipped arm
+    move bytes
+}
+
+priv fn thumb_ldm_return_machine(p: gutted.processors.Processor, bytes: [u8], value: u64, link: u64) -> u64
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let ip = p.register_named("r12") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 1)
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(r0, value)?
+    e.state.set(r4, 0x1357_9bdf)?
+    e.state.set(sp, 0x8000)?
+    e.state.set(lr, link)?
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(0x100a)
+    assert e.run(p, 16) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(r4) == .Some(0x1357_9bdf) && e.state.get(sp) == .Some(0x7ff8)
+    assert e.state.get(ip) == .Some(link) && e.state.get(lr) == .Some(value)
+    e.finish_at(link & ~1u64)
+    assert e.run(p, 16) == .Finished && e.program_counter() == (link & ~1u64)
+    assert e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(r4) == .Some(0x1357_9bdf) && e.state.get(sp) == .Some(0x8000)
+    assert e.state.get(ip) == .Some(link) && e.state.get(.{ space, offset: 0x7ffc, size: 4 }) == .Some(link)
+    e.state.get(r0) ?? fail NotFound {}
+}
+
+test "Thumb LDM restores a saved link into r12 and returns across modes" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let bytes = thumb_ldm_return_bytes(.Balanced)
+        let program = thumb_return_program(bytes.clone())
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+            assert f.blocks.any({ block => block.end is .Return { .. } && f.first_address(block.end_origin) == .Some(0x1014) })
+            for (value, expected) in [(0u64, 0u64), (0xffff_fffd, 4)] {
+                for link in [0x2000u64, 0x2001] {
+                    let world = gutted.ir.World.new()
+                    let inputs = thumb_capture_inputs(d, f, [value], 0x8000, lr.offset, link, mut world)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                    assert thumb_ldm_return_machine(p, bytes, value, link)? == expected
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb BX r12 requires the saved link and balanced stack on every path" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbLdmReturnCase.ChangedLink, .Unbalanced] {
+            let program = thumb_return_program(thumb_ldm_return_bytes(example))
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble { at: 0x1014, what: "the ARM transfer does not have a proved return destination" }]
+        }
+    } }
+}
+
+test "Thumb BX r12 refuses conflicting mode and IT context" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let in_it = thumb_return_program(thumb_ldm_return_bytes(.InIt))
+        assert_a32_mode_refused(d, in_it, 0x1000, 0x1014)
+        let wrong_mode = a32_mode_program(thumb_ldm_return_bytes(.Balanced),
+            [a32_mode_fact(0x1000, 1), a32_mode_fact(0x1014, 0)])
+        assert_a32_mode_refused(d, wrong_mode, 0x1000, 0x1014)
+    } }
+}
