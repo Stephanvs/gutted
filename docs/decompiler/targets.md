@@ -9,11 +9,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 48 | 40 |
-| [x86-64 instructions](#x86-64-instructions) | 9 | 13 |
+| [x86-64 instructions](#x86-64-instructions) | 9 | 14 |
 | [Linux x86-64](#linux-x86-64) | 24 | 18 |
 | [Windows x64](#windows-x64) | 10 | 14 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
-| [ARM64 instructions](#arm64-instructions) | 9 | 13 |
+| [ARM64 instructions](#arm64-instructions) | 9 | 14 |
 | [Apple Silicon](#apple-silicon) | 7 | 5 |
 | [Linux ARM64](#linux-arm64) | 14 | 14 |
 | [Windows ARM64](#windows-arm64) | 7 | 10 |
@@ -177,9 +177,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | [Wraps signed word products in separate VEX lanes](../../tools/decompile_x86_vpmaddwd_tests.blood#L18) | VEX XMM and YMM register forms and XMM memory |
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, EVEX and mismatched extensions for two VEX packed multiply forms](../../core/decompile/x86_vex_pmaddwd_tests.blood#L50) | VEX packed multiply-add rules |
 | [intrinsics-sse](features.tsv#L206) | [Preserves independent signed and unsigned high word products](../../tools/decompile_x86_high_word_product_tests.blood#L8) | Legacy SSE2 XMM forms |
-| [intrinsics-sse](features.tsv#L206) | **Refused** [Declines incompatible high word product encodings](../../core/decompile/x86_packed_high_product_tests.blood#L43) | Legacy selector rule |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves MMX and vector-prefixed instructions outside the legacy selector](../../core/decompile/x86_packed_high_product_tests.blood#L49) | Legacy high word products |
 | [intrinsics-avx](features.tsv#L208) | [Saturates mixed byte pairs through aliases and XMM loads](../../tools/decompile_x86_vpmaddubsw_tests.blood#L19) | VEX XMM and YMM register forms and XMM memory |
 | [divide-by-constant](features.tsv#L68) | [Recovers division by three from a decoded signed product and sign mask](../../core/decompile/x86_signed_high_sign_correction_machine_tests.blood#L3) | x86-64 register fixture |
+| [intrinsics-sse](features.tsv#L206) | [Rounds signed products and preserves the wrap at two minimum operands](../../tools/decompile_x86_rounded_word_product_tests.blood#L3) | Legacy SSSE3 XMM register and memory forms |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, rounded products and mismatched zero extension](../../core/decompile/x86_vex_high_product_tests.blood#L54) | VEX high product rule |
+| [intrinsics-avx](features.tsv#L208) | [Lifts high word products with aliases and independent 128-bit lanes](../../tools/decompile_x86_vpmul_high_tests.blood#L16) | VEX XMM and YMM register forms and XMM memory |
 
 ## Linux x86-64
 
@@ -360,10 +363,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [vector-lanes](features.tsv#L106) | **Refused** [Keeps reserved and saturating widening multiply neighbors separate](../../tools/decompile_arm64_smull_tests.blood#L117) | Signed widening multiply rule |
 | [min-max](features.tsv#L94) | [Renders a projected 64-bit extremum at 32-bit width](../../core/decompile/aarch64_projected_extreme_tests.blood#L30) | Matched signed or unsigned 64-bit comparison and 32-bit choice |
 | [min-max](features.tsv#L94) | **Refused** [Keeps a narrow conditional select with a different clamp arm](../../core/decompile/aarch64_projected_extreme_tests.blood#L76) | Projected extremum rule |
-| [vector-lanes](features.tsv#L106) | [Wraps widening signed and unsigned multiply accumulates per lane](../../tools/decompile_arm64_mlal_tests.blood#L63) | Tested SMLAL and UMLAL source halves |
-| [vector-lanes](features.tsv#L106) | **Refused** [Keeps doubled, subtracting and reserved widening forms separate](../../tools/decompile_arm64_mlal_tests.blood#L131) | Widening multiply accumulate rule |
+| [vector-lanes](features.tsv#L106) | [Adds or subtracts signed and unsigned widening products with independent wrapping](../../tools/decompile_arm64_mlal_tests.blood#L65) | SMLAL, UMLAL, SMLSL and UMLSL with both source halves |
+| [vector-lanes](features.tsv#L106) | **Refused** [Keeps doubled, indexed and reserved forms separate](../../tools/decompile_arm64_mlal_tests.blood#L138) | Widening multiply accumulate rule |
 | [conditional-expressions](features.tsv#L93) | [Renders conditional negation with machine-width wrapping](../../core/decompile/aarch64_cond_negate_display_tests.blood#L29) | Inline 32-bit and 64-bit negation arms |
 | [conditional-expressions](features.tsv#L93) | **Refused** [Keeps an increment arm as a conditional choice](../../core/decompile/aarch64_cond_negate_display_tests.blood#L68) | Conditional negation display rule |
+| [conditional-expressions](features.tsv#L93) | [Displays a full-width conditional XOR as a complement choice](../../core/decompile/aarch64_cond_invert_display_tests.blood#L3) | Proved Boolean mask and register operand |
+| [conditional-expressions](features.tsv#L93) | **Refused** [Retains a wide XOR when the predicate mask covers only the low word](../../core/decompile/aarch64_cond_invert_display_tests.blood#L52) | Partial mask exclusion |
 
 ## Apple Silicon
 
