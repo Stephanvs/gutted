@@ -204,6 +204,12 @@ On little-endian AArch64, a branch through the incoming link register can return
 
 Three or more equality tests on one integer can become a `switch`, even without a jump table. Compare `gut ir NAME --stage narrow` with `gut ir NAME --stage choices` to see the change. A case can fall through to another case. When only one label can reach an arm, Gutted can use that value in the arm's expressions. A shared label or another incoming path prevents that substitution.
 
+Gutted drops a case when the selector's known bits or integer bounds rule it out. A comparison on the same SSA value can also rule out a case if every path to the switch passes through the same branch arm. This works inside a loop when the guard tests the current iteration's value. Testing only the initial value is insufficient. Shared destinations retain their incoming values as long as a label or the default still reaches them.
+
+For a selector such as `(unsigned)byte * 4`, the C view can print `switch (byte)` and change labels 4 and 8 to 1 and 2. This requires proof that the scale cannot wrap over the entire input range and that every label divides exactly. A mask that discards input bits stays in the selector.
+
+In Blood, set `Decompiler.switch_size_limit` to cap automatic jump table recovery. The default and hard ceiling are 1,024 entries. Labels that share a destination count separately. Zero disables enumeration and still permits a proven fixed jump. An over-limit jump stays indirect and carries a warning at the jump instruction. The optional final argument of `JumpResolver.jump_targets` applies the same cap during discovery.
+
 Try [`http_reason`](../../samples/src/control_flow.c) in the optimized Linux x86-64 sample.
 
 ```sh
@@ -488,6 +494,8 @@ gut export html main --callees --syntax --hide-casts --show-convention --line-co
 | `--comment-indent N` | Start project comments at or beyond this zero-based column, from 0 to 256. |
 
 In the Linux x86-64 control flow sample, `--numbers decimal --case-labels hex` gives `case 0xc:` and `return 31;` in `days_in_month`. The loop in `digits` divides by `0b1010u`. The `char` mode quotes printable ASCII, escaping single quotes and backslashes. It falls back to decimal for other values and when a width or suffix would be lost. A non-natural number style takes precedence over automatic enum names. Use `--case-labels` to change switch labels independently.
+
+For a single switch in a retained Blood tree, call [`Tree.set_switch_label_format`](../../core/decompile/switch_label_format.blood) with its statement ID and `.Some(.Hex)`, `.Some(.Character)` or another `NumberStyle`. Use `.Some(.Natural)` for recovered enum members or `.None` to inherit the writer's style. A literal override still wins. The choice lives in that tree. Use the same tree and origin function when writing it again.
 
 To print just the zero in `gcd` as hexadecimal, run `gut decompile gcd --literal 1=hex`. The condition reads `while (b != 0x0)`. Omit `--literal` to restore the usual formatting. Choose `--literal 1=natural` to use the writer's default for that token even when `--numbers` specifies another base.
 
