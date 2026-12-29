@@ -82,6 +82,9 @@ priv fn shape(move e: Expresser) -> (Tree, gutted.ir.Function) {
     // Without the labels, more statements are neighbors, and then more jumps can go.
     for _ in 0u32..2 { body = s.drop_labels(body) }
     if !s.too_deep && same_flow(s.e.tree, flat, body, first_new, s.opposite) {
+        if recover_branch_counter_loops(mut s.e.tree, body) is .Some(recovered) && same_flow(s.e.tree, flat, recovered, first_new, s.opposite) {
+            body = move recovered
+        }
         // These local rewrites can move a pure assignment across another statement or a test.
         s.only_loops = true
         body = s.refine(Set.new(), body)
@@ -318,10 +321,10 @@ priv fn Shaper.choose_follow(s: Shaper, head: u32, behind: [u32]) -> u32 {
 priv fn Shaper.place_one(mut s: Shaper, block: u32, around: Around, mut out: Vec<StatementId>, mut items: Vec<Item>) {
     out.append_copy(s.plain[block].body)
     let joins: Vec<u32> = []
-    let arms = s.switch_arms(block)
+    let layout = s.switch_layout(block)
     for child in s.children[block].clone() {
         // What is outside of the loop comes behind the loop.
-        if s.postponed[child] || s.entries[child] < 2 || arms.contains(child) { continue }
+        if s.postponed[child] || s.entries[child] < 2 || layout.arms.contains(child) { continue }
         joins.push(child)
         s.postponed[child] = true
     }
@@ -347,7 +350,7 @@ priv fn Shaper.place_one(mut s: Shaper, block: u32, around: Around, mut out: Vec
         },
         .Switch { other, .. } => {
             let .Some(on) = s.plain[block].check else { return }
-            out.push(s.switch_statement(block, on, other.index, arms, next))
+            out.push(s.switch_statement(block, on, other.index, layout, next))
         },
         .Return { .. } | .Stop => {},
     }
@@ -362,35 +365,79 @@ priv fn Shaper.place_next(mut s: Shaper, block: u32, around: Around, mut items: 
     items.push(Item { block, around, has_label: false })
 }
 
-/// The blocks that become cases of a switch, in the order of the code. One that several cases lead to is a case
-/// that others fall into, unless everything comes together there.
-priv fn Shaper.switch_arms(s: Shaper, block: u32) -> Vec<u32> {
-    let .Switch { other, .. } = s.e.plan.f.blocks[block].end else { return [] }
-    let arms: Vec<u32> = []
-    for to in s.e.plan.f.targets(gutted.ir.BlockId { index: block }) {
-        let at = to.index
-        if s.postponed[at] || s.e.plan.parents[at] != block || !s.loops[at].is_empty() { continue }
-        if s.entries[at] > 1 && (to == other || s.entries[at] > 2) { continue }
-        arms.push(at)
+priv fn Shaper.switch_case_site(s: Shaper, block: u32, at: u32, other: u32) -> bool {
+    !s.postponed[at] && s.e.plan.parents[at] == block && s.loops[at].is_empty() &&
+        (s.entries[at] <= 1 || at != other && s.entries[at] == 2)
+}
+
+/// A split dispatch edge can hide a case that a preceding case also falls into.
+/// Keep its labels on the original edge, and use the destination for placement.
+priv fn Shaper.switch_layout(s: Shaper, block: u32) -> SwitchLayout {
+    let f = s.e.plan.f
+    let .Switch { other, .. } = f.blocks[block].end else { return SwitchLayout {} }
+    let entries = f.targets(.{ index: block })
+    let forwarded = [s.switch_forward(block, entry, other) for entry in entries]
+    let routes = [(entries[i].index, if forwarded[i] is .Some((to, _)) { to } else { entries[i].index }) for i in 0..entries.len()]
+    let arms = s.switch_arms(block, other.index, routes)
+    let next: Map<u32, u32> = Map.new()
+    for i in 0..arms.len().saturating_sub(1) { next.insert(arms[i], arms[i + 1]) }
+    // Both arms must be adjacent so the new case really represents fallthrough.
+    if forwarded.any({ edge => edge is .Some((to, from)) && next.lookup(from) != .Some(to) }) {
+        routes = [(entry.index, entry.index) for entry in entries]
+        arms = s.switch_arms(block, other.index, routes)
     }
+    SwitchLayout { routes: move routes, arms: move arms }
+}
+
+priv fn Shaper.switch_forward(s: Shaper, block: u32, entry: gutted.ir.BlockId, other: gutted.ir.BlockId) -> Option<(u32, u32)> {
+    if entry == other || s.postponed[entry.index] || !s.loops[entry.index].is_empty() || !s.plain[entry.index].body.is_empty() { return .None }
+    let f = s.e.plan.f
+    let split = f.blocks[entry.index]
+    if split.before != [gutted.ir.BlockId { index: block }] || !split.effects.is_empty() || !split.phis.is_empty() { return .None }
+    let .Jump(to) = split.end else { return .None }
+    if to == other || !s.switch_case_site(block, to.index, other.index) { return .None }
+    let before = f.blocks[to.index].before
+    if before.len() != 2 || !before.contains(entry) { return .None }
+    let from = if before[0] == entry { before[1] } else { before[0] }
+    if from.index == block || f.blocks[from.index].end != .Jump(to) { return .None }
+    .Some((to.index, from.index))
+}
+
+priv struct SwitchLayout {
+    routes: Vec<(u32, u32)> = []
+    arms: Vec<u32> = []
+}
+
+/// The blocks that become cases of a switch, in the order of the code.
+priv fn Shaper.switch_arms(s: Shaper, block: u32, other: u32, routes: [(u32, u32)]) -> Vec<u32> {
+    let seen: Set<u32> = Set.new()
+    let arms: Vec<u32> = []
+    for (_, at) in routes { if s.switch_case_site(block, at, other) && seen.insert(at) { arms.push(at) } }
     s.sort_blocks(mut arms)
     arms
 }
 
-priv fn Shaper.switch_statement(mut s: Shaper, block: u32, on: ExpressionId, other: u32, arms: [u32], around: Around) -> StatementId {
+priv fn Shaper.switch_statement(
+    mut s: Shaper, block: u32, on: ExpressionId, other: u32, layout: SwitchLayout, around: Around,
+) -> StatementId {
     let f = s.e.plan.f
     let placed: Set<u32> = Set.new()
-    for arm in arms {
+    for arm in layout.arms {
         s.postponed[arm] = true
         let _ = placed.insert(arm)
     }
-    let order: Vec<u32> = arms.to_vec()
-    for to in f.targets(.{ index: block }) { if to.index != other && !placed.contains(to.index) { order.push(to.index) } }
+    let order = layout.arms.clone()
+    let ordered = placed.clone()
+    let case_values: Map<u32, Vec<u64>> = Map.new()
+    for (entry, to) in layout.routes {
+        if to != other && ordered.insert(to) { order.push(to) }
+        for value in s.case_values.lookup((block, entry)) ?? [] { case_values.push_entry(to, value) }
+    }
     if !placed.contains(other) { order.push(other) }
     let cases: Vec<Case> = []
     for at in 0..order.len() {
         let arm = order[at]
-        let labels = s.case_values.lookup((block, arm)) ?? []
+        let labels = case_values.lookup(arm) ?? []
         let next = if at + 1 < order.len() { order[at + 1] } else { around.after }
         // Inside, `break` leaves the switch, so a loop around it can only be left with a `goto`.
         let inner = Around { after: next, break_to: around.after, continue_to: around.continue_to }
@@ -434,22 +481,10 @@ priv fn Shaper.go_to(mut s: Shaper, block: u32, around: Around) -> Vec<Statement
     [s.e.tree.state(.GoTo(to))]
 }
 
-/// The address of a place, without a cast that only says how much is read there.
-priv fn Shaper.address_of(mut s: Shaper, place: ExpressionId, origin: gutted.ir.OriginId) -> ExpressionId {
-    let .Follow(pointer) = s.e.tree.expressions[place.index].form else {
-        let of = s.e.tree.type_of(place).pointer_with_size(s.e.typing.pointer_size)
-        return s.e.tree.express(.AddressOf(place), of, origin)
-    }
-    if s.e.tree.expressions[pointer.index].form is .Cast(inner) {
-        let from = s.e.tree.type_of(inner)
-        if from.is_pointer() && from.size() == s.e.tree.type_of(pointer).size() { return inner }
-    }
-    pointer
-}
-
 /// What the steps of a block do.
 priv fn Shaper.own_statements(mut s: Shaper, block: u32) -> Vec<StatementId> {
     let out: Vec<StatementId> = []
+    let copies = adjacent_combined_copies(s.e.plan.f, block, s.e.typing.combined)
     for step in s.e.plan.blocks[block].clone() {
         let v = s.e.plan.f.values[step.value.index]
         if v.op is .Store && s.e.readable.buffer_initializers.lookup(step.value) is .Some(init) {
@@ -471,20 +506,16 @@ priv fn Shaper.own_statements(mut s: Shaper, block: u32) -> Vec<StatementId> {
                 out.push(s.e.tree.state(.Assign { to: place, value }))
                 continue
             }
+            if combined_store(mut s.e, step.value, copies.contains(step.value)) is .Some(statement) {
+                out.push(statement)
+                continue
+            }
             let args = s.e.plan.f.args(step.value).to_vec()
             let value = s.e.read(args[1])
             let wanted = if s.e.is_plain_number(value) { s.e.element_wanted(args[0], s.e.plan.f.width(args[1])) } else { s.e.tree.type_of(value) }
             let width = s.e.plan.f.width(args[1])
             let place = if v.access == .Volatile { volatile_place(mut s.e, args[0], width, wanted, v.effect_origin, .Write) }
                 else { s.e.place_at(args[0], width, wanted, v.effect_origin, .Write, .Some(step.value)) }
-            // An assignment of 16 bytes would promise an alignment that the code may not have.
-            if v.access == .Ordinary && width == 16 && s.e.plan.f.op(args[1]) is .Load && !s.e.plan.is_named[args[1].index] {
-                let arguments: Vec<ExpressionId> = [s.address_of(place, v.origin), s.address_of(value, v.origin), s.e.number(16, CType.integer(4, true))]
-                let of = CType.any_pointer(s.e.typing.pointer_size)
-                let call = s.e.tree.express(.Call { name: "memmove", at: .None, arguments: move arguments }, of, v.origin)
-                out.push(s.e.tree.state(.Do(call)))
-                continue
-            }
             let converted = s.e.convert_silently(value, s.e.tree.type_of(place))
             out.push(s.e.tree.state(.Assign { to: place, value: converted }))
         } else if v.ordered_division || v.op == .Load && v.access != .Ordinary {

@@ -1,0 +1,205 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum CombinedAccess { Wide(CombinedSpan), ArrayFill(CombinedSpan, u8) }
+
+@derive(Copy)
+priv struct CombinedSpan {
+    record: u32
+    base: gutted.ir.ValueId
+    offset: u64
+    first: u64
+    last: u64
+    elements: Option<(u64, u64)> = .None
+}
+
+@derive(Copy)
+priv struct CombinedFormal { tag: gutted.model.TypeId, read_only: bool }
+
+/// Constants wider than eight bytes have zero high storage in the IR.
+priv fn combined_fill_byte(f: gutted.ir.Function, value: gutted.ir.ValueId) -> Option<u8> {
+    let width = f.width(value)
+    let bits = f.constant(value)?
+    if width == 16 { return if bits == 0 { .Some(0) } else { .None } }
+    if !(width is 4 | 8) { return .None }
+    let byte = bits.to_u8()
+    let repeated = byte.to_u64() * 0x0101_0101_0101_0101
+    if bits == (repeated & gutted.ir.mask_of(width)) { .Some(byte) } else { .None }
+}
+
+priv fn combined_candidate(f: gutted.ir.Function, access: MemoryUse) -> bool {
+    if access.indexing != .Direct || access.offset < 0 || f.values[access.effect.index].access != .Ordinary { return false }
+    if access.is_load { return access.size == 16 }
+    combined_fill_byte(f, access.value).is_some() || (access.size == 16 && f.op(access.value) == .Load)
+}
+
+/// The checked record provides the natural offsets. Restrict byte transfers
+/// to declarations whose complete object has direct, unqualified storage.
+priv fn combined_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId, target: gutted.types.Target) -> Option<bool> {
+    if target.pointer != 8 || target.integer != 4 || target.big_endian ||
+        !authoritative_declaration(lens.declaration_strength(tag)?) { return .None }
+    let declaration = lens.declaration_view(tag)?
+    let .Struct { fields, .. } = declaration.shape else { return .None }
+    if fields.is_empty() || fields.len() > 256 || lens.is_exhausted() { return .None }
+    let all_words = true
+    for field in fields {
+        if field.bits.is_some() { return .None }
+        let (size, signed) = match field.of {
+            .Integer { size, signed } | .Array { of: .Integer { size, signed }, .. } => (size, signed),
+            .Character(1) => (1u8, true),
+            _ => return .None,
+        }
+        if !(size is 1 | 2 | 4 | 8) || target.alignments[size.to_u64()] != size { return .None }
+        all_words = all_words && size == 8 && !signed
+    }
+    .Some(all_words)
+}
+
+/// Select one representation per effect after proving the whole span.
+priv fn combined_accesses(
+    mut lens: gutted.model.Lens, plan: Plan, t: Typing, index: u32,
+    base: gutted.ir.ValueId, target: gutted.types.Target, formal: CombinedFormal,
+) -> Map<gutted.ir.ValueId, CombinedAccess> {
+    let found: Map<gutted.ir.ValueId, CombinedAccess> = Map.new()
+    let f = plan.f
+    let accesses = t.facts[base.index].accesses.view_of()
+    if target.pointer != t.pointer_size || !accesses.any({ access => combined_candidate(f, access) }) { return found }
+    let all_words = combined_layout(mut lens, formal.tag, target) ?? return found
+    let record = t.records[index]
+    for access in accesses {
+        if !combined_candidate(f, access) || (!access.is_load && formal.read_only) { continue }
+        let address = f.arg(access.effect, 0)
+        if f.width(address) != t.pointer_size { continue }
+        let reach = reach_of(plan, t, address, .None)
+        if reach.base != .Some(base) || !reach.indexes.is_empty() || reach.offset != access.offset { continue }
+        let offset = access.offset.to_u64()
+        let after = record.fields.view_of().partition_point { field => field.0 <= offset }
+        if after == 0 { continue }
+        let (field, element) = record.fields[after - 1]
+        let distance = offset - field
+        if record.arrays.lookup(field) is .Some(array) {
+            if !(element.base is .Integer { signed: false, .. }) || array.read_only { continue }
+            let stride = element.size().to_u64()
+            let length = access.size.to_u64()
+            if stride < 2 || distance % stride != 0 || length <= stride || length % stride != 0 { continue }
+            let first = distance / stride
+            let count = length / stride
+            if first >= array.count || count > array.count - first { continue }
+            let span = CombinedSpan { record: index, base, offset, first: field, last: field, elements: .Some((first, first + count - 1)) }
+            if !access.is_load && combined_fill_byte(f, access.value) is .Some(byte) {
+                found.insert(access.effect, .ArrayFill(span, byte))
+            } else if access.size == 16 {
+                found.insert(access.effect, .Wide(span))
+            }
+        } else if all_words && access.size == 16 && (access.is_load || f.op(access.value) == .Load) &&
+            distance == 0 && after < record.fields.len() {
+            let last = record.fields[after].0
+            if last == field + 8 && !record.arrays.contains(last) {
+                found.insert(access.effect, .Wide(CombinedSpan { record: index, base, offset, first: field, last }))
+            }
+        }
+    }
+    move found
+}
+
+/// Bind the direct formal in the selected ABI before using its declaration.
+priv fn combined_formals(
+    mut lens: gutted.model.Lens, abi: Convention, f: gutted.ir.Function,
+    parameters: [(gutted.ir.ValueId, CType)], prototype: Option<gutted.model.Prototype>,
+    origin: Option<(gutted.model.Address, gutted.model.Strength)>,
+) -> Map<u32, CombinedFormal> {
+    let found: Map<u32, CombinedFormal> = Map.new()
+    if !is_sysv64(abi) { return found }
+    let .Some((owner, strength)) = origin else { return found }
+    let .Some(known) = prototype else { return found }
+    if !authoritative_declaration(strength) || !known.parameters.any({ formal => record_target(formal.of).is_some() }) { return found }
+    let raw = lens.prototype_at(owner) ?? return found
+    if lens.is_exhausted() || (!raw.convention.trim().is_empty() && raw.convention != abi.name) { return found }
+    let bound = bind_signature(abi, known).ok() ?? return found
+    if raw.parameters.len() != known.parameters.len() || bound.arguments.len() != known.parameters.len() { return found }
+    for i in 0..std.num.min(raw.parameters.len(), parameters.len()) {
+        let (tag, read_only) = match raw.parameters[i].of {
+            .Pointer(.Named(tag)) => (tag, false),
+            .Pointer(.Const(.Named(tag))) => (tag, true),
+            _ => continue,
+        }
+        let id = parameters[i].0
+        if id.index == gutted.ir.NOT_THERE || f.op(id) != .Input { continue }
+        let (position, width) = bound.arguments[i]
+        let input = f.inputs[f.values[id.index].number]
+        if width == abi.word_size && f.width(id) == width && input is .Register(_) && input == position {
+            found.insert(id.index, .{ tag, read_only })
+        }
+    }
+    move found
+}
+
+/// Use byte arithmetic from the whole object. No typed member lvalue promises
+/// the alignment of the machine address.
+priv fn combined_address(
+    mut e: Expresser, pointer: ExpressionId, span: CombinedSpan, origin: gutted.ir.OriginId,
+) -> ExpressionId {
+    let pointer_size = e.typing.pointer_size
+    let byte = CType.integer(1, false).pointer_with_size(pointer_size).qualified(e.tree.type_of(pointer).points_to_const)
+    let start = e.tree.express(.Cast(pointer), byte, origin)
+    let offset = e.tree.express(.Number(span.offset), CType.integer(pointer_size, false), origin)
+    e.tree.combined_offsets.insert(offset.index, span)
+    e.tree.express(.Binary { operator: .Add, left: start, right: offset }, byte, origin)
+}
+
+priv fn combined_base(mut e: Expresser, span: CombinedSpan, write: bool) -> Option<ExpressionId> {
+    let base = e.read(span.base)
+    let of = e.tree.type_of(base)
+    if of.stars != 1 || of.base != .Record(span.record) || of.points_to_volatile ||
+        (write && of.points_to_const) { return .None }
+    .Some(base)
+}
+
+/// Only an adjacent load may be absorbed into the store. A later load of the
+/// same address still sees any writes that happened after the earlier load.
+priv fn adjacent_combined_copies(f: gutted.ir.Function, block: u32, combined: Map<gutted.ir.ValueId, CombinedAccess>) -> Set<gutted.ir.ValueId> {
+    let copies: Set<gutted.ir.ValueId> = Set.new()
+    let effects = f.blocks[block].effects.view_of()
+    if effects.len() < 2 || combined.is_empty() { return copies }
+    for i in 1..effects.len() {
+        let store = effects[i]
+        let load = effects[i - 1]
+        if f.op(store) == .Store && f.op(load) == .Load && f.arg(store, 1) == load &&
+            combined.lookup(store) is .Some(.Wide(_)) && combined.lookup(load) is .Some(.Wide(_)) {
+            let _ = copies.insert(store)
+        }
+    }
+    move copies
+}
+
+priv fn combined_store(mut e: Expresser, id: gutted.ir.ValueId, adjacent_copy: bool) -> Option<StatementId> {
+    let access = e.typing.combined.lookup(id)?
+    let f = e.plan.f
+    let rhs = f.arg(id, 1)
+    let width = f.width(rhs)
+    let origin = f.values[id.index].effect_origin
+    let (name, destination, value) = match access {
+        .ArrayFill(span, byte) => {
+            let base = combined_base(mut e, span, true)?
+            let destination = combined_address(mut e, base, span, origin)
+            let literal = e.tree.express(.Number(byte.to_u64()), CType.integer(4, true), f.values[rhs.index].source_origin())
+            ("__builtin_memset", destination, literal)
+        },
+        .Wide(to) => {
+            if !adjacent_copy || e.plan.is_named[rhs.index] || e.plan.is_shared[rhs.index] { return .None }
+            let .Wide(from) = e.typing.combined.lookup(rhs)? else { return .None }
+            let first = std.num.min(to.offset, from.offset)
+            let last = std.num.max(to.offset, from.offset)
+            if to.base == from.base && last - first < width.to_u64() { return .None }
+            let to_base = combined_base(mut e, to, true)?
+            let from_base = combined_base(mut e, from, false)?
+            let destination = combined_address(mut e, to_base, to, origin)
+            let source = combined_address(mut e, from_base, from, f.values[rhs.index].effect_origin)
+            ("__builtin_memmove", destination, source)
+        },
+    }
+    let count = e.number(width.to_u64(), CType.integer(4, true))
+    let call = e.tree.express(.Call { name, at: .None, arguments: [destination, value, count] },
+        CType.any_pointer(e.typing.pointer_size), origin)
+    .Some(e.tree.state(.Do(call)))
+}

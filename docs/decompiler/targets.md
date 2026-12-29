@@ -8,10 +8,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 27 | 7 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 32 | 12 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 7 |
-| [Linux x86-64](#linux-x86-64) | 17 | 6 |
-| [Windows x64](#windows-x64) | 8 | 7 |
+| [Linux x86-64](#linux-x86-64) | 19 | 9 |
+| [Windows x64](#windows-x64) | 9 | 8 |
 | [Intel macOS](#intel-macos) | 6 | 1 |
 | [ARM64 instructions](#arm64-instructions) | 5 | 5 |
 | [Apple Silicon](#apple-silicon) | 7 | 2 |
@@ -61,6 +61,16 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bitfields](features.tsv#L133) | [Recovers a field update that preserves the low byte by truncation and extension](../../core/decompile/bitfield_normalized_store_tests.blood#L25) | Variable value in the high field |
 | [bitfields](features.tsv#L133) | [Recognizes a signed field isolated with a mask and extended with XOR and subtraction](../../core/decompile/signed_bitfield_bias_tests.blood#L19) | One contiguous field |
 | [undefined-values](features.tsv#L66) | [Distinguishes an unknown value from a register clobbered by a call](../../core/decompile/unknown_warning_tests.blood#L3) | Warnings for live values |
+| [for-loops](features.tsv#L176) | [Recovers a branch-local counter in a separately controlled loop](../../core/decompile/branch_counter_loop_tests.blood#L69) | Constructed control flow with a local counter |
+| [for-loops](features.tsv#L176) | **Refused** [Keeps the original loop when the counter escapes or its step can be bypassed](../../core/decompile/branch_counter_loop_tests.blood#L84) | Two guarded cases |
+| [for-loops](features.tsv#L176) | **Refused** [Keeps a loop whose counter feeds a volatile store](../../core/decompile/branch_counter_loop_tests.blood#L96) | Volatile effect in the loop |
+| [switch-case-cleanup](features.tsv#L190) | [Keeps an edge-specific phi copy before a shared switch tail](../../core/decompile/switch_split_copy_tests.blood#L3) | Constructed split dispatch with distinct effects |
+| [array-access](features.tsv#L130) | [Uses the declared integer element width for combined array writes](../../core/decompile/combined_array_writes_tests.blood#L121) | Requires a checked declared layout |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves partial ranges, effects and uncertain declarations uncombined](../../core/decompile/combined_array_writes_tests.blood#L141) | Constructed source cases |
+| [structure-fields](features.tsv#L129) | [Names adjacent scalar fields without splitting a wide read](../../core/decompile/combined_members_tests.blood#L80) | Checked layout and one 16-byte load |
+| [inline-memory-operations](features.tsv#L85) | [Keeps both symbolic addresses in one overlap-safe transfer](../../core/decompile/combined_members_tests.blood#L125) | Different pointer arguments can overlap at runtime |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Retains separate wide operations for a known partial overlap](../../core/decompile/combined_members_tests.blood#L136) | Known overlapping ranges |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves combined transfers unrendered for partial ranges, qualifiers or unreliable layouts](../../core/decompile/combined_members_tests.blood#L185) | Requires checked source and destination ranges |
 
 ## x86-64 instructions
 
@@ -137,6 +147,18 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bitfields](features.tsv#L133) | **Refused** [Rejects writes with incomplete or ambiguous evidence for preserved bits](../../tools/decompile_normalized_bitfield_store_tests.blood#L61) | Checks the emitted C assignment |
 | [bitfields](features.tsv#L133) | [Prints a signed member read after verifying XOR and subtract sign extension](../../tools/decompile_signed_bitfield_bias_tests.blood#L41) | All 256 byte values |
 | [bitfields](features.tsv#L133) | **Refused** [Keeps the explicit arithmetic for an unsigned field](../../tools/decompile_signed_bitfield_bias_tests.blood#L65) | Checks the declaration and sign bit |
+| [switch-case-cleanup](features.tsv#L190) | [Uses fallthrough across empty switch dispatch edges](../../tools/decompile_switch_case_sharing_tests.blood#L17) | Decoded x86-64 sample |
+| [switch-case-cleanup](features.tsv#L190) | **Refused** [Keeps jumps to a tail shared by three switch entries](../../tools/decompile_switch_case_sharing_tests.blood#L40) | Decoded x86-64 sample with a shared tail |
+| [unused-arguments](features.tsv#L156) | [Marks a proved unused call position on the callee token](../../tools/decompile_unused_call_argument_tests.blood#L105) | Optional source annotation, argument evaluation and values remain intact |
+| [unused-arguments](features.tsv#L156) | [Preserves an actual argument side effect when marking the formal unused](../../tools/decompile_unused_call_argument_tests.blood#L144) | Eligible direct System V call |
+| [unused-arguments](features.tsv#L156) | **Refused** [Does not annotate edited, ambiguous or nonlocal calls](../../tools/decompile_unused_call_argument_tests.blood#L196) | Leaves original source text unchanged |
+| [inline-memory-operations](features.tsv#L85) | [Renders a checked nonzero repeated byte fill and declines a mixed immediate](../../tools/decompile_combined_transfer_machine_tests.blood#L91) | Little-endian x86-64 System V fixed array destination |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Declines combined copies for nested volatility or an incompatible ABI](../../tools/decompile_combined_transfer_machine_tests.blood#L205) | Decoded x86-64 fixtures |
+| [choose-union-field](features.tsv#L132) | [Selects a scalar inside an explicitly chosen nested union structure](../../tools/decompile_source_union_tests.blood#L154) | Native x86-64 source selection with a declared nested layout |
+| [choose-union-field](features.tsv#L132) | [Keeps a nested union choice alongside an adjacent combined transfer](../../tools/decompile_union_transfer_composition_tests.blood#L51) | Checks both member links and transfer order |
+| [optimization-switches](features.tsv#L67) | [Toggles array fills and copies in both plain and interactive C output](../../tools/decompile_combined_transfer_machine_tests.blood#L186) | One engine renders each fixture with the option on, off and back on |
+| [unused-arguments](features.tsv#L156) | [Recomputes the callee name ranges after branch inversion](../../tools/decompile_unused_call_argument_tests.blood#L164) | Checks both marks against the new source capture |
+| [inline-memory-operations](features.tsv#L85) | [Preserves one shared read or repeats the load after a possibly aliasing store](../../tools/decompile_combined_transfer_machine_tests.blood#L266) | Access order and output distinguish the two cases |
 
 ## Windows x64
 
@@ -167,6 +189,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a malformed fifth stack argument on either branch](../../core/decompile/call_type_windows_branch_stack_tests.blood#L121) | An invalid write leaves the original fall-through reachable |
 | [override-call-type](features.tsv#L160) | [Accepts a single wide store covering a stack argument and adjacent home space](../../core/decompile/call_type_windows_stack_geometry_tests.blood#L81) | Includes a store supplying two adjacent stack arguments |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a misaligned call or a write across the caller's return address](../../core/decompile/call_type_windows_stack_geometry_tests.blood#L118) | Validated Windows x64 direct calls |
+| [unused-arguments](features.tsv#L156) | [Tracks reads and nonuse in the four shared integer register positions](../../tools/decompile_win64_parameter_use_tests.blood#L3) | Supported fixed scalar declarations |
+| [unused-arguments](features.tsv#L156) | **Refused** [Leaves nonuse unproved for unsupported home-space operations](../../tools/decompile_win64_parameter_use_tests.blood#L29) | Overwritten aliases and home-space accesses |
+| [unused-arguments](features.tsv#L156) | [Marks the unused first argument of a direct call with two integer arguments](../../tools/decompile_unused_call_argument_tests.blood#L124) | A spill to home space prevents the mark |
 
 ## Intel macOS
 

@@ -334,6 +334,25 @@ priv fn Writer.comments(mut w: Writer, owner: u32, where: gutted.model.Place) {
     }
 }
 
+/// The displacement stays relative to the complete object.
+priv fn write_combined_offset(mut w: Writer, span: CombinedSpan, at: Option<gutted.model.Address>) -> bool {
+    let record = w.tree.records[span.record]
+    let tag = record.declaration
+    let first = (record.names.get_view(span.first) ?? return false).to_owned()
+    let last = (record.names.get_view(span.last) ?? return false).to_owned()
+    w.write("__builtin_offsetof", .Name, at, .None)
+    w.plain("(")
+    w.type_name(CType { base: .Record(span.record) })
+    w.plain(", ")
+    w.member_name(first, tag, at)
+    if span.elements is .Some((start, _)) { w.plain("[$start]") }
+    w.plain(") /* through ")
+    w.member_name(last, tag, at)
+    if span.elements is .Some((_, end)) { w.plain("[$end]") }
+    w.plain(" */")
+    true
+}
+
 priv fn record_keyword(record: Record) -> str { if record.is_union() { "union" } else { "struct" } }
 
 priv fn Writer.record(mut w: Writer, record: Record) {
@@ -395,9 +414,10 @@ priv fn write_union_field(
 ) {
     let choice = w.tree.union_field_choices.lookup(id.index)
     let record = w.tree.records[place.record]
-    let .Some(member) = chosen_union_member(record, place, choice) else { return }
+    let .Some(member) = chosen_union_member(w.tree.records, place, choice) else { return }
     let name = member.name.clone()
     let tag = record.declaration
+    let child: Option<u32> = if member.of.base is .Record(index) { .Some(index) } else { .None }
     let copy = choice.is_some() && !place.write
     if copy {
         let of = w.tree.type_of(id)
@@ -414,7 +434,15 @@ priv fn write_union_field(
     let _ = w.member_receiver(base, at)
     let span = w.text.spans.len()
     w.member_name(name, tag, at)
-    if !w.exceeded && w.text.spans.len() == span + 1 &&
+    if child is .Some(index) {
+        let nested = w.tree.records[index]
+        let field = nested.names.get_view(0) ?? return
+        let child_name = field.to_owned()
+        let child_tag = nested.declaration
+        w.plain(".")
+        w.member_name(child_name, child_tag, at)
+    }
+    if !w.exceeded && w.text.spans.len() == span + (if child.is_some() { 2 } else { 1 }) &&
         std.mem.replace(mut w.union_marks, .None) is .Some(marks) && marks.len() < MOST_SOURCE_MARKS {
         marks.push(.{ span, expression: id, effect: place.effect, editable: !w.source_suppressed })
         w.union_marks = .Some(move marks)
@@ -840,6 +868,15 @@ priv fn Tree.wide_place(tree: Tree, id: ExpressionId) -> bool {
     tree.type_of(id).size() == 16 && tree.expressions[id.index].form is .Follow(_) | .Index { .. } | .Field { .. }
 }
 
+/// A named transfer uses byte arithmetic on the enclosing record. Its load
+/// casts the memcpy result back to the full access type, even in compact C.
+priv fn Tree.combined_read(tree: Tree, id: ExpressionId) -> bool {
+    if tree.combined_offsets.is_empty() { return false }
+    let .Follow(pointer) = tree.expressions[id.index].form else { return false }
+    let address = if tree.expressions[pointer.index].form is .Cast(inner) { inner } else { pointer }
+    tree.expressions[address.index].form is .Binary { operator: .Add, right, .. } && tree.combined_offsets.contains(right.index)
+}
+
 /// Clang assumes the alignment of the pointed-to type even in a call to memcpy or memmove.
 priv fn Writer.byte_pointer(mut w: Writer, id: ExpressionId) {
     let of = w.tree.type_of(id)
@@ -952,7 +989,11 @@ priv fn Writer.write_expression(mut w: Writer, id: ExpressionId, least: u8, form
         // Only the fresh compound literal has the alignment needed to read the result.
         if least > PREFIX { w.plain("(") }
         w.write("*", .Punctuation, .None, .None)
-        w.cast(of.pointer())
+        if w.tree.combined_read(id) {
+            w.plain("(")
+            w.type_name(of.pointer())
+            w.plain(")")
+        } else { w.cast(of.pointer()) }
         w.write("__builtin_memcpy", .Name, w.at(w.tree.expressions[id.index].origin), .None)
         w.plain("(")
         w.write("&", .Punctuation, .None, .None)
@@ -989,8 +1030,11 @@ priv fn Writer.write_expression(mut w: Writer, id: ExpressionId, least: u8, form
     match form {
         .Number(value) => {
             let before = w.text.spans.len()
-            if w.shows_enums(w.style.numbers) && w.tree.enum_literals.lookup(id.index) is .Some(reference) { w.enum_use(reference) }
-            else { w.number(value, of, at, w.style.numbers) }
+            let named = if w.tree.combined_offsets.lookup(id.index) is .Some(members) { write_combined_offset(mut w, members, at) } else { false }
+            if !named {
+                if w.shows_enums(w.style.numbers) && w.tree.enum_literals.lookup(id.index) is .Some(reference) { w.enum_use(reference) }
+                else { w.number(value, of, at, w.style.numbers) }
+            }
             if own_source { mark_source(mut w, id, before) }
         },
         .Text { text, .. } => w.string_literal(text, at),
@@ -1000,7 +1044,14 @@ priv fn Writer.write_expression(mut w: Writer, id: ExpressionId, least: u8, form
             if own_source { mark_source(mut w, id, before) }
         },
         .Binary { operator, left, right } => {
-            w.operand(operator, left, strength)
+            if operator == .Add && w.tree.combined_offsets.contains(right.index) &&
+                w.tree.expressions[left.index].form is .Cast(base) {
+                w.plain("(")
+                if w.tree.type_of(left).points_to_const { w.word("const"); w.plain(" ") }
+                w.write("unsigned char", .Type, .None, .None)
+                w.plain(" *)")
+                w.expression(base, PREFIX)
+            } else { w.operand(operator, left, strength) }
             let before = w.text.spans.len()
             w.infix(operator_sign(operator), at)
             if own_source { mark_source(mut w, id, before) }

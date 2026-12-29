@@ -59,11 +59,11 @@ pub fn Decompiler.source_render_with_parameter_uses(
     }
     let uses = render.parameter_uses()
     if warnings.is_empty() && render.f.unmodeled.is_empty() && render.f.calls.is_empty() &&
-        uses.contains(.Unknown) && !lens.was_limited() &&
-        is_sysv64(d.convention) && supports_call_types(d.processor, d.convention) &&
+        uses.contains(.Unknown) && !render.f.instructions.is_empty() && !lens.was_limited() && x64_unused_abi(d) &&
         lens.begin_best_effort(16_384, 1) {
-        let proof = sysv_unused_parameters(d, mut lens, address, render.f.instructions, uses.len())
-        if lens.end_best_effort() && proof is .Some(unused) {
+        let proof = x64_unused_parameters(d, mut lens, address, uses.len(), render.f.instructions)
+        if lens.end_best_effort() && proof is .Some(witness) {
+            let unused = witness.unused
             // A disagreement with the positive evidence leaves every unproved
             // position unknown, even when the shape and counts matched.
             let compatible = for i in 0..uses.len() {
@@ -79,18 +79,26 @@ pub fn Decompiler.source_render_with_parameter_uses(
 
 priv const MOST_UNUSED_LEAF_INSTRUCTIONS: u64 = 128
 
-priv fn sysv_unused_integer(of: gutted.model.Type) -> bool { of is .Integer { size: 4 | 8, .. } }
+priv struct X64UnusedParameters { unused: Vec<bool>, widths: Vec<u8> }
 
-priv fn sysv_unused_parameters(
-    d: Decompiler, mut lens: gutted.model.Lens, address: u64, rendered: [u64], count: u64,
-) -> Option<Vec<bool>> {
-    if count == 0 || count > 6 || rendered.is_empty() || rendered.len() > MOST_UNUSED_LEAF_INSTRUCTIONS { return .None }
+priv fn x64_unused_abi(d: Decompiler) -> bool {
     let abi = d.convention
+    d.processor.id == "x86:LE:64:default" && (is_sysv64(abi) || abi.shared_slots && abi.name == "__fastcall") &&
+        supports_call_types(d.processor, abi)
+}
+
+priv fn x64_unused_integer(of: gutted.model.Type) -> bool { of is .Integer { size: 4 | 8, .. } }
+
+priv fn x64_unused_parameters(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, count: u64, rendered: [u64] = [], pristine: bool = false,
+) -> Option<X64UnusedParameters> {
+    let abi = d.convention
+    if count == 0 || count > abi.arguments.len() || rendered.len() > MOST_UNUSED_LEAF_INSTRUCTIONS { return .None }
     let start = gutted.model.Address.new(address)
     let (known, strength) = lens.prototype_declaration_at(start)?
     if !authoritative_declaration(strength) || !lens.function_at(start) || lens.thunk_at(start).is_some() ||
         lens.import_at(start).is_some() || known.variadic || known.parameters.len() != count ||
-        !sysv_unused_integer(known.result) || known.parameters.any({ p => !sysv_unused_integer(p.of) }) ||
+        !x64_unused_integer(known.result) || known.parameters.any({ p => !x64_unused_integer(p.of) }) ||
         !known.convention.trim().is_empty() && known.convention != abi.name { return .None }
     let bound = bind_signature(abi, known).ok()?
     if bound.arguments.len() != count || bound.variadic || bound.has_float_parameters || bound.floating_result ||
@@ -101,15 +109,19 @@ priv fn sysv_unused_parameters(
     }
 
     let listing = list_code(mut lens, d.processor, address, Map.new(), Map.new(), .Discover(MOST_UNUSED_LEAF_INSTRUCTIONS))
-    if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.len() != rendered.len() { return .None }
+    if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.is_empty() ||
+        !rendered.is_empty() && listing.instructions.len() != rendered.len() { return .None }
     let next = address
     let unused = Vec.filled(count, true)
     let spaces = d.processor.spaces()
+    // Machine encoding numbers in ABI position order. Windows uses the four
+    // shared integer/FP positions, and the bound signature above admits GPRs only.
+    let argument_numbers: Vec<u8> = if abi.shared_slots { [1, 2, 8, 9] } else { [7, 6, 2, 1, 8, 9] }
     for i in 0..listing.instructions.len() {
         let ins = listing.instructions[i]
         let at = gutted.model.Address.new(ins.address)
         let terminal = i + 1 == listing.instructions.len()
-        if !lens.step() || !ins.decoded || ins.address != next || ins.address != rendered[i] ||
+        if !lens.step() || !ins.decoded || ins.address != next || !rendered.is_empty() && ins.address != rendered[i] ||
             ins.first >= ins.end || ins.fusion.is_some() || ins.length == 0 || ins.length > 5 ||
             ins.address > std.u64.MAX - ins.length.to_u64() || !lens.mode_agrees(at, "longMode", 1) { return .None }
         next = ins.address + ins.length.to_u64()
@@ -119,44 +131,51 @@ priv fn sysv_unused_parameters(
             if ins.length != 1 || bytes[0] != 0xc3 || ins.next.is_some() ||
                 listing.code.ops[ins.end - 1].opcode != .Return { return .None }
         } else {
-            if ins.next != .Some(next) || !sysv_unused_instruction(bytes[..ins.length], mut unused) { return .None }
+            // Memory operands, including Windows home slots, are outside this proof.
+            if ins.next != .Some(next) || !x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused) { return .None }
         }
         for op_index in ins.first..ins.end {
             let op = listing.code.ops[op_index]
-            if !sysv_unused_opcode(op.opcode) && !(terminal && op.opcode is .Load | .Return) { return .None }
+            if !x64_unused_opcode(op.opcode) && !(terminal && op.opcode is .Load | .Return) { return .None }
             if op.output is .Some(output) {
-                if !sysv_unused_varnode(spaces, abi, output) { return .None }
-                if !terminal && output.space == abi.registers && abi.kept.any({ saved => sysv_parameter_overlap(output, saved) }) { return .None }
+                if !x64_unused_varnode(spaces, abi, output) { return .None }
+                if !terminal && output.space == abi.registers && abi.kept.any({ saved => x64_parameter_overlap(output, saved) }) { return .None }
             } else if !terminal { return .None }
             for input in listing.code.inputs(op) {
-                if !sysv_unused_varnode(spaces, abi, input) { return .None }
+                if !x64_unused_varnode(spaces, abi, input) { return .None }
                 if input.space != abi.registers { continue }
-                if !terminal && sysv_parameter_overlap(input, abi.stack_pointer) { return .None }
-                for p in 0..count { if sysv_parameter_overlap(input, abi.arguments[p]) { unused[p] = false } }
+                if !terminal && x64_parameter_overlap(input, abi.stack_pointer) { return .None }
+                for p in 0..count { if x64_parameter_overlap(input, abi.arguments[p]) { unused[p] = false } }
             }
         }
     }
-    if !sysv_unused_executable(mut lens, d.processor, start, next - address) { return .None }
+    if !x64_unused_executable(mut lens, d.processor, start, next - address, start, pristine) { return .None }
 
+    let widths = [item.1 for item in bound.arguments]
     let issues: Vec<Trouble> = []
     let (leaf, _, order, exits) = lift_registers(mut lens, d.processor, abi, address, move listing, Map.new(), .Some(bound), mut issues)?
     if lens.was_limited() || !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() ||
         !exits.is_empty() || order.len() != 2 || !(leaf.f.blocks[order[1].index].end is .Return { .. }) ||
         !leaf.f.faults().is_empty() { return .None }
-    .Some(move unused)
+    .Some(X64UnusedParameters { unused: move unused, widths: move widths })
 }
 
 /// A leaf proof requires one executable mapping and the decoder's current context.
-priv fn sysv_unused_executable(
+priv fn x64_unused_executable(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, start: gutted.model.Address, length: u64,
+    owner: gutted.model.Address, pristine: bool,
 ) -> bool {
     let span = gutted.model.Extent.new(start, length) ?? return false
     let mapping = lens.region_at(start) ?? return false
     if !mapping.value.access.execute || mapping.value.access.write || !mapping.extent.contains(span.last()) ||
-        !lens.fixups_in(span).is_empty() || lens.functions_in(span).any({ entry => entry != start }) { return false }
-    if length > 1 && lens.function_from(gutted.model.Address.new(start.offset() + 1)) is .Some(entry) && span.contains(entry) { return false }
+        !lens.fixups_in(span).is_empty() || lens.functions_in(span).any({ entry => entry != owner }) { return false }
+    if start != owner || length > 1 {
+        let other_entry = if start == owner { gutted.model.Address.new(start.offset() + 1) } else { start }
+        if lens.function_from(other_entry) is .Some(entry) && span.contains(entry) { return false }
+    }
     for i in 0u64..length {
         let at = gutted.model.Address.new(start.offset() + i)
+        if pristine && lens.has_byte_patch(at) { return false }
         let mapped = lens.region_at(at) ?? return false
         if mapped.extent != mapping.extent || mapped.value != mapping.value { return false }
         if lens.cover_at(at) is .Some(cover) {
@@ -170,7 +189,7 @@ priv fn sysv_unused_executable(
 }
 
 /// Register-only MOV, XOR, ADD and SUB with at most one REX prefix, or MOV EAX, imm32.
-priv fn sysv_unused_instruction(bytes: [u8], mut unused: Vec<bool>) -> bool {
+priv fn x64_unused_instruction(bytes: [u8], argument_numbers: [u8], mut unused: Vec<bool>) -> bool {
     if bytes.len() == 5 { return bytes[0] == 0xb8 }
     if !(bytes.len() is 2 | 3) { return false }
     let at = bytes.len() - 2
@@ -181,25 +200,24 @@ priv fn sysv_unused_instruction(bytes: [u8], mut unused: Vec<bool>) -> bool {
     let reg = (modrm >> 3 & 7) + if rex & 4 != 0 { 8 } else { 0 }
     let rm = (modrm & 7) + if rex & 1 != 0 { 8 } else { 0 }
     if reg == 4 || rm == 4 { return false }
-    let registers = [7u8, 6, 2, 1, 8, 9]
     // Include a write-only destination as a conservative possible read.
-    for i in 0..unused.len() { if registers[i] == reg || registers[i] == rm { unused[i] = false } }
+    for i in 0..unused.len() { if argument_numbers[i] == reg || argument_numbers[i] == rm { unused[i] = false } }
     true
 }
 
-priv fn sysv_unused_opcode(op: gutted.pcode.Opcode) -> bool {
+priv fn x64_unused_opcode(op: gutted.pcode.Opcode) -> bool {
     op is .Copy | .IntZeroExtend | .IntSignExtend | .IntXor | .IntAnd | .IntOr |
         .IntAdd | .IntSub | .IntEqual | .IntNotEqual | .IntLess | .IntSignedLess |
         .IntLessEqual | .IntSignedLessEqual | .IntCarry | .IntSignedCarry | .IntSignedBorrow |
         .IntLeft | .IntRight | .IntSignedRight | .SubPiece | .Piece | .BoolNot
 }
 
-priv fn sysv_unused_varnode(spaces: [gutted.pcode.Space], abi: Convention, v: gutted.pcode.Varnode) -> bool {
+priv fn x64_unused_varnode(spaces: [gutted.pcode.Space], abi: Convention, v: gutted.pcode.Varnode) -> bool {
     if v.space.index >= spaces.len() || v.size == 0 || v.size > 8 || v.offset > std.u64.MAX - v.size.to_u64() { return false }
     let space = spaces[v.space.index]
     space.kind is .Constant | .Unique || space.kind is .Register && v.space == abi.registers
 }
 
-priv fn sysv_parameter_overlap(v: gutted.pcode.Varnode, offset: u64) -> bool {
+priv fn x64_parameter_overlap(v: gutted.pcode.Varnode, offset: u64) -> bool {
     v.offset < offset + 8 && offset < v.offset + v.size.to_u64()
 }

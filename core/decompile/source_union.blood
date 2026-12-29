@@ -6,6 +6,7 @@ pub struct SourceUnionSelection { priv render: SourceRenderId, priv span: u64, p
 
 pub struct SourceUnionField {
     pub name: str
+    /// Type of the access, including the first scalar field of a struct alternative.
     pub of: CType
     /// Qualification on the member's declaration.
     pub read_only: bool
@@ -43,13 +44,15 @@ priv fn record_union_place(mut tree: Tree, records: [Record], expression: Expres
 /// still uses the declarations and lookup budget it used before.
 priv fn capture_union_declarations(mut lens: gutted.model.Lens, mut tree: Tree) {
     let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
-    for record in mut tree.records {
-        if record.is_union() { record.union_choice_declared = checked_union_declaration(mut lens, mut aliases, record).is_some() }
+    for i in 0..tree.records.len() {
+        if !tree.records[i].is_union() { continue }
+        let checked = checked_union_declaration(mut lens, mut aliases, tree.records, tree.records[i]).is_some()
+        tree.records[i].union_choice_declared = checked
     }
 }
 
 priv fn checked_union_declaration(
-    mut lens: gutted.model.Lens, mut aliases: Map<gutted.model.TypeId, Option<Alias>>, record: Record,
+    mut lens: gutted.model.Lens, mut aliases: Map<gutted.model.TypeId, Option<Alias>>, records: [Record], record: Record,
 ) -> Option<()> {
     let tag = record.declaration?
     if lens.is_exhausted() || !authoritative_declaration(lens.declaration_strength(tag)?) { return .None }
@@ -59,9 +62,14 @@ priv fn checked_union_declaration(
     for i in 0..fields.len() {
         let field = fields[i]
         let resolved = representation(mut lens, mut aliases, field.of, true) ?? field.of.clone()
-        let of = model_type(scalar_member(resolved)?, 0).ok()?
         let member = record.union_members[i]
-        if member.name != field.name || member.of != of || member.read_only != (field.qualified || resolved is .Const(_)) {
+        let scalar = scalar_member(resolved)?
+        if scalar is .Named(child) {
+            let .Record(index) = member.of.base else { return .None }
+            if member.of.stars != 0 || index >= records.len() || records[index].declaration != .Some(child) { return .None }
+            declared_union_struct(mut lens, child)?
+        } else if model_type(scalar, 0).ok()? != member.of { return .None }
+        if member.name != field.name || member.read_only != (field.qualified || resolved is .Const(_)) {
             return .None
         }
     }
@@ -94,9 +102,21 @@ priv fn union_place(tree: Tree, f: gutted.ir.Function, id: ExpressionId) -> Opti
     .Some(.{ record, effect, width, member: index, write })
 }
 
-priv fn chosen_union_member(record: Record, place: UnionPlace, choice: Option<u64>) -> Option<view UnionMember> {
-    let member = record.union_members.get_view(choice ?? place.member)?
-    if member.of.size() != place.width || place.write && member.read_only { return .None }
+priv fn union_member_scalar(records: [Record], member: UnionMember) -> Option<CType> {
+    if member.of.stars != 0 { return .None }
+    if member.of.base is .Record(child) {
+        if child >= records.len() { return .None }
+        let record = records[child]
+        let field = record.fields.get_view(0)?
+        if field.0 != 0 || !record.names.contains(0) || field.1.size() == 0 { return .None }
+        return .Some(field.1)
+    }
+    .Some(member.of)
+}
+
+priv fn chosen_union_member(records: [Record], place: UnionPlace, choice: Option<u64>) -> Option<view UnionMember> {
+    let member = records[place.record].union_members.get_view(choice ?? place.member)?
+    if union_member_scalar(records, member)?.size() != place.width || place.write && member.read_only { return .None }
     .Some(member)
 }
 
@@ -111,7 +131,7 @@ priv fn verify_union_tokens(
         let record = tree.records[place.record]
         let choice = tree.union_field_choices.lookup(token.expression.index)
         if choice.is_some() && (!token.editable || !chosen_effects.insert(place.effect)) { return .None }
-        let member = chosen_union_member(record, place, choice)?
+        let member = chosen_union_member(tree.records, place, choice)?
         let tag = record.declaration?
         let span = text.spans[token.span]
         let address = f.first_address(f.values[place.effect.index].effect_origin)?
@@ -119,6 +139,15 @@ priv fn verify_union_tokens(
             span.at != .Some(gutted.model.Address.new(address)) || span.about != .Some(.Type(tag)) ||
             text.text[span.from..span.to] != member.name { return .None }
         next = token.span + 1
+        if member.of.base is .Record(child) {
+            let leaf = text.spans.get_view(next)?
+            let record = tree.records[child]
+            let name = record.names.get_view(0)?
+            let tag = record.declaration?
+            if leaf.ink != .Name || leaf.at != span.at || leaf.about != .Some(.Type(tag)) ||
+                text.text[span.to..leaf.from] != "." || text.text[leaf.from..leaf.to] != name { return .None }
+            next += 1
+        }
     }
     if chosen_effects.len() != tree.union_field_choices.len() { return .None }
     if !chosen_effects.is_empty() && tokens.any({ token =>
@@ -174,21 +203,24 @@ pub fn SourceRender.union_fields(render: SourceRender, selection: SourceUnionSel
     for floating in [false, true] {
         for i in 0..record.union_members.len() {
             let member = record.union_members[i]
-            if member.of.size() != place.width || member.of.is_float() != floating || place.write && member.read_only { continue }
-            fields.push(.{ name: member.name.clone(), of: member.of, read_only: member.read_only, selected: current == i })
+            let .Some(of) = union_member_scalar(tree.records, member) else { continue }
+            if of.size() != place.width || of.is_float() != floating || place.write && member.read_only { continue }
+            fields.push(.{ name: member.name.clone(), of, read_only: member.read_only, selected: current == i })
         }
     }
     .Ok(move fields)
 }
 
 priv fn requested_union_field(
-    record: Record, place: UnionPlace, name: Option<str>,
+    records: [Record], place: UnionPlace, name: Option<str>,
 ) -> Result<Option<u64>, SourceUnionChoiceError> {
     let .Some(name) = name else { return .Ok(.None) }
+    let record = records[place.record]
     for i in 0..record.union_members.len() {
         let member = record.union_members[i]
         if member.name != name { continue }
-        if member.of.size() != place.width { return .Err(.DifferentWidth) }
+        let .Some(of) = union_member_scalar(records, member) else { return .Err(.UnavailableEvidence) }
+        if of.size() != place.width { return .Err(.DifferentWidth) }
         if place.write && member.read_only { return .Err(.ReadOnlyField) }
         return .Ok(if i == place.member { .None } else { .Some(i) })
     }
@@ -210,7 +242,7 @@ pub fn SourceRender.set_union_field(
         .Err(error) => return .Err(error),
     }
     let id = selection.expression
-    let choice = match requested_union_field(render.presentation.tree.records[place.record], place, name) {
+    let choice = match requested_union_field(render.presentation.tree.records, place, name) {
         .Ok(choice) => choice,
         .Err(error) => return .Err(error),
     }

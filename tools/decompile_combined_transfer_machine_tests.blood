@@ -1,0 +1,323 @@
+namespace gutted.tools.decompile
+
+priv const COMBINED_X64_ENTRY: u64 = 0x1000
+priv const COMBINED_X64_DATA: u64 = 0x4000
+priv const COMBINED_X64_BYTES: [u8; 9] = [0x48, 0xC7, 0x47, 0x08, 0, 0, 0, 0, 0xC3]
+priv const COMBINED_X64_BEFORE: [u64; 3] = [0x1122_3344_5566_7788, 0xFFFF_FFFF_FFFF_FFFF, 0x99AA_BBCC_DDEE_FF00]
+
+priv fn combined_x64_program(qualified: bool, immediate: u32 = 0) -> gutted.model.Program {
+    let entry = gutted.model.Address.new(COMBINED_X64_ENTRY)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let record = gutted.model.Type.Named(gutted.model.TypeId.of("CombinedBatch"))
+    let pointee = if qualified { gutted.model.Type.Volatile(move record) } else { move record }
+    let bytes = COMBINED_X64_BYTES[..].to_vec()
+    for i in 0u64..4 { bytes[4 + i] = (immediate >> (8 * i.to_u32())).to_u8() }
+    code_fragment(move bytes, [
+        .Name { at: entry, name: .{ text: "clear_middle_words", role: .Function } },
+        .Type(.{ name: "CombinedBatch", shape: .Struct { size: 24, fields: [
+            .{ name: "prefix", offset: 0, of: word.clone() },
+            .{ name: "items", offset: 4, of: .Array { of: word.clone(), count: 4 } },
+            .{ name: "suffix", offset: 20, of: move word },
+        ] } }),
+        .Prototype { at: entry, prototype: .{ result: .Void, parameters: [
+            .{ name: "batch", of: .Pointer(move pointee) },
+        ] } },
+    ])
+}
+
+priv fn combined_x64_machine(p: gutted.processors.Processor, data: u64) -> [u64; 3] fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let space = p.code_space()
+    e.state.write(.{ space, offset: COMBINED_X64_ENTRY, size: 0 }, COMBINED_X64_BYTES[..])?
+    for (name, value) in [("RSP", 0x8000u64), ("RDI", data)] {
+        let register = p.register_named(name) ?? fail NotFound {}
+        e.state.set(register, value)?
+    }
+    for i in 0u64..3 {
+        e.state.set(.{ space, offset: data + 8 * i, size: 8 }, COMBINED_X64_BEFORE[i])?
+    }
+    e.state.set(.{ space, offset: 0x8000, size: 8 }, 0x2000)?
+    e.finish_at(0x2000)
+    e.jump(p, COMBINED_X64_ENTRY)
+    assert e.run(p, 8) == .Finished
+    [
+        e.state.get(.{ space, offset: data, size: 8 }) ?? fail NotFound {},
+        e.state.get(.{ space, offset: data + 8, size: 8 }) ?? fail NotFound {},
+        e.state.get(.{ space, offset: data + 16, size: 8 }) ?? fail NotFound {},
+    ]
+}
+
+test "x64 combined array store keeps the machine write and renders the typed destination" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        // mov qword ptr [rdi + 8], 0 ; ret
+        let actual = combined_x64_machine(opened.processor, COMBINED_X64_DATA)?
+        assert actual == [COMBINED_X64_BEFORE[0], 0, COMBINED_X64_BEFORE[2]]
+        assert combined_x64_machine(opened.processor, COMBINED_X64_DATA + 1)? == actual
+        for qualified in [false, true] {
+            let program = combined_x64_program(qualified)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty()
+            let world = gutted.ir.World.new()
+            for i in 0u64..3 { world.store(COMBINED_X64_DATA + 8 * i, 8, COMBINED_X64_BEFORE[i]) }
+            world.trace_limit = 4
+            assert gutted.tools.decompile_check.run_stage(f, d.convention, [COMBINED_X64_DATA, 0, 0, 0, 0, 0], mut world) == .Returned(.None)
+            assert !world.trace_overflow
+            let expected = gutted.ir.MemoryEvent {
+                op: .Store, address: COMBINED_X64_DATA + 8, width: 8, value: .{ low: 0 },
+                instruction: .Some(COMBINED_X64_ENTRY), access: if qualified { .Volatile } else { .Ordinary },
+            }
+            assert world.trace == [expected]
+            for i in 0u64..3 { assert world.load(COMBINED_X64_DATA + 8 * i, 8) == actual[i] }
+
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY)
+            assert result.troubles.is_empty()
+            if qualified {
+                assert result.text.text.contains("volatile") && !result.text.text.contains("__builtin_memset(")
+            } else {
+                assert result.text.text.contains("unsigned items[4];")
+                assert result.text.text.contains("__builtin_memset((unsigned char *)batch + __builtin_offsetof(struct CombinedBatch, items[1]) /* through items[2] */, 0, 8);")
+                assert result.text.text.count("__builtin_memset(") == 1
+                let linked: Option<gutted.model.Slot> = .Some(.Type(gutted.model.TypeId.of("CombinedBatch")))
+                assert result.text.spans.any({ span => span.at == .Some(gutted.model.Address.new(COMBINED_X64_ENTRY)) &&
+                    span.about == linked && result.text.text[span.from..span.to] == "items" })
+            }
+        }
+    }
+}
+
+test "x64 combined nonzero fill uses one byte and declines a mixed immediate" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for (immediate, expected, uniform) in [(0xFFFF_FFFFu32, 0xFFFF_FFFF_FFFF_FFFFu64, true), (0x8765_4321, 0xFFFF_FFFF_8765_4321, false)] {
+            let program = combined_x64_program(false, immediate)
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY)
+            assert result.troubles.is_empty()
+            if uniform {
+                assert result.text.text.contains("__builtin_memset((unsigned char *)batch + __builtin_offsetof(struct CombinedBatch, items[1]) /* through items[2] */, 255, 8);")
+                assert result.text.text.count("__builtin_memset(") == 1
+            } else {
+                assert !result.text.text.contains("__builtin_offsetof") && !result.text.text.contains("__builtin_memset(")
+            }
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty()
+            let world = gutted.ir.World.new()
+            world.trace_limit = 2
+            assert gutted.tools.decompile_check.run_stage(f, d.convention, [COMBINED_X64_DATA, 0, 0, 0, 0, 0], mut world) == .Returned(.None)
+            assert world.trace == [gutted.ir.MemoryEvent {
+                op: .Store, address: COMBINED_X64_DATA + 8, width: 8, value: .{ low: expected },
+                instruction: .Some(COMBINED_X64_ENTRY), access: .Ordinary,
+            }]
+            if !uniform {
+                assert [world.read(COMBINED_X64_DATA + i) for i in 8u64..16] == [0x21u8, 0x43, 0x65, 0x87, 0xFF, 0xFF, 0xFF, 0xFF]
+            }
+        }
+    }
+}
+
+test "x64 combined fill keeps the real source operand selectable" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let program = combined_x64_program(false, 0xFFFF_FFFF)
+        let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY) else { fail NotFound {} }
+        assert warnings.is_empty()
+        let text = view.text().text
+        let base = text.find("batch +") ?? fail NotFound {}
+        let offset = text.find("__builtin_offsetof") ?? fail NotFound {}
+        let member = text.find("items[1]") ?? fail NotFound {}
+        let byte_and_count = text.find("255, 8") ?? fail NotFound {}
+        let call = text.find("__builtin_memset") ?? fail NotFound {}
+        let selected = view.select(base) ?? fail NotFound {}
+        assert selected.source().role == .Read
+        for at in [offset, member, byte_and_count, byte_and_count + 5, call] {
+            assert view.select(at).is_none()
+        }
+        assert view.select_union_field(member).is_none()
+    }
+}
+
+@derive(Copy)
+priv enum CombinedX64Copy { Plain, NestedVolatile, ConstDestination, MismatchedAbi }
+
+priv fn combined_vector_declaration() -> gutted.model.Fact {
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    .Type(.{ name: "CombinedVector", shape: .Struct { size: 32, fields: [
+        .{ name: "prefix", offset: 0, of: word.clone() },
+        .{ name: "items", offset: 4, of: .Array { of: word.clone(), count: 6 } },
+        .{ name: "suffix", offset: 28, of: move word },
+    ] } })
+}
+
+priv fn combined_x64_copy_program(example: CombinedX64Copy) -> gutted.model.Program {
+    let entry = gutted.model.Address.new(COMBINED_X64_ENTRY)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let plain = gutted.model.Type.Named(gutted.model.TypeId.of("CombinedVector"))
+    let source = if example is .NestedVolatile { gutted.model.Type.Named(gutted.model.TypeId.of("CombinedPorts")) } else { plain.clone() }
+    let destination = if example is .ConstDestination { gutted.model.Type.Const(move plain) } else { move plain }
+    code_fragment([
+        0xF3, 0x0F, 0x6F, 0x47, 8, // movdqu xmm0,[rdi+8]
+        0xF3, 0x0F, 0x7F, 0x46, 8, // movdqu [rsi+8],xmm0
+        0xC3,
+    ], [
+        combined_vector_declaration(),
+        .Type(.{ name: "CombinedPortGroup", shape: .Struct { size: 24, fields: [
+            .{ name: "items", offset: 0, of: .Array { of: .Volatile(word.clone()), count: 6 } },
+        ] } }),
+        .Type(.{ name: "CombinedPorts", shape: .Struct { size: 32, fields: [
+            .{ name: "prefix", offset: 0, of: word.clone() },
+            .{ name: "ports", offset: 4, of: .Named(gutted.model.TypeId.of("CombinedPortGroup")) },
+            .{ name: "suffix", offset: 28, of: move word },
+        ] } }),
+        .Prototype { at: entry, prototype: .{ result: .Void,
+            convention: if example is .MismatchedAbi { "__ms_abi" } else { "" },
+            parameters: [
+                .{ name: "src", of: .Pointer(.Const(move source)) },
+                .{ name: "dst", of: .Pointer(move destination) },
+            ],
+        } },
+    ])
+}
+
+test "x64 combined transfers respect the byte operation setting in plain and captured source" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for copy in [false, true] {
+            let program = if copy { combined_x64_copy_program(.Plain) } else { combined_x64_program(false) }
+            let builtin = if copy { "__builtin_memmove(" } else { "__builtin_memset(" }
+            for enabled in [true, false, true] {
+                d.set_optimizations(.{ substitute_byte_operations: enabled })
+                let result = d.pseudocode(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY)
+                assert result.troubles.is_empty() && result.text.text.contains(builtin) == enabled
+                let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY) else { fail NotFound {} }
+                assert warnings.is_empty() && view.text().text == result.text.text
+                if copy && !enabled { assert result.text.text.count("__builtin_memcpy(") == 2 }
+            }
+        }
+    }
+}
+
+test "x64 combined array copy keeps byte addresses and refuses nested volatility and a mismatched ABI" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for example in [CombinedX64Copy.Plain, .NestedVolatile, .ConstDestination, .MismatchedAbi] {
+            let program = combined_x64_copy_program(example)
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY)
+            if !(example is .Plain) {
+                assert !result.text.text.contains("memmove(")
+                assert !result.text.text.contains("__builtin_offsetof(struct CombinedPorts")
+                if example is .NestedVolatile { assert result.text.text.count("__builtin_memcpy(") == 2 }
+                if example is .MismatchedAbi { assert !result.text.text.contains("__builtin_offsetof") }
+                continue
+            }
+            assert result.troubles.is_empty()
+            let text = result.text.text
+            assert text.count("__builtin_memmove(") == 1
+            assert text.contains("(unsigned char *)dst + __builtin_offsetof(struct CombinedVector, items[1]) /* through items[4] */")
+            assert text.contains("(const unsigned char *)src + __builtin_offsetof(struct CombinedVector, items[1]) /* through items[4] */")
+            assert !text.contains("->items")
+
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty()
+            let world = gutted.ir.World.new()
+            let source = COMBINED_X64_DATA + 1
+            let destination = source + 4
+            let (low, high) = (0x1020_3040_5060_7080u64, 0x1122_3344_5566_7788u64)
+            world.store(source + 8, 8, low)
+            world.store(source + 16, 8, high)
+            world.trace_limit = 4
+            assert gutted.tools.decompile_check.run_stage(f, d.convention, [source, destination, 0, 0, 0, 0], mut world) == .Returned(.None)
+            assert world.trace == [
+                gutted.ir.MemoryEvent { op: .Load, address: source + 8, width: 16, value: .{ low, high },
+                    instruction: .Some(COMBINED_X64_ENTRY), access: .Ordinary },
+                gutted.ir.MemoryEvent { op: .Store, address: destination + 8, width: 16, value: .{ low, high },
+                    instruction: .Some(COMBINED_X64_ENTRY + 5), access: .Ordinary },
+            ]
+            assert world.load(destination + 8, 8) == low && world.load(destination + 16, 8) == high
+        }
+    }
+}
+
+priv fn combined_repeated_x64_program(reload: bool) -> gutted.model.Program {
+    let code: Vec<u8> = [
+        0xF3, 0x0F, 0x6F, 0x47, 8, // movdqu xmm0,[rdi+8]
+        0xF3, 0x0F, 0x7F, 0x46, 8, // movdqu [rsi+8],xmm0
+    ]
+    if reload { code.append_copy([0xF3, 0x0F, 0x6F, 0x47, 8]) }
+    code.append_copy([0xF3, 0x0F, 0x7F, 0x42, 8, 0xC3]) // movdqu [rdx+8],xmm0; ret
+    let record = gutted.model.Type.Named(gutted.model.TypeId.of("CombinedVector"))
+    code_fragment(move code, [
+        combined_vector_declaration(),
+        .Prototype { at: gutted.model.Address.new(COMBINED_X64_ENTRY), prototype: .{ result: .Void, parameters: [
+            .{ name: "src", of: .Pointer(.Const(record.clone())) },
+            .{ name: "first", of: .Pointer(record.clone()) },
+            .{ name: "second", of: .Pointer(move record) },
+        ] } },
+    ])
+}
+
+test "x64 combined copies distinguish a shared read from a reload across a possibly aliasing store" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for reload in [false, true] {
+            let program = combined_repeated_x64_program(reload)
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY)
+            assert result.troubles.is_empty()
+            if reload { assert result.text.text.count("__builtin_memmove(") == 2 }
+            else {
+                assert !result.text.text.contains("memmove(")
+                assert result.text.text.count("__builtin_memcpy(") == 3
+            }
+
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty()
+            let world = gutted.ir.World.new()
+            let source = COMBINED_X64_DATA
+            let alias = source + 4
+            let dest = 0x5000u64
+            let (low, high) = (0x1020_3040_5060_7080u64, 0x1122_3344_5566_7788u64)
+            world.store(source + 8, 8, low)
+            world.store(source + 16, 8, high)
+            world.trace_limit = 5
+            assert gutted.tools.decompile_check.run_stage(f, d.convention, [source, alias, dest, 0, 0, 0], mut world) == .Returned(.None)
+            assert !world.trace_overflow
+            let accesses = [(event.op, event.address, event.width) for event in world.trace]
+            if reload {
+                assert accesses == [(.Load, source + 8, 16u8), (.Store, alias + 8, 16), (.Load, source + 8, 16), (.Store, dest + 8, 16)]
+                assert world.load(dest + 8, 8) == 0x5060_7080_5060_7080
+                assert world.load(dest + 16, 8) == 0x5566_7788_1020_3040
+            } else {
+                assert accesses == [(.Load, source + 8, 16u8), (.Store, alias + 8, 16), (.Store, dest + 8, 16)]
+                assert world.load(dest + 8, 8) == low && world.load(dest + 16, 8) == high
+            }
+        }
+    }
+}
+
+test "x64 combined copy preserves separate receiver selections" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let program = combined_x64_copy_program(.Plain)
+        let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), COMBINED_X64_ENTRY) else { fail NotFound {} }
+        assert warnings.is_empty()
+        let text = view.text().text
+        let dest = text.find("dst +") ?? fail NotFound {}
+        let src = text.find("src +") ?? fail NotFound {}
+        let call = text.find("__builtin_memmove") ?? fail NotFound {}
+        let to_value = view.select(dest) ?? fail NotFound {}
+        let from_value = view.select(src) ?? fail NotFound {}
+        assert to_value.source().role == .Read && from_value.source().role == .Read
+        assert to_value.source().value != from_value.source().value
+        assert view.select(call).is_none()
+    }
+}

@@ -1,0 +1,217 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum CombinedTransfer { Read, Zero, Copy, Overlap, Interrupted, WriteThenRead }
+
+priv fn combined_shape(array: bool) -> gutted.model.Shape {
+    let word = gutted.model.Type.Integer { size: 8, signed: false }
+    if array {
+        return .Struct { size: 24, fields: [.{ name: "words", offset: 0, of: .Array { of: move word, count: 3 } }] }
+    }
+    .Struct { size: 24, fields: [
+        .{ name: "prefix", offset: 0, of: word.clone() },
+        .{ name: "low", offset: 8, of: word.clone() },
+        .{ name: "high", offset: 16, of: move word },
+    ] }
+}
+
+priv fn combined_example(
+    move layout: gutted.model.Shape, scenario: CombinedTransfer, offset: i64,
+    big_endian: bool = false, volatile: bool = false, read_only: bool = false,
+    strength: gutted.model.Strength = .Debug, hide_casts: bool = false,
+    read_access: gutted.ir.MemoryAccess = .Ordinary, prototype_convention: str = "", wrong_binding: bool = false,
+) -> (gutted.model.Text, gutted.ir.Function, Vec<gutted.ir.ValueId>) {
+    let f = gutted.ir.Function.new(64)
+    let target = f.input(.Register(0x38), 8)
+    let input = address_in_frame(mut f, target, offset)
+    let first = f.one_origin(65)
+    let last = f.one_origin(66)
+    let wide = gutted.model.Type.Integer { size: 16, signed: false }
+    let pointer = gutted.model.Type.Pointer(if read_only { .Const(type_named("PacketWords")) } else { type_named("PacketWords") })
+    let effects: Vec<gutted.ir.ValueId> = []
+    let result: Option<gutted.ir.ValueId> = .None
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "packet", of: pointer.clone() }]
+    if scenario is .Read {
+        let load = f.push(.Load, 16, [input], 0, first)
+        f.values[load.index].access = read_access
+        effects.push(load)
+        result = .Some(load)
+    } else {
+        let value = if scenario is .Copy | .Overlap | .Interrupted {
+            let from = if scenario is .Overlap { target } else {
+                let other = f.input(.Register(0x30), 8)
+                parameters.push(.{ name: "other", of: move pointer })
+                address_in_frame(mut f, other, offset)
+            }
+            let load = f.push(.Load, 16, [from], 0, first)
+            f.values[load.index].access = read_access
+            effects.push(load)
+            if scenario is .Interrupted {
+                let replacement = f.literal(8, 1, first)
+                effects.push(f.push(.Store, 0, [input, replacement], 0, first))
+            }
+            load
+        } else { f.push(.Constant, 16, [], 0, first) }
+        effects.push(f.push(.Store, 0, [input, value], 0, last))
+        if scenario is .WriteThenRead {
+            let load = f.push(.Load, 16, [input], 0, f.one_origin(67))
+            effects.push(load)
+            result = .Some(load)
+        }
+    }
+    if volatile { f.mark_volatile(effects[effects.len() - 1]) }
+    f.blocks.push(.{ effects: effects.clone(), end: .Return { value: result } })
+    assert f.faults() == []
+
+    let program = gutted.model.Program.new([], [("debug", strength), ("person", .Stated)])
+    says(mut program, "debug", 1, [.Type(.{ name: "PacketWords", shape: move layout })])
+    says(mut program, "person", 1, [
+        .Prototype { at: at(64), prototype: .{ result: if scenario is .Read | .WriteThenRead { wide } else { .Void }, parameters: move parameters,
+            convention: prototype_convention.clone() } },
+    ])
+    let abi = combined_test_abi()
+    let locations = if wrong_binding { InputLayout { places: [.Register(0x30), .Register(0x38)] } } else { InputLayout {} }
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, big_endian, locations)
+    let listing = tree.write_c(source, .{ hide_casts })
+    assert source.blocks[0].effects == effects
+    (move listing, move source, move effects)
+}
+
+test "combined 16-byte loads name adjacent scalar fields without splitting the read" {
+    for big_endian in [false, true] {
+        let (listing, source, effects) = combined_example(combined_shape(false), .Read, 8, big_endian, false, true)
+        assert effects.len() == 1 && source.op(effects[0]) == .Load && source.width(effects[0]) == 16
+        assert listing.text.contains("__builtin_memcpy(")
+        assert (try listing.text.find("__builtin_memcpy")).ok() == (try listing.text.rfind("__builtin_memcpy")).ok()
+        if big_endian {
+            assert !listing.text.contains("__builtin_offsetof")
+            continue
+        }
+        assert listing.text.contains("(const unsigned char *)packet + __builtin_offsetof(struct PacketWords, low) /* through high */, 16)")
+        let tag = gutted.model.TypeId.of("PacketWords")
+        for field in ["low", "high"] {
+            assert listing.spans.any({ span => span.at == .Some(at(65)) && span.about == .Some(.Type(tag)) &&
+                listing.text[span.from..span.to] == field })
+        }
+    }
+}
+
+test "combined wide reads keep the required result cast with casts hidden" {
+    let (listing, _, _) = combined_example(combined_shape(true), .Read, 8, false, false, true, .Debug, true)
+    assert listing.text.contains("*(unsigned __int128 *)__builtin_memcpy(")
+    assert listing.text.contains("(const unsigned char *)packet + __builtin_offsetof")
+}
+
+test "a fixed array constant store uses the typed selector when both layouts qualify" {
+    for hidden in [false, true] {
+        let (listing, source, effects) = combined_example(combined_shape(true), .Zero, 8, false, false, false, .Debug, hidden)
+        assert effects.len() == 1 && source.op(effects[0]) == .Store
+        assert source.width(source.arg(effects[0], 1)) == 16
+        assert listing.text.contains("__builtin_memset((unsigned char *)packet + __builtin_offsetof(struct PacketWords, words[1]) /* through words[2] */, 0, 16)")
+        assert listing.text.count("__builtin_memset(") == 1 && !listing.text.contains("&packet->words")
+    }
+}
+
+test "one array can use the typed store and a symbolic wide read in the same function" {
+    let (listing, source, effects) = combined_example(combined_shape(true), .WriteThenRead, 8)
+    assert effects.len() == 2 && source.op(effects[0]) == .Store && source.op(effects[1]) == .Load
+    assert listing.text.count("__builtin_memset(") == 1 && listing.text.count("__builtin_memcpy(") == 1
+    let write = (try listing.text.find("__builtin_memset((unsigned char *)packet + __builtin_offsetof")).ok() ?? fail NotFound {}
+    let read = (try listing.text.find("__builtin_memcpy(")).ok() ?? fail NotFound {}
+    assert listing.text.count("__builtin_offsetof(struct PacketWords, words[1]) /* through words[2] */") == 2
+    assert write < read
+}
+
+test "combined copy keeps both addresses symbolic and uses one overlap-safe transfer" {
+    let (listing, source, effects) = combined_example(combined_shape(false), .Copy, 8)
+    assert effects.len() == 2 && source.op(effects[0]) == .Load && source.op(effects[1]) == .Store
+    assert source.arg(effects[1], 1) == effects[0]
+    assert listing.text.contains("memmove(")
+    assert (try listing.text.find("memmove(")).ok() == (try listing.text.rfind("memmove(")).ok()
+    for base in ["packet", "other"] {
+        assert listing.text.contains("(unsigned char *)$base + __builtin_offsetof(struct PacketWords, low) /* through high */")
+    }
+}
+
+test "a known partial overlap retains a distinct wide load and store" {
+    let (listing, source, effects) = combined_example(combined_shape(true), .Overlap, 8)
+    assert effects.len() == 2 && source.op(effects[0]) == .Load && source.op(effects[1]) == .Store
+    assert source.arg(effects[1], 1) == effects[0] && source.width(effects[0]) == 16
+    assert !listing.text.contains("memmove(") && listing.text.count("__builtin_memcpy(") == 2
+    assert listing.text.contains("__builtin_offsetof(struct PacketWords, words[0]) /* through words[1] */")
+    assert listing.text.contains("__builtin_offsetof(struct PacketWords, words[1]) /* through words[2] */")
+}
+
+test "combined transfers leave an intervening write between the original load and store" {
+    let (listing, source, effects) = combined_example(combined_shape(false), .Interrupted, 8)
+    assert effects.len() == 3 && source.op(effects[1]) == .Store
+    assert source.width(source.arg(effects[1], 1)) == 8
+    assert source.arg(effects[2], 1) == effects[0]
+    assert !listing.text.contains("memmove(")
+    assert listing.text.count("__builtin_memcpy(") == 2
+    let read = (try listing.text.find("(unsigned char *)other + __builtin_offsetof")).ok() ?? fail NotFound {}
+    let overwrite = (try listing.text.find("packet->low = 1")).ok() ?? fail NotFound {}
+    let write = (try listing.text.find("(unsigned char *)packet + __builtin_offsetof")).ok() ?? fail NotFound {}
+    assert read < overwrite && overwrite < write
+}
+
+test "wide transfers preserve the evaluation order of an address read" {
+    for address_first in [false, true] {
+        let f = gutted.ir.Function.new(64)
+        let src = f.input(.Register(0), 8)
+        let dst = f.input(.Register(1), 8)
+        let wide = f.push(.Load, 16, [src], 0, f.one_origin(65))
+        let address = f.push(.Load, 8, [dst], 0, f.one_origin(66))
+        let store = f.push(.Store, 0, [address, wide], 0, f.one_origin(67))
+        let effects: Vec<gutted.ir.ValueId> = if address_first { [address, wide, store] } else { [wide, address, store] }
+        f.blocks.push(.{ effects: move effects, end: .Return { value: .None } })
+        assert f.faults() == []
+        let plan = new_plan(move f, Set.new())
+        assert plan.is_named[wide.index] == !address_first
+        assert plan.is_named[address.index] == address_first
+    }
+}
+
+test "combined transfers refuse an incompatible declared calling convention" {
+    let (listing, source, effects) = combined_example(combined_shape(true), .Copy, 8, false, false, false, .Debug, false,
+        .Ordinary, "__ms_abi")
+    assert effects.len() == 2 && source.arg(effects[1], 1) == effects[0]
+    assert !listing.text.contains("__builtin_offsetof") && !listing.text.contains("memmove(")
+    let (swapped, _, _) = combined_example(combined_shape(true), .Copy, 8, false, false, false, .Debug, false,
+        .Ordinary, "", true)
+    assert !swapped.text.contains("__builtin_offsetof") && !swapped.text.contains("memmove(")
+}
+
+test "combined rendering declines partial ranges qualifiers and unreliable layouts" {
+    for (array, offset) in [(false, -8i64), (false, 4), (false, 16), (true, 4), (true, 16)] {
+        let (listing, _, _) = combined_example(combined_shape(array), .Read, offset)
+        assert !listing.text.contains("__builtin_offsetof")
+    }
+    let (v, source, effects) = combined_example(combined_shape(true), .Zero, 8, false, true)
+    assert source.is_volatile(effects[0]) && !v.text.contains("__builtin_offsetof")
+    for access in [gutted.ir.MemoryAccess.PreserveRead, .Volatile] {
+        let (read, kept, ops) = combined_example(combined_shape(true), .Read, 8, false, false, false, .Debug, false, access)
+        assert kept.values[ops[0].index].access == access && !read.text.contains("__builtin_offsetof")
+        let (copy, kept, ops) = combined_example(combined_shape(true), .Copy, 8, false, false, false, .Debug, false, access)
+        assert kept.values[ops[0].index].access == access && !copy.text.contains("memmove(")
+    }
+    let (c, _, _) = combined_example(combined_shape(true), .Zero, 8, false, false, true)
+    assert !c.text.contains("__builtin_offsetof")
+    let (untrusted, _, _) = combined_example(combined_shape(true), .Zero, 8, false, false, false, .Guess)
+    assert !untrusted.text.contains("__builtin_offsetof")
+    let word = gutted.model.Type.Integer { size: 8, signed: false }
+    let bitfield = gutted.model.Shape.Struct { size: 16, fields: [
+        .{ name: "bits", offset: 0, of: word.clone(), bits: .Some(.{ first: 0, count: 8 }) },
+        .{ name: "other", offset: 8, of: word.clone() },
+    ] }
+    let (bitfield_read, _, _) = combined_example(move bitfield, .Read, 0)
+    assert !bitfield_read.text.contains("__builtin_offsetof")
+    for (size, offset) in [(12u64, 4u64), (17, 9), (24, 16)] {
+        let shape = gutted.model.Shape.Struct { size, fields: [
+            .{ name: "first", offset: 0, of: word.clone() },
+            .{ name: "second", offset, of: word.clone() },
+        ] }
+        let (listing, _, _) = combined_example(move shape, .Read, 0)
+        assert !listing.text.contains("__builtin_offsetof")
+    }
+}

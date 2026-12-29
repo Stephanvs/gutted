@@ -1,0 +1,130 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum BranchCounterLoopFixture { Local, Escapes, SkipStep, StoresCounter }
+
+priv fn branch_counter_fixture(kind: BranchCounterLoopFixture) -> (Tree, gutted.ir.Function) {
+    let f = gutted.ir.Function.new(0x20)
+    let count = f.input(.Register(0), 4)
+    let out = f.input(.Register(8), 8)
+    let zero = f.literal(4, 0, f.one_origin(0x24))
+    let one = f.push(.Constant, 4, [], 1, gutted.ir.NOWHERE)
+    let two = f.push(.Constant, 4, [], 2, gutted.ir.NOWHERE)
+    let remaining = f.push(.Phi, 4, [], 0, gutted.ir.NOWHERE)
+    let iteration = f.push(.Phi, 4, [], 0, gutted.ir.NOWHERE)
+    let more = f.push(.Ne, 1, [remaining, zero], 0, f.one_origin(0x28))
+    let bypass = f.push(.Eq, 1, [remaining, two], 0, f.one_origin(0x30))
+    let hit = f.push(.Eq, 1, [iteration, two], 0, f.one_origin(0x38))
+    let marker = f.literal(4, 17, f.one_origin(0x40))
+    let payload = if kind == .StoresCounter { f.push(.Add, 4, [iteration, marker], 0, f.one_origin(0x40)) } else { marker }
+    let write = f.push(.Store, 0, [out, payload], 0, f.one_origin(0x40))
+    f.mark_volatile(write)
+    let fewer = f.push(.Sub, 4, [remaining, one], 0, f.one_origin(0x44))
+    let next = f.push(.Add, 4, [iteration, one], 0, f.one_origin(0x48))
+    let head = gutted.ir.BlockId { index: 1 }
+    let dispatch = gutted.ir.BlockId { index: 2 }
+    let check = gutted.ir.BlockId { index: 3 }
+    let record = gutted.ir.BlockId { index: 4 }
+    let step = gutted.ir.BlockId { index: 5 }
+    let done = gutted.ir.BlockId { index: 6 }
+    let skip = gutted.ir.BlockId { index: 7 }
+    let bypass_step = kind == .SkipStep
+    if bypass_step {
+        f.set_args(remaining, [count, fewer, fewer])
+        f.set_args(iteration, [zero, next, iteration])
+    } else {
+        f.set_args(remaining, [count, fewer])
+        f.set_args(iteration, [zero, next])
+    }
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: if bypass_step { [gutted.ir.ENTRY, step, skip] } else { [gutted.ir.ENTRY, step] },
+        phis: [remaining, iteration], end: .Branch { condition: more, yes: dispatch, no: done } })
+    f.blocks.push(.{ before: [head], end: if bypass_step { .Branch { condition: bypass, yes: skip, no: check } } else { .Jump(check) } })
+    f.blocks.push(.{ before: [dispatch], end: .Branch { condition: hit, yes: record, no: step } })
+    f.blocks.push(.{ before: [check], effects: [write], end: .Jump(step) })
+    f.blocks.push(.{ before: [check, record], end: .Jump(head) })
+    f.blocks.push(.{ before: [head], end: .Return { value: .Some(if kind == .Escapes { iteration } else { zero }) } })
+    if bypass_step { f.blocks.push(.{ before: [dispatch], end: .Jump(head) }) }
+    assert f.faults() == []
+
+    for iterations in [0u64, 3] {
+        let world = gutted.ir.World.new()
+        world.trace_limit = 4
+        let expected = if kind == .Escapes { iterations } else { 0u64 }
+        assert f.run([iterations, 0x4000], mut world, 32) == .Returned(.Some(expected))
+        let markers: Vec<u64> = if iterations == 3 && !bypass_step { [if kind == .StoresCounter { 19u64 } else { 17u64 }] } else { [] }
+        assert [event.value.low for event in world.trace] == markers
+    }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    says(mut program, "debug", 0, [
+        .Prototype { at: at(0x20), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "remaining", of: word.clone() }, .{ name: "out", of: .Pointer(.Volatile(move word)) },
+        ] } },
+    ])
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+    make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+}
+
+test "a branch-local iteration counter is recovered in an independently controlled for loop" {
+    let (tree, source) = branch_counter_fixture(.Local)
+    let loop_at = tree.body.find_index({ id => tree.statements[id.index] is .For { .. } }) ?? fail NotFound {}
+    let .For { first, condition, .. } = tree.statements[tree.body[loop_at].index] else { fail NotFound {} }
+    let .Declare { variable, .. } = tree.statements[first.index] else { fail NotFound {} }
+    assert !tree.mentions(condition, variable)
+    let text = tree.write_c(source)
+    let header = source_find_token(text, "for", .Keyword) ?? fail NotFound {}
+    let branch = source_find_token(text, "if", .Keyword) ?? fail NotFound {}
+    let increment = source_find_token(text, "++", .Punctuation) ?? fail NotFound {}
+    let marker = source_find_token(text, "17", .Number) ?? fail NotFound {}
+    assert header.to < increment.from && increment.to < branch.from && branch.to < marker.from
+    assert increment.at == .Some(at(0x48)) && marker.at == .Some(at(0x40))
+}
+
+test "branch-counter for recovery leaves an escaping value and a bypassed step alone" {
+    for kind in [BranchCounterLoopFixture.Escapes, .SkipStep] {
+        let (tree, source) = branch_counter_fixture(kind)
+        let text = tree.write_c(source)
+        assert source_find_token(text, "for", .Keyword).is_none()
+        assert source_find_token(text, "++", .Punctuation).is_some()
+        assert source_find_token(text, "while", .Keyword).is_some() || source_find_token(text, "goto", .Keyword).is_some()
+        let marker = source_find_token(text, "17", .Number) ?? fail NotFound {}
+        assert marker.at == .Some(at(0x40))
+    }
+}
+
+test "branch-counter for recovery keeps a counter used by a volatile store in the loop" {
+    let (tree, source) = branch_counter_fixture(.StoresCounter)
+    let text = tree.write_c(source)
+    let header = source_find_token(text, "while", .Keyword) ?? fail NotFound {}
+    let write = source_find_token(text, "+", .Punctuation) ?? fail NotFound {}
+    let update = source_find_token(text, "++", .Punctuation) ?? fail NotFound {}
+    assert source_find_token(text, "for", .Keyword).is_none()
+    assert header.to < write.from && write.to < update.from
+    assert write.at == .Some(at(0x40)) && update.at == .Some(at(0x48))
+}
+
+test "branch-counter for recovery keeps a loop body with an external label entry" {
+    let tree = Tree {}
+    let word = CType.integer(4, true)
+    for (name, of) in [("counter", word), ("more", BOOL), ("reenter", BOOL)] { tree.variables.push(.{ name: name.clone(), of }) }
+    let counter = tree.express(.Variable(.{ index: 0 }), word, gutted.ir.NOWHERE)
+    let more = tree.express(.Variable(.{ index: 1 }), BOOL, gutted.ir.NOWHERE)
+    let reenter = tree.express(.Variable(.{ index: 2 }), BOOL, gutted.ir.NOWHERE)
+    let zero = tree.express(.Number(0), word, gutted.ir.NOWHERE)
+    let one = tree.express(.Number(1), word, gutted.ir.NOWHERE)
+    let next = tree.express(.Binary { operator: .Add, left: counter, right: one }, word, gutted.ir.NOWHERE)
+    let hit = tree.express(.Binary { operator: .Equal, left: counter, right: one }, BOOL, gutted.ir.NOWHERE)
+    let first = tree.state(.Assign { to: counter, value: zero })
+    let step = tree.state(.Assign { to: counter, value: next })
+    let leave = tree.state(.Return(.None))
+    let guard = tree.state(.If { condition: hit, yes: [leave], no: [] })
+    let label = tree.state(.Label(9))
+    let loop_at = tree.state(.While { condition: .Some(more), body: [label, guard, step] })
+    let jump = tree.state(.GoTo(9))
+    let after = tree.state(.If { condition: reenter, yes: [jump], no: [] })
+    let before: Vec<StatementId> = [first, loop_at, after]
+    assert recover_branch_counter_loops(mut tree, before).is_none()
+    let captured = tree.state(.For { first, condition: more, step, body: [guard] })
+    assert !same_flow(tree, before, [captured, after], tree.expressions.len(), Map.new())
+}

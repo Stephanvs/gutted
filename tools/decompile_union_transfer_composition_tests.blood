@@ -1,0 +1,108 @@
+namespace gutted.tools.decompile
+
+priv const UNION_TRANSFER_ENTRY: u64 = 0x1000
+priv const UNION_TRANSFER_FILL: u64 = 0x1005
+priv const UNION_TRANSFER_STORE: u64 = 0x100d
+
+@derive(Copy)
+priv enum UnionTransferFixture { Ordinary, ConstDestination, VolatileBatch }
+
+priv fn union_transfer_program(fixture: UnionTransferFixture) -> gutted.model.Program {
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let choice = gutted.model.TypeId.of("TransferChoice")
+    let pair = gutted.model.TypeId.of("TransferPair")
+    let batch = gutted.model.TypeId.of("TransferBatch")
+    let destination: gutted.model.Type = if fixture is .ConstDestination { .Const(.Named(choice)) } else { .Named(choice) }
+    let items: gutted.model.Type = if fixture is .VolatileBatch { .Volatile(.Named(batch)) } else { .Named(batch) }
+    // mov eax,[rdi]; xor eax,0x55; mov qword ptr [rdx+8],0; mov [rsi],eax; ret
+    code_fragment([
+        0x8B, 0x07, 0x83, 0xF0, 0x55, 0x48, 0xC7, 0x42, 0x08, 0, 0, 0, 0, 0x89, 0x06, 0xC3,
+    ], [
+        .Type(.{ name: "TransferPair", shape: .Struct { size: 8, fields: [
+            .{ name: "leading", offset: 0, of: word.clone() }
+            .{ name: "trailing", offset: 4, of: word.clone() }
+        ] } })
+        .Type(.{ name: "TransferChoice", shape: .Union { size: 8, fields: [
+            .{ name: "raw", offset: 0, of: word.clone() }
+            .{ name: "parts", offset: 0, of: .Named(pair) }
+            .{ name: "frozen", offset: 0, of: .Const(.Named(pair)) }
+        ] } })
+        .Type(.{ name: "TransferBatch", shape: .Struct { size: 24, fields: [
+            .{ name: "prefix", offset: 0, of: word.clone() }
+            .{ name: "items", offset: 4, of: .Array { of: word.clone(), count: 4 } }
+            .{ name: "suffix", offset: 20, of: word.clone() }
+        ] } })
+        .Prototype { at: gutted.model.Address.new(UNION_TRANSFER_ENTRY), prototype: .{ result: .Void, parameters: [
+            .{ name: "source", of: .Pointer(.Const(.Named(choice))) }
+            .{ name: "dest", of: .Pointer(move destination) }
+            .{ name: "batch", of: .Pointer(move items) }
+        ] } }
+    ])
+}
+
+priv fn union_transfer_member(text: gutted.model.Text, address: u64, declaration: str, member: str) -> Option<gutted.model.Span> {
+    let at = gutted.model.Address.new(address)
+    let about: Option<gutted.model.Slot> = .Some(.Type(gutted.model.TypeId.of(declaration)))
+    let index = text.spans.find_index({ span => span.at == .Some(at) && span.about == about &&
+        span.ink == .Name && text.text[span.from..span.to] == member })?
+    .Some(text.spans[index])
+}
+
+test "x64 nested union edits preserve an adjacent combined array transfer" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O0", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let fill = "__builtin_memset((unsigned char *)batch + __builtin_offsetof(struct TransferBatch, items[1]) /* through items[2] */, 0, 8);"
+        for fixture in [UnionTransferFixture.Ordinary, .ConstDestination, .VolatileBatch] {
+            let program = union_transfer_program(fixture)
+            let lens = gutted.model.Lens.new(program)
+            let .Ok((view, warnings)) = d.source_render(mut lens, UNION_TRANSFER_ENTRY) else { fail NotFound {} }
+            assert warnings.is_empty()
+            let original = view.text().to_owned()
+            let load = union_transfer_member(original, UNION_TRANSFER_ENTRY, "TransferChoice", "raw") ?? fail NotFound {}
+            let store = union_transfer_member(original, UNION_TRANSFER_STORE, "TransferChoice", "raw") ?? fail NotFound {}
+            let read = view.select_union_field(load.from) ?? fail NotFound {}
+            if fixture is .ConstDestination {
+                assert view.select_union_field(store.from).is_none()
+            } else {
+                let write = view.select_union_field(store.from) ?? fail NotFound {}
+                assert view.set_union_field(write, .Some("frozen")) == .Err(.ReadOnlyField)
+            }
+            assert view.set_union_field(read, .Some("parts")) == .Ok(true)
+            let edited = view.text()
+            let chosen = union_transfer_member(edited, UNION_TRANSFER_ENTRY, "TransferChoice", "parts") ?? fail NotFound {}
+            let first = union_transfer_member(edited, UNION_TRANSFER_ENTRY, "TransferPair", "leading") ?? fail NotFound {}
+            let destination = union_transfer_member(edited, UNION_TRANSFER_STORE, "TransferChoice", "raw") ?? fail NotFound {}
+            assert edited.text[chosen.to..first.from] == "." && view.select_union_field(first.from).is_none()
+            if fixture is .VolatileBatch {
+                assert edited.text.contains("volatile") && !edited.text.contains("__builtin_memset(")
+            } else {
+                assert original.text.contains(fill) && edited.text.count(fill) == 1
+                let range = union_transfer_member(edited, UNION_TRANSFER_FILL, "TransferBatch", "items") ?? fail NotFound {}
+                assert chosen.from < range.from && range.from < destination.from
+                assert view.select_union_field(range.from).is_none()
+            }
+            let undo = view.select_union_field(chosen.from) ?? fail NotFound {}
+            assert view.set_union_field(undo, .None) == .Ok(true) && view.text() == original
+
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut lens, UNION_TRANSFER_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty()
+            let (source, dest, batch) = (0x4000u64, 0x5000u64, 0x6000u64)
+            let world = gutted.ir.World.new()
+            world.store(source, 4, 0x1234)
+            world.store(batch + 8, 8, std.u64.MAX)
+            world.trace_limit = 4
+            assert gutted.tools.decompile_check.run_stage(f, d.convention, [source, dest, batch, 0, 0, 0], mut world) == .Returned(.None)
+            assert !world.trace_overflow
+            assert world.trace == [
+                gutted.ir.MemoryEvent { op: .Load, address: source, width: 4, value: .{ low: 0x1234 },
+                    instruction: .Some(UNION_TRANSFER_ENTRY), access: .Ordinary },
+                gutted.ir.MemoryEvent { op: .Store, address: batch + 8, width: 8, value: .{ low: 0 },
+                    instruction: .Some(UNION_TRANSFER_FILL), access: if fixture is .VolatileBatch { .Volatile } else { .Ordinary } },
+                gutted.ir.MemoryEvent { op: .Store, address: dest, width: 4, value: .{ low: 0x1261 },
+                    instruction: .Some(UNION_TRANSFER_STORE), access: .Ordinary },
+            ]
+        }
+    }
+}

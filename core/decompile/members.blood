@@ -112,6 +112,17 @@ priv fn scalar_field_layout(sizes: gutted.types.Sizes, resolved: gutted.model.Ty
     .Some((of, layout))
 }
 
+/// An explicit union choice can name the first scalar of a directly declared struct.
+priv fn declared_union_struct(mut lens: gutted.model.Lens, tag: gutted.model.TypeId) -> Option<()> {
+    if lens.is_exhausted() || !authoritative_declaration(lens.declaration_strength(tag)?) { return .None }
+    let declaration = lens.declaration_view(tag)?
+    let .Struct { fields, .. } = declaration.shape else { return .None }
+    if fields.is_empty() || fields.len() > 256 || !fields.all({ field =>
+        field.bits.is_none() && (field.of is .Integer { .. } | .Character(_) | .Float(_))
+    }) { return .None }
+    .Some(())
+}
+
 /// Only accept layouts C will reproduce with natural alignment, including tail padding.
 /// By-value children are emitted before their parents.
 priv fn named_record(
@@ -130,27 +141,27 @@ priv fn named_record(
     for field in types {
         let offset = field.offset
         let resolved = representation(mut lens, mut aliases, field.of) ?? field.of.clone()
-        if is_union {
-            let (of, layout) = scalar_field_layout(sizes, resolved)?
-            let width = of.size()
-            if record.union_candidates.contains((width, !of.is_float())) { pending.needs_evidence = true }
-            record.add_union_member(.{ name: field.name.clone(), of, read_only: field.qualified || resolved is .Const(_) })
-            alignment = std.num.max(alignment, layout.alignment)
-            next = std.num.max(next, layout.size)
-            continue
-        }
-        if resolved is .Named(name) {
+        if !is_union && resolved is .Named(name) {
             if array_alias_element(mut lens, name, mut record, offset, field.qualified) is .Some(element) {
                 resolved = representation(mut lens, mut aliases, element) ?? element
             }
         }
         let (of, stride, align) = if resolved is .Named(child) {
-            if field.qualified && !record.arrays.contains(offset) { return .None }
+            if is_union { declared_union_struct(mut lens, child)? }
+            else if field.qualified && !record.arrays.contains(offset) { return .None }
             let (index, align) = named_record(mut lens, mut aliases, child, mut records, defined, sizes, mut pending)?
             (CType { base: .Record(index) }, records[index].size, align)
         } else {
             let (scalar, layout) = scalar_field_layout(sizes, resolved)?
             (scalar, layout.size, layout.alignment)
+        }
+        if is_union {
+            let width = of.size()
+            if width != 0 && record.union_candidates.contains((width, !of.is_float())) { pending.needs_evidence = true }
+            record.add_union_member(.{ name: field.name.clone(), of, read_only: field.qualified || resolved is .Const(_) })
+            alignment = std.num.max(alignment, align)
+            next = std.num.max(next, stride)
+            continue
         }
         next = (next + align - 1) / align * align
         if offset != next || next > record.size || stride == 0 { return .None }
@@ -225,9 +236,11 @@ priv fn Typing.member_index(t: Typing, f: gutted.ir.Function, index: gutted.ir.V
 /// Collect the evidence before changing any types. A single conflicting use disqualifies this base.
 priv fn member_types(
     t: Typing, f: gutted.ir.Function, record: u32, accesses: [MemoryUse], uses: Map<gutted.ir.ValueId, Option<bool>>,
+    combined: Map<gutted.ir.ValueId, CombinedAccess> = Map.new(),
 ) -> Option<Map<u32, (CType, gutted.ir.ValueId)>> {
     let declarations: Map<u32, (CType, gutted.ir.ValueId)> = Map.new()
     for access in accesses {
+        if combined.contains(access.effect) { continue }
         let floating = if access.is_load { uses.lookup(access.value) ?? .None } else { union_arithmetic_is_float(f.op(access.value)) }
         let path = field_path(t.records, record, access.indexing, access.offset, access.size, floating)?
         for step in path {
@@ -250,7 +263,7 @@ priv fn member_types(
 priv fn name_records(
     mut t: Typing, mut lens: gutted.model.Lens, mut aliases: Map<gutted.model.TypeId, Option<Alias>>,
     plan: Plan, values: [gutted.ir.ValueId], move candidates: Map<u32, gutted.model.TypeId>,
-    target: gutted.types.Target, trusted: bool,
+    target: gutted.types.Target, trusted: bool, transfer_formals: Map<u32, CombinedFormal>,
 ) {
     let f = plan.f
     // Sharing a type with another pointer does not prove that the two bases have the same origin.
@@ -271,12 +284,18 @@ priv fn name_records(
         let start = t.records.len()
         let pending = PendingLayouts {}
         let found: Option<(u32, Map<u32, (CType, gutted.ir.ValueId)>)> = .None
+        let combined: Map<gutted.ir.ValueId, CombinedAccess> = Map.new()
         if named_record(mut lens, mut aliases, tag, mut t.records, defined, sizes, mut pending) is .Some((index, _)) {
             if pending.needs_evidence && !checked_uses {
                 uses = union_load_uses(f, values)
                 checked_uses = true
             }
-            if member_types(t, f, index, t.facts[id.index].accesses, uses) is .Some(declarations) { found = .Some((index, move declarations)) }
+            if transfer_formals.lookup(id.index) is .Some(formal) && formal.tag == tag {
+                combined = combined_accesses(mut lens, plan, t, index, id, target, formal)
+            }
+            if member_types(t, f, index, t.facts[id.index].accesses, uses, combined) is .Some(declarations) {
+                found = .Some((index, move declarations))
+            }
         } else {
             while t.records.len() > start { let _ = t.records.try_pop() }
             if trusted && try_bitfield_base(mut bits, mut t, mut lens, plan, id, tag, target, values) { continue }
@@ -288,6 +307,7 @@ priv fn name_records(
         }
         pending.definitions.for_each { id, layout => defined.insert(id, layout) }
         accept_record(mut t, id, tag, index, declarations)
+        combined.for_each { effect, access => t.combined.insert(effect, access) }
     }
 }
 
