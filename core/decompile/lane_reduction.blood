@@ -1,0 +1,104 @@
+namespace gutted.decompile
+
+/// Each input byte gets one bit of a coverage mask. A count of any subset
+/// is at most 64, so it fits in one byte even in a widened vector lane.
+@derive(Copy, Eq)
+priv enum PopulationByte { Zero, Input(u8), Count(u8) }
+
+@derive(Copy)
+priv struct PopulationWord {
+    bytes: [PopulationByte; 8] = [.Zero; 8]
+}
+
+priv fn combine_population_bytes(left: PopulationByte, right: PopulationByte, add: bool) -> Option<PopulationByte> {
+    if left == .Zero { return .Some(right) }
+    if right == .Zero { return .Some(left) }
+    if add && left is .Count(a) && right is .Count(b) && a & b == 0 { return .Some(.Count(a | b)) }
+    .None
+}
+
+priv fn population_step(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, words: [Option<PopulationWord>],
+) -> Option<PopulationWord> {
+    let v = f.values[id.index]
+    let width = v.width.to_u64()
+    let out = PopulationWord {}
+    if v.op == .Constant { return if v.number == 0 { .Some(out) } else { .None } }
+    if v.op == .Input {
+        for i in 0..width { out.bytes[i] = .Input(1u8 << i.to_u8()) }
+        return .Some(out)
+    }
+    let args = f.args(id)
+    if args.is_empty() || args.len() > 2 { return .None }
+    let (a, b) = if args.len() == 1 { (args[0], args[0]) }
+        else if v.op is .Mul | .And && f.constant(args[0]).is_some() { (args[1], args[0]) }
+        else { (args[0], args[1]) }
+    let left = words[a.index]?
+    match v.op {
+        .ZeroExtend | .Truncate => {
+            for i in 0..width { out.bytes[i] = left.bytes[i] }
+        },
+        .PopCount => {
+            if f.width(a) != 1 { return .None }
+            let .Input(mask) = left.bytes[0] else { return .None }
+            out.bytes[0] = .Count(mask)
+        },
+        .Add | .Or => {
+            let right = words[b.index]?
+            for i in 0..width {
+                out.bytes[i] = combine_population_bytes(left.bytes[i], right.bytes[i], v.op == .Add)?
+            }
+        },
+        .And => {
+            let mask = f.constant(b)?
+            for i in 0..width {
+                let byte = mask >> (8 * i) & 255
+                if byte == 255 { out.bytes[i] = left.bytes[i] }
+                else if byte != 0 { return .None }
+            }
+        },
+        .Shl | .Mul | .Shr => {
+            let amount = f.constant(b)?
+            let bits = if v.op == .Shr { amount } else { fixed_left_distance(v.op, amount)? }
+            if bits % 8 != 0 || bits >= 8 * width { return .None }
+            let distance = bits / 8
+            for i in 0..width - distance {
+                if v.op == .Shr { out.bytes[i] = left.bytes[i + distance] }
+                else { out.bytes[i + distance] = left.bytes[i] }
+            }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+/// A horizontal reduction may pack intermediate byte counts several
+/// times. Prove the complete return expression on one pure scalar input.
+priv fn recover_lane_popcount(mut f: gutted.ir.Function) -> bool {
+    if f.blocks.len() != 1 || !f.blocks[0].effects.is_empty() || !f.blocks[0].phis.is_empty() ||
+        f.values.len() > 1024 || !f.values.any({ v => v.op == .PopCount && v.width == 1 }) { return false }
+    let .Return { value: .Some(result) } = f.blocks[0].end else { return false }
+    if !(f.width(result) is 4 | 8) { return false }
+    let (live, _) = f.live_values([gutted.ir.ENTRY])
+    let words: Vec<Option<PopulationWord>> = Vec.filled(f.values.len(), .None)
+    let input: Option<gutted.ir.ValueId> = .None
+    for id in live {
+        if !(f.width(id) is 1 | 2 | 4 | 8) { return false }
+        if f.op(id) == .Input {
+            if input.is_some() || !(f.width(id) is 4 | 8) { return false }
+            input = .Some(id)
+        }
+        words[id.index] = population_step(f, id, words)
+    }
+    let source = input ?? return false
+    let returned = words[result.index] ?? return false
+    let all: u8 = if f.width(source) == 8 { 0xff } else { 0x0f }
+    if returned.bytes[0] != .Count(all) || returned.bytes[1..].any({ byte => byte != .Zero }) { return false }
+    let origin = gutted.ir.NOWHERE
+    for id in live {
+        if id != source { origin = f.join_origins(origin, f.values[id.index].origin) }
+    }
+    let count = f.push(.PopCount, f.width(result), [source], 0, origin)
+    f.blocks[0].end = .Return { value: .Some(count) }
+    true
+}

@@ -1,0 +1,132 @@
+namespace gutted.decompile
+
+test "A32 promotes initialized doubleword spills through a chain of local copies" {
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let source = f.input(.Parameter(0), 8)
+    let origin = f.one_origin(0x20)
+    let shift = f.push(.Constant, 8, [], 32, origin)
+    let upper = f.push(.Shr, 8, [source, shift], 0, origin)
+    let hi = f.push(.Truncate, 4, [upper], 0, origin)
+    let lo = f.push(.Truncate, 4, [source], 0, origin)
+    let first = arm32_frame_address(mut f, sp, -16)
+    let first_hi = arm32_frame_address(mut f, sp, -12)
+    let save_hi = f.push(.Store, 0, [first_hi, hi], 0, origin)
+    let save_lo = f.push(.Store, 0, [first, lo], 0, origin)
+    let initial = f.push(.Load, 8, [first], 0, origin)
+    let effects: Vec<gutted.ir.ValueId> = [save_hi, save_lo, initial]
+    let copied = initial
+    for offset in [-24i64, -32, -40] {
+        let slot = arm32_frame_address(mut f, sp, offset)
+        effects.push(f.push(.Store, 0, [slot, copied], 0, origin))
+        copied = f.push(.Load, 8, [slot], 0, origin)
+        effects.push(copied)
+    }
+
+    let observed = arm32_frame_address(mut f, sp, -4)
+    let visible_write = f.push(.Store, 0, [observed, lo], 0, f.one_origin(0x24))
+    let visible_read = f.push(.Load, 4, [observed], 0, f.one_origin(0x28))
+    f.mark_volatile(visible_write)
+    f.values[visible_read.index].access = .PreserveRead
+    effects.push(visible_write)
+    effects.push(visible_read)
+
+    let final_lo = arm32_frame_address(mut f, sp, -48)
+    let final_hi = arm32_frame_address(mut f, final_lo, 4)
+    let overwrite = f.push(.Constant, 4, [], 0xbbaa_ddcc, origin)
+    effects.push(f.push(.Store, 0, [final_lo, copied], 0, origin))
+    effects.push(f.push(.Store, 0, [final_hi, overwrite], 0, origin))
+    let read_lo = f.push(.Load, 4, [final_lo], 0, origin)
+    let read_hi = f.push(.Load, 4, [final_hi], 0, origin)
+    effects.push(read_hi)
+    effects.push(read_lo)
+    let low = resized(mut f, read_lo, 8, origin)
+    let high = resized(mut f, read_hi, 8, origin)
+    let shifted = f.push(.Shl, 8, [high, shift], 0, origin)
+    let result = f.push(.Or, 8, [low, shifted], 0, origin)
+    f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(result) } })
+
+    let before = f.clone()
+    assert f.faults().is_empty() && promote_stack(mut f, arm32_test_convention(), [0])
+    assert f.blocks[0].effects == [visible_write, visible_read]
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults().is_empty() && f.blocks[0].effects.len() == 2
+    assert !f.inputs.any({ input => input is .Stack(_) })
+    for stack in [0x1000u64, 0, 0xffff_fff8] {
+        let inputs = [stack, 0x89ab_cdef_1234_5678u64]
+        let original = gutted.ir.World.new()
+        let promoted = gutted.ir.World.new()
+        let expected = gutted.ir.Outcome.Returned(.Some(0xbbaa_ddcc_1234_5678))
+        assert before.run(inputs, mut original, 1) == expected
+        assert f.run(inputs, mut promoted, 1) == expected
+        assert promoted.load(stack.wrapping_sub(4) & 0xffff_ffff, 4) == 0x1234_5678
+    }
+}
+
+test "A32 retains doubleword spills with unwritten bytes, aliases or observations" {
+    let abi = arm32_test_convention()
+    for reason in ["unwritten", "pointer alias", "partial overlap", "escaped", "observed", "preserved", "opaque", "unaligned"] {
+        let f = gutted.ir.Function.new(0x20)
+        let sp = f.input(.StackPointer, 4)
+        let displacement = if reason == "unaligned" { -20i64 } else { -16 }
+        let low = arm32_frame_address(mut f, sp, displacement)
+        let high = arm32_frame_address(mut f, low, 4)
+        let origin = f.one_origin(0x20)
+        let a = f.push(.Constant, 4, [], 0x1234_5678, origin)
+        let b = f.push(.Constant, 4, [], 0x89ab_cdef, origin)
+        let effects: Vec<gutted.ir.ValueId> = [f.push(.Store, 0, [low, a], 0, origin)]
+        if reason != "unwritten" { effects.push(f.push(.Store, 0, [high, b], 0, origin)) }
+        if reason == "pointer alias" {
+            let pointer = f.input(.Parameter(0), 4)
+            effects.push(f.push(.Store, 0, [pointer, b], 0, origin))
+        } else if reason == "partial overlap" {
+            let overlap = arm32_frame_address(mut f, low, 2)
+            effects.push(f.push(.Store, 0, [overlap, b], 0, origin))
+        } else if reason == "escaped" {
+            let outside = arm32_frame_address(mut f, sp, 4)
+            let escape = f.push(.Store, 0, [outside, low], 0, origin)
+            f.mark_volatile(escape)
+            effects.push(escape)
+        } else if reason == "observed" || reason == "preserved" {
+            let observed = f.push(.Load, 4, [high], 0, origin)
+            f.values[observed.index].access = if reason == "observed" { .Volatile } else { .PreserveRead }
+            effects.push(observed)
+        } else if reason == "opaque" {
+            f.calls.push(.{ target: .Some(0x1000), instruction: 0x24 })
+            effects.push(f.push(.Call, 0, [], 0, origin))
+        }
+        let reload = f.push(.Load, 8, [low], 0, origin)
+        effects.push(reload)
+        f.blocks.push(.{ effects: effects.clone(), end: .Return { value: .Some(reload) } })
+        assert f.faults().is_empty() && !promote_stack(mut f, abi, [0])
+        assert f.blocks[0].effects == effects
+        if reason == "pointer alias" {
+            let world = gutted.ir.World.new()
+            assert f.run([0x1000, 0x0ff0], mut world, 1) == .Returned(.Some(0x89ab_cdef_89ab_cdef))
+        }
+    }
+}
+
+test "A32 retains a doubleword reload across control flow" {
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 4)
+    let input = f.input(.Parameter(0), 4)
+    let low = arm32_frame_address(mut f, sp, -16)
+    let high = arm32_frame_address(mut f, sp, -12)
+    let origin = f.one_origin(0x20)
+    let zero = f.push(.Constant, 4, [], 0, origin)
+    let condition = f.push(.Ne, 1, [input, zero], 0, origin)
+    let a = f.push(.Constant, 4, [], 0x1234_5678, origin)
+    let b = f.push(.Constant, 4, [], 0x89ab_cdef, origin)
+    let save_low = f.push(.Store, 0, [low, a], 0, origin)
+    let save_high = f.push(.Store, 0, [high, b], 0, origin)
+    let reload = f.push(.Load, 8, [low], 0, origin)
+    let yes = gutted.ir.BlockId { index: 1 }
+    let no = gutted.ir.BlockId { index: 2 }
+    let empty = resized(mut f, zero, 8, origin)
+    f.blocks.push(.{ effects: [save_low, save_high], end: .Branch { condition, yes, no } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [reload], end: .Return { value: .Some(reload) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(empty) } })
+    assert f.faults().is_empty() && !promote_stack(mut f, arm32_test_convention(), [0])
+    assert f.blocks[0].effects == [save_low, save_high] && f.blocks[1].effects == [reload]
+}
