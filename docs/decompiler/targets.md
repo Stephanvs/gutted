@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 40 | 26 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 42 | 29 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 12 |
-| [Linux x86-64](#linux-x86-64) | 21 | 16 |
+| [Linux x86-64](#linux-x86-64) | 22 | 16 |
 | [Windows x64](#windows-x64) | 10 | 12 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
 | [ARM64 instructions](#arm64-instructions) | 8 | 11 |
@@ -105,6 +105,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variable-locations](features.tsv#L109) | **Refused** [Rejects stale or ambiguous inline stack evidence](../../core/decompile/source_inline_stack_tests.blood#L44) | Retained source render |
 | [divide-by-constant](features.tsv#L68) | [Recovers division by negative seven after a signed reciprocal product](../../core/ir/negative_constant_quotients_tests.blood#L147) | Signed arithmetic with a single negated quotient |
 | [divide-by-constant](features.tsv#L68) | **Refused** [Preserves the original volatile read during quotient recovery](../../core/ir/negative_constant_quotients_tests.blood#L102) | One observed read at its original address |
+| [remainder-by-constant](features.tsv#L69) | [Recovers a negated signed remainder from product minus dividend](../../core/ir/negative_scaled_remainder_tests.blood#L17) | Constructed signed IR |
+| [remainder-by-constant](features.tsv#L69) | **Refused** [Keeps shared quotient and ordered stores intact](../../core/ir/negative_scaled_remainder_tests.blood#L75) | Negative scaled remainder rewrite |
+| [switch-from-comparisons](features.tsv#L189) | [Expands a bounded comparison range while preserving its default phi and volatile trace](../../core/decompile/switch_case_range_tests.blood#L55) | Bounded comparison dispatch |
+| [switch-from-comparisons](features.tsv#L189) | **Refused** [Keeps signed wrapping, overlapping and incompatible default ranges as tests](../../core/decompile/switch_case_range_tests.blood#L90) | Range to switch recovery |
+| [offset-references](features.tsv#L141) | [Preserves pointer type and source evidence for a global array offset](../../core/decompile/global_elements_tests.blood#L33) | Declared global array with proved interior offset |
+| [offset-references](features.tsv#L141) | **Refused** [Keeps numeric addresses when declaration proof fails](../../core/decompile/global_elements_tests.blood#L58) | Global array offset recovery |
 
 ## x86-64 instructions
 
@@ -224,6 +230,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bitfields](features.tsv#L133) | **Refused** [Keeps uncertain and observed bit updates explicit](../../tools/decompile_toggle_bitfield_tests.blood#L65) | Decoded x86-64 access with insufficient evidence |
 | [realigned-frames](features.tsv#L98) | [Promotes frameless leaf spills after an entry RSP mask](../../tools/decompile_sysv_x64_frameless_mask_tests.blood#L118) | Validated System V leaf frame |
 | [realigned-frames](features.tsv#L98) | **Refused** [Keeps aligned spills with aliases, escapes, conditional writes or deep slots](../../tools/decompile_sysv_x64_frameless_mask_tests.blood#L126) | Frameless entry stack alignment |
+| [offset-references](features.tsv#L141) | [Links an interior address to the declared global array name](../../core/decompile/global_elements_tests.blood#L100) | Decoded x86-64 immediate pointer return |
 
 ## Windows x64
 

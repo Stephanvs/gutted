@@ -1,0 +1,122 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum RangeCaseFixture { Inclusive, Reversed, CommonDefault, DifferentDefaults, Signed, Wrapped, Overlap, Large }
+
+priv fn range_case_fixture(kind: RangeCaseFixture) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(64)
+    let x = f.input(.Register(0), 1)
+    let port = f.input(.Register(8), 8)
+    let reversed = kind == .Reversed
+    let bias_bits = if reversed { 216u64 } else if kind == .Wrapped { 254u64 } else { 40u64 }
+    let bias = f.literal(1, bias_bits, f.one_origin(64))
+    let shifted = if reversed { f.push(.Add, 1, [bias, x], 0, f.one_origin(65)) }
+        else { f.push(.Sub, 1, [x, bias], 0, f.one_origin(65)) }
+    let bound_bits = if reversed { 4u64 } else if kind == .Large { 8u64 } else { 3u64 }
+    let bound = f.literal(1, bound_bits, f.one_origin(66))
+    let compare = f.push(if kind == .Signed { .SignedLessEqual } else { .LessEqual }, 1,
+        if reversed { [bound, shifted] } else { [shifted, bound] }, 0, f.one_origin(67))
+
+    let next = gutted.ir.BlockId { index: 1 }
+    let equal = gutted.ir.BlockId { index: 2 }
+    let group = gutted.ir.BlockId { index: 3 }
+    let single = gutted.ir.BlockId { index: 4 }
+    let fallback = gutted.ir.BlockId { index: 5 }
+    let split = kind is .CommonDefault | .DifferentDefaults
+    let by_value = f.literal(1, if kind == .Overlap { 42u64 } else { 90u64 }, gutted.ir.NOWHERE)
+    let equality = f.push(.Eq, 1, [x, by_value], 0, f.one_origin(72))
+    f.blocks.push(.{ end: .Branch { condition: compare, yes: if reversed { next } else { group }, no: if reversed { group } else { next } },
+        end_origin: f.one_origin(68) })
+    if split {
+        let half = f.literal(1, 128, gutted.ir.NOWHERE)
+        let small = f.push(.Less, 1, [x, half], 0, f.one_origin(70))
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: small, yes: equal, no: fallback }, end_origin: f.one_origin(71) })
+        f.blocks.push(.{ before: [next], end: .Branch { condition: equality, yes: single, no: fallback }, end_origin: f.one_origin(73) })
+    } else {
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: equality, yes: single, no: fallback }, end_origin: f.one_origin(73) })
+        f.blocks.push(gutted.ir.Block {})
+    }
+
+    let marker = f.literal(1, 17, f.one_origin(76))
+    let store = f.push(.Store, 0, [port, marker], 0, f.one_origin(76))
+    f.mark_volatile(store)
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [store], end: .Jump(fallback) })
+    let one_case = f.literal(1, 91, gutted.ir.NOWHERE)
+    f.blocks.push(.{ before: [if split { equal } else { next }], end: .Return { value: .Some(one_case) } })
+    let from_group = f.literal(1, 21, gutted.ir.NOWHERE)
+    let from_default = f.literal(1, 39, gutted.ir.NOWHERE)
+    let from_large = if kind == .DifferentDefaults { f.literal(1, 97, gutted.ir.NOWHERE) } else { from_default }
+    let incoming: Vec<gutted.ir.ValueId> = if split { [from_group, from_large, from_default] } else { [from_group, from_default] }
+    let result = f.push(.Phi, 1, incoming, 0, gutted.ir.NOWHERE)
+    f.blocks.push(.{ before: if split { [group, next, equal] } else { [group, next] }, phis: [result], end: .Return { value: .Some(result) } })
+    f
+}
+
+test "comparison switch expands a bounded range and preserves the default phi and volatile trace" {
+    for kind in [RangeCaseFixture.Inclusive, .Reversed, .CommonDefault] {
+        let original = range_case_fixture(kind)
+        assert original.faults() == []
+        let f = original.clone()
+        comparison_switches(mut f)
+        assert f.faults() == []
+        let .Switch { index, table, other } = f.blocks[0].end else { fail NotFound {} }
+        let group = gutted.ir.BlockId { index: 3 }
+        let single = gutted.ir.BlockId { index: 4 }
+        assert f.width(index) == 1 && f.op(index) == .Input && other.index == 5
+        assert f.tables[table].values == [40, 41, 42, 43, 90]
+        assert f.tables[table].targets == [group, group, group, group, single]
+        assert f.blocks[group.index].end == .Jump(other)
+        let fallback = f.blocks[other.index]
+        assert fallback.before == [group, gutted.ir.ENTRY]
+        assert [f.constant(arg) for arg in f.args(fallback.phis[0])] == [.Some(21u64), .Some(39u64)]
+        let origins: Vec<u64> = if kind == .CommonDefault { [64, 65, 66, 67, 68, 70, 71, 72, 73] } else { [64, 65, 66, 67, 68, 72, 73] }
+        assert f.addresses(f.blocks[0].end_origin) == origins
+
+        for value in 0u64..256 {
+            let before = gutted.ir.World.new()
+            let after = gutted.ir.World.new()
+            before.trace_limit = 2
+            after.trace_limit = 2
+            let matched = 40 <= value && value <= 43
+            let expected = if matched { 21u64 } else if value == 90 { 91u64 } else { 39u64 }
+            assert original.run([value, 0x4000], mut before, 8) == .Returned(.Some(expected))
+            assert f.run([value, 0x4000], mut after, 8) == .Returned(.Some(expected))
+            assert before.trace == after.trace && after.trace.len() == if matched { 1 } else { 0 }
+            if matched { assert after.trace[0].access == .Volatile && after.trace[0].instruction == .Some(76) }
+        }
+    }
+}
+
+test "comparison switch keeps signed wrapping overlapping and incompatible default ranges as tests" {
+    for kind in [RangeCaseFixture.Signed, .Wrapped, .Overlap, .Large, .DifferentDefaults] {
+        let f = range_case_fixture(kind)
+        assert f.faults() == []
+        let blocks = f.blocks.clone()
+        comparison_switches(mut f)
+        assert f.faults() == [] && f.tables.is_empty() && f.blocks == blocks
+    }
+}
+
+test "comparison switch prints the bounded labels over one case body" {
+    let f = range_case_fixture(.Inclusive)
+    comparison_switches(mut f)
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    let byte = gutted.model.Type.Integer { size: 1, signed: false }
+    says(mut program, "debug", 0, [
+        .Prototype { at: at(64), prototype: .{ result: byte.clone(), parameters: [
+            .{ name: "selector", of: byte.clone() }, .{ name: "port", of: .Pointer(.Volatile(move byte)) },
+        ] } },
+    ])
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+    let at = tree.body.find_index({ id => tree.statements[id.index] is .Switch { .. } }) ?? fail NotFound {}
+    let .Switch { cases, .. } = tree.statements[tree.body[at].index] else { fail NotFound {} }
+    assert cases.any({ arm => arm.values == [40, 41, 42, 43] })
+    assert cases.any({ arm => arm.values == [90] }) && cases.any({ arm => arm.values.is_empty() })
+    let shown = tree.write_c(source)
+    assert shown.text.contains("switch (selector)")
+    for label in ["case 40:", "case 41:", "case 42:", "case 43:", "case 90:", "default:"] { assert shown.text.count(label) == 1 }
+    let effect = source_find_token(shown, "17", .Number) ?? fail NotFound {}
+    assert effect.at == .Some(gutted.model.Address.new(76))
+    assert source_find_token(shown, "17", .Number, 1).is_none()
+}
