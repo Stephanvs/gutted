@@ -8,8 +8,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 53 | 46 |
-| [x86-64 instructions](#x86-64-instructions) | 9 | 14 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 54 | 47 |
+| [x86-64 instructions](#x86-64-instructions) | 10 | 15 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 14 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
@@ -150,6 +150,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [split-memory-access](features.tsv#L136) | [Splits one typed array fill and restores the original render](../../core/decompile/source_memory_access_tests.blood#L34) | One ordinary store in retained source |
 | [split-memory-access](features.tsv#L136) | [Keeps expanded assignments inside the original control-flow arm](../../core/decompile/source_memory_access_tests.blood#L76) | Unbraced statement body |
 | [split-memory-access](features.tsv#L136) | **Refused** [Rejects ambiguous or volatile stores and failed reprints](../../core/decompile/source_memory_access_tests.blood#L90) | Single-site array fill display |
+| [containing-record](features.tsv#L127) | [Shows the owning record for an exact member pointer subtraction](../../core/decompile/containing_record_tests.blood#L63) | Opt-in view with original pointer width and qualification |
+| [containing-record](features.tsv#L127) | [Links the parent and field names to the checked declaration](../../core/decompile/containing_record_tests.blood#L93) | Proven scalar member offset |
+| [containing-record](features.tsv#L127) | **Refused** [Retains subtraction for ambiguous members and type mismatches](../../core/decompile/containing_record_tests.blood#L108) | Owner and member layout proof |
 
 ## x86-64 instructions
 
@@ -199,6 +202,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-sse](features.tsv#L206) | [Rounds signed products and preserves the wrap at two minimum operands](../../tools/decompile_x86_rounded_word_product_tests.blood#L3) | Legacy SSSE3 XMM register and memory forms |
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, rounded products and mismatched zero extension](../../core/decompile/x86_vex_high_product_tests.blood#L54) | VEX high product rule |
 | [intrinsics-avx](features.tsv#L208) | [Lifts high word products with aliases and independent 128-bit lanes](../../tools/decompile_x86_vpmul_high_tests.blood#L16) | VEX XMM and YMM register forms and XMM memory |
+| [inline-function](features.tsv#L165) | [Displays a proved two-register helper as unsigned arithmetic and preserves the call in IR](../../tools/decompile_inline_function_tests.blood#L70) | System V direct calls with simple arguments |
+| [inline-function](features.tsv#L165) | **Refused** [Keeps calls with untrusted bodies or effectful arguments](../../tools/decompile_inline_function_tests.blood#L139) | System V register-only helper proof |
 
 ## Linux x86-64
 

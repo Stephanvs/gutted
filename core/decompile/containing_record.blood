@@ -1,0 +1,95 @@
+namespace gutted.decompile
+
+priv const CONTAINING_RECORD_NAME: str = "CONTAINING_RECORD"
+priv const CONTAINING_RECORD_DEFINE: str = "#define CONTAINING_RECORD(p, type, field) ((type *)((__UINTPTR_TYPE__)(p) - (__UINTPTR_TYPE__)__builtin_offsetof(type, field)))"
+
+priv struct ContainingRecordUse {
+    result: ExpressionId
+    pointer: ExpressionId
+    field: str
+    operation: gutted.ir.ValueId
+}
+
+priv fn container_displacement(f: gutted.ir.Function, id: gutted.ir.ValueId, width: u8) -> Option<(gutted.ir.ValueId, u64)> {
+    let op = f.op(id)
+    if !(op is .Add | .Sub) || f.width(id) != width || f.args(id).len() != 2 { return .None }
+    let left = f.arg(id, 0)
+    let right = f.arg(id, 1)
+    let (input, offset) = if op is .Add && f.op(left) is .Constant { (right, left) } else { (left, right) }
+    if f.op(input) != .Input || f.width(input) != width || f.width(offset) != width { return .None }
+    let delta = gutted.ir.signed(f.constant(offset)?, width)
+    if op is .Sub && delta > 0 { return .Some((input, delta.to_u64())) }
+    if op is .Add && delta < 0 { return .Some((input, 0u64.wrapping_sub(delta.to_u64()))) }
+    .None
+}
+
+priv fn container_operand(tree: Tree, original: ExpressionId) -> Option<ExpressionId> {
+    let id = original
+    for _ in 0..4 {
+        let .Cast(inner) = tree.expressions[id.index].form else { return .Some(id) }
+        id = inner
+    }
+    .None
+}
+
+priv fn container_pointer(tree: Tree, result: ExpressionId, expected: VariableId) -> Option<ExpressionId> {
+    let arithmetic = container_operand(tree, result)?
+    let .Binary { operator, left, right } = tree.expressions[arithmetic.index].form else { return .None }
+    if !(operator is .Add | .Subtract) { return .None }
+    let pointer = container_operand(tree, left)?
+    let offset = container_operand(tree, right)?
+    if tree.expressions[pointer.index].form is .Variable(variable) && variable == expected &&
+        tree.expressions[offset.index].form is .Number(_) { return .Some(pointer) }
+    if operator is .Add && tree.expressions[offset.index].form is .Variable(variable) && variable == expected &&
+        tree.expressions[pointer.index].form is .Number(_) { return .Some(offset) }
+    .None
+}
+
+/// An independently declared parameter and result identify the input and the container.
+/// Keep the original arithmetic under the typed return for the ordinary C view.
+priv fn recover_containing_record(
+    mut lens: gutted.model.Lens, mut tree: Tree, f: gutted.ir.Function,
+    parameters: [(gutted.ir.ValueId, CType)], target: gutted.types.Target,
+) -> Option<()> {
+    let width = target.pointer
+    if !(width is 4 | 8) || !tree.result.is_void_pointer() || tree.result.size() != width
+        || f.blocks.len() != 1 || !f.blocks[0].effects.is_empty() || tree.body.len() != 1 { return .None }
+    let .Return { value: .Some(operation) } = f.blocks[0].end else { return .None }
+    let statement = tree.body[0]
+    let .Return(.Some(result)) = tree.statements[statement.index] else { return .None }
+    let (input, displacement) = container_displacement(f, operation, width)?
+    let parameter = parameters.find_index({ slot => slot.0 == input })?
+    let variable = tree.parameters.get_cloned(parameter)?
+    let pointer = container_pointer(tree, result, variable)?
+    if tree.name == CONTAINING_RECORD_NAME || tree.variables.any({ v => v.name == CONTAINING_RECORD_NAME })
+        || tree.enum_symbols.any({ symbol => symbol.name == CONTAINING_RECORD_NAME }) || lens.is_exhausted() { return .None }
+    let origin = f.values[operation.index].source_origin()
+    if f.first_address(origin).is_none() { return .None }
+
+    let (signature, strength) = lens.prototype_declaration_at(gutted.model.Address.new(f.address))?
+    if !authoritative_declaration(strength) || signature.variadic || lens.is_exhausted() { return .None }
+    let .Pointer(owner) = signature.result else { return .None }
+    let read_only = owner is .Const(_)
+    let container = if owner is .Const(inner) { inner } else { owner }
+    let .Named(tag) = container else { return .None }
+    if parameter >= signature.parameters.len() { return .None }
+    let raw = signature.parameters[parameter].of
+    let .Pointer(reached) = raw else { return .None }
+    let scalar = if reached is .Const(inner) { inner } else { reached }
+    if !global_scalar(scalar) { return .None }
+    let original = signature_type(raw, width)
+    if tree.type_of(pointer) != original { return .None }
+    let checked = checked_scalar_member(mut lens, target, tag, displacement)?
+    if checked.qualified_fields || original != checked.pointer.qualified(read_only) || lens.is_exhausted() { return .None }
+    if tree.records.any({ record => record.name == checked.record.name || record.declaration == .Some(tag) }) { return .None }
+
+    let record = tree.records.len().to_u32()
+    let CheckedScalarMember { record: declaration, name, .. } = move checked
+    tree.records.push(move declaration)
+    let of = CType { base: .Record(record), stars: 1, pointer_size: width, points_to_const: read_only }
+    let typed = tree.express(.Cast(result), of, origin)
+    tree.statements[statement.index] = .Return(.Some(typed))
+    tree.result = of
+    tree.containing_record = .Some(.{ result: typed, pointer, field: move name, operation })
+    .Some(())
+}

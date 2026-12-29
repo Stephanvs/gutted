@@ -563,11 +563,15 @@ A loop can test a remaining count while a separate counter decides when to take 
 
 Use `Decompiler.set_optimizations` to change `fold_branchless_idioms`, `substitute_byte_operations` or `fold_read_only_scalars` on one engine. The defaults enable all three. For example, disabling the last option leaves a load from a constant pool visible in C. The byte-operation option controls recovery of scans, fills, copies and buffer initializers.
 
+Set [`Decompiler.inline_function`](../../core/decompile/source_inline_function.blood) to the address of a small System V x86-64 helper to see the expression at its direct call sites. The initial proof covers an unsigned 32- or 64-bit addition, subtraction or XOR of two register parameters. It requires a trusted declaration, a register-only body and simple arguments. The executable IR and the call’s source links stay intact. Set the option to `.None` to show the call again.
+
 Three additional `OptimizationSwitches` are off by default. On System V x86-64, `split_combined_fields` can show one constant store as assignments to [adjacent unsigned fields](../../core/decompile/split_scalar_fields_tests.blood). `split_combined_elements` can do the same for [integer array elements](../../core/decompile/split_array_store_tests.blood) in a declared record. Both require complete, writable fields or elements and use the target byte order. The IR retains one store. The displayed C has several writes, so leave these options off when the number of observable writes matters.
 
 Use [`split_combined_copies`](../../core/decompile/split_array_copy_tests.blood) to show a transfer between two disjoint ranges of one declared array as individual element assignments. Gutted evaluates the base once. The IR retains the original load and store. A copy with possible overlap keeps its original form.
 
 For a single typed array fill, call [`select_memory_access`](../../core/decompile/source_memory_access.blood) at its byte offset in the rendered source. Pass the selection to `set_memory_access_split(selected, true)` to show each element assignment. Select the new block and pass `false` to undo. Other fills keep their original spelling. The executable IR still has one store. Volatile or shared stores are ineligible.
+
+Set [`Style.containing_records`](../../core/decompile/containing_record.blood) to show `CONTAINING_RECORD(p, struct Owner, field)` when a return subtracts the exact field offset from a pointer to a scalar member. The function declaration and checked layout must agree on the parent, field type and qualification. The emitted macro evaluates `p` once. Disable the option to restore the arithmetic.
 
 Set `Decompiler.output_limit` to `.Some(bytes)` to bound the UTF-8 output of one C render. Raw, aligned and wrapped text must each fit. The limit also bounds span counts, comment preparation and source scans. If rendering runs out of space, the result contains a diagnostic and no partial text, spans or syntax rows. The default `.None` leaves rendering uncapped. The limit does not bound the memory needed for the initial analysis or for serializing a result.
 
