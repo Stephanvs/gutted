@@ -26,8 +26,14 @@ priv fn windows_i386_leaf_declaration(
 @derive(Copy, Eq)
 priv enum WindowsI386Frame { Start, Pushed, Established, Restored, Frameless }
 
-/// Each permitted instruction preserves ESP except for the matched frame save and restore.
-/// The near return consumes one return address and any arguments the callee must remove.
+@derive(Copy)
+priv struct WindowsI386Saves {
+    slots: [u8; 3]
+    count: u64
+    registers: u8
+}
+
+/// Only the matched frame and nonvolatile saves may change ESP before the near return.
 priv fn windows_i386_leaf(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, mode: LiftMode, bound: BoundSignature, abi: WindowsI386Abi,
 ) -> bool {
@@ -49,7 +55,8 @@ priv fn windows_i386_leaf(
     let initialized: u8 = if register_words == 2 { 6 } else if register_words == 1 { 2 } else { 0 }
     let tested_eax = false
     let branched = false
-    let alternative: Option<(u64, WindowsI386Frame, u8)> = .None
+    let saves = WindowsI386Saves { slots: [0; 3], count: 0, registers: 0 }
+    let alternative: Option<(u64, WindowsI386Frame, WindowsI386Saves, u8)> = .None
     let covered: Set<u64> = Set.new()
     let end = address
     let bytes: [u8; 15] = [0; 15]
@@ -75,10 +82,12 @@ priv fn windows_i386_leaf(
             let bare = code == b"\xc3" && (abi == .Cdecl || stack_words == 0)
             let callee_pop = abi != .Cdecl && code.len() == 3 && code[0] == 0xc2 &&
                 (code[1].to_u64() | code[2].to_u64() << 8) == 4 * stack_words
-            if !(bare || callee_pop) || !eax || !(frame is .Frameless | .Restored) || flow.next.is_some() || !targets.is_empty() { return false }
-            if alternative is .Some((target, saved_frame, saved_registers)) {
+            if !(bare || callee_pop) || !eax || saves.count != 0 || !(frame is .Frameless | .Restored) ||
+                flow.next.is_some() || !targets.is_empty() { return false }
+            if alternative is .Some((target, saved_frame, active_saves, saved_registers)) {
                 at = target
                 frame = saved_frame
+                saves = active_saves
                 initialized = saved_registers
                 tested_eax = false
                 alternative = .None
@@ -95,7 +104,7 @@ priv fn windows_i386_leaf(
             let target = next + code[1].to_u64()
             if target > std.u32.MAX.to_u64() || targets[0].space != p.code_space() || targets[0].offset != target ||
                 outside_lifted_function(mode, mut lens, address, target) { return false }
-            alternative = .Some((target, frame, initialized))
+            alternative = .Some((target, frame, saves, initialized))
             branched = true
             tested_eax = false
             at = next
@@ -108,19 +117,37 @@ priv fn windows_i386_leaf(
         } else if frame == .Pushed && (code == b"\x89\xe5" || code == b"\x8b\xec") {
             frame = .Established
         } else if frame == .Established && code == b"\x5d" {
+            if saves.count != 0 { return false }
             frame = .Restored
         } else {
             if frame == .Start { frame = .Frameless }
             if !(frame is .Frameless | .Established) { return false }
-            if abi != .Cdecl && code == b"\x85\xc0" {
+            let saved_bytes = 4 * saves.count
+            if abi != .Cdecl && code.len() == 1 && (code[0] is 0x53 | 0x56 | 0x57 | 0x5b | 0x5e | 0x5f) {
+                let register = 1u8 << (code[0] & 7)
+                if code[0] < 0x58 {
+                    if saves.count == 3 || saves.registers & register != 0 { return false }
+                    saves.slots[saves.count] = register
+                    saves.count += 1
+                    saves.registers |= register
+                } else {
+                    if saves.count == 0 || saves.slots[saves.count - 1] != register { return false }
+                    saves.count -= 1
+                    saves.registers &= ~register
+                    // The restored caller value is not a declared input.
+                    initialized &= ~register
+                }
+            } else if abi != .Cdecl && code == b"\x85\xc0" {
                 if !eax { return false }
                 tested_eax = true
-            } else if register_abi && windows_i386_scratch_instruction(code, initialized) is .Some(after) {
+            } else if (register_abi || saves.registers != 0) &&
+                windows_i386_scratch_instruction(code, initialized, saves.registers, register_abi) is .Some(after) {
                 initialized = after
-            } else if register_abi && windows_i386_stack_extension(code, frame == .Established, payloads) is .Some(target) {
+            } else if register_abi &&
+                windows_i386_stack_extension(code, frame == .Established, payloads, saved_bytes) is .Some(target) {
                 initialized |= target
             } else {
-                if !windows_i386_eax_instruction(code, frame == .Established, eax, payloads, initialized) &&
+                if !windows_i386_eax_instruction(code, frame == .Established, eax, payloads, initialized, saved_bytes) &&
                     !(eax && windows_i386_eax_immediate(p, mut instruction, code)) { return false }
                 initialized |= 1
             }
@@ -172,7 +199,9 @@ priv fn windows_i386_eax_immediate(p: gutted.processors.Processor, mut instructi
     written
 }
 
-priv fn windows_i386_eax_instruction(code: [u8], framed: bool, eax: bool, payloads: [u8], initialized: u8) -> bool {
+priv fn windows_i386_eax_instruction(
+    code: [u8], framed: bool, eax: bool, payloads: [u8], initialized: u8, saved_bytes: u64,
+) -> bool {
     // MOV EAX, imm32 and XOR EAX, EAX both define the full result without an input.
     if code.len() == 5 && code[0] == 0xb8 || code == b"\x31\xc0" || code == b"\x33\xc0" { return true }
     if code == b"\x0f\xc8" { return eax }
@@ -185,6 +214,6 @@ priv fn windows_i386_eax_instruction(code: [u8], framed: bool, eax: bool, payloa
     if rest == b"\xc1" { return initialized & 2 != 0 }
     if rest == b"\xc2" { return initialized & 4 != 0 }
     if rest.is_empty() || rest[0] & 0x38 != 0 { return false }
-    let slot = windows_i386_leaf_stack_slot(rest, framed, payloads.len()) ?? return false
+    let slot = windows_i386_leaf_stack_slot(rest, framed, payloads.len(), saved_bytes) ?? return false
     payloads[slot] == 4
 }

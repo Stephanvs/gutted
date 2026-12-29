@@ -17,9 +17,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Apple Silicon](#apple-silicon) | 7 | 7 |
 | [Linux ARM64](#linux-arm64) | 14 | 16 |
 | [Windows ARM64](#windows-arm64) | 7 | 12 |
-| [Linux i386](#linux-i386) | 9 | 16 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 9 |
-| [Linux ARM32](#linux-arm32) | 11 | 18 |
+| [Linux i386](#linux-i386) | 9 | 18 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 10 |
+| [Linux ARM32](#linux-arm32) | 11 | 21 |
 
 ## Shared analysis and rendering
 
@@ -571,6 +571,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Retains the first call result as an input to the next call](../../tools/decompile_i386_reused_slots_tests.blood#L194) | Reused i386 argument slot |
 | [extended-floats](features.tsv#L199) | [Shows exact floating products of narrow signed integers](../../tools/decompile_i386_x87_integer_product_tests.blood#L43) | Proved x87 significand bounds |
 | [extended-floats](features.tsv#L199) | **Refused** [Keeps extended products for wider operands or observed extended storage](../../tools/decompile_i386_x87_integer_product_tests.blood#L69) | x87 product proof |
+| [parameter-recovery](features.tsv#L150) | [Retains observable reads while reusing different numbers of outgoing words](../../core/decompile/i386_mixed_reuse_tests.blood#L33) | Two calls with fresh stores |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Declines reuse when every call consumes only one word](../../core/decompile/i386_mixed_reuse_tests.blood#L74) | Mixed i386 stack arguments |
+| [parameter-recovery](features.tsv#L150) | [Reuses the outgoing area for calls of different arities](../../tools/decompile_i386_mixed_reuse_tests.blood#L71) | One to four words per call |
+| [float-sign-idioms](features.tsv#L90) | [Applies a shared x87 sign operation after exact return paths merge](../../tools/decompile_i386_x87_shared_sign_tests.blood#L45) | FCHS and FABS |
+| [float-sign-idioms](features.tsv#L90) | **Refused** [Keeps extended precision for a mismatched input or an observable ten-byte store](../../tools/decompile_i386_x87_shared_sign_tests.blood#L73) | Shared x87 sign operations |
 
 ## Windows x86 (32-bit)
 
@@ -599,6 +604,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-x86](features.tsv#L223) | [Recovers arithmetic over initialized fastcall scratch registers](../../core/requests/windows_i386_scratch_arithmetic_machine_tests.blood#L3) | Full-width PE32 operations and exact return cleanup |
 | [target-x86](features.tsv#L223) | [Uses a thiscall receiver with an extended argument byte](../../core/requests/windows_i386_scratch_arithmetic_machine_tests.blood#L18) | Declared PE32 leaf |
 | [target-x86](features.tsv#L223) | **Refused** [Declines uninitialized operands and values missing on one path](../../core/requests/windows_i386_scratch_arithmetic_machine_tests.blood#L34) | PE32 register arithmetic proof |
+| [parameter-recovery](features.tsv#L150) | [Preserves the thiscall receiver in a saved register](../../core/requests/windows_i386_saved_register_machine_tests.blood#L3) | Integer leaves with a stack argument |
+| [parameter-recovery](features.tsv#L150) | [Resolves stdcall stack arguments after register saves](../../core/requests/windows_i386_saved_register_machine_tests.blood#L19) | With and without a frame pointer |
+| [parameter-recovery](features.tsv#L150) | [Checks fastcall register restores on both return paths](../../core/requests/windows_i386_saved_register_machine_tests.blood#L37) | Saved integer registers |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects unbalanced restores and uninitialized register reads](../../core/requests/windows_i386_saved_register_machine_tests.blood#L54) | Saved EBX, ESI and EDI |
 
 ## Linux ARM32
 
@@ -655,6 +664,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [indirect-return](features.tsv#L29) | [Returns through a shared branch after independent link reloads](../../tools/decompile_thumb_return_link_tests.blood#L495) | Thumb BX r12 and balanced stack paths |
 | [indirect-return](features.tsv#L29) | **Refused** [Rejects a shared branch with an uncertain reload or unbalanced stack](../../tools/decompile_thumb_return_link_tests.blood#L524) | Thumb shared return proof |
 | [float-expressions](features.tsv#L194) | [Converts signed 32-bit integers to exact binary64 values](../../tools/decompile_arm32_signed_conversion_tests.blood#L3) | A32 and unpredicated Thumb VCVT under base and VFP conventions |
+| [parameter-recovery](features.tsv#L150) | [Accepts different correctly extended narrow values at a branch join](../../tools/decompile_arm32_joined_register_call_tests.blood#L60) | A32 direct call |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects a branch with the wrong extension](../../tools/decompile_arm32_joined_register_call_tests.blood#L70) | Narrow A32 register arguments |
+| [indirect-return](features.tsv#L29) | [Follows a Thumb return through r12 after preserving the link in r4](../../tools/decompile_thumb_return_link_tests.blood#L631) | BLX to an A32 leaf |
+| [indirect-return](features.tsv#L29) | **Refused** [Rejects clobbered links and unbalanced frames](../../tools/decompile_thumb_return_link_tests.blood#L658) | Thumb link in r4 |
+| [indirect-return](features.tsv#L29) | **Refused** [Rejects conditional exits and conflicting instruction modes](../../tools/decompile_thumb_return_link_tests.blood#L676) | Thumb BLX return through r12 |
 
 ## Reproduce the checks
 
