@@ -1793,6 +1793,8 @@ class Gutted(CliClient):
         functions: Sequence[str] = (),
         *,
         callees: bool = False,
+        bookmark_group: str | None = None,
+        globals: bool = False,
         bookmarks: bool = False,
         coverage: bool = False,
         types: bool = False,
@@ -1838,6 +1840,10 @@ class Gutted(CliClient):
             '    Names or addresses, in order (default all functions)\n'
             'callees\n'
             '    Include local functions called by the selection, callees first\n'
+            'bookmark_group\n'
+            '    Export only functions whose entry bookmark has this exact group\n'
+            'globals\n'
+            '    Declare referenced globals before the selected C functions\n'
             'bookmarks\n'
             '    Include project bookmarks in the HTML report\n'
             'coverage\n'
@@ -1913,6 +1919,8 @@ class Gutted(CliClient):
             ),
             options=(
                 ('callees', 'bool', callees),
+                ('bookmark_group', 'Option<str>', bookmark_group),
+                ('globals', 'bool', globals),
                 ('bookmarks', 'bool', bookmarks),
                 ('coverage', 'bool', coverage),
                 ('types', 'bool', types),
