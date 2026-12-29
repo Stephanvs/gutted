@@ -1,7 +1,7 @@
 namespace gutted.decompile
 
 @derive(Copy, Eq)
-priv enum BranchCounterLoopFixture { Local, Escapes, SkipStep, StoresCounter }
+priv enum BranchCounterLoopFixture { Local, Escapes, SkipStep, StoresCounter, TwoTests, TwoTestsWithVariable }
 
 priv fn branch_counter_fixture(kind: BranchCounterLoopFixture) -> (Tree, gutted.ir.Function) {
     let f = gutted.ir.Function.new(0x20)
@@ -15,10 +15,20 @@ priv fn branch_counter_fixture(kind: BranchCounterLoopFixture) -> (Tree, gutted.
     let more = f.push(.Ne, 1, [remaining, zero], 0, f.one_origin(0x28))
     let bypass = f.push(.Eq, 1, [remaining, two], 0, f.one_origin(0x30))
     let hit = f.push(.Eq, 1, [iteration, two], 0, f.one_origin(0x38))
+    let two_tests = kind is .TwoTests | .TwoTestsWithVariable
+    let threshold = if kind == .TwoTestsWithVariable { iteration } else { one }
+    let ready = f.push(.Eq, 1, [remaining, threshold], 0, f.one_origin(0x3a))
     let marker = f.literal(4, 17, f.one_origin(0x40))
-    let payload = if kind == .StoresCounter { f.push(.Add, 4, [iteration, marker], 0, f.one_origin(0x40)) } else { marker }
+    let effects: Vec<gutted.ir.ValueId> = []
+    let payload = if two_tests {
+        let read = f.push(.Load, 4, [out], 0, f.one_origin(0x3c))
+        f.mark_volatile(read)
+        effects.push(read)
+        f.push(.Add, 4, [read, marker], 0, f.one_origin(0x40))
+    } else if kind == .StoresCounter { f.push(.Add, 4, [iteration, marker], 0, f.one_origin(0x40)) } else { marker }
     let write = f.push(.Store, 0, [out, payload], 0, f.one_origin(0x40))
     f.mark_volatile(write)
+    effects.push(write)
     let fewer = f.push(.Sub, 4, [remaining, one], 0, f.one_origin(0x44))
     let next = f.push(.Add, 4, [iteration, one], 0, f.one_origin(0x48))
     let head = gutted.ir.BlockId { index: 1 }
@@ -39,21 +49,30 @@ priv fn branch_counter_fixture(kind: BranchCounterLoopFixture) -> (Tree, gutted.
     f.blocks.push(.{ end: .Jump(head) })
     f.blocks.push(.{ before: if bypass_step { [gutted.ir.ENTRY, step, skip] } else { [gutted.ir.ENTRY, step] },
         phis: [remaining, iteration], end: .Branch { condition: more, yes: dispatch, no: done } })
-    f.blocks.push(.{ before: [head], end: if bypass_step { .Branch { condition: bypass, yes: skip, no: check } } else { .Jump(check) } })
-    f.blocks.push(.{ before: [dispatch], end: .Branch { condition: hit, yes: record, no: step } })
-    f.blocks.push(.{ before: [check], effects: [write], end: .Jump(step) })
-    f.blocks.push(.{ before: [check, record], end: .Jump(head) })
+    f.blocks.push(.{ before: [head], end: if bypass_step { .Branch { condition: bypass, yes: skip, no: check } }
+        else if two_tests { .Branch { condition: hit, yes: check, no: step } } else { .Jump(check) } })
+    f.blocks.push(.{ before: [dispatch], end: .Branch { condition: if two_tests { ready } else { hit }, yes: record, no: step } })
+    f.blocks.push(.{ before: [check], effects: move effects, end: .Jump(step) })
+    f.blocks.push(.{ before: if two_tests { [dispatch, check, record] } else { [check, record] }, end: .Jump(head) })
     f.blocks.push(.{ before: [head], end: .Return { value: .Some(if kind == .Escapes { iteration } else { zero }) } })
     if bypass_step { f.blocks.push(.{ before: [dispatch], end: .Jump(head) }) }
     assert f.faults() == []
 
-    for iterations in [0u64, 3] {
+    let counts: Vec<u64> = if two_tests { [0, 2, 3, 4] } else { [0, 3] }
+    for iterations in counts {
         let world = gutted.ir.World.new()
+        if two_tests { world.store(0x4000, 4, 5) }
         world.trace_limit = 4
         let expected = if kind == .Escapes { iterations } else { 0u64 }
         assert f.run([iterations, 0x4000], mut world, 32) == .Returned(.Some(expected))
-        let markers: Vec<u64> = if iterations == 3 && !bypass_step { [if kind == .StoresCounter { 19u64 } else { 17u64 }] } else { [] }
-        assert [event.value.low for event in world.trace] == markers
+        let trace: Vec<(gutted.ir.Op, u64)> = if two_tests {
+            let successful = if kind == .TwoTestsWithVariable { 4u64 } else { 3u64 }
+            if iterations == successful { [(.Load, 5u64), (.Store, 22)] } else { [] }
+        } else if iterations == 3 && !bypass_step {
+            [(.Store, if kind == .StoresCounter { 19u64 } else { 17u64 })]
+        } else { [] }
+        assert [(event.op, event.value.low) for event in world.trace] == trace
+        assert world.trace.all({ event => event.address == 0x4000 && event.width == 4 && event.access == .Volatile })
     }
     let word = gutted.model.Type.Integer { size: 4, signed: false }
     let program = gutted.model.Program.new([], [("debug", .Debug)])
@@ -78,6 +97,32 @@ test "a branch-local iteration counter is recovered in an independently controll
     let increment = source_find_token(text, "++", .Punctuation) ?? fail NotFound {}
     let marker = source_find_token(text, "17", .Number) ?? fail NotFound {}
     assert header.to < increment.from && increment.to < branch.from && branch.to < marker.from
+    assert increment.at == .Some(at(0x48)) && marker.at == .Some(at(0x40))
+}
+
+test "branch-counter for recovery accepts a short-circuit conjunction of body checks" {
+    let (tree, source) = branch_counter_fixture(.TwoTests)
+    let loop_at = tree.body.find_index({ id => tree.statements[id.index] is .For { .. } }) ?? fail NotFound {}
+    let .For { first, condition, .. } = tree.statements[tree.body[loop_at].index] else { fail NotFound {} }
+    let .Declare { variable, .. } = tree.statements[first.index] else { fail NotFound {} }
+    assert !tree.mentions(condition, variable)
+    let text = tree.write_c(source)
+    let increment = source_find_token(text, "++", .Punctuation) ?? fail NotFound {}
+    let guard = source_find_token(text, "&&", .Punctuation) ?? fail NotFound {}
+    let marker = source_find_token(text, "17", .Number) ?? fail NotFound {}
+    assert increment.to < guard.from && guard.to < marker.from
+    assert increment.at == .Some(at(0x48)) && marker.at == .Some(at(0x40))
+}
+
+test "branch-counter for recovery rejects a variable comparison within a conjunction" {
+    let (tree, source) = branch_counter_fixture(.TwoTestsWithVariable)
+    let text = tree.write_c(source)
+    assert source_find_token(text, "for", .Keyword).is_none()
+    let header = source_find_token(text, "while", .Keyword) ?? fail NotFound {}
+    let guard = source_find_token(text, "&&", .Punctuation) ?? fail NotFound {}
+    let marker = source_find_token(text, "17", .Number) ?? fail NotFound {}
+    let increment = source_find_token(text, "++", .Punctuation) ?? fail NotFound {}
+    assert header.to < guard.from && guard.to < marker.from && marker.to < increment.from
     assert increment.at == .Some(at(0x48)) && marker.at == .Some(at(0x40))
 }
 

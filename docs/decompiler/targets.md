@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 32 | 12 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 38 | 20 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 7 |
-| [Linux x86-64](#linux-x86-64) | 19 | 9 |
+| [Linux x86-64](#linux-x86-64) | 21 | 10 |
 | [Windows x64](#windows-x64) | 9 | 8 |
 | [Intel macOS](#intel-macos) | 6 | 1 |
 | [ARM64 instructions](#arm64-instructions) | 5 | 5 |
@@ -61,9 +61,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bitfields](features.tsv#L133) | [Recovers a field update that preserves the low byte by truncation and extension](../../core/decompile/bitfield_normalized_store_tests.blood#L25) | Variable value in the high field |
 | [bitfields](features.tsv#L133) | [Recognizes a signed field isolated with a mask and extended with XOR and subtraction](../../core/decompile/signed_bitfield_bias_tests.blood#L19) | One contiguous field |
 | [undefined-values](features.tsv#L66) | [Distinguishes an unknown value from a register clobbered by a call](../../core/decompile/unknown_warning_tests.blood#L3) | Warnings for live values |
-| [for-loops](features.tsv#L176) | [Recovers a branch-local counter in a separately controlled loop](../../core/decompile/branch_counter_loop_tests.blood#L69) | Constructed control flow with a local counter |
-| [for-loops](features.tsv#L176) | **Refused** [Keeps the original loop when the counter escapes or its step can be bypassed](../../core/decompile/branch_counter_loop_tests.blood#L84) | Two guarded cases |
-| [for-loops](features.tsv#L176) | **Refused** [Keeps a loop whose counter feeds a volatile store](../../core/decompile/branch_counter_loop_tests.blood#L96) | Volatile effect in the loop |
+| [for-loops](features.tsv#L176) | [Recovers a branch-local counter in a separately controlled loop](../../core/decompile/branch_counter_loop_tests.blood#L88) | Constructed control flow with a local counter |
+| [for-loops](features.tsv#L176) | **Refused** [Keeps the original loop when the counter escapes or its step can be bypassed](../../core/decompile/branch_counter_loop_tests.blood#L129) | Two guarded cases |
+| [for-loops](features.tsv#L176) | **Refused** [Keeps a loop whose counter feeds a volatile store](../../core/decompile/branch_counter_loop_tests.blood#L141) | Volatile effect in the loop |
 | [switch-case-cleanup](features.tsv#L190) | [Keeps an edge-specific phi copy before a shared switch tail](../../core/decompile/switch_split_copy_tests.blood#L3) | Constructed split dispatch with distinct effects |
 | [array-access](features.tsv#L130) | [Uses the declared integer element width for combined array writes](../../core/decompile/combined_array_writes_tests.blood#L121) | Requires a checked declared layout |
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves partial ranges, effects and uncertain declarations uncombined](../../core/decompile/combined_array_writes_tests.blood#L141) | Constructed source cases |
@@ -71,6 +71,26 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [inline-memory-operations](features.tsv#L85) | [Keeps both symbolic addresses in one overlap-safe transfer](../../core/decompile/combined_members_tests.blood#L125) | Different pointer arguments can overlap at runtime |
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Retains separate wide operations for a known partial overlap](../../core/decompile/combined_members_tests.blood#L136) | Known overlapping ranges |
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves combined transfers unrendered for partial ranges, qualifiers or unreliable layouts](../../core/decompile/combined_members_tests.blood#L185) | Requires checked source and destination ranges |
+| [divide-by-constant](features.tsv#L68) | [Recovers unsigned division by seven from a corrected reciprocal product](../../core/ir/corrected_unsigned_division_64_tests.blood#L33) | Constructed 64-bit IR |
+| [divide-by-constant](features.tsv#L68) | **Refused** [Rejects altered or truncated reciprocal terms](../../core/ir/corrected_unsigned_division_64_tests.blood#L67) | Constructed 64-bit IR |
+| [bitfields](features.tsv#L133) | [Recovers disjoint bitfield writes joined by XOR or addition](../../core/decompile/bitfield_disjoint_join_tests.blood#L26) | Checked field layout and disjoint masks |
+| [bitfields](features.tsv#L133) | **Refused** [Declines overlapping masks, other effects and volatile access](../../core/decompile/bitfield_disjoint_join_tests.blood#L44) | Constructed bitfield stores |
+| [switch-original-value](features.tsv#L186) | [Recovers bounded biased and signed switch selectors](../../core/decompile/switch_unscale_tests.blood#L131) | Tested byte selectors with bounded periods |
+| [switch-original-value](features.tsv#L186) | **Refused** [Keeps scaled form for wrapped keys and colliding selectors](../../core/decompile/switch_unscale_tests.blood#L165) | Unproven switch rebasing |
+| [inline-string-operations](features.tsv#L86) | [Recognizes bounded countdown byte scans with the zero bypass](../../core/decompile/inline_countdown_scan_tests.blood#L51) | Guarded single-byte scan |
+| [inline-string-operations](features.tsv#L86) | **Refused** [Declines unsafe guards, decrements, exits and memory effects](../../core/decompile/inline_countdown_scan_tests.blood#L89) | Constructed countdown loops |
+| [enum-constants](features.tsv#L137) | [Names complete flag combinations after narrowing or masking](../../core/decompile/enum_flag_display_tests.blood#L105) | Requires complete unambiguous declared flags |
+| [enum-constants](features.tsv#L137) | [Preserves a signed view of an unsigned byte mask](../../core/decompile/enum_flag_display_tests.blood#L136) | Tested one-byte flag projection |
+| [truncated-enums](features.tsv#L138) | [Names combined flags that remain visible after a narrowing cast](../../core/decompile/enum_flag_display_tests.blood#L105) | Distinct flags, with no lost high bits |
+| [branchless-conditions](features.tsv#L91) | [Recognizes a wrapping absolute value from a sign mask and a single sign bit](../../core/ir/mixed_sign_absolute_tests.blood#L29) | 32-bit and 64-bit integers including both signed minima |
+| [branchless-conditions](features.tsv#L91) | **Refused** [Keeps sums whose sign mask and sign bit disagree](../../core/ir/mixed_sign_absolute_tests.blood#L60) | Includes different source values and incorrect shift counts |
+| [variable-locations](features.tsv#L109) | [Reports a named load's stack offset, width and instruction at its definition](../../core/decompile/source_stack_access_tests.blood#L40) | Direct load surviving in this source render |
+| [variable-locations](features.tsv#L109) | **Refused** [Declines stale selections, merged origins and ambiguous load sites](../../core/decompile/source_stack_access_tests.blood#L49) | Requires a unique direct stack effect |
+| [for-loops](features.tsv#L176) | [Keeps a counter in the loop header across short-circuit body checks](../../core/decompile/branch_counter_loop_tests.blood#L103) | The counter is local and compared with a literal |
+| [for-loops](features.tsv#L176) | **Refused** [Keeps the separate update when a conjunct compares the counter with another variable](../../core/decompile/branch_counter_loop_tests.blood#L117) | Two guarded comparisons |
+| [ir-view-constant-origins](features.tsv#L10) | [Links an unchanged addend to its own defining instruction](../../core/decompile/source_add_literal_tests.blood#L3) | Merged, computed and negated literals receive no link |
+| [inline-memory-operations](features.tsv#L85) | [Copies 16 unaligned bytes from a fixed address into a local buffer with separate instruction links](../../core/decompile/wide_frame_copy_tests.blood#L28) | A single-use load immediately precedes the store |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Keeps volatile or shared reads and writes separated by another effect](../../core/decompile/wide_frame_copy_tests.blood#L47) | Also declines dynamic and wrapping source addresses |
 
 ## x86-64 instructions
 
@@ -102,6 +122,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Retains the fallback for unsupported widths or encodings](../../core/decompile/x86_vex_saturation_tests.blood#L50) | Includes YMM memory and EVEX forms |
 | [intrinsics-sse](features.tsv#L206) | [Packs signed words or doublewords with saturation](../../tools/decompile_x86_sse2_pack_tests.blood#L3) | Legacy SSE2 register and memory forms |
 | [intrinsics-sse](features.tsv#L206) | **Refused** [Leaves incompatible packed narrowing operations alone](../../tools/decompile_x86_sse2_pack_tests.blood#L104) | MMX, VEX, EVEX and PACKUSDW |
+| [divide-by-constant](features.tsv#L68) | [Recovers division by seven from the high half of a 64-bit product](../../core/decompile/x86_corrected_unsigned_division_64_machine_tests.blood#L3) | The neighboring multiplier leaves the original operations intact |
 
 ## Linux x86-64
 
@@ -159,6 +180,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [optimization-switches](features.tsv#L67) | [Toggles array fills and copies in both plain and interactive C output](../../tools/decompile_combined_transfer_machine_tests.blood#L186) | One engine renders each fixture with the option on, off and back on |
 | [unused-arguments](features.tsv#L156) | [Recomputes the callee name ranges after branch inversion](../../tools/decompile_unused_call_argument_tests.blood#L164) | Checks both marks against the new source capture |
 | [inline-memory-operations](features.tsv#L85) | [Preserves one shared read or repeats the load after a possibly aliasing store](../../tools/decompile_combined_transfer_machine_tests.blood#L266) | Access order and output distinguish the two cases |
+| [inline-string-operations](features.tsv#L86) | [Recovers a bounded scan from a decreasing byte count](../../tools/decompile_x64_countdown_scan_tests.blood#L3) | Checks zero length, early NUL, cap exit and a volatile alternative |
+| [bitfields](features.tsv#L133) | [Recovers an unsigned field when the mask removes sign extension bits](../../tools/decompile_sign_loaded_bitfield_tests.blood#L37) | Signed byte load followed by a mask |
+| [bitfields](features.tsv#L133) | [Assigns the declared field when XOR or addition joins disjoint masks](../../tools/decompile_disjoint_bitfield_tests.blood#L45) | Checked 32-bit storage layout |
+| [union-fields](features.tsv#L131) | [Selects the first field of a record array inside a union](../../tools/decompile_source_union_tests.blood#L247) | An explicitly chosen alternative at offset zero |
+| [union-fields](features.tsv#L131) | **Refused** [Rejects empty record arrays and arrays wider than the union](../../tools/decompile_source_union_tests.blood#L293) | Fixed element count and known layout |
+| [inline-memory-operations](features.tsv#L85) | [Keeps the source snapshot when two arrays alias](../../tools/decompile_x64_word_copy_tests.blood#L3) | An eight-byte transfer over two 32-bit elements |
 
 ## Windows x64
 

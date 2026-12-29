@@ -24,14 +24,14 @@ priv fn undo_division(mut b: Builder, op: Op, width: u8, args: [ValueId], origin
     }
 }
 
-/// Extract the high 32 bits of an unsigned 32-by-32 product. The second
-/// form is produced by x86-64 and AArch64 widening multiplies.
-priv fn corrected_high(f: Function, high: ValueId) -> Option<(ValueId, u64, Vec<ValueId>)> {
-    if f.width(high) != 4 || f.values[high.index].has_effect() { return .None }
+/// Extract the high half of an unsigned product. A 32-bit multiply may
+/// also appear as a widened product followed by a shift and truncation.
+priv fn corrected_high(f: Function, high: ValueId, width: u8) -> Option<(ValueId, u64, Vec<ValueId>)> {
+    if !(width is 4 | 8) || f.width(high) != width || f.values[high.index].has_effect() { return .None }
     let (a, c, consumed): (ValueId, ValueId, Vec<ValueId>) = if f.op(high) is .MulHigh && f.values[high.index].count == 2 {
         (f.arg(high, 0), f.arg(high, 1), [high])
     } else {
-        if f.op(high) != .Truncate || f.values[high.index].count != 1 { return .None }
+        if width != 4 || f.op(high) != .Truncate || f.values[high.index].count != 1 { return .None }
         let shifted = f.arg(high, 0)
         if f.width(shifted) != 8 || f.op(shifted) != .Shr || f.values[shifted.index].count != 2 || f.values[shifted.index].has_effect() { return .None }
         let count = f.arg(shifted, 1)
@@ -43,7 +43,7 @@ priv fn corrected_high(f: Function, high: ValueId) -> Option<(ValueId, u64, Vec<
     let (value, literal) = if f.constant(c).is_some() { (a, c) } else { (c, a) }
     let factor = f.constant(literal)?
     let source = if f.op(high) is .MulHigh {
-        if f.width(value) != 4 || f.width(literal) != 4 { return .None }
+        if f.width(value) != width || f.width(literal) != width { return .None }
         value
     } else {
         if f.width(value) != 8 || f.width(literal) != 8 || f.op(value) != .ZeroExtend || f.values[value.index].count != 1 || f.values[value.index].has_effect() { return .None }
@@ -53,38 +53,65 @@ priv fn corrected_high(f: Function, high: ValueId) -> Option<(ValueId, u64, Vec<
         source
     }
     let stable = f.op(source) is .Input | .Load
-    if f.op(source) is .Truncate && f.values[source.index].count == 1 {
+    if width == 4 && f.op(source) is .Truncate && f.values[source.index].count == 1 {
         stable = f.op(f.arg(source, 0)) is .Input | .Load
     }
-    if factor == 0 || factor > 0xffff_ffff || !stable { return .None }
+    if factor == 0 || factor > mask_of(width) || !stable { return .None }
     consumed.push(literal)
     .Some((source, factor, move consumed))
 }
 
 /// The correction `(hi + ((x - hi) >> 1)) >> s` is a widened
-/// reciprocal product with multiplier `2^32 + magic` and shift `33 + s`.
+/// reciprocal product with multiplier `2^bits + magic` and shift `bits + 1 + s`.
 priv fn undo_corrected_unsigned(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
-    if width != 4 || args.len() != 2 || b.f.width(args[0]) != 4 || b.f.width(args[1]) != 4 { return .None }
+    if !(width is 4 | 8) || args.len() != 2 || b.f.width(args[0]) != width || b.f.width(args[1]) != width { return .None }
     let shift = b.f.constant(args[1])?
-    if shift > 30 { return .None }
+    if shift > (if width == 4 { 30u64 } else { 62u64 }) { return .None }
     let sum = args[0]
     if b.f.op(sum) != .Add || b.f.values[sum.index].count != 2 || b.f.values[sum.index].has_effect() { return .None }
     for (high, half) in [(b.f.arg(sum, 0), b.f.arg(sum, 1)), (b.f.arg(sum, 1), b.f.arg(sum, 0))] {
-        if b.f.width(high) != 4 || b.f.width(half) != 4 || b.f.op(half) != .Shr || b.f.values[half.index].count != 2 || b.f.values[half.index].has_effect() { continue }
+        if b.f.width(high) != width || b.f.width(half) != width || b.f.op(half) != .Shr || b.f.values[half.index].count != 2 || b.f.values[half.index].has_effect() { continue }
         let one = b.f.arg(half, 1)
-        if b.f.width(one) != 4 || b.f.constant(one) != .Some(1) { continue }
+        if b.f.width(one) != width || b.f.constant(one) != .Some(1) { continue }
         let difference = b.f.arg(half, 0)
-        if b.f.width(difference) != 4 || b.f.op(difference) != .Sub || b.f.values[difference.index].count != 2 || b.f.values[difference.index].has_effect() || b.f.arg(difference, 1) != high { continue }
-        let (source, factor, consumed) = corrected_high(b.f, high) ?? continue
+        if b.f.width(difference) != width || b.f.op(difference) != .Sub || b.f.values[difference.index].count != 2 || b.f.values[difference.index].has_effect() || b.f.arg(difference, 1) != high { continue }
+        let (source, factor, consumed) = corrected_high(b.f, high, width) ?? continue
         if b.f.arg(difference, 0) != source { continue }
-        let divisor = divisor_of((1u64 << 32) + factor, 33 + shift, 32) ?? continue
-        if divisor <= 2 || divisor > 0xffff_ffff || divisor & (divisor - 1) == 0 { continue }
+        let divisor = if width == 4 { divisor_of((1u64 << 32) + factor, 33 + shift, 32) ?? continue }
+            else { corrected_divisor_64(factor, shift) ?? continue }
+        if divisor <= 2 || divisor > mask_of(width) || divisor & (divisor - 1) == 0 { continue }
         let whole = origin
         for part in [args[1], sum, half, one, difference] { whole = b.f.join_origins(whole, b.f.values[part.index].origin) }
         for part in consumed { whole = b.f.join_origins(whole, b.f.values[part.index].origin) }
-        return .Some(b.make(.Div, 4, [source, b.constant(4, divisor, NOWHERE)], 0, whole))
+        return .Some(b.make(.Div, width, [source, b.constant(width, divisor, NOWHERE)], 0, whole))
     }
     .None
+}
+
+/// Prove the divisor for a 65-bit multiplier `2^64 + factor` without
+/// approximations. The product is represented by its two 64-bit limbs.
+@overflow(wrap)
+priv fn corrected_divisor_64(factor: u64, shift: u64) -> Option<u64> {
+    if factor == 0 || shift > 62 { return .None }
+    let goal = 1u64 << (shift + 1)
+    let low: u64 = 2
+    let high: u64 = goal
+    if high < low { return .None }
+    // Find the least d for which (2^64 + factor) * d >= 2^(65+shift).
+    while low < high {
+        let middle = low + (high - low) / 2
+        let upper = high_product(factor, middle)
+        if upper > std.u64.MAX - middle || upper + middle >= goal { high = middle }
+        else { low = middle + 1 }
+    }
+    let d = low
+    let upper = high_product(factor, d)
+    if upper > std.u64.MAX - d || upper + d != goal { return .None }
+    // A nonnegative excess at most 2^(shift+1) proves the quotient for
+    // every possible 64-bit dividend, as in divisor_of.
+    let excess = factor * d
+    if excess > goal { return .None }
+    .Some(d)
 }
 
 /// `x * factor >> shift` for a number of `width` bytes that was extended to twice its width.

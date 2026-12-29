@@ -27,8 +27,37 @@ priv fn combined_fill_byte(f: gutted.ir.Function, value: gutted.ir.ValueId) -> O
     if bits == (repeated & gutted.ir.mask_of(width)) { .Some(byte) } else { .None }
 }
 
-priv fn combined_candidate(f: gutted.ir.Function, access: MemoryUse) -> bool {
+/// A load may disappear into the next store only if the store is its sole
+/// reader and the plan does not already materialize the loaded value.
+priv fn single_copy_pair(plan: Plan, load: gutted.ir.ValueId, store: gutted.ir.ValueId) -> bool {
+    let f = plan.f
+    f.op(load) == .Load && f.op(store) == .Store && f.arg(store, 1) == load &&
+        !plan.is_named[load.index] && !plan.is_shared[load.index] &&
+        f.values[load.index].access == .Ordinary && f.values[store.index].access == .Ordinary
+}
+
+/// Below 16 bytes, only a paired load and store may name a wider span.
+priv fn paired_word_accesses(plan: Plan, formals: Map<u32, CombinedFormal>) -> Set<gutted.ir.ValueId> {
+    let found: Set<gutted.ir.ValueId> = Set.new()
+    if formals.is_empty() { return found }
+    let f = plan.f
+    for block in plan.order {
+        let effects = f.blocks[block.index].effects.view_of()
+        if effects.len() < 2 { continue }
+        for i in 1..effects.len() {
+            let load = effects[i - 1]
+            let store = effects[i]
+            if f.width(load) != 8 || !single_copy_pair(plan, load, store) { continue }
+            let _ = found.insert(load)
+            let _ = found.insert(store)
+        }
+    }
+    move found
+}
+
+priv fn combined_candidate(f: gutted.ir.Function, access: MemoryUse, paired_words: Set<gutted.ir.ValueId>) -> bool {
     if access.indexing != .Direct || access.offset < 0 || f.values[access.effect.index].access != .Ordinary { return false }
+    if paired_words.contains(access.effect) { return true }
     if access.is_load { return access.size == 16 }
     combined_fill_byte(f, access.value).is_some() || (access.size == 16 && f.op(access.value) == .Load)
 }
@@ -58,16 +87,16 @@ priv fn combined_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId, t
 /// Select one representation per effect after proving the whole span.
 priv fn combined_accesses(
     mut lens: gutted.model.Lens, plan: Plan, t: Typing, index: u32,
-    base: gutted.ir.ValueId, target: gutted.types.Target, formal: CombinedFormal,
+    base: gutted.ir.ValueId, target: gutted.types.Target, formal: CombinedFormal, paired_words: Set<gutted.ir.ValueId>,
 ) -> Map<gutted.ir.ValueId, CombinedAccess> {
     let found: Map<gutted.ir.ValueId, CombinedAccess> = Map.new()
     let f = plan.f
     let accesses = t.facts[base.index].accesses.view_of()
-    if target.pointer != t.pointer_size || !accesses.any({ access => combined_candidate(f, access) }) { return found }
+    if target.pointer != t.pointer_size || !accesses.any({ access => combined_candidate(f, access, paired_words) }) { return found }
     let all_words = combined_layout(mut lens, formal.tag, target) ?? return found
     let record = t.records[index]
     for access in accesses {
-        if !combined_candidate(f, access) || (!access.is_load && formal.read_only) { continue }
+        if !combined_candidate(f, access, paired_words) || (!access.is_load && formal.read_only) { continue }
         let address = f.arg(access.effect, 0)
         if f.width(address) != t.pointer_size { continue }
         let reach = reach_of(plan, t, address, .None)
@@ -88,7 +117,7 @@ priv fn combined_accesses(
             let span = CombinedSpan { record: index, base, offset, first: field, last: field, elements: .Some((first, first + count - 1)) }
             if !access.is_load && combined_fill_byte(f, access.value) is .Some(byte) {
                 found.insert(access.effect, .ArrayFill(span, byte))
-            } else if access.size == 16 {
+            } else if access.size == 16 || (access.size == 8 && stride == 4 && paired_words.contains(access.effect)) {
                 found.insert(access.effect, .Wide(span))
             }
         } else if all_words && access.size == 16 && (access.is_load || f.op(access.value) == .Load) &&
@@ -157,19 +186,45 @@ priv fn combined_base(mut e: Expresser, span: CombinedSpan, write: bool) -> Opti
 
 /// Only an adjacent load may be absorbed into the store. A later load of the
 /// same address still sees any writes that happened after the earlier load.
-priv fn adjacent_combined_copies(f: gutted.ir.Function, block: u32, combined: Map<gutted.ir.ValueId, CombinedAccess>) -> Set<gutted.ir.ValueId> {
+priv fn adjacent_wide_copies(plan: Plan, block: u32) -> Set<gutted.ir.ValueId> {
+    let f = plan.f
     let copies: Set<gutted.ir.ValueId> = Set.new()
     let effects = f.blocks[block].effects.view_of()
-    if effects.len() < 2 || combined.is_empty() { return copies }
+    if effects.len() < 2 { return copies }
     for i in 1..effects.len() {
         let store = effects[i]
         let load = effects[i - 1]
-        if f.op(store) == .Store && f.op(load) == .Load && f.arg(store, 1) == load &&
-            combined.lookup(store) is .Some(.Wide(_)) && combined.lookup(load) is .Some(.Wide(_)) {
+        if f.width(load) is 8 | 16 && single_copy_pair(plan, load, store) {
             let _ = copies.insert(store)
         }
     }
     move copies
+}
+
+/// A wide read from a fixed address can initialize a local buffer without
+/// promising alignment at either end. Keep the read and write origins apart.
+priv fn wide_frame_copy(mut e: Expresser, store: gutted.ir.ValueId) -> Option<StatementId> {
+    let f = e.plan.f
+    let load = f.arg(store, 1)
+    if f.width(load) != 16 { return .None }
+    let from = f.arg(load, 0)
+    let to = f.arg(store, 0)
+    let size = e.typing.pointer_size
+    if f.width(from) != size || f.width(to) != size { return .None }
+    let address = f.constant(from)?
+    if address == 0 || address > gutted.ir.mask_of(size) - 15 { return .None }
+    let offset = frame_offset(f, to)?
+    let (_, end, _) = e.object_at(offset)?
+    if end.wrapping_sub(offset).to_u64() < 16 { return .None }
+    let read = f.values[load.index].effect_origin
+    let write = f.values[store.index].effect_origin
+    let destination = e.frame_address(offset, write)
+    let literal = e.tree.express(.Number(address), CType.integer(size, false), read)
+    let source = e.tree.express(.Cast(literal), CType.integer(1, false).pointer_with_size(size), read)
+    let count = e.number(16, CType.integer(4, true))
+    let call = e.tree.express(.Call { name: "__builtin_memmove", at: .None, arguments: [destination, source, count] },
+        CType.any_pointer(size), write)
+    .Some(e.tree.state(.Do(call)))
 }
 
 priv fn combined_store(mut e: Expresser, id: gutted.ir.ValueId, adjacent_copy: bool) -> Option<StatementId> {
@@ -186,7 +241,7 @@ priv fn combined_store(mut e: Expresser, id: gutted.ir.ValueId, adjacent_copy: b
             ("__builtin_memset", destination, literal)
         },
         .Wide(to) => {
-            if !adjacent_copy || e.plan.is_named[rhs.index] || e.plan.is_shared[rhs.index] { return .None }
+            if !adjacent_copy { return .None }
             let .Wide(from) = e.typing.combined.lookup(rhs)? else { return .None }
             let first = std.num.min(to.offset, from.offset)
             let last = std.num.max(to.offset, from.offset)

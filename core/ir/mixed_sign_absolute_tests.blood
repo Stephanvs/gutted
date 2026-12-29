@@ -1,0 +1,117 @@
+namespace gutted.ir
+
+@derive(Copy, Eq)
+priv enum MixedAbsForm { Direct, MaskShift, MaskAnd, Compare, OtherMask, ShortMask, OtherBit, ShortBit, ReversedFlag, Unknown }
+
+priv fn mixed_abs_fixture(width: u8, form: MixedAbsForm, order: u8) -> (Function, ValueId) {
+    let f = Function.new(32)
+    let x = if form is .Unknown { f.push(.Unknown, width, [], 0, f.one_origin(0x08)) } else { f.input(.Parameter(0), width) }
+    if !(form is .Unknown) { f.values[x.index].origin = f.one_origin(0x08) }
+    let y = if form is .OtherMask | .OtherBit | .ReversedFlag { f.input(.Parameter(1), width) } else { x }
+    let top = 8 * width.to_u64() - 1
+    let count = f.literal(width, if form is .ShortMask { top - 1 } else { top }, f.one_origin(0x10))
+    let mask = f.push(.Sar, width, [if form is .OtherMask { y } else { x }, count], 0, f.one_origin(0x14))
+    let number = f.literal(width, if form is .MaskAnd { 1 } else if form is .ShortBit { top - 1 } else { top }, f.one_origin(0x18))
+    let bit = if form is .Compare | .ReversedFlag {
+        let zero = f.literal(width, 0, f.one_origin(0x1c))
+        let flag = f.push(.SignedLess, 1, if form is .ReversedFlag { [zero, x] } else { [x, zero] }, 0, f.one_origin(0x20))
+        f.push(.ZeroExtend, width, [flag], 0, f.one_origin(0x24))
+    } else {
+        let source = if form is .MaskShift | .MaskAnd { mask } else if form is .OtherBit { y } else { x }
+        f.push(if form is .MaskAnd { .And } else { .Shr }, width, [source, number], 0, f.one_origin(0x24))
+    }
+    let mixed = f.push(.Xor, width, if (order & 1) == 0 { [x, mask] } else { [mask, x] }, 0, f.one_origin(0x28))
+    let root = f.push(.Add, width, if (order & 2) == 0 { [mixed, bit] } else { [bit, mixed] }, 0, f.one_origin(0x2c))
+    f.blocks.push(.{ end: .Return { value: .Some(root) } })
+    (move f, root)
+}
+
+test "mixed sign mask and sign bit recover wrapping absolute value" {
+    let rules = Rules.new(true)?
+    for width in [4u8, 8] {
+        for form in [MixedAbsForm.Direct, .MaskShift, .MaskAnd, .Compare] {
+            for order in [0u8, 1, 2, 3] {
+                let (f, root) = mixed_abs_fixture(width, form, order)
+                let prior = Builder.adopt(f.clone(), rules)
+                assert shifted_absolute(mut prior, width, f.args(root), NOWHERE).is_none()
+                let reduced = f.clone().simplify(rules)
+                let stable = reduced.clone().simplify(rules)
+                assert f.faults() == [] && reduced.faults() == [] && stable.faults() == []
+                let id = result_of(reduced)?
+                let (source, _) = reduced.wrapping_abs_choice(id) ?? fail NotFound {}
+                assert reduced.op(source) == .Input && reduced.width(id) == width
+                assert stable.wrapping_abs_choice(result_of(stable)?).is_some()
+                let flag = reduced.arg(id, 0)
+                let addresses = reduced.addresses(reduced.values[id.index].origin)
+                let flag_addresses = reduced.addresses(reduced.values[flag.index].origin)
+                for at in [0x10u64, 0x14, 0x24, 0x28, 0x2c] { assert addresses.contains(at) || flag_addresses.contains(at) }
+                assert reduced.addresses(reduced.values[source.index].origin) == [0x08]
+                let world = World.new()
+                for n in branchless_inputs(width) {
+                    let expected = if n & sign_of(width) == 0 { n } else { 0u64.wrapping_sub(n) & mask_of(width) }
+                    assert f.run([n], mut world, 1) == .Returned(.Some(expected))
+                    assert reduced.run([n], mut world, 1) == .Returned(.Some(expected))
+                }
+            }
+        }
+    }
+}
+
+test "mixed sign absolute rejects unrelated or incomplete sign information" {
+    let rules = Rules.new(true)?
+    for width in [4u8, 8] {
+        for form in [MixedAbsForm.OtherMask, .ShortMask, .OtherBit, .ShortBit, .ReversedFlag, .Unknown] {
+            let (f, root) = mixed_abs_fixture(width, form, 0)
+            let b = Builder.adopt(f.clone(), rules)
+            assert mixed_sign_absolute(mut b, width, f.args(root), NOWHERE).is_none()
+            assert mixed_sign_absolute(mut b, if width == 4 { 8 } else { 4 }, f.args(root), NOWHERE).is_none()
+            let reduced = f.clone().simplify(rules)
+            assert f.faults() == [] && reduced.faults() == []
+            let world = World.new()
+            for x in branchless_inputs(width) {
+                for y in [0u64, sign_of(width), mask_of(width)] {
+                    assert reduced.run([x, y], mut world, 1) == f.run([x, y], mut world, 1)
+                }
+            }
+        }
+    }
+}
+
+test "mixed sign absolute preserves a volatile read before a store" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let x = f.push(.Load, 8, [address], 0, f.one_origin(0x30))
+    let seven = f.literal(8, 7, NOWHERE)
+    let store = f.push(.Store, 0, [address, seven], 0, f.one_origin(0x34))
+    for effect in [x, store] { f.mark_volatile(effect) }
+    let count = f.literal(8, 63, NOWHERE)
+    let mask = f.push(.Sar, 8, [x, count], 0, NOWHERE)
+    let bit = f.push(.Shr, 8, [mask, count], 0, NOWHERE)
+    let mixed = f.push(.Xor, 8, [x, mask], 0, NOWHERE)
+    let root = f.push(.Add, 8, [mixed, bit], 0, NOWHERE)
+    f.blocks.push(.{ effects: [x, store], end: .Return { value: .Some(root) } })
+    let reduced = f.clone().simplify(Rules.new(true)?)
+    let (source, _) = reduced.wrapping_abs_choice(result_of(reduced)?) ?? fail NotFound {}
+    assert f.faults() == [] && reduced.faults() == [] && reduced.blocks[0].effects[0] == source
+    let before = World.new()
+    let after = World.new()
+    before.trace_limit = 2
+    after.trace_limit = 2
+    before.store(16, 8, sign_of(8))
+    after.store(16, 8, sign_of(8))
+    assert f.run([16], mut before, 1) == .Returned(.Some(sign_of(8)))
+    assert reduced.run([16], mut after, 1) == .Returned(.Some(sign_of(8)))
+    assert before.trace == after.trace && after.trace.len() == 2 && !after.trace_overflow
+    assert [event.instruction for event in after.trace] == [.Some(0x30u64), .Some(0x34)]
+}
+
+test "mixed sign absolute respects disabled branchless recovery" {
+    let rules = Rules.new(true)?
+    rules.fold_branchless_idioms = false
+    let (f, _) = mixed_abs_fixture(4, .Direct, 0)
+    let reduced = f.clone().simplify(rules)
+    assert f.faults() == [] && reduced.faults() == []
+    assert reduced.wrapping_abs_choice(result_of(reduced)?).is_none()
+    let world = World.new()
+    for n in branchless_inputs(4) { assert reduced.run([n], mut world, 1) == f.run([n], mut world, 1) }
+}

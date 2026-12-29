@@ -48,8 +48,8 @@ test "switch unscales nonwrapping widened values in both operations and preserve
     }
 }
 
-test "switch unscale requires injectivity and exact in-range labels" {
-    for reason in ["wrap", "nonimage", "high label", "zero scale", "huge shift", "dynamic scale"] {
+test "switch unscale rejects aliased ranges and noncanonical keys" {
+    for reason in ["wrap", "nonimage", "high label", "duplicate label", "zero scale", "huge shift", "dynamic scale"] {
         let (f, source, original) = unscale_fixture(false)
         let index = original
         let labels: Vec<u64> = [2, 4]
@@ -58,6 +58,7 @@ test "switch unscale requires injectivity and exact in-range labels" {
             f.set_args(index, [broad, f.arg(index, 1)])
         } else if reason == "nonimage" { labels[0] = 3 }
         else if reason == "high label" { labels[0] = 0x1_0000_0000 }
+        else if reason == "duplicate label" { labels[1] = labels[0] }
         else if reason == "zero scale" { f.values[f.arg(index, 1).index].number = 0 }
         else if reason == "huge shift" {
             f.values[index.index].op = .Shl
@@ -89,4 +90,99 @@ test "switch unscale retains a masked selector and a volatile source" {
     // The pointer declaration in the signature also contains "*p".
     let body = text[text.split("{")[0].len()..]
     assert body.count("*p") + body.count("*(volatile ") == 1
+}
+
+@derive(Copy, Eq)
+priv enum WrappedSelector { BiasedByte, SignedByte, Word }
+
+priv fn wrapped_unscale_fixture(kind: WrappedSelector, shift: bool) -> (gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let input = f.input(.Register(0), if kind == .Word { 2 } else { 1 })
+    let source = match kind {
+        .BiasedByte => {
+            let widened = f.push(.ZeroExtend, 2, [input], 0, f.one_origin(65))
+            let offset = f.literal(2, 0x7f80, f.one_origin(66))
+            f.push(.Add, 2, [widened, offset], 0, f.one_origin(66))
+        },
+        .SignedByte => f.push(.SignExtend, 2, [input], 0, f.one_origin(66)),
+        .Word => input,
+    }
+    let amount = f.literal(2, if shift { 1 } else { 2 }, f.one_origin(67))
+    let scaled = f.push(if shift { .Shl } else { .Mul }, 2, [source, amount], 0, f.one_origin(68))
+    f.tables.push(.{ values: if kind == .BiasedByte { [0xff00, 0xff02] } else { [0, 2] }, targets: [.{ index: 1 }, .{ index: 2 }] })
+    f.blocks.push(.{ end: .Switch { index: scaled, table: 0, other: .{ index: 3 } } })
+    for number in [7u64, 8, 9] {
+        let value = f.push(.Constant, 4, [], number, gutted.ir.NOWHERE)
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(value) } })
+    }
+    (move f, source, scaled)
+}
+
+priv fn wrapped_unscale_tree(move f: gutted.ir.Function, kind: WrappedSelector) -> (Tree, gutted.ir.Function) {
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    let parameter = gutted.model.Type.Integer { size: if kind == .Word { 2 } else { 1 }, signed: kind == .SignedByte }
+    says(mut program, "debug", 0, [.Prototype { at: at(64), prototype: .{
+        result: .Integer { size: 4, signed: false }, parameters: [.{ name: "selector", of: move parameter }],
+    } }])
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0], result: 1, stack_pointer: 2, kept: [], popped: 0, stack_arguments: 0 }
+    make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+}
+
+test "switch unscale uses a bounded period for biased and signed selectors" {
+    let examples: Vec<(WrappedSelector, Vec<u64>, str, str)> = [
+        (WrappedSelector.BiasedByte, [0x7f80u64, 0x7f81], "0x7f80", "0x7f81"),
+        (.SignedByte, [0u64, 1], "0x0", "0x1"),
+    ]
+    for (kind, labels, first, second) in examples {
+        for shift in [false, true] {
+            let (f, source, scaled) = wrapped_unscale_fixture(kind, shift)
+            assert f.faults().is_empty()
+            assert switch_unscale(f, scaled, f.tables[0].values) == .Some((source, 2))
+            let rebased = f.clone()
+            rebased.blocks[0].end = .Switch { index: source, table: 0, other: .{ index: 3 } }
+            rebased.tables[0].values = labels.clone()
+            assert rebased.faults().is_empty()
+            for value in 0u64..256 {
+                let expected = gutted.ir.Outcome.Returned(.Some(if value == 0 { 7 } else if value == 1 { 8 } else { 9 }))
+                assert f.run([value], mut gutted.ir.World.new(), 4) == expected
+                assert rebased.run([value], mut gutted.ir.World.new(), 4) == expected
+            }
+            let (tree, origins) = wrapped_unscale_tree(move f, kind)
+            let at = tree.body.find_index({ id => tree.statements[id.index] is .Switch { .. } }) ?? fail NotFound {}
+            let selected = tree.body[at]
+            let .Switch { cases, .. } = tree.statements[selected.index] else { fail NotFound {} }
+            let recovered: Vec<u64> = []
+            for arm in cases { recovered.append_copy(arm.values) }
+            assert recovered == labels
+            assert tree.set_switch_label_format(selected, .Some(.Hex)) == .Ok(true)
+            let shown = tree.write_c(origins)
+            assert shown.text.count("case $first:") == 1 && shown.text.count("case $second:") == 1
+            assert shown.text.count("default:") == 1
+        }
+    }
+}
+
+test "switch unscale keeps wrapped keys and colliding selectors in their scaled form" {
+    for (kind, key, witness) in [
+        (WrappedSelector.BiasedByte, 0u64, 128u64),
+        (.SignedByte, 0xfffe, 255),
+        (.Word, 0, 0x8000),
+    ] {
+        let (f, _, scaled) = wrapped_unscale_fixture(kind, false)
+        f.tables[0].values[0] = key
+        assert f.faults().is_empty()
+        assert switch_unscale(f, scaled, f.tables[0].values).is_none()
+        assert f.run([witness], mut gutted.ir.World.new(), 4) == .Returned(.Some(7))
+        let expected = if kind == .Word { 7u64 } else { 9u64 }
+        assert f.run([0], mut gutted.ir.World.new(), 4) == .Returned(.Some(expected))
+        let old_keys = f.tables[0].values.clone()
+        let (tree, _) = wrapped_unscale_tree(move f, kind)
+        let at = tree.body.find_index({ id => tree.statements[id.index] is .Switch { .. } }) ?? fail NotFound {}
+        let .Switch { on, cases } = tree.statements[tree.body[at].index] else { fail NotFound {} }
+        let value = if tree.expressions[on.index].form is .Cast(inner) { inner } else { on }
+        assert tree.expressions[value.index].form is .Binary { operator: .Multiply, .. }
+        let retained: Vec<u64> = []
+        for arm in cases { retained.append_copy(arm.values) }
+        assert retained == old_keys
+    }
 }
