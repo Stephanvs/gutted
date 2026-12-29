@@ -38,7 +38,9 @@ Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
 Clang can round the stack pointer down to a power of two before storing local variables. Gutted tracks those cells separately from the caller's stack arguments. It can replace a reload with its stored value when the same block initializes the whole cell and no other access can overlap it. An escaped address, a partial write or an unknown alias can keep the memory operations visible.
 
-On i386 the check considers every incoming stack alignment. On System V x86-64 ELF it uses the 16-byte alignment after the saved frame pointer is pushed. For example, a 64-byte alignment can move a cell by 0, 16, 32 or 48 bytes. The [realigned frame examples](../../tools/roundtrip/realigned_frames.c) exercise these cases with eight scalar arguments. Run `blood run gutted.tools.roundtrip.main -- realigned_frames` to compile the recovered C and compare its results with the originals.
+On i386 the check considers every incoming stack alignment. On System V x86-64 ELF it uses the 16-byte alignment after the saved frame pointer is pushed. A 64-byte mask can then move the stack pointer down by 0, 16, 32 or 48 bytes. If the function [pushes a second register](../../tools/decompile_x64_realigned_frame_tests.blood) before the mask, the possible distances become 8, 24, 40 and 56 bytes. Gutted keeps a spill in memory if even one of those positions could overlap another access.
+
+The [realigned frame examples](../../tools/roundtrip/realigned_frames.c) exercise stack alignment with eight scalar arguments. Run `blood run gutted.tools.roundtrip.main -- realigned_frames` to compile the recovered C and compare its results with the originals.
 
 For System V x86-64 leaf functions, the machine checker can compare up to 16 declared integer and pointer arguments. After the first six register arguments it uses eight-byte stack slots. Pointer buffers are available for the first eight positions. The checker verifies the stack on return and the saved integer registers when testing these stack arguments.
 
