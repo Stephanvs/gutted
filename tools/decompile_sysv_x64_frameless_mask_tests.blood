@@ -1,0 +1,132 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum SysVFramelessCase { Private, Alias, Escape, Branch, Deep }
+
+priv const SYSV_FRAMELESS_SEED: u64 = 0x3322_1100_ffee_ddcc
+priv const SYSV_FRAMELESS_VALUE: u64 = 0xaabb_ccdd_1234_5678
+priv const SYSV_FRAMELESS_ALIAS: u64 = 0xfedc_ba98_7654_3210
+priv const SYSV_FRAMELESS_POINTER: u64 = 0x8000
+
+priv fn sysv_frameless_bytes(which: SysVFramelessCase) -> Vec<u8> {
+    let adjustment: u8 = if which is .Deep { 64 } else { 8 }
+    let code: Vec<u8> = [
+        0x49, 0x89, 0xe3,      // mov r11, rsp
+        0x48, 0x83, 0xe4, 0xe0, // and rsp, -32
+        0x48, 0x83, 0xec, adjustment, // sub rsp, adjustment
+        0x48, 0x83, 0xec, adjustment, // sub rsp, adjustment
+    ]
+    if which is .Branch { code.append_copy([0x85, 0xff, 0x74, 5]) } // test edi, edi; jz reload
+    code.append_copy([0x48, 0x89, 0x74, 0x24, 8]) // mov [rsp+8], rsi
+    if which is .Alias { code.append_copy([0x49, 0x89, 0x53, 0xe0]) } // mov [r11-32], rdx
+    if which is .Escape {
+        code.append_copy([
+            0x48, 0x8d, 0x44, 0x24, 8, // lea rax, [rsp+8]
+            0x48, 0x89, 0x01,          // mov [rcx], rax
+        ])
+    }
+    code.append_copy([
+        0x48, 0x8b, 0x44, 0x24, 8, // mov rax, [rsp+8]
+        0x4c, 0x89, 0xdc,          // mov rsp, r11
+        0xc3,                      // ret
+    ])
+    move code
+}
+
+priv fn sysv_frameless_machine(
+    p: gutted.processors.Processor, code: [u8], sp: u64, slot: u64, branch: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let rax = p.register_named("RAX") ?? fail NotFound {}
+    e.state.write(.{ space: ram, offset: 0x1000, size: code.len().to_u32() }, code)?
+    e.state.set(.{ space: ram, offset: sp, size: 8 }, 0x2000)?
+    e.state.set(.{ space: ram, offset: slot, size: 8 }, SYSV_FRAMELESS_SEED)?
+    e.state.set(rsp, sp)?
+    for (name, value) in [("RDI", branch), ("RSI", SYSV_FRAMELESS_VALUE), ("RDX", SYSV_FRAMELESS_ALIAS), ("RCX", SYSV_FRAMELESS_POINTER)] {
+        let reg = p.register_named(name) ?? fail NotFound {}
+        e.state.set(reg, value)?
+    }
+    e.jump(p, 0x1000)
+    e.finish_at(0x2000)
+    assert e.run(p, 64) == .Finished && e.state.get(rsp) == .Some(sp + 8)
+    e.state.get(rax) ?? fail NotFound {}
+}
+
+priv fn sysv_frameless_check(path: str, which: SysVFramelessCase) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program(path, "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let code = sysv_frameless_bytes(which)
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let program = code_fragment(code.clone(), [
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+            result: word.clone(), parameters: [
+                .{ name: "selector", of: word.clone() },
+                .{ name: "value", of: word.clone() },
+                .{ name: "replacement", of: word.clone() },
+                .{ name: "escape", of: .Pointer(.Pointer(word.clone())) },
+            ],
+        } },
+    ])
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+    assert !f.inputs.any({ input => input is .Stack(_) })
+    if which is .Private { assert f.blocks.all({ block => block.effects.is_empty() }) }
+
+    for sp in [0x5000_0008u64, 0x5000_0018] {
+        let slot = (sp & ~31u64) - (if which is .Deep { 120 } else { 8 })
+        for branch in [0u64, 1] {
+            let expected = if which is .Alias && (sp & 31) == 24 { SYSV_FRAMELESS_ALIAS }
+                else if which is .Branch && branch == 0 { SYSV_FRAMELESS_SEED }
+                else { SYSV_FRAMELESS_VALUE }
+            assert sysv_frameless_machine(opened.processor, code, sp, slot, branch)? == expected
+            let inputs = [match input {
+                .StackPointer => sp,
+                .Register(0x38) => branch,
+                .Register(0x30) => SYSV_FRAMELESS_VALUE,
+                .Register(0x10) => SYSV_FRAMELESS_ALIAS,
+                .Register(0x08) => SYSV_FRAMELESS_POINTER,
+                _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.store(slot, 8, SYSV_FRAMELESS_SEED)
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 12) == .Returned(.Some(expected)) && !world.trace_overflow
+            let effects: Vec<(gutted.ir.Op, u64, u64, Option<u64>)> = []
+            if !(which is .Private) {
+                let store = if which is .Branch { 0x1013u64 } else { 0x100f }
+                let load = match which {
+                    .Alias | .Branch => 0x1018u64,
+                    .Escape => 0x101c,
+                    _ => 0x1014,
+                }
+                if !(which is .Branch && branch == 0) { effects.push((.Store, slot, SYSV_FRAMELESS_VALUE, .Some(store))) }
+                if which is .Alias { effects.push((.Store, sp - 32, SYSV_FRAMELESS_ALIAS, .Some(0x1014))) }
+                if which is .Escape { effects.push((.Store, SYSV_FRAMELESS_POINTER, slot, .Some(0x1019))) }
+                effects.push((.Load, slot, expected, .Some(load)))
+            }
+            assert world.trace.all({ event => event.width == 8 })
+            assert [(event.op, event.address, event.value.low, event.instruction) for event in world.trace] == effects
+        }
+    }
+}
+
+test "System V x64 promotes frameless leaf spills after an entry RSP mask" {
+    provide { std.sys.Host } {
+        for path in ["samples/bin/linux-x86_64/control_flow-O2", "samples/bin/macos-x86_64/control_flow-O2"] {
+            sysv_frameless_check(path, .Private)?
+        }
+    }
+}
+
+test "System V x64 keeps frameless aligned spills with aliases, escapes, conditional writes or deep slots" {
+    provide { std.sys.Host } {
+        for which in [SysVFramelessCase.Alias, .Escape, .Branch, .Deep] {
+            sysv_frameless_check("samples/bin/linux-x86_64/control_flow-O2", which)?
+        }
+    }
+}
