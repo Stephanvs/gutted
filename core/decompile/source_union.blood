@@ -1,0 +1,241 @@
+namespace gutted.decompile
+
+/// One displayed union field name in this exact render.
+@derive(Copy, Eq)
+pub struct SourceUnionSelection { priv render: SourceRenderId, priv span: u64, priv expression: ExpressionId }
+
+pub struct SourceUnionField {
+    pub name: str
+    pub of: CType
+    /// Qualification on the member's declaration.
+    pub read_only: bool
+    pub selected: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum SourceUnionChoiceError {
+    OtherRender
+    UnavailableAccess
+    SharedAccess
+    MissingField
+    DifferentWidth
+    ReadOnlyField
+    LiteralSelection
+    RenderLimit
+    UnavailableEvidence
+}
+
+@derive(Copy)
+priv struct SourceUnionToken { span: u64, expression: ExpressionId, effect: gutted.ir.ValueId, editable: bool }
+
+@derive(Copy)
+priv struct UnionPlace { record: u32, effect: gutted.ir.ValueId, width: u8, member: u64, write: bool }
+
+priv fn record_union_place(mut tree: Tree, records: [Record], expression: ExpressionId, effect: gutted.ir.ValueId) {
+    if tree.source_tracking.is_none() || tree.union_places.len() == MOST_SOURCE_MARKS { return }
+    let .Field { base, offset: 0 } = tree.expressions[expression.index].form else { return }
+    let .Record(record) = tree.type_of(base).base else { return }
+    if record >= records.len() || !records[record].is_union() { return }
+    tree.union_places.insert(expression.index, effect)
+}
+
+/// Only source captures ask for stronger evidence. Ordinary record recovery
+/// still uses the declarations and lookup budget it used before.
+priv fn capture_union_declarations(mut lens: gutted.model.Lens, mut tree: Tree) {
+    let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
+    for record in mut tree.records {
+        if record.is_union() { record.union_choice_declared = checked_union_declaration(mut lens, mut aliases, record).is_some() }
+    }
+}
+
+priv fn checked_union_declaration(
+    mut lens: gutted.model.Lens, mut aliases: Map<gutted.model.TypeId, Option<Alias>>, record: Record,
+) -> Option<()> {
+    let tag = record.declaration?
+    if lens.is_exhausted() || !authoritative_declaration(lens.declaration_strength(tag)?) { return .None }
+    let (layout, is_union, fields) = member_layout(mut lens, tag)?
+    if !is_union || layout.size != record.size || fields.len() != record.fields.len() ||
+        fields.len() != record.union_members.len() { return .None }
+    for i in 0..fields.len() {
+        let field = fields[i]
+        let resolved = representation(mut lens, mut aliases, field.of, true) ?? field.of.clone()
+        let of = model_type(scalar_member(resolved)?, 0).ok()?
+        let member = record.union_members[i]
+        if member.name != field.name || member.of != of || member.read_only != (field.qualified || resolved is .Const(_)) {
+            return .None
+        }
+    }
+    if lens.is_exhausted() { .None } else { .Some(()) }
+}
+
+priv fn union_place(tree: Tree, f: gutted.ir.Function, id: ExpressionId) -> Option<UnionPlace> {
+    let effect = tree.union_places.lookup(id.index)?
+    if id.index >= tree.expressions.len() || effect.index >= f.values.len() { return .None }
+    let .Field { base, offset: 0 } = tree.expressions[id.index].form else { return .None }
+    if base.index >= tree.expressions.len() { return .None }
+    let receiver = tree.type_of(base)
+    if receiver.stars > 1 || receiver.points_to_volatile { return .None }
+    let .Record(record) = receiver.base else { return .None }
+    if record >= tree.records.len() || !tree.records[record].union_choice_declared { return .None }
+    let value = f.values[effect.index]
+    if value.access != .Ordinary || value.effect_origin == gutted.ir.NOWHERE ||
+        value.effect_origin != tree.expressions[id.index].origin { return .None }
+    let write = value.op == .Store
+    let width = match value.op {
+        .Store if value.count == 2 && !receiver.points_to_const => f.width(f.arg(effect, 1)),
+        .Load if value.count == 1 => value.width,
+        _ => return .None,
+    }
+    let of = tree.type_of(id)
+    if of.size() != width || !(width is 1 | 2 | 4 | 8) { return .None }
+    let index = union_candidate(tree.records[record], width, of.is_float())?
+    let member = tree.records[record].union_members.get_view(index)?
+    if member.of != of || write && member.read_only { return .None }
+    .Some(.{ record, effect, width, member: index, write })
+}
+
+priv fn chosen_union_member(record: Record, place: UnionPlace, choice: Option<u64>) -> Option<view UnionMember> {
+    let member = record.union_members.get_view(choice ?? place.member)?
+    if member.of.size() != place.width || place.write && member.read_only { return .None }
+    .Some(member)
+}
+
+priv fn verify_union_tokens(
+    tree: Tree, f: gutted.ir.Function, live: [bool], text: gutted.model.Text, tokens: [SourceUnionToken],
+) -> Option<()> {
+    let next = 0u64
+    let chosen_effects: Set<gutted.ir.ValueId> = Set.new()
+    for token in tokens {
+        if token.span < next || token.span >= text.spans.len() || token.effect.index >= live.len() { return .None }
+        let place = union_place(tree, f, token.expression)?
+        let record = tree.records[place.record]
+        let choice = tree.union_field_choices.lookup(token.expression.index)
+        if choice.is_some() && (!token.editable || !chosen_effects.insert(place.effect)) { return .None }
+        let member = chosen_union_member(record, place, choice)?
+        let tag = record.declaration?
+        let span = text.spans[token.span]
+        let address = f.first_address(f.values[place.effect.index].effect_origin)?
+        if token.effect != place.effect || !live[place.effect.index] || span.ink != .Name ||
+            span.at != .Some(gutted.model.Address.new(address)) || span.about != .Some(.Type(tag)) ||
+            text.text[span.from..span.to] != member.name { return .None }
+        next = token.span + 1
+    }
+    if chosen_effects.len() != tree.union_field_choices.len() { return .None }
+    if !chosen_effects.is_empty() && tokens.any({ token =>
+        chosen_effects.contains(token.effect) && !tree.union_field_choices.contains(token.expression.index)
+    }) { return .None }
+    .Some(())
+}
+
+/// Select the member name itself. Declarations and adjacent punctuation are not accesses.
+pub fn SourceRender.select_union_field(render: SourceRender, offset: u64) -> Option<SourceUnionSelection> {
+    let tokens = render.output.union_fields
+    let spans = render.output.text.spans
+    let hit = tokens.view_of().partition_point { token => spans[token.span].to <= offset }
+    if hit >= tokens.len() || !tokens[hit].editable || spans[tokens[hit].span].from > offset { return .None }
+    .Some(.{ render: render.identity, span: tokens[hit].span, expression: tokens[hit].expression })
+}
+
+priv fn selected_union_place(render: SourceRender, selection: SourceUnionSelection) -> Result<UnionPlace, SourceUnionChoiceError> {
+    if render.identity != selection.render { return .Err(.OtherRender) }
+    let tree = render.presentation.tree
+    let id = selection.expression
+    let .Some(place) = union_place(tree, render.f, id) else { return .Err(.UnavailableAccess) }
+    let seen = false
+    for token in render.output.union_fields {
+        if token.effect != place.effect { continue }
+        if seen || token.span != selection.span || token.expression != id { return .Err(.SharedAccess) }
+        if !token.editable { return .Err(.UnavailableAccess) }
+        seen = true
+    }
+    let .Some(syntax) = live_syntax(tree) else { return .Err(.UnavailableAccess) }
+    if !seen || syntax.references[id.index] == 0 { return .Err(.UnavailableAccess) }
+    if syntax.references[id.index] != 1 { return .Err(.SharedAccess) }
+    for expression in syntax.expressions {
+        if tree.expressions[expression.index].form is .AddressOf(inner) && inner == id { return .Err(.UnavailableAccess) }
+    }
+    let writes = syntax.statements.any({ statement =>
+        tree.statements[statement.index] is .Assign { to, .. } && to == id
+    })
+    if writes != place.write { return .Err(.UnavailableAccess) }
+    .Ok(place)
+}
+
+/// List the printable declarations that can cover this exact storage access.
+pub fn SourceRender.union_fields(render: SourceRender, selection: SourceUnionSelection) -> Result<Vec<SourceUnionField>, SourceUnionChoiceError> {
+    let place = match selected_union_place(render, selection) {
+        .Ok(place) => place,
+        .Err(error) => return .Err(error),
+    }
+    let tree = render.presentation.tree
+    let record = tree.records[place.record]
+    let current = tree.union_field_choices.lookup(selection.expression.index) ?? place.member
+    let fields: Vec<SourceUnionField> = []
+    for floating in [false, true] {
+        for i in 0..record.union_members.len() {
+            let member = record.union_members[i]
+            if member.of.size() != place.width || member.of.is_float() != floating || place.write && member.read_only { continue }
+            fields.push(.{ name: member.name.clone(), of: member.of, read_only: member.read_only, selected: current == i })
+        }
+    }
+    .Ok(move fields)
+}
+
+priv fn requested_union_field(
+    record: Record, place: UnionPlace, name: Option<str>,
+) -> Result<Option<u64>, SourceUnionChoiceError> {
+    let .Some(name) = name else { return .Ok(.None) }
+    for i in 0..record.union_members.len() {
+        let member = record.union_members[i]
+        if member.name != name { continue }
+        if member.of.size() != place.width { return .Err(.DifferentWidth) }
+        if place.write && member.read_only { return .Err(.ReadOnlyField) }
+        return .Ok(if i == place.member { .None } else { .Some(i) })
+    }
+    .Err(.MissingField)
+}
+
+priv fn store_union_choice(mut tree: Tree, id: ExpressionId, choice: Option<u64>) {
+    if choice is .Some(member) { tree.union_field_choices.insert(id.index, member) }
+    else { let _ = tree.union_field_choices.remove(id.index) }
+}
+
+/// Choose by the exact spelling returned by union_fields, or clear a choice.
+/// A successful change produces a new render identity.
+pub fn SourceRender.set_union_field(
+    mut render: SourceRender, selection: SourceUnionSelection, name: Option<str>,
+) -> Result<bool, SourceUnionChoiceError> {
+    let place = match selected_union_place(render, selection) {
+        .Ok(place) => place,
+        .Err(error) => return .Err(error),
+    }
+    let id = selection.expression
+    let choice = match requested_union_field(render.presentation.tree.records[place.record], place, name) {
+        .Ok(choice) => choice,
+        .Err(error) => return .Err(error),
+    }
+    let previous = render.presentation.tree.union_field_choices.lookup(id.index)
+    if previous == choice { return .Ok(false) }
+    // Expanding a compound assignment can change the printed literal ordinals.
+    if render.presentation.style.literal.is_some() { return .Err(.LiteralSelection) }
+    store_union_choice(mut render.presentation.tree, id, choice)
+    let updated = match move reprint_union_choice(render, id) {
+        .Ok(output) => move output,
+        .Err(error) => {
+            store_union_choice(mut render.presentation.tree, id, previous)
+            return .Err(error)
+        },
+    }
+    render.output = move updated
+    render.identity = .{ serial: std.sync.next_unique_id() }
+    .Ok(true)
+}
+
+priv fn reprint_union_choice(render: SourceRender, id: ExpressionId) -> Result<SourceOutput, SourceUnionChoiceError> {
+    let tree = render.presentation.tree
+    let .Some(printed) = print_source_edit(render, tree.switch_label_modes, render.presentation.inverted_branches)
+        else { return .Err(.RenderLimit) }
+    let .Some(output) = verify_source_output(render.f, render.live, tree, move printed) else { return .Err(.UnavailableEvidence) }
+    if !output.union_fields.any({ token => token.expression == id && token.editable }) { return .Err(.UnavailableEvidence) }
+    .Ok(move output)
+}

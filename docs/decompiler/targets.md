@@ -8,8 +8,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared) | 15 | 2 |
-| [x86-64 instructions](#x86-64) | 4 | 3 |
+| [Shared analysis and rendering](#shared) | 17 | 3 |
+| [x86-64 instructions](#x86-64) | 5 | 4 |
 | [Linux x86-64](#linux-x86_64) | 11 | 0 |
 | [Windows x64](#windows-x86_64) | 6 | 2 |
 | [Intel macOS](#macos-x86_64) | 4 | 0 |
@@ -44,6 +44,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [invert-branches](features.tsv#L182) | [Swaps both branch arms and preserves their comments in a source render](../../core/decompile/source_branch_positive_tests.blood#L3) | A fresh selection on a single branch with two nonempty arms |
 | [invert-branches](features.tsv#L182) | **Refused** [Rejects ineligible edits without changing the source render](../../core/decompile/source_branch_refusal_tests.blood#L6) | Includes absent arms, shared statements, a render limit and a literal selection |
 | [short-circuit](features.tsv#L174) | [Preserves short-circuit evaluation when a branch is inverted](../../core/decompile/source_branch_short_circuit_tests.blood#L3) | Source-render branch edit with an effectful right operand |
+| [choose-union-field](features.tsv#L132) | [Selects different union members for a load and store at the same instruction](../../core/decompile/source_union_tests.blood#L38) | One captured source render with declared scalar members |
+| [choose-union-field](features.tsv#L132) | **Refused** [Rejects incompatible widths, const stores and weak declarations](../../core/decompile/source_union_tests.blood#L75) | Checks the original field remains selected |
+| [union-fields](features.tsv#L131) | [Resolves nested union member offsets with the selected scalar alignment](../../core/decompile/union_member_tests.blood#L190) | System V i386 and Win32 |
 
 <a id="x86-64"></a>
 
@@ -63,6 +66,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [invert-branches](features.tsv#L182) | [Moves a comment with its call while keeping the shared cleanup after the branch](../../tools/source_branch_machine_tests.blood#L45) | A decoded x86-64 function |
 | [vector-lanes](features.tsv#L106) | [Selects bytes within each 16-byte lane and clears masked bytes](../../tools/decompile_vpshufb_x86_tests.blood#L17) | VPSHUFB with XMM register and memory sources or YMM registers |
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves wider memory and masked byte shuffle encodings unchanged](../../core/decompile/x86_vex_byte_shuffle_tests.blood#L37) | This lowering handles unmasked VEX with at most one 16-byte read |
+| [choose-union-field](features.tsv#L132) | [Changes the selected field without changing load or store order](../../tools/decompile_source_union_tests.blood#L39) | One floating load, addition and store |
+| [choose-union-field](features.tsv#L132) | **Refused** [Rejects edits to stores through a const pointer](../../tools/decompile_source_union_tests.blood#L83) | The original load remains selectable |
 
 <a id="linux-x86_64"></a>
 
@@ -167,13 +172,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [float-expressions](features.tsv#L194) | [Renders scalar fused multiply-add forms with the correct operand signs and one rounding](../../tools/decompile_fma_arm_tests.blood#L30) | Declared float and double leaf signatures |
 | [inline-string-operations](features.tsv#L86) | [Prints a byte scan as strlen before a later store and retains the loop in IR](../../tools/decompile_strlen_arm_tests.blood#L41) | One scalar byte loop |
 | [multi-register-returns](features.tsv#L152) | [Returns x0 and x1 as one signed 128-bit value in pseudocode and executable IR](../../tools/decompile_wide_arm_tests.blood#L37) | Declared identity signature |
-| [override-call-type](features.tsv#L160) | [Applies a signature and fall-through change to one direct call](../../core/decompile/call_type_aarch64_linux_tests.blood#L149) | Fixed single-register arguments in LP64 ELF |
+| [override-call-type](features.tsv#L160) | [Applies a signature and fall-through change to one direct call](../../core/decompile/call_type_aarch64_linux_tests.blood#L150) | Fixed single-register arguments in LP64 ELF |
 | [override-call-type](features.tsv#L160) | [Preserves source order for mixed arguments and returns a float or double in v0](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L34) | Little-endian LP64 ELF with two calls to one target |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [switch-from-comparisons](features.tsv#L189) | [Rebuilds one five-case status switch and checks its results against machine execution](../../tools/sparse_switch_tests.blood#L3) | One compiled status lookup |
 | [variadic-arguments](features.tsv#L154) | [Recovers a printf double and integer from separate register banks](../../tools/decompile_arm_variadic_tests.blood#L21) | One literal format |
 | [vector-lanes](features.tsv#L106) | [Accumulates four signed or unsigned byte products per wrapping 32-bit lane](../../tools/decompile_arm64_dot_tests.blood#L36) | SDOT and UDOT with 64-bit and 128-bit register operands |
-| [override-call-type](features.tsv#L160) | **Refused** [Ignores overrides on indirect calls and tail branches](../../core/decompile/call_type_aarch64_linux_tests.blood#L194) | Includes a resolved BLR destination |
+| [override-call-type](features.tsv#L160) | **Refused** [Ignores overrides on indirect calls and tail branches](../../core/decompile/call_type_aarch64_linux_tests.blood#L195) | Includes a resolved BLR destination |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a ninth floating-point register argument and variadic edits](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L78) | Also checks the original fall-through |
 
 <a id="windows-arm64"></a>

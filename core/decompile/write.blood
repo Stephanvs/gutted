@@ -21,6 +21,7 @@ priv struct Writer {
     source_marks: Option<Vec<SourceToken>> = .None
     switch_marks: Option<Vec<SourceStatementToken>> = .None
     branch_marks: Option<Vec<SourceStatementToken>> = .None
+    union_marks: Option<Vec<SourceUnionToken>> = .None
     source_suppressed: bool = false
     source: u64
     exceeded: bool = false
@@ -150,6 +151,7 @@ priv struct PrintedSource {
     marks: Option<Vec<SourceToken>>
     switches: Option<Vec<SourceStatementToken>>
     branches: Option<Vec<SourceStatementToken>>
+    union_fields: Option<Vec<SourceUnionToken>> = .None
 }
 
 priv fn bounded_print_output(
@@ -167,10 +169,12 @@ priv fn bounded_print_with_edits(
     let source_marks: Option<Vec<SourceToken>> = if track_source && tree.source_tracking.is_some() { .Some([]) } else { .None }
     let switch_marks: Option<Vec<SourceStatementToken>> = if track_source { .Some([]) } else { .None }
     let branch_marks: Option<Vec<SourceStatementToken>> = if track_source { .Some([]) } else { .None }
+    let union_marks: Option<Vec<SourceUnionToken>> = if track_source && !tree.union_places.is_empty() { .Some([]) } else { .None }
     let w = Writer {
         tree, f, notes, switch_label_modes, inverted_branches, text: gutted.model.Text {}, level: 0, style,
         indent: " ".repeat(std.num.min(style.indent, 16)), maximum, maximum_spans,
         source: maximum.saturating_mul(2), source_marks: move source_marks, switch_marks: move switch_marks, branch_marks: move branch_marks,
+        union_marks: move union_marks,
     }
     for record in tree.records {
         if w.exceeded { return .None }
@@ -209,8 +213,10 @@ priv fn bounded_print_with_edits(
     if w.exceeded { return .None }
     if style.align_assignments && !align_columns(mut w.text, w.columns, maximum) { return .None }
     if style.width != 0 && !bounded_wrap_c(mut w.text, style, prototype_start, maximum) { return .None }
-    let Writer { text, source_marks, switch_marks, branch_marks, .. } = move w
-    .Some(PrintedSource { text: move text, marks: move source_marks, switches: move switch_marks, branches: move branch_marks })
+    let Writer { text, source_marks, switch_marks, branch_marks, union_marks, .. } = move w
+    .Some(PrintedSource {
+        text: move text, marks: move source_marks, switches: move switch_marks, branches: move branch_marks, union_fields: move union_marks,
+    })
 }
 
 /// An explicit literal selection counts the numeric occurrences in the original body.
@@ -358,12 +364,14 @@ priv fn Writer.record(mut w: Writer, record: Record) {
             continue
         }
         let array = record.arrays.lookup(field.0)
-        let read_only = if record.union_members.get_view((field.1.size(), field.1.is_float())) is .Some(member) { member.read_only }
+        let union_member = record.union_members.get_view(i)
+        let read_only = if union_member is .Some(member) { member.read_only }
             else { array is .Some(items) && items.read_only }
         if read_only { w.word("const"); w.plain(" ") }
         w.type_name(field.1)
         if !field.1.is_pointer() { w.plain(" ") }
-        w.field(record, field.0, field.1, .None)
+        if record.declaration.is_some() && union_member is .Some(member) { w.member_name(member.name, record.declaration, .None) }
+        else { w.field(record, field.0, field.1, .None) }
         if array is .Some(items) { w.plain("[${items.count}]") }
         w.plain(";\n")
         let size = if field.1.stars == 0 && field.1.base is .Record(index) { w.tree.records[index].size } else { field.1.size().to_u64() }
@@ -380,6 +388,51 @@ priv fn Writer.field(mut w: Writer, record: Record, offset: u64, of: CType, at: 
     } else {
         w.plain("field_$offset")
     }
+}
+
+priv fn write_union_field(
+    mut w: Writer, id: ExpressionId, base: ExpressionId, place: UnionPlace, at: Option<gutted.model.Address>,
+) {
+    let choice = w.tree.union_field_choices.lookup(id.index)
+    let record = w.tree.records[place.record]
+    let .Some(member) = chosen_union_member(record, place, choice) else { return }
+    let name = member.name.clone()
+    let tag = record.declaration
+    let copy = choice.is_some() && !place.write
+    if copy {
+        let of = w.tree.type_of(id)
+        // Preserve the original value's type and read the chosen member's
+        // representation once, with the original width.
+        w.plain("(*(")
+        w.type_name(of.pointer())
+        w.plain(")")
+        w.write("__builtin_memcpy", .Name, .None, .None)
+        w.plain("(&(")
+        w.type_name(of)
+        w.plain("){0}, &")
+    }
+    let _ = w.member_receiver(base, at)
+    let span = w.text.spans.len()
+    w.member_name(name, tag, at)
+    if !w.exceeded && w.text.spans.len() == span + 1 &&
+        std.mem.replace(mut w.union_marks, .None) is .Some(marks) && marks.len() < MOST_SOURCE_MARKS {
+        marks.push(.{ span, expression: id, effect: place.effect, editable: !w.source_suppressed })
+        w.union_marks = .Some(move marks)
+    }
+    if copy { w.plain(", ${place.width}))") }
+}
+
+priv fn write_union_store(mut w: Writer, to: ExpressionId, value: ExpressionId, width: u8) {
+    // The compound literal applies the original assignment conversion once.
+    // Copy its representation to the selected member's storage.
+    w.write("__builtin_memcpy", .Name, .None, .None)
+    w.plain("(&")
+    w.expression(to, POSTFIX)
+    w.plain(", &(")
+    w.type_name(w.tree.type_of(to))
+    w.plain("){")
+    w.expression(value, 1)
+    w.plain("}, $width)")
 }
 
 priv fn Writer.member_name(mut w: Writer, name: str, declaration: Option<gutted.model.TypeId>, at: Option<gutted.model.Address>) {
@@ -725,6 +778,10 @@ priv fn Writer.simple(mut w: Writer, id: StatementId, start: Option<u64> = .None
             }
         },
         .Assign { to, value } => {
+            if w.tree.union_field_choices.contains(to.index) && union_place(w.tree, w.f, to) is .Some(place) && place.write {
+                write_union_store(mut w, to, value, place.width)
+                return
+            }
             if w.tree.wide_place(to) {
                 let zero = w.tree.expressions[value.index].form is .Number(0)
                 w.write(if zero { "__builtin_memset" } else { "__builtin_memcpy" }, .Name, w.at(w.tree.expressions[to.index].origin), .None)
@@ -1008,8 +1065,13 @@ priv fn Writer.write_expression(mut w: Writer, id: ExpressionId, least: u8, form
             w.plain("]")
         },
         .Field { base, offset } => {
-            let receiver = w.member_receiver(base, at)
-            if receiver.base is .Record(index) { w.field(w.tree.records[index], offset, of, at) } else { w.plain("field_$offset") }
+            if (w.union_marks.is_some() || w.tree.union_field_choices.contains(id.index)) &&
+                union_place(w.tree, w.f, id) is .Some(place) {
+                write_union_field(mut w, id, base, place, at)
+            } else {
+                let receiver = w.member_receiver(base, at)
+                if receiver.base is .Record(index) { w.field(w.tree.records[index], offset, of, at) } else { w.plain("field_$offset") }
+            }
         },
         .BitField { base, index } => {
             let receiver = w.member_receiver(base, at)
