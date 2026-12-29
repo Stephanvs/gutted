@@ -9,11 +9,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 21 | 5 |
-| [x86-64 instructions](#x86-64-instructions) | 5 | 4 |
+| [x86-64 instructions](#x86-64-instructions) | 5 | 5 |
 | [Linux x86-64](#linux-x86-64) | 16 | 3 |
 | [Windows x64](#windows-x64) | 6 | 3 |
 | [Intel macOS](#intel-macos) | 4 | 0 |
-| [ARM64 instructions](#arm64-instructions) | 5 | 2 |
+| [ARM64 instructions](#arm64-instructions) | 5 | 3 |
 | [Apple Silicon](#apple-silicon) | 7 | 0 |
 | [Linux ARM64](#linux-arm64) | 12 | 3 |
 | [Windows ARM64](#windows-arm64) | 5 | 4 |
@@ -61,7 +61,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [vector-lanes](features.tsv#L106) | [Keeps both input lanes when an AVX half move aliases either source](../../core/decompile/vex_half_move_tests.blood#L53) | Six register encodings |
 | [vector-lanes](features.tsv#L106) | [Stores only the selected half of a vector](../../core/decompile/vex_half_move_tests.blood#L122) | Eight-byte AVX stores |
 | [vector-lanes](features.tsv#L106) | [Lifts packed byte equality and movemask before a first-match bit scan](../../tools/decompile_x86_byte_scan_tests.blood#L3) | Legacy XMM and VEX XMM and YMM registers and 16-byte memory operands |
-| [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves unsupported packed byte comparison encodings unchanged](../../core/decompile/x86_vex_byte_compare_tests.blood#L64) | YMM memory and EVEX forms are not lowered by this rule |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves unsupported packed comparison encodings unchanged](../../core/decompile/x86_vex_byte_compare_tests.blood#L89) | YMM memory and EVEX forms are not lowered by this rule |
 | [vector-lanes](features.tsv#L106) | [Applies immediate shuffles independently in each 128-bit half of a YMM register](../../tools/decompile_avx_shuffle_tests.blood#L72) | Register forms of VPSHUFD, VPSHUFHW and VPSHUFLW |
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves YMM memory and masked EVEX immediate shuffles unlowered](../../tools/decompile_avx_shuffle_tests.blood#L126) | Test covers VPSHUFD encodings |
 | [vector-lanes](features.tsv#L106) | [Builds masks from signed byte comparisons](../../tools/decompile_vpcmpgtb_x86_tests.blood#L3) | XMM register and memory sources and YMM register sources |
@@ -70,6 +70,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves wider memory and masked byte shuffle encodings unchanged](../../core/decompile/x86_vex_byte_shuffle_tests.blood#L37) | This lowering handles unmasked VEX with at most one 16-byte read |
 | [choose-union-field](features.tsv#L132) | [Changes the selected field without changing load or store order](../../tools/decompile_source_union_tests.blood#L39) | One floating load, addition and store |
 | [choose-union-field](features.tsv#L132) | **Refused** [Rejects edits to stores through a const pointer](../../tools/decompile_source_union_tests.blood#L83) | The original load remains selectable |
+| [vector-lanes](features.tsv#L106) | [Compares signed or equal words and doublewords and collects the result mask](../../tools/decompile_x86_packed_compare_width_tests.blood#L3) | XMM register and memory forms and YMM register forms |
+| [intrinsics-avx](features.tsv#L208) | [Interleaves low or high elements separately in each 128-bit lane](../../tools/decompile_vpunpck_x86_tests.blood#L15) | Byte through quadword elements with two register sources or one 16-byte load |
+| [intrinsics-sse](features.tsv#L206) | [Clamps signed and unsigned sums and differences to each lane’s limits](../../tools/decompile_x86_saturation_tests.blood#L3) | Legacy XMM register and 16-byte memory operands |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Rejects other vector encodings and malformed operands in the legacy saturation rule](../../core/decompile/x86_packed_saturation_tests.blood#L44) | Separate rules are needed for other register classes |
 
 ## Linux x86-64
 
@@ -152,6 +156,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [lift-instructions](features.tsv#L3) | **Refused** [Leaves other conditional-select encodings and a changed branch distance unchanged](../../core/decompile/aarch64_cond_invert_tests.blood#L51) | Refusal is specific to the CINV lowering rule |
 | [lift-instructions](features.tsv#L3) | [Negates a register conditionally without changing the flags](../../core/decompile/aarch64_cond_negate_tests.blood#L3) | 32-bit and 64-bit CNEG, including the signed minimum |
 | [invert-branches](features.tsv#L182) | [Negates a floating comparison without losing its unordered case](../../tools/source_branch_machine_tests.blood#L9) | A decoded ARM64 function |
+| [vector-lanes](features.tsv#L106) | [Selects the signed or unsigned minimum or maximum of each adjacent pair](../../tools/decompile_arm64_pairwise_tests.blood#L33) | Byte, halfword and word elements in 64-bit and 128-bit vectors |
+| [vector-lanes](features.tsv#L106) | **Refused** [Leaves floating-point pairs and reductions across a vector explicit](../../tools/decompile_arm64_pairwise_tests.blood#L205) | FMAXP, FMAXV and FMINV examples |
+| [flags-to-comparisons](features.tsv#L56) | [Recovers signed comparisons after conditional addition, including signed overflow](../../core/decompile/aarch64_cond_compare_order_tests.blood#L33) | Less-than and greater-or-equal tests at 32 and 64 bits |
+| [branchless-conditions](features.tsv#L91) | [Preserves a chain of conditional comparisons from a compiled triangle classifier](../../core/decompile/aarch64_cond_compare_order_tests.blood#L112) | One optimized function with several fallback flag values |
+| [vector-lanes](features.tsv#L106) | [Finds the smallest or largest integer in a vector and clears the rest of the destination](../../tools/decompile_arm64_pairwise_tests.blood#L114) | Signed and unsigned SMINV, SMAXV, UMINV and UMAXV forms |
 
 ## Apple Silicon
 

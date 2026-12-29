@@ -1,0 +1,119 @@
+namespace gutted.tools.decompile
+
+test "x86 packed word and dword compares preserve full lanes and the movemask" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let offsets: Vec<u64> = []
+        for i in 0u64..3 {
+            let register = opened.processor.register_named("XMM$i") ?? fail NotFound {}
+            offsets.push(register.offset)
+        }
+        let (right, out) = (0x3000u64, 0x4000u64)
+        let upper = 0x0f1e_2d3c_4b5a_6978u64
+        for (opcode, lane, signed) in [(0x75u8, 2u64, false), (0x76, 4, false), (0x65, 2, true), (0x66, 4, true)] {
+            let forms: [(Vec<u8>, u64, u64, Option<u64>, bool); 9] = [
+                ([0x66, 0x0f, opcode, 0xca], 16, 1, .Some(2), true),                       // legacy xmm1,xmm2
+                ([0x66, 0x0f, opcode, 0x0e], 16, 1, .None, true),                          // legacy xmm1,[rsi]
+                ([0xc5, 0xf1, opcode, 0xc2], 16, 1, .Some(2), false),                      // xmm0,xmm1,xmm2
+                ([0xc5, 0xf1, opcode, 0x06], 16, 1, .None, false),                         // xmm0,xmm1,[rsi]
+                ([0xc5, 0xf1, opcode, 0x05, 0xf8, 0x1f, 0, 0], 16, 1, .None, false),       // xmm0,xmm1,[0x3000]
+                ([0xc5, 0xf5, opcode, 0xc2], 32, 1, .Some(2), false),                      // ymm0,ymm1,ymm2
+                ([0xc5, 0xfd, opcode, 0xc2], 32, 0, .Some(2), false),                      // destination aliases left
+                ([0xc5, 0xf5, opcode, 0xc0], 32, 1, .Some(0), false),                      // destination aliases right
+                ([0xc5, 0xfd, opcode, 0xc0], 32, 0, .Some(0), false),                      // all operands alias
+            ]
+            let bits = 8 * lane
+            let sign = (1u64 << (bits - 1)).to_i64()
+            let minimum = -sign
+            let maximum = sign - 1
+            let low_mask = ((1u64 << bits) - 1).to_i64()
+            let high_byte = (1u64 << (bits - 8)).to_i64()
+            let edges: [(i64, i64); 12] = [
+                (minimum, maximum), (maximum, minimum), (minimum, minimum), (maximum, maximum),
+                (-1, 0), (0, -1), (-2, -1), (-1, -2),
+                (1, 1 + high_byte), (1 + high_byte, 1), (0, 0), (5, 5),
+            ]
+            for (instruction, width, left, rhs, legacy) in forms {
+                let destination = if legacy { 1u8 } else { 0u8 }
+                let bytes = instruction.clone()
+                if legacy {
+                    bytes.append_copy([0x66, 0x0f, 0xd7, 0xc1]) // pmovmskb eax,xmm1
+                } else {
+                    bytes.append_copy([0xc5, if width == 16 { 0xf9 } else { 0xfd }, 0xd7, 0xc0])
+                }
+                bytes.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x02 + 8 * destination, // movdqu [rdx],xmmN
+                    0xc4, 0xe3, 0x7d, 0x19, 0x42 + 8 * destination, 0x10, 0x01, // vextractf128 [rdx+16],ymmN,1
+                    0xc3,
+                ])
+                let byte = gutted.model.Type.Integer { size: 1, signed: false }
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                        .{ name: "right", of: .Pointer(.Const(byte.clone())) },
+                        .{ name: "out", of: .Pointer(move byte) },
+                    ],
+                })
+                let lanes = width / lane
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty()
+                    for sample in 0u64..lanes + 2 {
+                        let registers: Vec<(u64, u64)> = []
+                        let expected_words: Vec<u64> = []
+                        let mask = 0u64
+                        let world = gutted.ir.World.new()
+                        world.trace_limit = 16
+                        world.store(out - 1, 1, 0x76)
+                        world.store(out + 32, 1, 0x67)
+                        for word in 0u64..4 {
+                            let active = 8 * word < width
+                            let lhs = 0u64
+                            let candidate = 0u64
+                            let expected = 0u64
+                            for slot in 0u64..8 / lane {
+                                let i = (8 / lane) * word + slot
+                                let (a, b): (i64, i64) = if sample >= lanes { edges[(i + 5 * (sample - lanes)) % edges.len()] }
+                                    else if i == sample { (maximum, if signed { minimum } else { maximum }) }
+                                    else if signed { (minimum, maximum) }
+                                    else { (1i64, 1i64 + high_byte) }
+                                let actual_rhs = if rhs == .Some(left) { a } else { b }
+                                lhs |= (a & low_mask).to_u64() << (bits * slot)
+                                candidate |= (b & low_mask).to_u64() << (bits * slot)
+                                if active && (if signed { a > actual_rhs } else { a == actual_rhs }) {
+                                    expected |= low_mask.to_u64() << (bits * slot)
+                                    mask |= ((1u64 << lane) - 1) << (lane * i)
+                                }
+                            }
+                            let offset = 8 * word
+                            registers.push((offsets[left] + offset, if active { lhs } else { upper + word }))
+                            if rhs is .Some(r) && r != left {
+                                registers.push((offsets[r] + offset, candidate))
+                            }
+                            if destination.to_u64() != left && rhs != .Some(destination.to_u64()) {
+                                registers.push((offsets[destination.to_u64()] + offset, std.u64.MAX))
+                            }
+                            world.store(right + offset, 8, candidate)
+                            if legacy && !active { expected = upper + word }
+                            expected_words.push(expected)
+                            world.store(out + offset, 8, ~expected)
+                        }
+                        let inputs = x86_vector_fixture_inputs(f, d.convention, [0, right, out], registers)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(mask))
+                        for word in 0u64..4 { assert world.load(out + 8 * word, 8) == expected_words[word] }
+                        assert world.load(out - 1, 1) == 0x76 && world.load(out + 32, 1) == 0x67
+                        let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(0x1000)]
+                        assert !world.trace_overflow
+                        if rhs.is_none() {
+                            assert reads.len() == 1 && reads[0].address == right && reads[0].width == 16
+                            assert world.trace[0] == reads[0]
+                        } else { assert reads.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,6 +1,13 @@
 namespace gutted.decompile
 
-/// Lower exact VEX packed-byte operations and clear the enclosing ZMM register.
+@derive(Copy)
+priv enum VexPackedOperation {
+    Compare(gutted.pcode.Opcode, u32)
+    Unpack { element: u32, upper: bool }
+    Groups(u32)
+}
+
+/// Lower exact VEX packed operations and clear the enclosing ZMM register.
 priv fn lower_x86_vex_packed_bytes(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64) {
     let end = code.ops.len()
     if first >= end || end - first < 2 { return }
@@ -15,13 +22,25 @@ priv fn lower_x86_vex_packed_bytes(p: gutted.processors.Processor, mut code: gut
     if inputs.len() != 3 || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 { return }
     let operation = inputs[0]
     let name = p.user_operation(operation.offset) ?? return
-    let (width, prefix, comparison): (u32, str, Option<gutted.pcode.Opcode>) = match name {
-        "vpsadbw_avx" | "vpshufb_avx" => (16, "XMM", .None),
-        "vpsadbw_avx2" | "vpshufb_avx2" => (32, "YMM", .None),
-        "vpcmpeqb_avx" => (16, "XMM", .Some(.IntEqual)),
-        "vpcmpeqb_avx2" => (32, "YMM", .Some(.IntEqual)),
-        "vpcmpgtb_avx" => (16, "XMM", .Some(.IntSignedLess)),
-        "vpcmpgtb_avx2" => (32, "YMM", .Some(.IntSignedLess)),
+    let (width, prefix, suffix): (u32, str, u64) = if name.ends_with("_avx") { (16, "XMM", 4) }
+        else if name.ends_with("_avx2") { (32, "YMM", 5) } else { return }
+    let form: VexPackedOperation = match name[..name.len() - suffix] {
+        "vpsadbw" => .Groups(8),
+        "vpshufb" => .Groups(16),
+        "vpunpcklbw" => .Unpack { element: 1, upper: false },
+        "vpunpckhbw" => .Unpack { element: 1, upper: true },
+        "vpunpcklwd" => .Unpack { element: 2, upper: false },
+        "vpunpckhwd" => .Unpack { element: 2, upper: true },
+        "vpunpckldq" => .Unpack { element: 4, upper: false },
+        "vpunpckhdq" => .Unpack { element: 4, upper: true },
+        "vpunpcklqdq" => .Unpack { element: 8, upper: false },
+        "vpunpckhqdq" => .Unpack { element: 8, upper: true },
+        "vpcmpeqb" => .Compare(.IntEqual, 1),
+        "vpcmpeqw" => .Compare(.IntEqual, 2),
+        "vpcmpeqd" => .Compare(.IntEqual, 4),
+        "vpcmpgtb" => .Compare(.IntSignedLess, 1),
+        "vpcmpgtw" => .Compare(.IntSignedLess, 2),
+        "vpcmpgtd" => .Compare(.IntSignedLess, 4),
         _ => return,
     }
     let temporary = transfer.output ?? return
@@ -65,38 +84,69 @@ priv fn lower_x86_vex_packed_bytes(p: gutted.processors.Processor, mut code: gut
         right = temporary
     }
     let count = width.to_u64() / 8
-    if comparison is .Some(relation) {
-        emit_x86_vex_byte_compare(mut code, transfer.address, index, relation, output, left, right)
-        clear_x86_vector_words(mut code, output, transfer.address, count, index + 2 * width)
-        return
+    let next = match form {
+        .Compare(relation, lane) => emit_x86_vex_compare(mut code, transfer.address, index, relation, lane, output, left, right),
+        .Unpack { element, upper } => emit_x86_vex_unpack(mut code, transfer.address, index, element, upper, output, left, right),
+        .Groups(group_width) => {
+            let groups = width / group_width
+            for group in 0u32..groups {
+                let offset = (group * group_width).to_u64()
+                let dest = gutted.pcode.Varnode { offset: output.offset + offset, size: group_width, ..output }
+                let a = gutted.pcode.Varnode { offset: left.offset + offset, size: group_width, ..left }
+                let b = gutted.pcode.Varnode { offset: right.offset + offset, size: group_width, ..right }
+                // Canonical registers are 64-byte aligned. Writing one group leaves later sources intact.
+                code.push(.CallOther, transfer.address, index + group, .Some(dest), [operation, a, b])
+            }
+            index + groups
+        },
     }
-    let group_width = if name is "vpshufb_avx" | "vpshufb_avx2" { 16u32 } else { 8 }
-    let groups = width / group_width
-    for group in 0u32..groups {
-        let offset = (group * group_width).to_u64()
-        let dest = gutted.pcode.Varnode { offset: output.offset + offset, size: group_width, ..output }
-        let a = gutted.pcode.Varnode { offset: left.offset + offset, size: group_width, ..left }
-        let b = gutted.pcode.Varnode { offset: right.offset + offset, size: group_width, ..right }
-        // Canonical registers are 64-byte aligned. Writing one group leaves later sources intact.
-        code.push(.CallOther, transfer.address, index + group, .Some(dest), [operation, a, b])
-    }
-    clear_x86_vector_words(mut code, output, transfer.address, count, index + groups)
+    clear_x86_vector_words(mut code, output, transfer.address, count, next)
 }
 
-/// VEX byte comparisons produce 0xff for each true lane and zero otherwise.
-priv fn emit_x86_vex_byte_compare(
-    mut code: gutted.pcode.Code, at: gutted.pcode.Address, index: u32, relation: gutted.pcode.Opcode,
+/// Interleave the selected halves in each 128-bit lane, returning the next p-code index.
+priv fn emit_x86_vex_unpack(
+    mut code: gutted.pcode.Code, at: gutted.pcode.Address, index: u32, element: u32, upper: bool,
     output: gutted.pcode.Varnode, left: gutted.pcode.Varnode, right: gutted.pcode.Varnode,
-) {
-    let true_byte = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0xff, size: 1 }
-    for i in 0u64..left.size.to_u64() {
-        let a = gutted.pcode.Varnode { offset: left.offset + i, size: 1, ..left }
-        let b = gutted.pcode.Varnode { offset: right.offset + i, size: 1, ..right }
-        let dest = gutted.pcode.Varnode { offset: output.offset + i, size: 1, ..output }
-        // Sources can alias the destination, but later lanes use different bytes.
-        // Signed greater-than is the reversed signed less-than comparison.
-        let operands = if relation is .IntSignedLess { [b, a] } else { [a, b] }
-        code.push(relation, at, index + 2 * i.to_u32(), .Some(dest), operands)
-        code.push(.IntMult, at, index + 2 * i.to_u32() + 1, .Some(dest), [dest, true_byte])
+) -> u32 {
+    let half = if upper { 8u32 } else { 0 }
+    let slots = 16 / element
+    for lane in 0u32..left.size / 16 {
+        let offset = lane * 16
+        for i in 0u32..slots {
+            // Write the low unpack backwards, starting with the last element from the right source.
+            // The high unpack goes forwards. A write then never destroys a source still to be read.
+            let slot = if upper { i } else { slots - 1 - i }
+            let source = if slot % 2 == 0 { left } else { right }
+            let from = (offset + half + slot / 2 * element).to_u64()
+            let to = (offset + slot * element).to_u64()
+            let input = gutted.pcode.Varnode { offset: source.offset + from, size: element, ..source }
+            let dest = gutted.pcode.Varnode { offset: output.offset + to, size: element, ..output }
+            code.push(.Copy, at, index + lane * slots + i, .Some(dest), [input])
+        }
     }
+    index + left.size / element
+}
+
+/// Write all ones for each true lane and zero otherwise, returning the next p-code index.
+priv fn emit_x86_vex_compare(
+    mut code: gutted.pcode.Code, at: gutted.pcode.Address, index: u32, relation: gutted.pcode.Opcode, lane: u32,
+    output: gutted.pcode.Varnode, left: gutted.pcode.Varnode, right: gutted.pcode.Varnode,
+) -> u32 {
+    let full = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: gutted.ir.mask_of(lane.to_u8()), size: lane }
+    let count = left.size / lane
+    let stride = if lane == 1 { 2u32 } else { 3u32 }
+    for element in 0u32..count {
+        let op = index + stride * element
+        let byte = (element * lane).to_u64()
+        let a = gutted.pcode.Varnode { offset: left.offset + byte, size: lane, ..left }
+        let b = gutted.pcode.Varnode { offset: right.offset + byte, size: lane, ..right }
+        let dest = gutted.pcode.Varnode { offset: output.offset + byte, size: lane, ..output }
+        let flag = gutted.pcode.Varnode { size: 1, ..dest }
+        // A lane reads both operands before writing its own bytes. Other lanes stay intact.
+        let operands = if relation is .IntSignedLess { [b, a] } else { [a, b] }
+        code.push(relation, at, op, .Some(flag), operands)
+        if lane > 1 { code.push(.IntZeroExtend, at, op + 1, .Some(dest), [flag]) }
+        code.push(.IntMult, at, op + stride - 1, .Some(dest), [dest, full])
+    }
+    index + stride * count
 }

@@ -1317,6 +1317,75 @@ priv fn Lifter.lift_x86_vex_packed_sad_word(
     true
 }
 
+priv fn Lifter.aarch64_pairwise_source(
+    mut l: Lifter, block: gutted.ir.BlockId, source: gutted.pcode.Varnode, size: u8, comparison: gutted.ir.Op, minimum: bool,
+    origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let low = l.read(block, .{ size: 8, ..source }, origin)
+    let lower = aarch64_pairwise_half(mut l.f, low, size, comparison, minimum, origin)
+    if source.size == 8 { return lower }
+    let high = l.read(block, .{ size: 8, offset: source.offset + 8, ..source }, origin)
+    let upper = aarch64_pairwise_half(mut l.f, high, size, comparison, minimum, origin)
+    aarch64_pack_words(mut l.f, lower, upper, origin)
+}
+
+priv fn Lifter.lift_aarch64_across_extreme(
+    mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, comparison: gutted.ir.Op, minimum: bool,
+    inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
+) -> bool {
+    if inputs.len() != 3 || !(output.size is 1 | 2 | 4) ||
+        !aarch64_vector_register(p, .{ size: 16, ..output }) { return false }
+    let size = output.size.to_u64()
+    let source = inputs[1]
+    let lane = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: size }
+    if inputs[2] != lane || source.space != output.space || !aarch64_vector_register(p, source) ||
+        (source.size == 8 && size == 4) { return false }
+
+    // A scalar destination can alias the source vector's first lane.
+    let result = l.read(block, .{ size: output.size, ..source }, origin)
+    for i in 1..source.size.to_u64() / size {
+        let next = l.read(block, .{ size: output.size, offset: source.offset + i * size, ..source }, origin)
+        result = aarch64_choose_extreme(mut l.f, result, next, comparison, minimum, origin)
+    }
+    l.write(block, output, result, origin)
+    true
+}
+
+priv fn Lifter.lift_aarch64_extreme(
+    mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, name: str,
+    inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
+) -> bool {
+    let comparison: gutted.ir.Op = match name {
+        "NEON_sminp" | "NEON_smaxp" | "NEON_sminv" | "NEON_smaxv" => .SignedLess,
+        "NEON_uminp" | "NEON_umaxp" | "NEON_uminv" | "NEON_umaxv" => .Less,
+        _ => return false,
+    }
+    if inputs.is_empty() || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
+        output.space != l.convention.registers { return false }
+    let minimum = name.ends_with("minp") || name.ends_with("minv")
+    if name.ends_with("v") {
+        return l.lift_aarch64_across_extreme(p, block, comparison, minimum, inputs, output, origin)
+    }
+    if inputs.len() != 4 || !aarch64_vector_register(p, output) { return false }
+    if inputs[1..3].any({ input => input.space != output.space || input.size != output.size ||
+        !aarch64_vector_register(p, input) }) { return false }
+    let lane = inputs[3]
+    if lane.space != gutted.pcode.CONSTANT || lane.size != 1 || !(lane.offset is 1 | 2 | 4) { return false }
+    let size = lane.offset.to_u8()
+
+    // The result concatenates the pairwise reductions of the original sources.
+    let first = l.aarch64_pairwise_source(block, inputs[1], size, comparison, minimum, origin)
+    let second = l.aarch64_pairwise_source(block, inputs[2], size, comparison, minimum, origin)
+    if output.size == 8 {
+        let value = aarch64_pack_words(mut l.f, first, second, origin)
+        l.write(block, output, value, origin)
+    } else {
+        l.write(block, .{ size: 8, ..output }, first, origin)
+        l.write(block, .{ size: 8, offset: output.offset + 8, ..output }, second, origin)
+    }
+    true
+}
+
 priv fn Lifter.lift_aarch64_dot(
     mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, extensions: (gutted.ir.Op, gutted.ir.Op),
     inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
@@ -1330,10 +1399,10 @@ priv fn Lifter.lift_aarch64_dot(
     if right.size == 4 {
         let group = right.offset % 16
         let vector = gutted.pcode.Varnode { size: 16, offset: right.offset - group, ..right }
-        if group % 4 != 0 || !aarch64_dot_register(p, vector) { return false }
+        if group % 4 != 0 || !aarch64_vector_register(p, vector) { return false }
         // Both words use the original group even if it is in the destination.
         indexed = .Some(l.read(block, right, origin))
-    } else if right.size != output.size || !aarch64_dot_register(p, right) { return false }
+    } else if right.size != output.size || !aarch64_vector_register(p, right) { return false }
 
     // Aligned register words are disjoint or exactly equal. Read all inputs
     // for a word before overwriting that word of the destination.
@@ -1354,15 +1423,7 @@ priv fn Lifter.lift_x86_packed_sad(
     mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, inputs: [gutted.pcode.Varnode],
     output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
 ) -> bool {
-    let registers = l.convention.registers
-    if inputs.len() != 3 || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
-        inputs[1] != output || output.space != registers || !is_xmm_register(p, output) { return false }
-    let right = inputs[2]
-    if right.size != 16 || right.space.index >= l.spaces.len() { return false }
-    if right.space == registers {
-        if !is_xmm_register(p, right) { return false }
-    } else if l.spaces[right.space.index].kind != .Unique &&
-        !(right.space == p.code_space() && l.spaces[right.space.index].kind == .Memory) { return false }
+    let right = destructive_xmm_source(p, l.convention.registers, inputs, output) ?? return false
 
     if output == right {
         let zero = l.f.push(.Constant, 16, [], 0, origin)
@@ -1382,6 +1443,45 @@ priv fn Lifter.lift_x86_packed_sad(
 
     l.write(block, gutted.pcode.Varnode { size: 8, ..output }, low, origin)
     l.write(block, gutted.pcode.Varnode { offset: output.offset + 8, size: 8, ..output }, high, origin)
+    true
+}
+
+/// The legacy packed operation replaces its first XMM operand. The second operand can be a
+/// register, a temporary filled by a load, or a direct RAM varnode.
+priv fn destructive_xmm_source(
+    p: gutted.processors.Processor, registers: gutted.pcode.SpaceId, inputs: [gutted.pcode.Varnode],
+    output: gutted.pcode.Varnode,
+) -> Option<gutted.pcode.Varnode> {
+    if inputs.len() != 3 || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
+        inputs[1] != output || output.space != registers || !is_xmm_register(p, output) { return .None }
+    let right = inputs[2]
+    let spaces = p.spaces()
+    if right.size != 16 || right.space.index >= spaces.len() { return .None }
+    if right.space == registers {
+        if !is_xmm_register(p, right) { return .None }
+    } else if spaces[right.space.index].kind != .Unique &&
+        !(right.space == p.code_space() && spaces[right.space.index].kind == .Memory) { return .None }
+    .Some(right)
+}
+
+priv fn Lifter.lift_x86_packed_saturation(
+    mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, name: str,
+    inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
+) -> bool {
+    let (lane, operation, signed) = x86_saturating_operation(name) ?? return false
+    let right = destructive_xmm_source(p, l.convention.registers, inputs, output) ?? return false
+    // Take one snapshot of the source, including when it names memory or aliases the destination.
+    let source = l.read(block, right, origin)
+    for i in 0u64..16 / lane.to_u64() {
+        let offset = i * lane.to_u64()
+        let dest = gutted.pcode.Varnode { offset: output.offset + offset, size: lane.to_u32(), ..output }
+        let left = l.read(block, dest, origin)
+        let shift = l.f.push(.Constant, 16, [], 8 * offset, origin)
+        let part = l.f.push(.Shr, 16, [source, shift], 0, origin)
+        let rhs = resized(mut l.f, part, lane, origin)
+        let result = x86_saturating_lane(mut l.f, left, rhs, lane, operation, signed, origin)
+        l.write(block, dest, result, origin)
+    }
     true
 }
 
@@ -1441,6 +1541,8 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         l.lift_x86_sign_mask(block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && operation == "psadbw" && op.output is .Some(output) &&
         l.lift_x86_packed_sad(p, block, inputs, output, origin) { return }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
+        l.lift_x86_packed_saturation(p, block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && (operation is "vpsadbw_avx" | "vpsadbw_avx2") &&
         op.output is .Some(output) && l.lift_x86_vex_packed_sad_word(block, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && (operation is "vpshufb_avx" | "vpshufb_avx2") &&
@@ -1448,6 +1550,8 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
     if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") &&
         aarch64_dot_extensions(operation) is .Some(extensions) && op.output is .Some(output) &&
         l.lift_aarch64_dot(p, block, extensions, inputs, output, origin) { return }
+    if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") && op.output is .Some(output) &&
+        l.lift_aarch64_extreme(p, block, operation, inputs, output, origin) { return }
     let args: Vec<gutted.ir.ValueId> = []
     // The first input of these names a space or an operation.
     let from = if op.opcode is .Load | .Store | .CallOther { 1u64 } else { 0 }

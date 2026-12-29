@@ -1,0 +1,102 @@
+namespace gutted.tools.decompile
+
+test "x86-64 SSE2 saturation clamps signed and unsigned byte and word lanes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let xmm1 = opened.processor.register_named("XMM1") ?? fail NotFound {}
+        let xmm2 = opened.processor.register_named("XMM2") ?? fail NotFound {}
+        let (right, out) = (0x3000u64, 0x4000u64)
+        let upper = 0x0f1e_2d3c_4b5a_6978u64
+        let operations: [(u8, u64, bool, bool); 8] = [
+            (0xec, 1, true, false), (0xed, 2, true, false),
+            (0xdc, 1, false, false), (0xdd, 2, false, false),
+            (0xe8, 1, true, true), (0xe9, 2, true, true),
+            (0xd8, 1, false, true), (0xd9, 2, false, true),
+        ]
+        for (opcode, lane, signed, subtract) in operations {
+            let forms: [(Vec<u8>, bool, bool); 4] = [
+                ([0x66, 0x0f, opcode, 0xca], false, false),                    // xmm1,xmm2
+                ([0x66, 0x0f, opcode, 0xc9], false, true),                     // xmm1,xmm1
+                ([0x66, 0x0f, opcode, 0x0e], true, false),                     // xmm1,[rsi]
+                ([0x66, 0x0f, opcode, 0x0d, 0xf8, 0x1f, 0, 0], true, false),  // xmm1,[0x3000]
+            ]
+            let bits = 8 * lane
+            let sign = (1u64 << (bits - 1)).to_i64()
+            let mask = ((1u64 << bits) - 1).to_i64()
+            let minimum = if signed { -sign } else { 0 }
+            let maximum = if signed { sign - 1 } else { mask }
+            let high = if signed { -1 } else { maximum }
+            let cases: [(i64, i64); 16] = [
+                (maximum, 1), (minimum, 1), (minimum, high), (maximum, high),
+                (maximum, maximum), (0, 0), (1, 0), (0, 1),
+                (maximum - 1, 1), (minimum + 1, 1), (minimum, maximum), (maximum, minimum),
+                (high, 1), (1, high), (minimum + 1, high), (maximum - 1, 0),
+            ]
+            for (instruction, memory, aliases) in forms {
+                let bytes = instruction.clone()
+                bytes.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x0a,                   // movdqu [rdx],xmm1
+                    0xc4, 0xe3, 0x7d, 0x19, 0x4a, 0x10, 0x01, // vextractf128 [rdx+16],ymm1,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc8,             // movq rax,xmm1
+                    0xc3,
+                ])
+                let byte = gutted.model.Type.Integer { size: 1, signed: false }
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "unused", of: .Integer { size: 8, signed: false } },
+                        .{ name: "right", of: .Pointer(.Const(byte.clone())) },
+                        .{ name: "out", of: .Pointer(move byte) },
+                    ],
+                })
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty()
+                    for sample in [0u64, 5, 11] {
+                        let registers: Vec<(u64, u64)> = [(xmm1.offset + 16, upper), (xmm1.offset + 24, ~upper)]
+                        let expected: Vec<u64> = []
+                        let world = gutted.ir.World.new()
+                        world.trace_limit = 16
+                        world.store(out - 1, 1, 0x76)
+                        world.store(out + 16, 8, ~upper)
+                        world.store(out + 24, 8, upper)
+                        world.store(out + 32, 1, 0x67)
+                        for word in 0u64..2 {
+                            let a_word = 0u64
+                            let b_word = 0u64
+                            let result = 0u64
+                            for slot in 0u64..8 / lane {
+                                let (a, b) = cases[(sample + word * (8 / lane) + slot) % cases.len()]
+                                let actual_rhs = if aliases { a } else { b }
+                                let raw = if subtract { a - actual_rhs } else { a + actual_rhs }
+                                let clamp = std.num.max(minimum, std.num.min(maximum, raw))
+                                a_word |= (a & mask).to_u64() << (bits * slot)
+                                b_word |= (b & mask).to_u64() << (bits * slot)
+                                result |= (clamp & mask).to_u64() << (bits * slot)
+                            }
+                            let offset = 8 * word
+                            registers.push((xmm1.offset + offset, a_word))
+                            registers.push((xmm2.offset + offset, b_word))
+                            world.store(right + offset, 8, b_word)
+                            expected.push(result)
+                            world.store(out + offset, 8, ~result)
+                        }
+                        let inputs = x86_vector_fixture_inputs(f, d.convention, [0, right, out], registers)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                        assert world.load(out, 8) == expected[0] && world.load(out + 8, 8) == expected[1]
+                        assert world.load(out + 16, 8) == upper && world.load(out + 24, 8) == ~upper
+                        assert world.load(out - 1, 1) == 0x76 && world.load(out + 32, 1) == 0x67
+                        let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(0x1000)]
+                        assert !world.trace_overflow
+                        if memory {
+                            assert reads.len() == 1 && reads[0].address == right && reads[0].width == 16
+                            assert world.trace[0] == reads[0]
+                        } else { assert reads.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}

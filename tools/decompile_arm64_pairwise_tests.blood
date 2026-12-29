@@ -1,0 +1,228 @@
+namespace gutted.tools.decompile
+
+priv fn aarch64_extrema_decode(p: gutted.processors.Processor, bytes: [u8], at: u64) -> gutted.pcode.Code {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_extrema_fixture(move bytes: Vec<u8>, arguments: u64) -> gutted.model.Program {
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0..arguments],
+    } }])
+}
+
+priv fn aarch64_pairwise_reference(word: u64, size: u8, signed: bool, minimum: bool) -> u64 {
+    let mask = gutted.ir.mask_of(size)
+    let bits = 8 * size.to_u64()
+    let packed = 0u64
+    for lane in 0u64..32 / bits {
+        let a = word >> (2 * lane * bits) & mask
+        let b = word >> ((2 * lane + 1) * bits) & mask
+        let less = if signed { gutted.ir.signed(a, size) < gutted.ir.signed(b, size) } else { a < b }
+        let value = if less == minimum { a } else { b }
+        packed |= value << (lane * bits)
+    }
+    packed
+}
+
+test "AArch64 pairwise integer extrema preserve lane order and both source aliases" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let prefix: Vec<u8> = [
+            0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+            0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+            0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+            0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+            0x82, 0x00, 0x67, 0x9e, // fmov d2,x4
+            0xa2, 0x1c, 0x18, 0x4e, // mov v2.d[1],x5
+        ]
+        let at = 0x1000 + prefix.len()
+        let cases: [(str, bool, bool, u8, u8); 4] = [
+            ("NEON_smaxp", true, false, 0xa4, 0x0e),
+            ("NEON_sminp", true, true, 0xac, 0x0e),
+            ("NEON_umaxp", false, false, 0xa4, 0x2e),
+            ("NEON_uminp", false, true, 0xac, 0x2e),
+        ]
+        for (name, signed, minimum, second, fourth) in cases {
+            for words in [1u64, 2] {
+                for (size, size_bits, left, right) in [
+                    (1u8, 0x20u8, 1u64, 0u64),
+                    (2, 0x60, 0, 2),
+                    (4, 0xa0, 2, 1),
+                ] {
+                    let opcode: [u8; 4] = [
+                        (left << 5).to_u8(), second, size_bits | right.to_u8(),
+                        fourth | (if words == 2 { 0x40 } else { 0 }),
+                    ]
+                    let code = aarch64_extrema_decode(p, opcode, at)
+                    let op = code.ops[0]
+                    let args = code.inputs(op)
+                    let register = if words == 1 { "d" } else { "q" }
+                    assert code.ops.len() == 5 - words && op.opcode == .CallOther && args.len() == 4
+                    assert p.user_operation(args[0].offset) == .Some(name.clone())
+                    assert op.output == p.register_named("${register}0")
+                    assert p.register_named("$register$left") == .Some(args[1])
+                    assert p.register_named("$register$right") == .Some(args[2])
+                    assert args[3] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: size.to_u64() }
+
+                    for half in 0u64..2 {
+                        let bytes = prefix.clone()
+                        for byte in opcode { bytes.push(byte) }
+                        if half == 0 { bytes.append_copy([0x00, 0x00, 0x66, 0x9e]) } // fmov x0,d0
+                        else { bytes.append_copy([0x00, 0x3c, 0x18, 0x4e]) } // mov x0,v0.d[1]
+                        bytes.append_copy([0xc0, 0x03, 0x5f, 0xd6])
+                        let program = aarch64_extrema_fixture(move bytes, 6)
+                        let samples: [[u64; 6]; 2] = [
+                            [0x80ff_0401_807f_0102, 0xff80_0203_0405_7fff, 0x7fff_fffc_0000_0000, 0x0780_ffff_8123_0180, 0x807f_03fe_0180_ff82, 0x027f_80ff_0380_7f01],
+                            [0xffff_0001_ff7f_807e, 0x0102_0304_ffff_1234, 0x807f_0304_8000_ff80, 0xff00_ff01_8080_7fff, 0x0102_0304_0112_3e4f, 0xff80_00ff_01fe_8000],
+                        ]
+                        for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                            let troubles: Vec<gutted.decompile.Trouble> = []
+                            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                            assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                            assert gutted.decompile.unmodeled_locations(f).is_empty()
+                            for sample in samples {
+                                let inputs = [match input {
+                                    .Parameter(i) => sample[i],
+                                    .Register(offset) => if d.convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+                                    _ => 0u64,
+                                } for input in f.inputs]
+                                let source = if half == 0 { left } else { right }
+                                let (lo, hi) = if words == 1 { (2 * left, 2 * right) } else { (2 * source, 2 * source + 1) }
+                                let expected = if half < words {
+                                    aarch64_pairwise_reference(sample[lo], size, signed, minimum) |
+                                        (aarch64_pairwise_reference(sample[hi], size, signed, minimum) << 32)
+                                } else { 0u64 }
+                                let world = gutted.ir.World.new()
+                                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 across-vector integer extrema use every lane and clear the scalar destination" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let prefix: Vec<u8> = [
+            0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+            0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+            0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+            0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+        ]
+        let at = 0x1000 + prefix.len()
+        let cases: [(str, bool, bool, u8, u8); 4] = [
+            ("NEON_smaxv", true, false, 0, 0x0e),
+            ("NEON_sminv", true, true, 1, 0x0e),
+            ("NEON_umaxv", false, false, 0, 0x2e),
+            ("NEON_uminv", false, true, 1, 0x2e),
+        ]
+        for (name, signed, minimum, min_bit, fourth) in cases {
+            for (size, size_bits, words, source, scalar) in [
+                (1u8, 0x30u8, 1u64, 1u64, "b0"),
+                (1, 0x30, 2, 0, "b0"),
+                (2, 0x70, 1, 0, "h0"),
+                (2, 0x70, 2, 1, "h0"),
+                (4, 0xb0, 2, 0, "s0"),
+            ] {
+                let opcode: [u8; 4] = [
+                    (source << 5).to_u8(), 0xa8, size_bits | min_bit,
+                    fourth | (if words == 2 { 0x40 } else { 0 }),
+                ]
+                let code = aarch64_extrema_decode(p, opcode, at)
+                let op = code.ops[0]
+                let args = code.inputs(op)
+                let register = if words == 1 { "d" } else { "q" }
+                assert code.ops.len() == 5 && op.opcode == .CallOther && args.len() == 3
+                assert p.user_operation(args[0].offset) == .Some(name.clone())
+                assert op.output == p.register_named(scalar)
+                assert p.register_named("$register$source") == .Some(args[1])
+                assert args[2] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: size.to_u64() }
+
+                let mask = gutted.ir.mask_of(size)
+                let sign = gutted.ir.sign_of(size)
+                let (background, winner, outside) = if signed {
+                    if minimum { (sign - 1, sign + 1, sign) } else { (mask, sign - 2, sign - 1) }
+                } else {
+                    if minimum { (mask, 1u64, 0u64) } else { (1u64, mask - 1, mask) }
+                }
+                let bits = 8 * size.to_u64()
+                let lanes = 64 / bits
+                let background_word = 0u64
+                let outside_word = 0u64
+                for i in 0..lanes {
+                    background_word |= background << (i * bits)
+                    outside_word |= outside << (i * bits)
+                }
+                for upper in [false, true] {
+                    let bytes = prefix.clone()
+                    for byte in opcode { bytes.push(byte) }
+                    if upper { bytes.append_copy([0x00, 0x3c, 0x18, 0x4e]) } // mov x0,v0.d[1]
+                    else { bytes.append_copy([0x00, 0x00, 0x66, 0x9e]) } // fmov x0,d0
+                    bytes.append_copy([0xc0, 0x03, 0x5f, 0xd6])
+                    let program = aarch64_extrema_fixture(move bytes, 4)
+                    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                        let troubles: Vec<gutted.decompile.Trouble> = []
+                        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                        assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                        assert gutted.decompile.unmodeled_locations(f).is_empty()
+                        for i in 0..words * lanes {
+                            let sample = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
+                            let start = 2 * source
+                            sample[start] = background_word
+                            sample[start + 1] = if words == 1 { outside_word } else { background_word }
+                            let word = start + i / lanes
+                            let shift = (i % lanes) * bits
+                            sample[word] = (sample[word] & ~(mask << shift)) | (winner << shift)
+                            let inputs = [match input {
+                                .Parameter(i) => sample[i],
+                                .Register(offset) => if d.convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+                                _ => 0u64,
+                            } for input in f.inputs]
+                            let world = gutted.ir.World.new()
+                            assert f.run(inputs, mut world, 32) == .Returned(.Some(if upper { 0u64 } else { winner }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+test "AArch64 floating pairwise and across-vector extrema remain unmodeled" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        for (opcode, name) in [
+            ([0x20u8, 0xf4, 0x22, 0x2e], "NEON_fmaxp"), // fmaxp v0.2s,v1.2s,v2.2s
+            ([0x20u8, 0xf8, 0x30, 0x6e], "NEON_fmaxv"), // fmaxv s0,v1.4s
+            ([0x20u8, 0xf8, 0xb0, 0x6e], "NEON_fminv"), // fminv s0,v1.4s
+            ([0x20u8, 0xc8, 0x30, 0x6e], "NEON_fmaxnmv"), // fmaxnmv s0,v1.4s
+            ([0x20u8, 0xc8, 0xb0, 0x6e], "NEON_fminnmv"), // fminnmv s0,v1.4s
+        ] {
+            let code = aarch64_extrema_decode(p, opcode, 0x1000)
+            let op = code.ops[0]
+            assert op.opcode == .CallOther && p.user_operation(code.inputs(op)[0].offset) == .Some(name.clone())
+            let bytes = opcode.to_vec()
+            bytes.append_copy([0x00, 0x00, 0x66, 0x9e, 0xc0, 0x03, 0x5f, 0xd6]) // fmov x0,d0; ret
+            let program = aarch64_extrema_fixture(move bytes, 0)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let found = d.unmodeled(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            assert found.contains(gutted.ir.UnmodeledLocation { at: 0x1000, kind: .Named(name.clone()) })
+        }
+    }
+}
