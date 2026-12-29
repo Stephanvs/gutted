@@ -48,6 +48,12 @@ Gutted recognizes little-endian ELF32 files with EABI version 5 and an explicit 
 
 A declared 64-bit integer occupies `r0:r1`, `r2:r3` or an eight-byte-aligned stack slot. The low word comes first. In [`arm_pair_r1_hole`](../../tools/roundtrip/arm_pair.c), `lead` uses `r0`, `value` skips `r1` and uses `r2:r3`, and `tail` starts at `sp+0`. A 64-bit result uses `r0:r1`. Run `blood run gutted.tools.roundtrip.main -- arm_pair` to check the register gaps and stack alignment.
 
+With a fixed prototype, the base convention passes a `float` like a 32-bit word and a `double` like a 64-bit pair. The VFP convention uses `s0` through `s15` for single precision and aligned pairs for double precision. In [`arm_fp_fill_vfp_hole`](../../tools/roundtrip/arm_fp_mixed.c), `first` uses `s0`, `wide` uses `d1` (the pair `s2:s3`) and `fills_hole` takes the free `s1`. After the first floating-point argument spills, later floating-point arguments use the stack. A scalar VFP result comes back in `s0` or `d0`.
+
+Run `blood run gutted.tools.roundtrip.main -- arm_fp_transport arm_fp_arithmetic arm_fp_mixed` to build the decompiler once and compare all three suites at both optimization levels. The [transport suite](../../tools/roundtrip/compare_arm_fp_transport.c) checks exact bits, including signed zeros and NaN payloads. The [arithmetic suite](../../tools/roundtrip/arm_fp_arithmetic.c) covers single and double precision. The mixed suite exercises a single-precision sum before widening, unsigned conversion to double, and an argument after sixteen single-precision values.
+
+The A32 machine checker accepts declared scalar transfers with up to 32 parameters, including at most 16 non-floating parameters. It verifies the stack, saved registers and initialized argument slots. Floating-point arithmetic and changes to the floating-point control register remain outside this check. Dedicated tests compare captured arithmetic instructions with the intermediate representation.
+
 The [stack selection example](../../tools/roundtrip/rv32_wide.c) can compile to a choice of two addresses followed by a load. Gutted recovers a choice between the two 64-bit arguments when both addresses refer to declared, nonvolatile parameter slots and neither address escapes. The `rv32_wide` suite checks this case.
 
 Two adjacent conditional stores can share one `if`. If their integer conditions are complementary, Gutted can put the stores in separate arms of an `if` and `else`. A changed condition or an intervening memory access keeps the tests separate. The [predication examples](../../tools/roundtrip/predicated.c) use volatile destinations so the order of writes matters. Run `blood run gutted.tools.roundtrip.main -- predicated` to check the return values and destination arrays.
@@ -58,7 +64,7 @@ The [byte scans](../../tools/roundtrip/i386_scans.c) exercise both A32 calling c
 
 Run `blood run gutted.tools.roundtrip.main -- i386` to compare recovered integer functions with the originals on both A32 variants. The `i386_pointers` and `rv32` suites also exercise A32 memory access, loops and stack arguments.
 
-The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a call can remain unresolved. Fixed signatures currently accept one-, two-, four- and eight-byte integers and 32-bit pointers. Floating-point, aggregate and variadic signatures remain unsupported here.
+The entry must be word-aligned and have explicit A32 mode information, such as a function symbol or an ELF mapping symbol. An unwind-table guess alone is insufficient. Gutted stops if a reachable instruction enters Thumb code, embedded data or a conflicting mapping. It recognizes returns through the original link register or a verified stack copy. A return across a call can remain unresolved. Fixed signatures accept one-, two-, four- and eight-byte integers, 32-bit pointers, `float` and `double`. Aggregate and variadic signatures remain unsupported here.
 
 ### Linux RV32
 
