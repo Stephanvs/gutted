@@ -14,6 +14,9 @@ priv struct Listing {
     jumps: Map<u64, Vec<u64>>
     /// Calls whose pointer simplified to a known entry in a previous lift.
     calls: Map<u64, u64>
+    /// Validated overrides on unambiguous direct call instructions.
+    call_types: Map<u64, ListedCallType> = Map.new()
+    call_type_troubles: Vec<Trouble> = []
     troubles: Vec<Trouble>
     mode_refused: bool = false
     thumb_mode: bool = false
@@ -62,7 +65,7 @@ priv fn LiftMode.fetch(mode: LiftMode, mut lens: gutted.model.Lens, at: u64, mut
 /// Decodes everything that control can reach from `address`, without the functions that it calls.
 priv fn list_code(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, jumps: Map<u64, Vec<u64>>, calls: Map<u64, u64>, mode: LiftMode,
-    arm: bool = false, capture_thumb_contexts: bool = false,
+    arm: bool = false, capture_thumb_contexts: bool = false, call_type_abi: Option<Convention> = .None,
 ) -> Listing {
     let listing = Listing { mode, code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), jumps: jumps.clone(), calls: calls.clone(), troubles: [] }
     if arm && (p.id != "ARM:LE:32:v8" || p.is_big_endian()) {
@@ -229,7 +232,13 @@ priv fn list_code(
             if flow.kind is .Jump | .ConditionalJump && !mode.is_elsewhere(mut lens, address, target.offset) { open.push(target.offset) }
         }
         if jumps.get_view(at) is .Some(known) { for to in known.view_of() { open.push(to) } }
-        if flow.kind is .Call && targets.len() == 1 && never_returns(mut lens, targets[0].offset) { continue }
+        if flow.kind is .Call && targets.len() == 1 {
+            let target = targets[0]
+            if call_type_abi is .Some(abi) && target.space == p.code_space() && flow.delay_slot == .None {
+                read_call_type(mut listing, mut lens, abi, address, at, target.offset, first)
+            }
+            if listing.call_stops(mut lens, at, target.offset) { continue }
+        }
         if flow.kind is .ComputedCall && calls.lookup(at) is .Some(target) && never_returns(mut lens, target) { continue }
         if flow.next is .Some(next) { open.push(next) }
     }
@@ -305,6 +314,13 @@ priv fn Listing.call_target(listing: Listing, op: gutted.pcode.Op) -> Option<u64
     }
 }
 
+priv fn Listing.call_stops(listing: Listing, mut lens: gutted.model.Lens, instruction: u64, target: u64) -> bool {
+    if listing.call_types.get_view(instruction) is .Some(override) && override.returns is .Some(returns) {
+        return !returns
+    }
+    never_returns(mut lens, target)
+}
+
 /// Like a prototype, an explicit answer on the stub takes precedence over its target.
 priv fn never_returns(mut lens: gutted.model.Lens, target: u64) -> bool {
     let at = gutted.model.Address.new(target)
@@ -355,7 +371,10 @@ priv fn lift(
     jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, mode: LiftMode, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
     keep_unused_reads: bool, keep_unused_divisions: bool, calls: Map<u64, u64>, consumed: Map<u64, I386Word> = Map.new(),
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
-    let listing = list_code(mut lens, p, address, jumps, calls, mode, is_arm32_aapcs(convention))
+    let call_type_abi: Option<Convention> = if mode is .Decompile(_) && p.id.starts_with("x86:LE:64:") && is_sysv64(convention) {
+        .Some(convention.clone())
+    } else { .None }
+    let listing = list_code(mut lens, p, address, jumps, calls, mode, is_arm32_aapcs(convention), false, call_type_abi)
     if listing.mode_refused {
         troubles.append_cloned(listing.troubles)
         return .None
@@ -406,6 +425,7 @@ priv fn lift(
     }
     troubles.append_cloned(l.listing.troubles)
     let alternatives = float_return_candidates(mut l, mut lens, p, order)
+    troubles.append_cloned(l.listing.call_type_troubles)
     .Some((move l.f, move alternatives))
 }
 
@@ -636,7 +656,11 @@ priv fn Lifter.walk(l: Lifter, block: gutted.ir.BlockId, mut ops: Vec<(u32, u32)
                 .Return | .BranchIndirect => return if l.jump_points(at.instruction).is_empty() { .Leaves { op: index, returns: true } } else { .Switches { instruction: at.instruction, op: index } },
                 _ => ops.push((at.instruction, index)),
             }
-            if l.listing.call_target(op) is .Some(target) && never_returns(mut lens, target) { return .NeverReturns }
+            if l.listing.call_target(op) is .Some(target) {
+                let stops = if op.opcode is .Call { l.listing.call_stops(mut lens, op.address.offset, target) }
+                    else { never_returns(mut lens, target) }
+                if stops { return .NeverReturns }
+            }
         }
         let .Some(next) = l.after(at.instruction, at.operation) else { return .Missing(decoded.next ?? decoded.address) }
         if l.blocks.contains(next) { return .Goes(next) }
@@ -1431,6 +1455,10 @@ priv fn Lifter.call_sizes(
         if way is .Leaves { op, .. } { ops.push((0, op)) }
         for (_, index) in ops {
             let op = l.listing.code.ops[index]
+            if op.opcode is .Call && l.listing.call_types.get_view(op.address.offset) is .Some(override) {
+                signature_accesses(l.convention, override.bound, mut accesses)
+                continue
+            }
             let target = if l.listing.call_target(op) is .Some(to) {
                 gutted.model.Address.new(to)
             } else if op.opcode is .Branch || op.opcode is .BranchIf && way is .Leaves { op: tail, .. } && tail == index {
@@ -1535,7 +1563,13 @@ priv fn Lifter.call(
     let is_open = true
     let rest = 0u64
     let double_arguments = 0u64
-    if target is .Some(to) && l.callees.lookup(to) is .Some(bound) {
+    let override: Option<BoundSignature> = if !is_last && target.is_some() {
+        if l.listing.call_types.get_view(instruction) is .Some(found) { .Some(found.bound.clone()) } else { .None }
+    } else { .None }
+    let overridden = override.is_some()
+    let signature: Option<BoundSignature> = if override.is_some() { move override }
+        else if target is .Some(to) { l.callees.lookup(to) } else { .None }
+    if signature is .Some(bound) {
         result = bound.width
         result_register = bound.result
         result_high = bound.result_high
@@ -1568,7 +1602,9 @@ priv fn Lifter.call(
         !is_last && !is_open && target.is_some() && !l.listing.calls.contains(instruction) {
         l.call_stacks.insert(l.f.calls.len(), stack)
     }
-    l.f.calls.push(gutted.ir.CallSite { target, instruction, is_jump: is_last, double_arguments, witnessed_text_word, x87_result })
+    l.f.calls.push(gutted.ir.CallSite {
+        target, instruction, is_jump: is_last, double_arguments, witnessed_text_word, x87_result, overridden
+    })
     let call = ordered_effect(mut l.f, block, .Call, result, args, l.f.calls.len() - 1, origin)
     l.places.called[block.index] = true
     for index in 0..l.places.ranges.len().to_u32() { if l.places.ranges[index].lost { let _ = l.places.ends.remove((block.index, index)) } }

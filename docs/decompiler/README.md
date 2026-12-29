@@ -607,6 +607,25 @@ The call reads `gcd(/* dividend */ v2, /* divisor */ 84)`. Each label in the JSO
 
 The option uses named parameters of direct calls, including declarations found through stubs. It skips unnamed parameters, variadic extras and indirect calls. Names over 256 bytes are omitted and each function has a 1 MiB limit for labels. Run `python tools/check_argument_names.py PATH_TO_GUT` to compare all three outputs on x86-64 and AArch64.
 
+## Override one direct call in Blood
+
+Two calls to the same function can need different signatures. In the [System V example](../../core/decompile/call_type_tests.blood), the call at `0x100a` supplies two integers and ignores the result. The call at `0x1019` keeps the original one-argument declaration. With argument labels enabled the first call reads `((void (*)(int, int))&worker)(/* left */ 1, /* right */ 2)`.
+
+Use a [`gutted.model.CallTypeKey`](../../core/model/facts.blood) with the caller's entry address and the address of the call instruction. Record the expected direct destination as well. If the code later calls a different destination, Gutted ignores the old override.
+
+```blood
+let key = gutted.model.CallTypeKey { caller: entry, instruction: site }
+draft.say(.CallType { call: key, override: .{
+    target: destination, prototype: signature, returns: .None
+} })
+```
+
+The `returns` setting controls whether execution continues after the call. Use `.Some(false)` for a call that never returns, `.Some(true)` to continue or `.None` to inherit the destination's behavior. A `void` result alone says nothing about fall-through.
+
+To keep the override in the [edit journal](../../core/model/call_type_tests.blood), wrap the fact in `Edit.Say`. Use `Edit.Withdraw(.CallType(key))` to reveal lower layers again or `Edit.Deny(.CallType(key))` to hide their overrides. Recover the function again after editing.
+
+This applies to unambiguous direct calls on System V x86-64. Use fixed integer or pointer arguments that each fit one register and an integer, pointer or void result. A conflicting convention, split value, stack argument, floating-point type or variadic signature produces a warning and leaves the ordinary binding in use. Indirect calls and tail jumps do not use this override.
+
 ## Inspect calls and recovery quality
 
 On the Linux x86-64 control flow sample, run `gut calls snprintf`. Both calls go through an import stub. Each row gives the call instruction, its caller, the destination and the recovered expression.

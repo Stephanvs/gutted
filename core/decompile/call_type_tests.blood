@@ -1,0 +1,256 @@
+namespace gutted.decompile
+
+priv const OVERRIDE_CALLER: u64 = 0x1000
+priv const OVERRIDE_FIRST: u64 = 0x100a
+priv const OVERRIDE_SECOND: u64 = 0x1019
+priv const OVERRIDE_TARGET: u64 = 0x1040
+
+priv fn override_processor() -> gutted.processors.Processor needs { std.sys.Fs } fails {
+    std.sys.IoError, gutted.processors.LoadError, NotFound,
+} {
+    let dir = "library/Processors/x86/data/languages"
+    for variant in gutted.processors.read_variants(std.sys.Fs.read("$dir/x86.ldefs")?)? {
+        if variant.id != "x86:LE:64:default" { continue }
+        return gutted.processors.Processor.load(variant, std.sys.Fs.read("$dir/${variant.definition_file}")?,
+            std.sys.Fs.read("$dir/${variant.specification_file}")?)?
+    }
+    fail NotFound {}
+}
+
+priv fn override_fixture() -> gutted.model.Program {
+    // Two calls to 0x1040, each setting both argument registers.
+    let bytes: Vec<u8> = [
+        0xbf, 1, 0, 0, 0, 0xbe, 2, 0, 0, 0,
+        0xe8, 0x31, 0, 0, 0,
+        0xbf, 3, 0, 0, 0, 0xbe, 4, 0, 0, 0, 0xe8, 0x22, 0, 0, 0, 0xc3,
+    ]
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("elf", .Loaded)])
+    says(mut program, "elf", OVERRIDE_CALLER, [
+        .Region { at: at(OVERRIDE_CALLER), mapped: .{
+            name: "test code", size, file_offset: 0, file_size: size, access: .{ execute: true },
+        } },
+        .Function(at(OVERRIDE_CALLER)),
+        .Name { at: at(OVERRIDE_TARGET), name: .{ text: "worker" } },
+        .Prototype { at: at(OVERRIDE_TARGET), prototype: .{
+            result: .Integer { signed: true, size: 4 },
+            parameters: [.{ name: "ordinary", of: .Integer { signed: true, size: 4 } }],
+        } },
+    ])
+    program
+}
+
+priv fn selected_call(
+    instruction: u64 = OVERRIDE_FIRST, returns: Option<bool> = .None, target: u64 = OVERRIDE_TARGET, abi: str = "",
+) -> gutted.model.Fact {
+    let number = gutted.model.Type.Integer { signed: true, size: 4 }
+    .CallType { call: call_type_key(OVERRIDE_CALLER, instruction), override: .{
+        target: at(target), returns, prototype: .{
+            result: .Void, convention: abi.clone(),
+            parameters: [.{ name: "left", of: number.clone() }, .{ name: "right", of: move number }],
+        },
+    } }
+}
+
+priv fn lifted_calls(f: gutted.ir.Function) -> Vec<(u64, u8, u64, bool)> {
+    let result: Vec<(u64, u8, u64, bool)> = []
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            let value = f.values[id.index]
+            if value.op != .Call { continue }
+            let site = f.calls[value.number]
+            assert site.target == .Some(OVERRIDE_TARGET)
+            result.push((site.instruction, value.width, f.args(id).len(), site.overridden))
+        }
+    }
+    result
+}
+
+test "System V direct call overrides use their own ABI binding, types, and labels" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        d.argument_names = true
+        assert is_sysv64(d.convention)
+        let program = override_fixture()
+        let lens = gutted.model.Lens.new(program)
+        let issues: Vec<Trouble> = []
+        let normal = d.lifted(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert lifted_calls(normal) == [(OVERRIDE_FIRST, 4u8, 1u64, false), (OVERRIDE_SECOND, 4, 1, false)]
+        let deps = lens.asked()
+        let since = program.revision()
+
+        says(mut program, "person", 1, [selected_call()])
+        assert program.changed_since(deps, since)
+        let lens = gutted.model.Lens.new(program)
+        let overridden = d.lifted(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert lifted_calls(overridden) == [(OVERRIDE_FIRST, 0u8, 2u64, true), (OVERRIDE_SECOND, 4, 1, false)]
+        assert overridden.faults() == [] && issues.is_empty()
+        let text = d.pseudocode(mut lens, OVERRIDE_CALLER).text
+        assert text.text.contains("((void (*)(int, int))&worker)(/* left */ 1, /* right */ 2)")
+        assert text.text.contains("worker(/* ordinary */ 3)")
+        let key = call_type_key(OVERRIDE_CALLER, OVERRIDE_FIRST)
+        assert text.spans.any({ span => span.at == .Some(at(OVERRIDE_FIRST)) && span.ink == .Comment && span.about == .Some(.CallType(key)) })
+        assert text.spans.any({ span => span.at == .Some(at(OVERRIDE_SECOND)) && span.ink == .Comment && span.about == .Some(.Prototype(at(OVERRIDE_TARGET))) })
+        assert program.prototype_at(at(OVERRIDE_TARGET)) is .Some(known) && known.value.parameters.len() == 1
+
+        d.style.hide_casts = true
+        let condensed = d.pseudocode(mut lens, OVERRIDE_CALLER).text
+        assert condensed.text.contains("worker(/* left */ 1, /* right */ 2)")
+        assert !condensed.text.contains("(*)") && condensed.text.contains("worker(/* ordinary */ 3)")
+
+        d.style.hide_casts = false
+        d.output_limit = .Some(24)
+        let bounded = d.pseudocode(mut lens, OVERRIDE_CALLER)
+        assert bounded.text.text.is_empty() && bounded.troubles[0].what.contains("rendering budget")
+        d.output_limit = .None
+
+        // Reversing the override also exercises an already cached callee binding.
+        says(mut program, "person", 1, [selected_call(OVERRIDE_SECOND)])
+        let lens = gutted.model.Lens.new(program)
+        let edited = d.lifted(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert lifted_calls(edited) == [(OVERRIDE_FIRST, 4u8, 1u64, false), (OVERRIDE_SECOND, 0, 2, true)]
+    }
+}
+
+test "System V call return overrides affect only the selected fall-through" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = override_fixture()
+        says(mut program, "person", 1, [selected_call(OVERRIDE_FIRST, .Some(false))])
+        let lens = gutted.model.Lens.new(program)
+        let issues: Vec<Trouble> = []
+        let stopped = d.lifted(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert lifted_calls(stopped) == [(OVERRIDE_FIRST, 0u8, 2u64, true)]
+        assert !stopped.instructions.contains(OVERRIDE_SECOND)
+        assert !stopped.order().any({ block => stopped.blocks[block.index].end is .Return })
+        assert stopped.faults() == [] && issues.is_empty()
+
+        says(mut program, "elf", 2, [.Returns { at: at(OVERRIDE_TARGET), returns: false }])
+        says(mut program, "person", 1, [selected_call(OVERRIDE_FIRST, .Some(true))])
+        let lens = gutted.model.Lens.new(program)
+        let resumes = d.lifted(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert lifted_calls(resumes) == [(OVERRIDE_FIRST, 0u8, 2u64, true), (OVERRIDE_SECOND, 4, 1, false)]
+        assert !resumes.order().any({ block => resumes.blocks[block.index].end is .Return })
+        assert resumes.faults() == [] && issues.is_empty()
+    }
+}
+
+test "System V ignores overrides with changed destinations or unsupported storage" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = override_fixture()
+        says(mut program, "person", 1, [
+            selected_call(OVERRIDE_FIRST, .Some(false), OVERRIDE_TARGET + 1),
+            selected_call(OVERRIDE_SECOND, .Some(false), OVERRIDE_TARGET, "__fastcall"),
+        ])
+        let lens = gutted.model.Lens.new(program)
+        let issues: Vec<Trouble> = []
+        let lifted = d.lifted(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert lifted_calls(lifted) == [(OVERRIDE_FIRST, 4u8, 1u64, false), (OVERRIDE_SECOND, 4, 1, false)]
+        assert issues.len() == 1 && issues[0].at == OVERRIDE_SECOND && issues[0].what.contains("calling convention")
+        assert lifted.order().any({ block => lifted.blocks[block.index].end is .Return })
+
+        let key = call_type_key(OVERRIDE_CALLER, OVERRIDE_FIRST)
+        says(mut program, "person", 1, [override_result_fact(key, .Unknown { size: 4 }, [4])])
+        issues.clear()
+        let lens = gutted.model.Lens.new(program)
+        let ordinary = d.lifted(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert lifted_calls(ordinary) == [(OVERRIDE_FIRST, 4u8, 1u64, false), (OVERRIDE_SECOND, 4, 1, false)]
+        assert issues.len() == 1 && issues[0].at == OVERRIDE_FIRST && issues[0].what.contains("known parameter and result types")
+    }
+}
+
+priv fn override_result_fact(
+    key: gutted.model.CallTypeKey, result: gutted.model.Type, widths: [u8],
+) -> gutted.model.Fact {
+    .CallType { call: key, override: .{
+        target: at(OVERRIDE_TARGET),
+        prototype: .{ result: result.clone(), parameters: [
+            gutted.model.Parameter { name: "", of: .Integer { signed: false, size } } for size in widths
+        ] },
+    } }
+}
+
+priv fn select_override_call(
+    report: IrTypeView, address: u64,
+) -> gutted.ir.SnapshotValueId fails { NotFound } {
+    let f = report.listing().function()
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            let value = f.values[id.index]
+            if value.op is .Call && f.calls[value.number].instruction == address {
+                return report.listing().operation(id) ?? fail NotFound {}
+            }
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn override_argument_evidence(
+    report: IrTypeView, key: gutted.model.CallTypeKey,
+) -> Vec<IrTypeEvidence<gutted.ir.SnapshotValueId>> {
+    let found: Vec<IrTypeEvidence<gutted.ir.SnapshotValueId>> = []
+    for group in report.classes() {
+        for entry in group.evidence {
+            if entry.kind == .CallArgument && entry.call_override == .Some(key) { found.push(entry) }
+        }
+    }
+    move found
+}
+
+test "System V call type evidence rebinds one instruction and keeps the callee declaration" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = override_fixture()
+        let key = call_type_key(OVERRIDE_CALLER, OVERRIDE_FIRST)
+        says(mut program, "person", 1, [override_result_fact(key, .Bool, [4, 4])])
+        let lens = gutted.model.Lens.new(program)
+        let issues: Vec<Trouble> = []
+        let first = d.ir_types(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        let previous = select_override_call(first, OVERRIDE_FIRST)?
+        let ordinary = select_override_call(first, OVERRIDE_SECOND)?
+        let result = first.typed_value(previous)? ?? fail NotFound {}
+        assert result.width == 1 && result.of == BOOL
+        let old_arguments = override_argument_evidence(first, key)
+        assert old_arguments.len() == 2
+        for parameter in 0u64..2 {
+            assert old_arguments.any({ entry => entry.source == .Some(previous) && entry.at == .Some(key.instruction) &&
+                entry.parameter == .Some(parameter) && entry.target == .Some(at(OVERRIDE_TARGET)) &&
+                entry.prototype_owner.is_none() && entry.prototype_strength == .Some(.Stated) &&
+                entry.proposed == .Some(CType.integer(4, false)) })
+        }
+        let ordinary_class = first.class_of(ordinary)? ?? fail NotFound {}
+        assert ordinary_class.evidence.any({ entry => entry.kind == .CallResult && entry.source == .Some(ordinary) &&
+            entry.at == .Some(at(OVERRIDE_SECOND)) && entry.call_override.is_none() &&
+            entry.prototype_owner == .Some(at(OVERRIDE_TARGET)) && entry.prototype_strength == .Some(.Loaded) &&
+            entry.proposed == .Some(CType.integer(4, true)) })
+
+        let deps = lens.asked()
+        let since = program.revision()
+        says(mut program, "person", 1, [override_result_fact(key, .Integer { signed: false, size: 8 }, [8])])
+        assert program.changed_since(deps, since)
+        let lens = gutted.model.Lens.new(program)
+        let rebound = d.ir_types(mut lens, OVERRIDE_CALLER, mut issues) ?? fail NotFound {}
+        assert (try rebound.typed_value(previous)).err() == .Some(.OtherSnapshot)
+        let replacement = select_override_call(rebound, OVERRIDE_FIRST)?
+        let result = rebound.typed_value(replacement)? ?? fail NotFound {}
+        assert result.width == 8 && result.of == CType.integer(8, false)
+        let result_class = rebound.class_of(replacement)? ?? fail NotFound {}
+        assert result_class.evidence.any({ entry => entry.kind == .CallResult && entry.call_override == .Some(key) &&
+            entry.source == .Some(replacement) && entry.at == .Some(key.instruction) && entry.prototype_owner.is_none() &&
+            entry.proposed == .Some(CType.integer(8, false)) })
+        let arguments = override_argument_evidence(rebound, key)
+        assert arguments.len() == 1 && arguments[0].source == .Some(replacement) && arguments[0].parameter == .Some(0)
+        assert arguments[0].proposed == .Some(CType.integer(8, false))
+        let peer = select_override_call(rebound, OVERRIDE_SECOND)?
+        let peer_result = rebound.typed_value(peer)? ?? fail NotFound {}
+        assert peer_result.width == 4 && peer_result.of == CType.integer(4, true)
+        assert program.prototype_at(at(OVERRIDE_TARGET)) is .Some(known) && known.value.parameters.len() == 1 &&
+            known.value.result == .Integer { signed: true, size: 4 }
+        assert issues.is_empty()
+    }
+}

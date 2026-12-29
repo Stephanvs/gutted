@@ -78,7 +78,8 @@ priv fn Typing.declare(mut t: Typing, id: gutted.ir.ValueId, of: CType, observat
     let class = t.find(id)
     if of.is_any_pointer() { t.facts[class].is_pointer = true }
     else if t.facts[class].declared.is_none() { t.facts[class].declared = .Some(of) }
-    else if t.facts[class].declared != .Some(of) { return }
+    else if t.facts[class].declared != .Some(of) && !(observation.kind is .CallArgument | .CallResult) { return }
+    // A competing call type describes a specific use even when the value class already has a type.
     record_type_evidence(mut t, IrTypeEvidence { proposed: .Some(of), ..observation })
 }
 
@@ -136,6 +137,7 @@ priv fn infer_types(
     parameters: [(gutted.ir.ValueId, CType)], known: Option<gutted.model.Prototype>, texts: Map<u64, str>, tree: Tree,
     target: gutted.types.Target, prototype_origin: Option<(gutted.model.Address, gutted.model.Strength)>,
     pointer_size: u8, i386_texts: Set<gutted.ir.ValueId>, collect_evidence: bool,
+    call_types: Map<u64, CallDisplay> = Map.new(),
 ) -> Typing {
     let f = plan.f
     let count = f.values.len()
@@ -185,14 +187,17 @@ priv fn infer_types(
             }
         }
     }
-    for id in values { gather(mut lens, f, mut t, id) }
+    for id in values { gather(mut lens, f, mut t, id, call_types) }
     let text = CType { base: .Character, stars: 1, pointer_size }
     // A choice between texts is a text, and what a function returns when it calls itself is its own result.
     let result: Option<gutted.ir.ValueId> = .None
     for id in values {
         if f.op(id) is .Select && f.width(id) == pointer_size { declare_string_choice(f, mut t, id, f.args(id)[1..], texts, text) }
-        if f.op(id) is .Call && f.calls[f.values[id.index].number].target is .Some(target) && tree.formats.lookup(target) is .Some(position) {
-            declare_by_format(f, mut t, id, target, position, texts, tree.errno_formats.contains(target))
+        if f.op(id) is .Call {
+            let site = f.calls[f.values[id.index].number]
+            if !site.overridden && site.target is .Some(target) && tree.formats.lookup(target) is .Some(position) {
+                declare_by_format(f, mut t, id, target, position, texts, tree.errno_formats.contains(target))
+            }
         }
     }
     for block in plan.order {
@@ -207,7 +212,11 @@ priv fn infer_types(
                 vote(mut t, own, .NegativeLiteral, .Some(id))
             }
         }
-        for id in values { if f.op(id) is .Call && f.calls[f.values[id.index].number].target == .Some(f.address) && f.width(id) == f.width(own) { t.join(own, id) } }
+        for id in values {
+            if f.op(id) != .Call || f.width(id) != f.width(own) { continue }
+            let site = f.calls[f.values[id.index].number]
+            if !site.overridden && site.target == .Some(f.address) { t.join(own, id) }
+        }
     }
     // An address needs to know which of its parts is a pointer, so those that are clear come first.
     for only_clear in [true, false] {
@@ -355,7 +364,9 @@ priv fn vote(mut t: Typing, at: gutted.ir.ValueId, kind: IrTypeEvidenceKind, sou
     record_type_evidence(mut t, .{ kind, value: at, source })
 }
 
-priv fn gather(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut t: Typing, id: gutted.ir.ValueId) {
+priv fn gather(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, mut t: Typing, id: gutted.ir.ValueId, call_types: Map<u64, CallDisplay>,
+) {
     let v = f.values[id.index]
     let args = f.args(id)
     match v.op {
@@ -385,20 +396,50 @@ priv fn gather(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut t: Typing
         .Named if v.width == t.pointer_size && (args.len() == 1 && f.names[v.number] == "__builtin_strlen" || args.len() == 2 && f.names[v.number] == "gutted_strnlen") => {
             t.declare(id, CType.integer(v.width, false), .{ kind: .Intrinsic, value: id, source: .Some(id) })
         },
-        .Call => if f.calls[v.number].target is .Some(target) && prototype_source(mut lens, gutted.model.Address.new(target)) is .Some((owner, prototype, strength)) {
-            let observation = IrTypeEvidence {
-                kind: .CallResult, value: id, source: .Some(id), target: .Some(gutted.model.Address.new(target)),
-                prototype_owner: .Some(owner), prototype_strength: .Some(strength),
-            }
-            if v.width > 0 { t.declare(id, from_model(prototype.result, t.pointer_size), observation) }
-            for at in 0..std.num.min(args.len(), prototype.parameters.len()) {
-                let of = from_model(prototype.parameters[at].of, t.pointer_size)
-                if !(f.op(args[at]) is .Constant) && f.width(args[at]) == of.size() {
-                    t.declare(args[at], of, IrTypeEvidence { kind: .CallArgument, value: args[at], parameter: .Some(at), ..observation })
-                }
-            }
-        },
+        .Call => gather_call(mut lens, f, mut t, id, call_types),
         _ => {},
+    }
+}
+
+priv fn gather_call(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, mut t: Typing, id: gutted.ir.ValueId, call_types: Map<u64, CallDisplay>,
+) {
+    let call_index = f.values[id.index].number
+    let site = f.calls[call_index]
+    let target = gutted.model.Address.new(site.target ?? return)
+    let source = IrTypeEvidence { kind: .CallResult, value: id, source: .Some(id), target: .Some(target) }
+    if site.overridden {
+        let known = call_types.get_view(call_index) ?? return
+        let observation = IrTypeEvidence { call_override: .Some(known.key), prototype_strength: .Some(known.strength), ..source }
+        declare_call_types(f, mut t, id, known.result, known.parameters, observation)
+        return
+    }
+
+    let (owner, prototype, strength) = prototype_source(mut lens, target) ?? return
+    let result = from_model(prototype.result, t.pointer_size)
+    let parameters = [from_model(prototype.parameters[i].of, t.pointer_size)
+        for i in 0..std.num.min(f.args(id).len(), prototype.parameters.len())]
+    let observation = IrTypeEvidence { prototype_owner: .Some(owner), prototype_strength: .Some(strength), ..source }
+    declare_call_types(f, mut t, id, result, parameters, observation)
+}
+
+priv fn declare_call_types(
+    f: gutted.ir.Function, mut t: Typing, id: gutted.ir.ValueId, result: CType, parameters: [CType],
+    source: IrTypeEvidence<gutted.ir.ValueId>,
+) {
+    if f.width(id) > 0 { t.declare(id, result, source) }
+    let args = f.args(id)
+    for at in 0..std.num.min(args.len(), parameters.len()) {
+        let value = args[at]
+        let of = parameters[at]
+        if f.width(value) != of.size() { continue }
+        let observation = IrTypeEvidence { kind: .CallArgument, value, parameter: .Some(at), ..source }
+        if f.op(value) is .Constant {
+            // A literal may also be used elsewhere with a different type.
+            if source.call_override.is_some() { record_type_evidence(mut t, IrTypeEvidence { proposed: .Some(of), ..observation }) }
+        } else {
+            t.declare(value, of, observation)
+        }
     }
 }
 
