@@ -48,13 +48,14 @@ pub struct Convention {
     pub rv32: bool = false
     /// ABI_FLEN in bytes. Base ILP32 uses zero.
     pub rv32_float_bytes: Option<u8> = .None
+    /// Validated saved FP registers. Only ILP32D preserves all their values.
     rv32_saved_fp: Vec<u64> = []
     /// RV64 widens narrow integers to a word and sign-extends that word to XLEN.
     pub rv64: bool = false
     /// Validated RISC-V ABI_FLEN in bytes. LP64 uses zero. The processor
     /// alone cannot tell which calling convention the file uses.
     pub rv64_float_bytes: Option<u8> = .None
-    /// LP64F only preserves single-precision values in the saved FP registers.
+    /// LP64F can preserve these registers only while they hold boxed singles.
     rv64_saved_singles: Vec<u64> = []
 }
 
@@ -111,31 +112,112 @@ priv fn preserves_register(abi: Convention, offset: u64, size: u32) -> bool {
     if abi.arm32 && offset >= ARM32_D8 && offset < ARM32_D16 { return size.to_u64() <= ARM32_D16 - offset }
     let fp_base = offset & ~7u64
     if abi.rv32 && abi.rv32_saved_fp.contains(fp_base) {
-        return offset - fp_base + size.to_u64() <= (abi.rv32_float_bytes ?? 0).to_u64()
+        return abi.rv32_float_bytes == .Some(8) && offset - fp_base + size.to_u64() <= 8
     }
     if abi.word_size == 4 {
         let base = offset & ~3u64
         return offset - base + size.to_u64() <= 4 && abi.kept.contains(base)
     }
-    abi.kept.contains(fp_base) || offset - fp_base + size.to_u64() <= 4 && abi.rv64_saved_singles.contains(fp_base)
+    offset - fp_base + size.to_u64() <= 8 && abi.kept.contains(fp_base)
 }
 
-/// A boxed single writes all eight bytes. Calls under ILP32F or LP64F
-/// can invalidate the high half alone. Split before computing any place IDs.
+/// A wide access can coalesce two 32-bit registers. Split a place with mixed
+/// call preservation before assigning place IDs. F-ABI FP registers need a
+/// value-width proof, which the place ranges cannot provide.
 priv fn mark_call_clobbers(abi: Convention, mut places: Places) {
     let registers = abi.registers.index
-    let singles = if abi.rv32 && abi.rv32_float_bytes == .Some(4) { abi.rv32_saved_fp.view_of() }
-        else { abi.rv64_saved_singles.view_of() }
-    if !singles.is_empty() {
-        for place in move std.mem.take(mut places.ranges) {
-            if place.space == registers && place.size == 8 && singles.any({ offset => offset == place.offset.to_u64() }) {
-                places.ranges.push(.{ size: 4, ..place })
-                places.ranges.push(.{ size: 4, offset: place.offset + 4, ..place })
-            } else { places.ranges.push(place) }
+    let split: Vec<Place> = []
+    for place in mut places.ranges {
+        if place.space != registers { continue }
+        let offset = place.offset.to_u64()
+        place.lost = !preserves_register(abi, offset, place.size)
+        if !place.lost || place.size != 8 { continue }
+        let first = preserves_register(abi, offset, 4)
+        let second = preserves_register(abi, offset + 4, 4)
+        place.lost = !first
+        if first != second {
+            split.push(Place { space: registers, offset: place.offset + 4, size: 4, lost: !second })
+            place.size = 4
         }
     }
-    for place in mut places.ranges {
-        place.lost = place.space == registers && !preserves_register(abi, place.offset.to_u64(), place.size)
+    if !split.is_empty() {
+        places.ranges.append_copy(split)
+        places.ranges.sort()
+    }
+}
+
+/// FLW and single-precision operations in the bundled RISC-V descriptions
+/// widen a four-byte value and set the high word to all ones. Argument and
+/// result binding uses the same representation with a literal mask.
+priv fn boxed_single(f: gutted.ir.Function, value: gutted.ir.ValueId) -> bool {
+    if f.width(value) != 8 || f.op(value) != .Or { return false }
+    let (low, high) = if f.op(f.arg(value, 0)) == .ZeroExtend { (f.arg(value, 0), f.arg(value, 1)) }
+        else { (f.arg(value, 1), f.arg(value, 0)) }
+    if f.op(low) != .ZeroExtend || f.width(f.arg(low, 0)) != 4 { return false }
+    if f.constant(high) == .Some(0xffff_ffff_0000_0000) { return true }
+    if f.op(high) != .Shl || f.constant(f.arg(high, 1)) != .Some(32) { return false }
+    let ones = f.arg(high, 0)
+    f.op(ones) == .Sub && f.constant(f.arg(ones, 0)) == .Some(0) && f.constant(f.arg(ones, 1)) == .Some(1)
+}
+
+/// A read of the low word after a call does not prove that the *previous*
+/// value fit ABI_FLEN. Inspect the complete value before invalidating it.
+priv fn clobber_call_registers(abi: Convention, mut places: Places, mut f: gutted.ir.Function, block: gutted.ir.BlockId) {
+    for index in 0..places.ranges.len().to_u32() {
+        let place = places.ranges[index]
+        if !place.lost { continue }
+        let offset = place.offset.to_u64()
+        if place.size == 8 && (
+            abi.rv32 && abi.rv32_float_bytes == .Some(4) && abi.rv32_saved_fp.contains(offset) ||
+            abi.rv64 && abi.rv64_float_bytes == .Some(4) && abi.rv64_saved_singles.contains(offset)
+        ) {
+            let value = current(mut places, mut f, block, index)
+            if boxed_single(f, value) || places.pending_singles.contains(value) {
+                places.ends.insert((block.index, index), value)
+                continue
+            }
+            if f.op(value) == .Phi {
+                let after = f.push(.Unknown, 8, [], 0, gutted.ir.NOWHERE)
+                places.pending_singles.insert(after, value)
+                places.ends.insert((block.index, index), after)
+                continue
+            }
+        }
+        let _ = places.ends.remove((block.index, index))
+    }
+    places.called[block.index] = true
+}
+
+/// Never justify a save using itself through a loop. A merge is a boxed
+/// single only if every incoming path independently has that representation.
+priv fn all_singles(
+    f: gutted.ir.Function, value: gutted.ir.ValueId, pending: Map<gutted.ir.ValueId, gutted.ir.ValueId>,
+    mut seen: Map<gutted.ir.ValueId, bool>, depth: u32,
+) -> bool {
+    if seen.lookup(value) is .Some(known) { return known }
+    if depth >= 64 || f.width(value) != 8 { return false }
+    seen.insert(value, false)
+    let valid = if pending.lookup(value) is .Some(before) {
+        all_singles(f, before, pending, mut seen, depth + 1)
+    } else if f.op(value) == .Phi {
+        let args = f.args(value)
+        if args.is_empty() { return false }
+        for arg in args { if !all_singles(f, arg, pending, mut seen, depth + 1) { return false } }
+        true
+    } else { boxed_single(f, value) }
+    if valid { seen.insert(value, true) }
+    valid
+}
+
+priv fn finish_saved_singles(mut f: gutted.ir.Function, move pending: Map<gutted.ir.ValueId, gutted.ir.ValueId>) {
+    let seen: Map<gutted.ir.ValueId, bool> = Map.new()
+    for after in pending.keys_view() {
+        if !all_singles(f, after, pending, mut seen, 0) { continue }
+        // The raw lift is executable before normalization applies redirects.
+        // Use an identity on the original phi without copying its effects.
+        let before = pending.lookup(after) ?? continue
+        f.values[after.index].op = .Or
+        f.set_args(after, [before, before])
     }
 }
 
