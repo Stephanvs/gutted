@@ -2,7 +2,7 @@
 
 A decompiler turns machine code back into something that reads like C source. It answers the question "what does this function do?" for a person who has the program but not its source code. The original names, comments and types are usually gone, so the result is a reconstruction. A good one shows the same logic in a fraction of the lines, and it improves each time the person names a variable or corrects a type.
 
-The complete list of features is in [features.tsv](features.tsv).
+See the [decompiler scorecards](targets.md) for tested behavior and gaps on each platform. The [complete inventory](features.tsv) tracks shared features and their implementation status.
 
 ## Try it in Gutted
 

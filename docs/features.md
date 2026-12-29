@@ -42,3 +42,5 @@ The layer is the lowest part of Gutted that has to implement the feature.
 | Command line | 78 | 34 | 17 | 27 | 16 | 4 |
 | Graphical interface | 414 | 219 | 113 | 82 | 167 | 25 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 0 |
+
+See the [decompiler scorecards](decompiler/targets.md) for shared behavior and limits by processor and operating system.

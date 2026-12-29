@@ -1,0 +1,161 @@
+# Decompiler scorecards
+
+<!-- Generated from targets.tsv. Run `blood run gutted.tools.index.main -- --write` to update. -->
+
+Each row links to one feature and one Blood test. The scope column describes what that test leaves open. A refusal records a known limit. Missing rows mean the behavior still needs evidence here.
+
+Shared tests cover analysis and rendering in isolation. Each platform lists its own instruction, calling convention or loaded program tests. A feature counts once per platform even when several tests exercise it. These counts do not measure feature parity. The native comparison suite measures example functions on specific processors.
+
+| Platform | Features exercised | Refusal tests |
+|---|---:|---:|
+| [Shared analysis and rendering](#shared) | 12 | 0 |
+| [Linux x86-64](#linux-x86_64) | 8 | 0 |
+| [Windows x64](#windows-x86_64) | 5 | 1 |
+| [Intel macOS](#macos-x86_64) | 1 | 0 |
+| [Apple Silicon](#macos-arm64) | 6 | 0 |
+| [Linux ARM64](#linux-arm64) | 7 | 1 |
+| [Windows ARM64](#windows-arm64) | 2 | 2 |
+| [Linux i386](#linux-x86) | 6 | 0 |
+| [Windows x86 (32-bit)](#windows-x86) | 0 | 1 |
+| [Linux ARM32](#linux-arm32) | 7 | 0 |
+
+<a id="shared"></a>
+
+## Shared analysis and rendering
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [bit-counting](features.tsv#L75) | [Counts leading zeroes at the operand width, including zero](../../core/decompile/arithmetic_tests.blood#L33) | Narrow and zero inputs |
+| [boolean-null-constants](features.tsv#L145) | [Renders Boolean constants at returns and call arguments](../../core/decompile/bool_literal_tests.blood#L3) | Uses declared types |
+| [boolean-simplification](features.tsv#L55) | [Turns a full Boolean mask into a conditional choice](../../core/ir/masked_choice_tests.blood#L3) | The masked operands share a base |
+| [conditional-constants](features.tsv#L46) | [Propagates a comparison into a store on the equal path](../../core/decompile/conditional_constants_tests.blood#L3) | A single equality edge |
+| [conditional-expressions](features.tsv#L93) | [Preserves two loads separated by a store when recovering a choice](../../core/ir/masked_choice_tests.blood#L46) | Effect order in IR |
+| [enum-constants](features.tsv#L137) | [Displays named switch cases and negative enumeration values](../../core/decompile/enum_display_tests.blood#L27) | Needs an unambiguous declared enumeration |
+| [keep-possible-divide-by-zero](features.tsv#L62) | [Keeps separate potentially faulting divisions in order](../../core/ir/ordered_division_tests.blood#L25) | Requires ordered division in IR |
+| [read-only-memory](features.tsv#L59) | [Shows a scalar literal and keeps its source load in SSA](../../core/decompile/constants_tests.blood#L26) | Fully backed read-only data |
+| [redundant-masks](features.tsv#L53) | [Recovers low bytes, halfwords and words from opposing shifts](../../core/ir/word_slice_tests.blood#L11) | Only matching shifts |
+| [show-convention](features.tsv#L246) | [Prints a requested, named calling convention](../../core/decompile/convention_tests.blood#L72) | Requires a resolved compiler convention |
+| [value-ranges](features.tsv#L52) | [Checks bounded comparisons for every pair of bytes](../../core/ir/bounds_tests.blood#L3) | Signed and unsigned comparisons in both operand orders |
+| [volatile-memory](features.tsv#L60) | [Keeps a volatile wide read while simplifying selected bits](../../core/ir/word_slice_tests.blood#L57) | One volatile load |
+
+<a id="linux-x86_64"></a>
+
+## Linux x86-64
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [decompile-function](features.tsv#L23) | [Decompiles six unoptimized control flow functions to expected C](../../tools/decompile_tests.blood#L19) | One bundled O0 ELF sample |
+| [inline-memory-operations](features.tsv#L85) | [Recognizes guarded byte fill and checks optimized IR memory writes](../../tools/decompile_memset_tests.blood#L27) | Small decoded byte fixture and three input cases |
+| [ir-stages](features.tsv#L7) | [Compares each decompiler stage with machine behavior across ten functions](../../tools/decompile_check_tests.blood#L22) | Bounded generated inputs and one O0 ELF sample |
+| [override-call-type](features.tsv#L160) | [Edits one recursive call and restores source on undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O0 ELF sample |
+| [parameter-recovery](features.tsv#L150) | [Infers floating parameter types from scalar arithmetic](../../tools/decompile_float_inputs_x86_tests.blood#L27) | Two short instruction fixtures |
+| [realigned-frames](features.tsv#L98) | [Recovers a spill after two pushes and a 64-byte alignment mask](../../tools/decompile_x64_realigned_frame_tests.blood#L61) | All four legal entry residues for one mask |
+| [variadic-arguments](features.tsv#L154) | [Recovers integer variadic arguments from registers and stack](../../tools/decompile_format_tests.blood#L28) | Byte fixture with declared printf prototype |
+| [stack-aliasing](features.tsv#L43) | [Leaves a spill in memory when it can overlap a stack write](../../core/decompile/realigned_x64_displacement_tests.blood#L45) | One possible alignment can block promotion |
+
+<a id="windows-x86_64"></a>
+
+## Windows x64
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [decompile-function](features.tsv#L23) | [Decompiles a PE function with its declared Windows x64 parameter](../../tools/decompile_tests.blood#L119) | One O0 PE function and explicit prototype |
+| [ir-stages](features.tsv#L7) | [Checks Windows argument registers against machine behavior for two functions](../../tools/decompile_check_tests.blood#L35) | Bounded generated inputs and two O0 PE functions |
+| [override-call-type](features.tsv#L160) | [Retypes one direct call and keeps its sibling unchanged](../../core/decompile/call_type_windows_tests.blood#L55) | Four integer registers and a pointer result |
+| [parameter-recovery](features.tsv#L150) | [Infers mixed register and stack parameter slots](../../tools/decompile_mixed_stack_tests.blood#L3) | Two Clang byte fixtures |
+| [parameter-recovery](features.tsv#L150) | [Recovers mixed scalar inputs through stack spills](../../tools/decompile_mixed_spill_tests.blood#L25) | Two Clang byte fixtures |
+| [variadic-arguments](features.tsv#L154) | [Recovers mixed integer and floating variadic slots including stack arguments](../../tools/decompile_win_variadic_tests.blood#L3) | Decoded byte fixture with declared printf prototype |
+| [variadic-arguments](features.tsv#L154) | [Reads a four-byte long after the home space without using padding](../../tools/decompile_format_tests.blood#L57) | Decoded byte fixture with declared printf prototype |
+| [override-call-type](features.tsv#L160) | **Refused** [Declines stack, floating-point, wide and variadic overrides](../../core/decompile/call_type_windows_tests.blood#L88) | The global declaration remains in effect |
+
+<a id="macos-x86_64"></a>
+
+## Intel macOS
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [override-call-type](features.tsv#L160) | [Edits one allocation call in loaded Mach-O and checks sibling and undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O2 Mach-O sample |
+
+<a id="macos-arm64"></a>
+
+## Apple Silicon
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [decompile-function](features.tsv#L23) | [Decompiles six Mach-O functions and preserves their linker names in pseudocode](../../tools/decompile_tests.blood#L69) | One unoptimized executable |
+| [indirect-return](features.tsv#L29) | [Recognizes a branch through a saved link address as a return after reloading a private stack slot](../../tools/decompile_link_return_tests.blood#L143) | Two private stack slot fragments |
+| [keep-unused-reads](features.tsv#L61) | [Keeps a discarded load on its original conditional path when requested](../../tools/decompile_unused_reads_tests.blood#L103) | One conditional load fragment |
+| [parameter-recovery](features.tsv#L150) | [Recovers eight floating-point register parameters and two packed or aligned stack parameters](../../tools/decompile_float_packed_tests.blood#L3) | Two scalar floating-point leaves |
+| [parameter-recovery](features.tsv#L150) | [Names a byte read from the second packed stack slot](../../core/decompile/arm64_apple_tests.blood#L56) | Declared fixed scalar parameters |
+| [return-recovery](features.tsv#L151) | [Infers float and double wrapper results when a typed callee's return lane is forwarded](../../tools/decompile_forwarded_float_result_tests.blood#L22) | One wrapper shape with a declared callee |
+| [variadic-arguments](features.tsv#L154) | [Recovers stack-passed string operands at two fortified snprintf calls](../../core/requests/fortified_tests.blood#L3) | Two literal formats in one unoptimized executable |
+
+<a id="linux-arm64"></a>
+
+## Linux ARM64
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [bitfields](features.tsv#L133) | [Prints an unsigned UBFX extraction as a named structure field](../../tools/decompile_bitfield_arm_tests.blood#L3) | Declared structure and one field read |
+| [float-expressions](features.tsv#L194) | [Renders scalar fused multiply-add forms with the correct operand signs and one rounding](../../tools/decompile_fma_arm_tests.blood#L30) | Declared float and double leaf signatures |
+| [inline-string-operations](features.tsv#L86) | [Prints a byte scan as strlen before a later store and retains the loop in IR](../../tools/decompile_strlen_arm_tests.blood#L41) | One scalar byte loop |
+| [multi-register-returns](features.tsv#L152) | [Returns x0 and x1 as one signed 128-bit value in pseudocode and executable IR](../../tools/decompile_wide_arm_tests.blood#L37) | Declared identity signature |
+| [override-call-type](features.tsv#L160) | [Applies a signature and fall-through change to one direct call](../../core/decompile/call_type_aarch64_linux_tests.blood#L150) | Fixed single-register arguments in LP64 ELF |
+| [switch-from-comparisons](features.tsv#L189) | [Rebuilds one five-case status switch and checks its results against machine execution](../../tools/sparse_switch_tests.blood#L3) | One compiled status lookup |
+| [variadic-arguments](features.tsv#L154) | [Recovers a printf double and integer from separate register banks](../../tools/decompile_arm_variadic_tests.blood#L21) | One literal format |
+| [override-call-type](features.tsv#L160) | **Refused** [Ignores overrides on indirect calls and tail branches](../../core/decompile/call_type_aarch64_linux_tests.blood#L195) | Includes a resolved BLR destination |
+
+<a id="windows-arm64"></a>
+
+## Windows ARM64
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [ir-stages](features.tsv#L7) | [Compares eight functions with the original Windows instructions](../../tools/decompile_check_tests.blood#L41) | Bounded generated inputs in one optimized PE file |
+| [target-arm64](features.tsv#L226) | [Binds mixed floating-point and integer parameters to independent banks](../../tools/decompile_arm64_windows_tests.blood#L5) | Fixed parameters and eight-byte stack slots |
+| [target-arm64](features.tsv#L226) | **Refused** [Declines the native ABI for an older saved hybrid image](../../tools/decompile_arm64_windows_hybrid_tests.blood#L3) | Hybrid ARM64EC and ARM64X calls remain unsupported |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Declines variadic entries and calls](../../tools/decompile_arm64_windows_tests.blood#L80) | Windows ARM64 needs a different variadic layout |
+
+<a id="linux-x86"></a>
+
+## Linux i386
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [extended-floats](features.tsv#L199) | [Preserves x87 call precision and call effects in both IR stages](../../tools/decompile_i386_x87_machine_tests.blood#L159) | Uses a declared callee return type and a modeled call result |
+| [float-sign-idioms](features.tsv#L90) | [Renders x87 forwarding negation and absolute value with declared types](../../tools/decompile_i386_x87_forwarding_tests.blood#L11) | Uses short constructed instruction sequences and declared types |
+| [loops](features.tsv#L175) | [Rebuilds a while loop from a compiled i386 ELF function](../../core/request_i386_public_tests.blood#L3) | One optimized sample with known function address |
+| [parameter-recovery](features.tsv#L150) | [Binds cdecl stack float double and integer parameters and checks execution](../../tools/decompile_i386_fp_tests.blood#L114) | Uses an explicitly declared prototype and selected inputs |
+| [prologue-epilogue](features.tsv#L36) | [Distinguishes saved register restore reads from an unrelated load](../../core/i386_restore_tests.blood#L27) | Checks how the lifter classifies reads |
+| [return-recovery](features.tsv#L151) | [Shows narrow C returns on both branches while retaining ST0 in IR](../../tools/decompile_i386_x87_exits_tests.blood#L23) | Uses declared result and parameter types |
+
+<a id="windows-x86"></a>
+
+## Windows x86 (32-bit)
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [target-x86](features.tsv#L223) | **Refused** [Declines the Windows convention in the i386 decompiler](../../tools/decompile_i386_convention_tests.blood#L44) | The GCC ELF stack model cannot establish Windows call cleanup |
+
+<a id="linux-arm32"></a>
+
+## Linux ARM32
+
+| Feature | Tested behavior | Scope |
+|---|---|---|
+| [indirect-return](features.tsv#L29) | [Recovers the saved link return after a direct A32 call and compares captured base and VFP ABI callers with machine execution](../../tools/decompile_arm32_nonleaf_capture_tests.blood#L198) | Fixed integer signatures and a local same-mode leaf callee |
+| [multi-register-returns](features.tsv#L152) | [Combines distinct A32 r0 and r1 words into one 64-bit return in optimized IR and recovers its prototype under both calling conventions](../../tools/decompile_arm32_pair_location_tests.blood#L35) | One fixed unsigned integer result with a declared prototype |
+| [predicated-instructions](features.tsv#L31) | [Renders two adjacent A32 stores under one condition and preserves store order in optimized IR](../../tools/decompile_arm32_predicated_effects_tests.blood#L18) | One captured pair of stores under the base calling convention |
+| [target-arm](features.tsv#L225) | [Decompiles captured A32 mixed floating point arithmetic with base and VFP calling conventions and matches the exact machine result](../../tools/decompile_arm32_mixed_real_tests.blood#L139) | One compiled function with rounding and unsigned wraparound cases |
+| [target-arm](features.tsv#L225) | [Decompiles captured Thumb-2 mixed floating point arithmetic with base and VFP calling conventions at each IR stage](../../tools/decompile_thumb_fp_arithmetic_tests.blood#L3) | One compiled function with two expected results and no machine comparison in this test |
+| [target-arm](features.tsv#L225) | [Recovers four call arguments and tagged returns in captured Thumb callers with base and VFP calling conventions](../../tools/decompile_thumb_nonleaf_capture_tests.blood#L161) | Fixed integer signatures and a local Thumb BL target |
+| [vector-lanes](features.tsv#L106) | [Preserves independent 32-bit lane wraparound and the selected lane of an A32 D-register store](../../tools/decompile_arm32_neon_tests.blood#L102) | Two D-register operations under the base calling convention |
+| [volatile-memory](features.tsv#L60) | [Preserves the address, width, value and order of a Thumb volatile load and store across IR stages](../../tools/decompile_thumb_checker_tests.blood#L249) | One 32-bit volatile pointer under the base calling convention |
+| [stack-aliasing](features.tsv#L43) | [Withholds A32 return recovery when stores can overwrite a saved link or its stack address escapes](../../tools/decompile_arm32_proved_link_tests.blood#L52) | Negative cases for a saved link slot under the base calling convention |
+| [target-arm](features.tsv#L225) | [Uses ELF mapping symbols to reject A32 branch targets in Thumb code or data in executable and relocatable images](../../tools/decompile_arm32_elf_mapping_tests.blood#L98) | Little-endian fixture with A32 source branches |
+
+## Reproduce the checks
+
+Run `blood test` to execute the tests. Run `blood run gutted.tools.index.main` to check the [evidence table](targets.tsv), its exact test names, and the links on this page. The index checks declarations without running the tests.
+
+RV32 and RV64 retain their regression suites. New target work concentrates on x86 and Arm. See the [complete decompiler inventory](features.tsv) for overall status.
