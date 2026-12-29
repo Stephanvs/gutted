@@ -1,0 +1,239 @@
+namespace gutted.tools.decompile_check
+
+priv fn thumb_check_program(move code: Vec<u8>, move prototype: gutted.model.Prototype, mode: Option<u64>) -> gutted.model.Program fails { NotFound } {
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    let facts = gutted.model.Draft.new()
+    let at = gutted.model.Address.new(0x1000)
+    facts.say(.Region { at, mapped: .{ name: "code", size, access: .{ read: true, execute: true }, file_offset: 0, file_size: size } })
+    facts.say(.Prototype { at, prototype: move prototype })
+    facts.say(.DecodeRange { at, mapping: .{ size, kind: .Thumb } })
+    if mode is .Some(value) { facts.say(.Mode { at, mode: .{ variable: "TMode", value } }) }
+    let layer = program.layer_of("file") ?? fail NotFound {}
+    let _ = program.absorb(layer, .Whole, move facts)
+    move program
+}
+
+priv fn thumb_check_decompiler(p: gutted.processors.Processor) -> gutted.decompile.Decompiler
+    needs { gutted.model.Library } fails { gutted.decompile.NoConvention, gutted.ir.BadRule, NotFound } {
+    let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 40, detail: 0x0500_0200 }
+    let spec = gutted.library.open_convention(p, "default", .Some(cpu)) ?? fail NotFound {}
+    gutted.decompile.Decompiler.for_convention(p, spec)?
+}
+
+test "Thumb checker reports the instruction that prevented recovery" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let program = thumb_check_program([0x00,0x20, 0x5d,0xf8], .{
+            result: .Integer { size: 4, signed: false }, parameters: [],
+        }, .Some(1))?
+        let harness = Harness.new()
+        let checked = check_function(p, mut d, program, image_of(program)?, 0x1000, "thumb_truncated", 4, mut harness, false)?
+        assert checked.ran == 0 && checked.troubles.any({ trouble => trouble.at == 0x1002 && trouble.what.contains("instruction") })
+    } }
+}
+
+test "Thumb checker compares watched pointer effects across all IR stages" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        let program = thumb_check_program([
+            0x02, 0x68, // ldr r2,[r0]
+            0x01, 0x32, // adds r2,#1
+            0x02, 0x60, // str r2,[r0]
+            0x10, 0x46, // mov r0,r2
+            0x70, 0x47, // bx lr
+        ], .{ result: word.clone(), parameters: [.{ name: "ptr", of: .Pointer(move word) }] }, .Some(1))?
+        let image = image_of(program)?
+        let harness = Harness.new()
+        let checked = check_function(p, mut d, program, image, 0x1000, "thumb_increment", 8, mut harness, false)?
+        assert checked.ran == 8 && checked.is_right() && checked.good.all({ stage => stage.1 == 8 })
+    } }
+}
+
+test "Thumb checker requires specified entry mode and matching machine bytes" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let prototype = gutted.model.Prototype { result: .Integer { size: 4, signed: false }, parameters: [
+            .{ name: "value", of: .Integer { size: 4, signed: false } },
+        ] }
+        let bytes: Vec<u8> = [0x07,0x30, 0x70,0x47] // adds r0,#7; bx lr
+        let addresses = [0x1000u64, 0x1002]
+        let good = thumb_check_program(bytes.clone(), prototype.clone(), .Some(1))?
+        let machine = Machine.new(p, d.convention.clone(), image_of(good)?)?
+        let modes: [Option<u64>; 2] = [.None, .Some(0)]
+        for mode in modes {
+            let program = thumb_check_program(bytes.clone(), prototype.clone(), mode)?
+            assert thumb_transport_contexts(machine.e, p, d.convention, program, 0x1000, addresses, false).is_none()
+        }
+        assert thumb_transport_contexts(machine.e, p, d.convention, good, 0x1000, addresses, false).is_some()
+        machine.e.state.set(in_memory(p, 0x1000, 1), 0)?
+        assert thumb_transport_contexts(machine.e, p, d.convention, good, 0x1000, addresses, false).is_none()
+        let harness = Harness.new()
+        let wrong_image: Vec<(u64, Vec<u8>)> = [(0x1000, [0x08,0x30, 0x70,0x47])]
+        let checked = check_function(p, mut d, good, wrong_image, 0x1000, "thumb_wrong_image", 8, mut harness, false)?
+        assert checked.ran == 0 && checked.troubles.any({ trouble => trouble.what.contains("machine image") })
+    } }
+}
+
+test "Thumb checker stops on mode changes and after a watched instruction outside its validated set" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        let program = thumb_check_program([0x02,0x68, 0x01,0x32, 0x02,0x60, 0x10,0x46, 0x70,0x47],
+            .{ result: word.clone(), parameters: [.{ name: "ptr", of: .Pointer(word.clone()) }] }, .Some(1))?
+        let machine = Machine.new(p, d.convention.clone(), image_of(program)?)?
+        // The load stops at a watch. Its continuation then leaves the verified set.
+        let addresses = [0x1000u64, 0x1002, 0x1004, 0x1006, 0x1008]
+        let contexts = thumb_transport_contexts(machine.e, p, d.convention, program, 0x1000, addresses, false) ?? fail NotFound {}
+        machine.thumb_contexts.insert(0x1000, contexts.get_cloned(0x1000) ?? fail NotFound {})
+        let ptr = gutted.decompile.CType { base: .Integer { size: 4, signed: false }, stars: 1, pointer_size: 4 }
+        let world = gutted.ir.World.new()
+        world.store(BUFFERS, 4, 17)
+        assert machine.run(p, 0x1000, [BUFFERS], mut world, [ptr])?.is_none()
+        assert machine.abi_problem.contains("verified instruction set or context")
+        // This bypasses static admission solely to test the runtime mode guard.
+        let exchange = thumb_check_program([0x00,0x47], .{ result: word.clone(), parameters: [.{ name: "value", of: word }] }, .Some(1))?
+        let other = Machine.new(p, d.convention.clone(), image_of(exchange)?)?
+        other.thumb_contexts.insert(0x1000, contexts.get_cloned(0x1000) ?? fail NotFound {})
+        let number = gutted.decompile.CType.integer(4, false)
+        assert other.run(p, 0x1000, [0x2000], mut gutted.ir.World.new(), [number])?.is_none()
+        assert other.abi_problem.contains("verified instruction set or context")
+    } }
+}
+
+test "Thumb checker accepts an explicitly marked halfword-aligned entry" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let bytes: Vec<u8> = [0x00,0xbf, 0x07,0x30, 0x70,0x47] // nop; adds r0,#7; bx lr
+        let program = gutted.model.Program.new(move bytes, [("file", .Loaded)])
+        let draft = gutted.model.Draft.new()
+        let entry = gutted.model.Address.new(0x1002)
+        draft.say(.Region { at: gutted.model.Address.new(0x1000), mapped: .{
+            name: "code", size: 6, access: .{ read: true, execute: true }, file_offset: 0, file_size: 6,
+        } })
+        draft.say(.Mode { at: entry, mode: .{ variable: "TMode", value: 1 } })
+        draft.say(.DecodeRange { at: entry, mapping: .{ size: 4, kind: .Thumb } })
+        draft.say(.Prototype { at: entry, prototype: .{ result: .Integer { size: 4, signed: false },
+            parameters: [.{ name: "value", of: .Integer { size: 4, signed: false } }] } })
+        let layer = program.layer_of("file") ?? fail NotFound {}
+        let _ = program.absorb(layer, .Whole, move draft)
+        let harness = Harness.new()
+        let checked = check_function(p, mut d, program, image_of(program)?, 0x1002, "thumb_unaligned_word", 8, mut harness, false)?
+        assert checked.ran == 8 && checked.is_right() && checked.good.all({ stage => stage.1 == 8 })
+    } }
+}
+
+
+test "Thumb machine checker follows a same-mode conditional branch and a wide instruction" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        let program = thumb_check_program([
+            0,0x28,                  // cmp r0,#0
+            2,0xd0,                  // beq 0x100a
+            0x41,0xf2,0x34,0x20,    // movw r0,#0x1234
+            0,0xe0,                  // b 0x100c
+            7,0x20,                  // movs r0,#7
+            0x70,0x47,               // bx lr
+        ], .{ result: word.clone(), parameters: [.{ name: "value", of: word }] }, .Some(1))?
+        let image = image_of(program)?
+        let machine = Machine.new(p, d.convention.clone(), image)?
+        let starts = [0x1000u64, 0x1002, 0x1004, 0x1008, 0x100a, 0x100c]
+        machine.thumb_contexts = thumb_transport_contexts(machine.e, p, d.convention, program, 0x1000, starts, false) ?? fail NotFound {}
+        let types = [gutted.decompile.CType.integer(4, false)]
+        for (input, expected) in [(0u64, 7u64), (1, 0x1234)] {
+            assert machine.run(p, 0x1000, [input], mut gutted.ir.World.new(), types)? == .Some(expected)
+        }
+        assert thumb_transport_contexts(machine.e, p, d.convention, program, 0x1000, starts[..5], false).is_none()
+        assert thumb_transport_contexts(machine.e, p, d.convention, program, 0x1000, [0x1000,0x1002,0x1004,0x1006,0x1008,0x100a,0x100c], false).is_none()
+        let harness = Harness.new()
+        let checked = check_function(p, mut d, program, image, 0x1000, "thumb_branch", 8, mut harness, false)?
+        assert checked.ran == 8 && checked.is_right() && checked.good.all({ stage => stage.1 == 8 })
+    } }
+}
+
+test "Thumb machine checker follows the proved private-stack return forms" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        let prototype = gutted.model.Prototype { result: word.clone(), parameters: [.{ name: "value", of: word }] }
+        let cases: Vec<Vec<u8>> = [
+            [0x00,0xb5, 0x07,0x30, 0x00,0xbd],                       // push {lr}; adds; pop {pc}
+            [0x10,0xb5, 0x07,0x30, 0x10,0xbd],                       // push {r4,lr}; adds; pop {r4,pc}
+            [0x10,0xb5, 0x07,0x30, 0xbd,0xe8,0x10,0x80],             // push {r4,lr}; adds; pop.w {r4,pc}
+            [0x00,0xb5, 0x07,0x30, 0x5d,0xf8,0x04,0xfb],             // push {lr}; adds; ldr.w pc,[sp],#4
+            [0x10,0xb5, 0x07,0x30, 0xbd,0xe8,0x10,0x40, 0x70,0x47],  // push {r4,lr}; adds; pop.w {r4,lr}; bx lr
+        ]
+        for bytes in move cases {
+            let program = thumb_check_program(move bytes, prototype.clone(), .Some(1))?
+            let harness = Harness.new()
+            let checked = check_function(p, mut d, program, image_of(program)?, 0x1000, "thumb_stack_return", 8, mut harness, false)?
+            assert checked.ran == 8 && checked.is_right() && checked.good.all({ stage => stage.1 == 8 })
+        }
+    } }
+}
+
+test "Thumb machine checker requires the shared return proof and rejects unsupported transfers" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        let prototype = gutted.model.Prototype { result: word.clone(), parameters: [.{ name: "value", of: word }] }
+        let cases: Vec<Vec<u8>> = [
+            [0x00,0xbd],                                // pop {pc} without a private save
+            [0x00,0xb5, 0x00,0x90, 0x00,0xbd],           // overwritten saved LR
+            [0x10,0xb5, 0x01,0x90, 0xbd,0xe8,0x10,0x80], // overwritten saved LR; pop.w {r4,pc}
+            [0x00,0xb5, 0x00,0x90, 0x5d,0xf8,0x04,0xfb], // overwritten saved LR; ldr.w pc,[sp],#4
+            [0xf7,0x46],                                // mov pc,lr
+            [0x4f,0xea,0x0e,0x0f],                      // mov.w pc,lr
+            [0xbd,0xe8,0x00,0x80],                      // wide POP without a second register
+            [0xbd,0xe8,0x10,0xc0],                      // wide POP with both PC and LR
+            [0xbd,0xe8,0x10,0xa0],                      // wide POP with SP in its list
+            [0x08,0xbf, 0x70,0x47],                     // it eq; bx lr
+        ]
+        for bytes in move cases {
+            let program = thumb_check_program(move bytes, prototype.clone(), .Some(1))?
+            let harness = Harness.new()
+            let checked = check_function(p, mut d, program, image_of(program)?, 0x1000, "thumb_unsupported_return", 8, mut harness, false)?
+            assert checked.ran == 0 && !checked.troubles.is_empty()
+        }
+    } }
+}
+
+test "Thumb checker preserves ordered watched volatile accesses across all stages" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = thumb_check_decompiler(p)?
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        let program = thumb_check_program([
+            0x02,0x68, 0x01,0x32, 0x02,0x60, 0x10,0x46, 0x70,0x47, // load; increment; store; return
+        ], .{ result: word.clone(), parameters: [.{ name: "ptr", of: .Pointer(.Volatile(move word)) }] }, .Some(1))?
+        let image = image_of(program)?
+        let machine = Machine.new(p, d.convention.clone(), image)?
+        machine.thumb_contexts = thumb_transport_contexts(
+            machine.e, p, d.convention, program, 0x1000, [0x1000,0x1002,0x1004,0x1006,0x1008], false,
+        ) ?? fail NotFound {}
+        let types = [gutted.decompile.CType {
+            base: .Integer { size: 4, signed: false }, stars: 1, pointer_size: 4, points_to_volatile: true,
+        }]
+        let world = gutted.ir.World.new()
+        world.store(BUFFERS, 4, 17)
+        assert machine.run(p, 0x1000, [BUFFERS], mut world, types)? == .Some(18)
+        let expected: Vec<Arm32VolatileAccess> = [
+            .{ op: .Load, address: BUFFERS, width: 4, value: .{ low: 17 } },
+            .{ op: .Store, address: BUFFERS, width: 4, value: .{ low: 18 } },
+        ]
+        assert machine.arm32_volatile_traffic == expected
+        let harness = Harness.new()
+        let checked = check_function(p, mut d, program, image, 0x1000, "thumb_volatile_increment", 8, mut harness, false)?
+        assert checked.ran == 8 && checked.is_right() && checked.good.all({ stage => stage.1 == 8 })
+    } }
+}

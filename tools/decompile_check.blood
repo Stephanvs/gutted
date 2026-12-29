@@ -167,6 +167,8 @@ pub struct Machine {
     /// A completed leaf violated a checked floating ABI preservation rule.
     abi_problem: str = ""
     arm32_volatile_traffic: Vec<Arm32VolatileAccess> = []
+    /// Filled by the checker after the Thumb leaf passes admission.
+    thumb_contexts: Map<u64, gutted.processors.Context> = Map.new()
     arm32_literals: Map<u64, Arm32Literal> = Map.new()
 }
 
@@ -761,10 +763,14 @@ pub fn image_of(program: gutted.model.Program) -> Vec<(u64, Vec<u8>)> fails { gu
 pub fn Machine.new(p: gutted.processors.Processor, move convention: gutted.decompile.Convention, image: [(u64, Vec<u8>)]) -> Machine fails { gutted.emulate.MemoryFull } {
     let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
     for part in image { e.state.write(in_memory(p, part.0, 0), part.1)? }
+    let arm32 = validated_arm32(p, convention)
+    let fpscr: Option<gutted.pcode.Varnode> = if arm32 { p.register_named("fpscr") } else { .None }
     let offset: u64 = 0
     while offset < 0x8000 {
         let register = in_register(convention, offset)
-        if p.register_name(register).is_some() { e.state.set(register, leftover(offset))? }
+        let reserved = arm32 && (arm32_fp_node(register, convention.registers) ||
+            (fpscr is .Some(control) && arm32_register_overlap(register, control)))
+        if !reserved && p.register_name(register).is_some() { e.state.set(register, leftover(offset))? }
         offset += convention.word_size.to_u64()
     }
     if gutted.decompile.is_i386_cdecl(convention) {
@@ -781,8 +787,8 @@ pub fn Machine.new(p: gutted.processors.Processor, move convention: gutted.decom
         }
     }
     if validated_arm32_fp(p, convention) {
-        // Initialize both words explicitly so D/S aliases agree in machine and IR.
-        for i in 0u64..16 {
+        // AAPCS preserves both words of each of these D registers.
+        for i in 8u64..16 {
             let lane = p.register_named("d$i") ?? fail gutted.emulate.MemoryFull {}
             e.state.set(lane, arm32_fp_initial(lane.offset))?
         }
@@ -831,6 +837,14 @@ priv fn Machine.record_arm32_volatile_access(
     true
 }
 
+priv fn arm32_execution_allowed(
+    e: gutted.emulate.Emulator, p: gutted.processors.Processor, contexts: Map<u64, gutted.processors.Context>,
+) -> bool {
+    let pc = e.program_counter()
+    if contexts.is_empty() || pc == RETURN_TO { return !arm32_thumb(e, p) }
+    contexts.get_view(pc) is .Some(context) && e.context() == context
+}
+
 priv fn run_machine_value(
     mut m: Machine, p: gutted.processors.Processor, address: u64, arguments: [u64], mut world: gutted.ir.World,
     parameters: [gutted.decompile.CType], result_width: u8, x87_result: bool, result_float: bool = false,
@@ -839,12 +853,17 @@ priv fn run_machine_value(
     m.arm32_volatile_traffic.clear()
     let rv32 = validated_rv32(p, m.convention)
     let arm32 = validated_arm32(p, m.convention)
+    let thumb = arm32 && !m.thumb_contexts.is_empty()
     let sysv = validated_sysv64(p, m.convention)
     let sysv_bounded = sysv && parameters.len() > 6
     if m.convention.rv32 && !rv32 || gutted.decompile.is_arm32_aapcs(m.convention) && !arm32 { return .None }
-    if arm32 && (x87_result || result_float && !(result_width is 4 | 8) || !(result_width is 1 | 2 | 4 | 8) || address % 4 != 0) { return .None }
+    let arm_alignment = if thumb { 2u64 } else { 4u64 }
+    if arm32 && (x87_result || result_float && !(result_width is 4 | 8) || !(result_width is 1 | 2 | 4 | 8) ||
+        address % arm_alignment != 0) { return .None }
     let vfp = arm32 && m.convention.arm32_vfp
-    if vfp && !validated_arm32_fp(p, m.convention) { return .None }
+    let fp_signature = arm32 && (result_float || parameters.any({ of => of.is_float() }))
+    let fpscr: Option<gutted.pcode.Varnode> = if arm32 { p.register_named("fpscr") } else { .None }
+    if (vfp || fp_signature) && !validated_arm32_fp(p, m.convention) { return .None }
     if rv32 && (x87_result || !(result_width is 1 | 2 | 4 | 8)) { return .None }
     if rv32 && result_float && !(result_width is 4 | 8) { return .None }
     if (!rv32 && !arm32 && arguments.len() < m.convention.arguments.len()) || arguments.len() < parameters.len() { return .None }
@@ -869,6 +888,13 @@ priv fn run_machine_value(
         let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: m.convention.float_arguments[i], size: 8 }
         m.e.state.set(lane, rv32_lane(bits, width))?
     }
+    if fp_signature {
+        // Keep the existing FP transport inputs, with consistent S and D alias bytes.
+        for i in 0u64..8 {
+            let lane = p.register_named("d$i") ?? return .None
+            m.e.state.set(lane, arm32_fp_initial(lane.offset))?
+        }
+    }
     for argument in layout.vfp {
         let lane = gutted.pcode.Varnode { space: m.convention.registers, offset: argument.offset, size: argument.width.to_u32() }
         m.e.state.set(lane, argument.bits)?
@@ -891,14 +917,21 @@ priv fn run_machine_value(
             m.e.state.set(in_memory(p, place, 4), world.load(place, 4))?
         }
     }
-    m.e.jump(p, address)
+    if thumb {
+        let context = m.thumb_contexts.get_view(address) ?? return .None
+        m.e.jump_with(p, address, context)
+    } else { m.e.jump(p, address) }
     // A watch stops once per memory operation, including every private
     // spill in a loop. Bound the total instruction count across resumptions.
     let stops = if arm32 || sysv_bounded { MOST_STEPS } else { 500 }
+    let mode_problem = if thumb { "Thumb execution left its verified instruction set or context" }
+        else { "the A32 checker does not execute Thumb" }
     for _ in 0..stops {
-        if arm32 && arm32_thumb(m.e, p) { m.abi_problem = "the A32 checker does not execute Thumb"; return .None }
         let stop = if arm32 {
-            m.e.run_until(p, MOST_STEPS.saturating_sub(m.e.finished_instructions), { e => arm32_thumb(e, p) })
+            let contexts: view Map<u64, gutted.processors.Context> = m.thumb_contexts
+            // The context and instruction start must also agree on a watch resume.
+            if !arm32_execution_allowed(m.e, p, contexts) { m.abi_problem = mode_problem.clone(); return .None }
+            m.e.run_until(p, MOST_STEPS.saturating_sub(m.e.finished_instructions), { e => !arm32_execution_allowed(e, p, contexts) })
         } else if sysv_bounded { m.e.run(p, MOST_STEPS.saturating_sub(m.e.finished_instructions)) }
         else { m.e.run(p, MOST_STEPS) }
         match stop {
@@ -918,7 +951,8 @@ priv fn run_machine_value(
                 }
                 if arm32 {
                     if arm32_thumb(m.e, p) || m.e.state.get(in_register(m.convention, m.convention.stack_pointer)) != .Some(STACK) {
-                        m.abi_problem = "the A32 leaf did not return in A32 mode with its entry stack pointer"
+                        m.abi_problem = if thumb { "the Thumb leaf did not return to the A32 sentinel with its entry stack pointer" }
+                            else { "the A32 leaf did not return in A32 mode with its entry stack pointer" }
                         return .None
                     }
                     if validated_arm32_fp(p, m.convention) {
@@ -1028,9 +1062,9 @@ priv fn run_machine_value(
                 m.e.state.set(stack, top.wrapping_add(m.convention.popped))?
                 m.e.jump(p, return_to ?? RETURN_TO)
             },
-            .Condition if arm32 => { m.abi_problem = "the A32 checker does not execute Thumb"; return .None },
+            .Condition if arm32 => { m.abi_problem = mode_problem.clone(); return .None },
             .DivisionByZero if arm32 => { m.abi_problem = "division by zero in an A32 input"; return .None },
-            .Watch { place, access } if arm32 && m.arm32_literals.lookup(m.e.program_counter()).is_some() => {
+            .Watch { place, access } if arm32 && !thumb && m.arm32_literals.lookup(m.e.program_counter()).is_some() => {
                 let at = m.e.program_counter()
                 let literal = m.arm32_literals.lookup(at) ?? return .None
                 let instruction = in_memory(p, at, 4)
@@ -1056,6 +1090,11 @@ priv fn run_machine_value(
                 }
             },
             .Unset { place } => {
+                if arm32 && (arm32_fp_node(place, m.convention.registers) ||
+                    (fpscr is .Some(control) && arm32_register_overlap(place, control))) {
+                    m.abi_problem = "the A32 checker cannot supply an uninitialized vector or FP control register"
+                    return .None
+                }
                 if place.space == m.convention.registers { m.e.state.set(place, leftover(place.offset))? } else {
                     if rv32 || arm32 || sysv_bounded { return .None }
                     m.e.state.set(place, 0)?
@@ -1332,8 +1371,46 @@ priv fn arm32_double_move(p: gutted.processors.Processor, code: gutted.pcode.Cod
         join.opcode == .IntAdd && join.output == .Some(wide) && code.inputs(join) == [shifted, bottom]
 }
 
-priv fn arm32_integer_code(p: gutted.processors.Processor, c: gutted.decompile.Convention, program: gutted.model.Program, addresses: [u64], fp_moves: bool = false) -> bool {
+priv fn arm32_register_overlap(node: gutted.pcode.Varnode, register: gutted.pcode.Varnode) -> bool {
+    node.space == register.space && node.offset < register.offset.saturating_add(register.size.to_u64()) &&
+        register.offset < node.offset.saturating_add(node.size.to_u64())
+}
+
+priv fn arm32_op_touches_register(code: gutted.pcode.Code, op: gutted.pcode.Op, register: gutted.pcode.Varnode) -> bool {
+    (op.output is .Some(out) && arm32_register_overlap(out, register)) ||
+        code.inputs(op).any({ node => arm32_register_overlap(node, register) })
+}
+
+/// Validate the bit-preserving transfers and FP control-register accesses.
+priv fn arm32_transport_operation(
+    c: gutted.decompile.Convention, code: gutted.pcode.Code, op: gutted.pcode.Op,
+    fp_moves: bool, register_space: u64, fpscr: gutted.pcode.Varnode,
+) -> bool {
+    if arm32_op_touches_register(code, op, fpscr) { return false }
+    if op.opcode is .Load | .Store {
+        let inputs = code.inputs(op)
+        if inputs.is_empty() || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].offset == register_space { return false }
+    }
+    let touches_fp = (op.output is .Some(out) && arm32_fp_node(out, c.registers)) ||
+        code.inputs(op).any({ node => arm32_fp_node(node, c.registers) })
+    // VFP transfers preserve bits. The memory checks still bound stack and buffer accesses.
+    let vfp_memory = op.opcode is .Load | .Store
+    if touches_fp && (!fp_moves || op.opcode != .Copy && !vfp_memory) { return false }
+    if touches_fp {
+        if op.output is .Some(out) && arm32_fp_node(out, c.registers) && out.offset.saturating_add(out.size.to_u64()) > 0x380 { return false }
+        if code.inputs(op).any({ node => arm32_fp_node(node, c.registers) && node.offset.saturating_add(node.size.to_u64()) > 0x380 }) { return false }
+    }
+    true
+}
+
+priv fn arm32_integer_code(
+    p: gutted.processors.Processor, c: gutted.decompile.Convention, program: gutted.model.Program,
+    addresses: [u64], fp_moves: bool = false, neon: bool = false,
+) -> bool {
     if addresses.is_empty() { return false }
+    let fpscr = p.register_named("fpscr") ?? return false
+    let allow_neon = neon && !fp_moves && validated_arm32_fp(p, c)
+    let register_space = p.spaces()[c.registers.index].code
     let instruction = gutted.processors.Instruction.new()
     let code = gutted.pcode.Code.new()
     let bytes: [u8; 48] = [0; 48]
@@ -1343,26 +1420,67 @@ priv fn arm32_integer_code(p: gutted.processors.Processor, c: gutted.decompile.C
         code.clear()
         p.write_pcode(mut instruction, mut code)
         if fp_moves && arm32_double_move(p, code, arm32_word_bytes(bytes)) { continue }
+        if allow_neon {
+            let word = arm32_word_bytes(bytes[..4]).to_u32()
+            if arm32_neon_instruction(word) is .Some(vector) {
+                if !instruction.changes().is_empty() || !arm32_neon_code(p, c.registers, vector, code, fpscr) { return false }
+                continue
+            }
+        }
         for at in 0..code.ops.len() {
             let op = code.ops[at]
             if op.opcode is .Unimplemented || gutted.ir.Op.from_float_opcode(op.opcode).is_some() { return false }
             if fp_moves && op.opcode is .CallOther && !arm32_return_mode_switch(p, bytes[..count], code, at) { return false }
-            let touches_fp = (op.output is .Some(out) && arm32_fp_node(out, c.registers)) ||
-                code.inputs(op).any({ node => arm32_fp_node(node, c.registers) })
-            // VFP transfers preserve bits. The memory checks still bound stack and buffer accesses.
-            let vfp_memory = op.opcode is .Load | .Store
-            if touches_fp && (!fp_moves || op.opcode != .Copy && !vfp_memory) { return false }
-            if touches_fp {
-                if op.output is .Some(out) && arm32_fp_node(out, c.registers) && out.offset.saturating_add(out.size.to_u64()) > 0x380 { return false }
-                if code.inputs(op).any({ node => arm32_fp_node(node, c.registers) && node.offset.saturating_add(node.size.to_u64()) > 0x380 }) { return false }
-            }
-            if fp_moves && p.register_named("fpscr") is .Some(control) {
-                if op.output is .Some(out) && out.space == control.space && out.offset < control.offset + control.size.to_u64() && control.offset < out.offset + out.size.to_u64() { return false }
-                if code.inputs(op).any({ node => node.space == control.space && node.offset < control.offset + control.size.to_u64() && control.offset < node.offset + node.size.to_u64() }) { return false }
-            }
+            if !arm32_transport_operation(c, code, op, fp_moves, register_space, fpscr) { return false }
         }
     }
     true
+}
+
+/// Revalidate the proved listing against the bytes and contexts the machine will execute.
+priv fn thumb_transport_contexts(
+    e: gutted.emulate.Emulator, p: gutted.processors.Processor, c: gutted.decompile.Convention,
+    program: gutted.model.Program, entry: u64, addresses: [u64], fp_moves: bool,
+) -> Option<Map<u64, gutted.processors.Context>> {
+    let starts: Set<u64> = Set.new()
+    for address in addresses {
+        if address == RETURN_TO || !starts.insert(address) { return .None }
+    }
+    if !starts.contains(entry) { return .None }
+    let fpscr = p.register_named("fpscr")?
+    let register_space = p.spaces()[c.registers.index].code
+
+    let lens = gutted.model.Lens.new(program)
+    let instruction = gutted.processors.Instruction.new()
+    let code = gutted.pcode.Code.new()
+    let targets: Vec<gutted.pcode.Address> = []
+    let bytes: [u8; 4] = [0; 4]
+    let contexts: Map<u64, gutted.processors.Context> = Map.new()
+    let found_return = false
+    for address in addresses {
+        let count = lens.read(gutted.model.Address.new(address), mut bytes)
+        let (context, flow) = gutted.decompile.decode_thumb_leaf_instruction(
+            mut lens, p, address, address == entry, bytes[..count], mut instruction, mut targets, mut code,
+        ) ?? return .None
+        let width = instruction.length().to_u64()
+        if width == 4 && starts.contains(address + 2) { return .None }
+        // Machine setup and permitted writes can change these regions.
+        if address < BUFFERS + BUFFER_COUNT * BUFFER && address + width > BUFFERS ||
+            address < STACK + A32_MAX_ARGUMENTS * 8 && address + width > STACK - 0x10000 { return .None }
+        for i in 0..width {
+            if e.state.get(in_memory(p, address + i, 1)) != .Some(bytes[i].to_u64()) { return .None }
+        }
+        if targets.any({ target => target.space != p.code_space() || !starts.contains(target.offset) }) ||
+            (flow.next is .Some(next) && !starts.contains(next)) { return .None }
+        if flow.kind is .End | .ComputedJump { found_return = true }
+        for op in code.ops {
+            if gutted.ir.Op.from_float_opcode(op.opcode).is_some() ||
+                !arm32_transport_operation(c, code, op, fp_moves, register_space, fpscr) { return .None }
+        }
+        contexts.insert(address, move context)
+    }
+    if !found_return || lens.is_exhausted() { return .None }
+    .Some(move contexts)
 }
 
 priv fn arm32_checker_issue(subject: Subject, result: gutted.decompile.CType, writes_c: bool) -> Option<str> {
@@ -1451,6 +1569,8 @@ pub fn check_function(
         checked.troubles.push(.{ at: address, what: "the A32 checker requires a validated processor and convention" })
         return checked
     }
+    let thumb = arm32 && lens.mode_agrees(gutted.model.Address.new(address), "TMode", 1, true)
+    let arm_fp = arm32 && (result.tree.result.is_float() || subject.parameters.any({ of => of.is_float() }))
     let arm_literals: Map<u64, Arm32Literal> = Map.new()
     if arm32 {
         let declaration = lens.prototype_declaration_at(gutted.model.Address.new(address))
@@ -1462,7 +1582,12 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: "the A32 checker supports volatile only on 1-, 2- or 4-byte integer pointees" })
             return checked
         }
-        let arm_fp = result.tree.result.is_float() || subject.parameters.any({ of => of.is_float() })
+        // A refused instruction can leave the recovery tree without a
+        // signature. Report the failing address before inspecting that tree.
+        if !result.troubles.is_empty() {
+            checked.troubles = move result.troubles
+            return checked
+        }
         if arm_fp && !validated_arm32_fp(p, decompiler.convention) {
             checked.troubles.push(.{ at: address, what: "the A32 checker requires a validated floating register layout" })
             return checked
@@ -1471,13 +1596,16 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: move what })
             return checked
         }
-        if subject.stages.is_empty() || !arm32_integer_code(p, decompiler.convention, program, subject.stages[0].1.instructions, arm_fp) {
-            checked.troubles.push(.{ at: address, what: "the A32 checker cannot validate non-integer or undecodable instructions" })
-            return checked
-        }
-        arm_literals = arm32_literal_reads(program, image, subject.stages[0].1.instructions) ?? {
-            checked.troubles.push(.{ at: address, what: "the A32 checker cannot verify a read-only literal against the mapped image" })
-            return checked
+        if !thumb {
+            let neon = arm32_integer(result.tree.result) && subject.parameters.all({ of => arm32_integer(of) })
+            if subject.stages.is_empty() || !arm32_integer_code(p, decompiler.convention, program, subject.stages[0].1.instructions, arm_fp, neon) {
+                checked.troubles.push(.{ at: address, what: "the A32 checker cannot validate non-integer or undecodable instructions" })
+                return checked
+            }
+            arm_literals = arm32_literal_reads(program, image, subject.stages[0].1.instructions) ?? {
+                checked.troubles.push(.{ at: address, what: "the A32 checker cannot verify a read-only literal against the mapped image" })
+                return checked
+            }
         }
     }
     if decompiler.convention.rv32 && !rv32 {
@@ -1522,6 +1650,19 @@ pub fn check_function(
     }
     let m = Machine.new(p, decompiler.convention.clone(), image)?
     m.arm32_literals = move arm_literals
+    if thumb {
+        if !checked.troubles.is_empty() || !checked.faults.is_empty() || subject.stages.is_empty() ||
+            subject.stages.any({ stage => !scalar_result_width(stage.1, result.tree.result.size()) ||
+                stage.1.order().any({ block => stage.1.blocks[block.index].end is .Stop }) }) {
+            checked.troubles.push(.{ at: address, what: "the Thumb checker requires a complete proved leaf with a scalar return" })
+            return checked
+        }
+        let .Some(contexts) = thumb_transport_contexts(m.e, p, decompiler.convention, program, address, subject.stages[0].1.instructions, arm_fp) else {
+            checked.troubles.push(.{ at: address, what: "the Thumb checker could not validate the instruction set against the machine image" })
+            return checked
+        }
+        m.thumb_contexts = move contexts
+    }
     m.e.replace_calls(targets.clone())
     m.e.set_breakpoints([to for to in targets if to != address])
     checked.good = [(stage.0.clone(), 0) for stage in subject.stages]
