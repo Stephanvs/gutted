@@ -1,0 +1,156 @@
+namespace gutted.decompile
+
+/// Information captured from a checked declaration when this render was made.
+pub struct SourceFieldHover {
+    pub render: SourceRenderId
+    pub parent: gutted.model.TypeId
+    pub parent_name: str
+    pub offset: u64
+    /// Current render spelling, including a retained-render rename.
+    pub name: str
+    /// Original declaration spelling at capture time.
+    pub declared_name: str
+    pub of: gutted.model.Type
+    /// Bit position and width within the field storage unit, if applicable.
+    pub bits: Option<gutted.model.Bits>
+    /// Field comments are not represented in the current declaration model.
+    pub comment: Option<str> = .None
+    /// Exact member address, when selected through a checked global address.
+    pub global_address: Option<gutted.model.Address> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum SourceFieldHoverError { OtherRender, UnavailableField, UnavailableEvidence }
+
+priv struct SourceFieldEvidence {
+    parent: gutted.model.TypeId
+    parent_name: str
+    field: gutted.model.Field
+    global_address: Option<gutted.model.Address> = .None
+}
+
+priv struct SourceFieldDeclaration { name: str, fields: Vec<gutted.model.Field>, size: u64 }
+
+priv fn source_field_target(abi: Convention, big: bool, explicit: Option<gutted.types.Target>) -> gutted.types.Target {
+    if explicit is .Some(target) { return target }
+    let rules: gutted.types.Rules = if abi.shared_slots || abi.windows_i386.is_some() { .Microsoft } else { .SystemV }
+    let target = gutted.types.Target.new(abi.word_size, rules, big)
+    if rules == .SystemV && is_i386_cdecl(abi) { target.alignments[8] = 4 }
+    target
+}
+
+priv fn source_global_field(tree: Tree, id: ExpressionId) -> Option<(gutted.model.TypeId, str, ExpressionId)> {
+    if id.index >= tree.expressions.len() { return .None }
+    let .Cast(inner) = tree.expressions[id.index].form else { return .None }
+    if inner.index >= tree.expressions.len() { return .None }
+    let global = tree.global_elements.get_view(id.index)?
+    let .Member { tag, name } = global.access else { return .None }
+    .Some((tag, name.clone(), inner))
+}
+
+priv fn hover_scalar_type(of: gutted.model.Type, depth: u8 = 0) -> bool {
+    if depth >= 8 { return false }
+    match of {
+        .Const(inner) | .Volatile(inner) => hover_scalar_type(inner, depth + 1),
+        .Array { of: element, count } => count > 0 && !(element is .Array { .. }) && hover_scalar_type(element, depth + 1),
+        .Integer { size: 1 | 2 | 4 | 8, .. } | .Float(4 | 8) | .Character(1) => true,
+        _ => false,
+    }
+}
+
+/// Recompute the declaration's whole natural layout; do not resolve guessed aliases.
+priv fn source_field_declaration(mut lens: gutted.model.Lens, tag: gutted.model.TypeId, target: gutted.types.Target) -> Option<SourceFieldDeclaration> {
+    if lens.is_exhausted() || !authoritative_declaration(lens.declaration_strength(tag)?) || lens.is_exhausted() { return .None }
+    let declaration = lens.declaration_view(tag)?
+    let .Struct { size, fields } = declaration.shape else { return .None }
+    if fields.is_empty() || fields.len() > 256 || declaration.name.is_empty() || declaration.name.len() > 256 { return .None }
+    let members: Vec<gutted.types.Member> = []
+    let names: Set<str> = Set.new()
+    for field in fields {
+        if !hover_scalar_type(field.of) || field.name.is_empty() || field.name.len() > 256 ||
+            identifier(field.name) != field.name || !names.insert(field.name.clone()) { return .None }
+        let width: Option<u64> = if field.bits is .Some(bits) { .Some(bits.count.to_u64()) } else { .None }
+        members.push(.{ name: field.name.clone(), of: field.of.clone(), width })
+    }
+    let natural = (try gutted.types.Sizes { target }.record(members, false, gutted.types.Attributes {})).ok()?
+    if natural.layout.size != size || natural.fields.len() != fields.len() { return .None }
+    for i in 0..fields.len() {
+        if fields[i].offset != natural.fields[i].offset || fields[i].bits != natural.fields[i].bits { return .None }
+    }
+    if lens.is_exhausted() { return .None }
+    .Some(.{ name: declaration.name.clone(), fields: fields.clone(), size })
+}
+
+priv fn source_field_record_matches(tree: Tree, key: SourceFieldKey, declaration: SourceFieldDeclaration, target: gutted.types.Target) -> bool {
+    let record = tree.records[key.record]
+    if record.is_union() || record.size != declaration.size || record.fields.len() != declaration.fields.len() { return false }
+    let array_count: u64 = 0
+    let bit_count: u64 = 0
+    let name_count: u64 = 0
+    for i in 0..declaration.fields.len() {
+        let field = declaration.fields[i]
+        let actual = record.fields[i]
+        let shallow = Record { name: "", size: declaration.size, fields: [] }
+        let .Some(element) = member_element(field.of, mut shallow, field.offset) else { return false }
+        let expected_array = shallow.arrays.lookup(field.offset)
+        let actual_array = record.arrays.lookup(field.offset)
+        if expected_array.is_some() != actual_array.is_some() { return false }
+        if expected_array.is_some() { array_count += 1 }
+        if expected_array is .Some(expected) && actual_array is .Some(got) &&
+            (expected.count != got.count || expected.read_only != got.read_only) { return false }
+        if actual.0 != field.offset || model_type(element, 0, target.pointer).ok() != .Some(actual.1) { return false }
+        let bit = record.bit_fields.get_view(i.to_u32())
+        if field.bits is .Some(bits) {
+            bit_count += 1
+            let .Some(member) = bit else { return false }
+            if member.bits != bits || member.name != field.name { return false }
+        } else {
+            if bit.is_some() { return false }
+            name_count += 1
+            let .Some(name) = record.names.get_view(field.offset) else { return false }
+            if name != field.name { return false }
+        }
+    }
+    record.arrays.len() == array_count && record.bit_fields.len() == bit_count && record.names.len() == name_count
+}
+
+/// Bound lookup work and snapshot the evidence before any presentation-only rename.
+priv fn capture_field_evidence(
+    mut lens: gutted.model.Lens, tree: Tree, tokens: [SourceFieldToken], target: gutted.types.Target,
+    f: gutted.ir.Function, live: [bool],
+) -> Map<u32, SourceFieldEvidence> {
+    let found: Map<u32, SourceFieldEvidence> = Map.new()
+    if tokens.len() > 256 || target.pointer == 0 { return found }
+    for token in tokens {
+        let id = token.expression
+        if found.contains(id.index) || lens.is_exhausted() { continue }
+        if source_global_field(tree, id) is .Some((tag, name, inner)) {
+            let .Number(value) = tree.expressions[inner.index].form else { continue }
+            let .Some(source) = expression_source(tree, inner) else { continue }
+            if source.role != .Read || source.value.index >= live.len() || !live[source.value.index] ||
+                f.constant(source.value) != .Some(value) { continue }
+            let origin = f.first_address(f.values[source.value.index].source_origin())
+            if origin.is_none() || origin != f.first_address(tree.expressions[inner.index].origin) { continue }
+            let element = tree.global_elements.get_view(id.index) ?? continue
+            let expected_base = element.base
+            let expected_name = element.name.clone()
+            let .Some(checked) = global_element(mut lens, target, value, tree.type_of(id)) else { continue }
+            let .Member { tag: owner, name: actual } = checked.access else { continue }
+            if owner != tag || actual != name || checked.base != expected_base || checked.name != expected_name { continue }
+            let .Some(declaration) = source_field_declaration(mut lens, tag, target) else { continue }
+            let .Some(member) = declaration.fields.find_index({ field => field.name == name }) else { continue }
+            let field = declaration.fields[member].clone()
+            if value != expected_base.offset().wrapping_add(field.offset) { continue }
+            found.insert(id.index, .{ parent: tag, parent_name: move declaration.name, field: move field,
+                global_address: .Some(gutted.model.Address.new(value)) })
+        } else {
+            let .Some(key) = source_field_key(tree, id) else { continue }
+            let .Some(tag) = tree.records[key.record].declaration else { continue }
+            let .Some(declaration) = source_field_declaration(mut lens, tag, target) else { continue }
+            if !source_field_record_matches(tree, key, declaration, target) { continue }
+            let field = declaration.fields[key.member].clone()
+            found.insert(id.index, .{ parent: tag, parent_name: move declaration.name, field: move field })
+        }
+    }
+    move found
+}

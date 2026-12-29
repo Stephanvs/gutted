@@ -8,7 +8,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 50 | 43 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 53 | 46 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 14 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 14 |
@@ -142,6 +142,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [overlapping-variables](features.tsv#L104) | [Reports intersecting register or stack bytes and a witness block](../../core/decompile/input_overlap_tests.blood#L12) | Independent live physical inputs |
 | [overlapping-variables](features.tsv#L104) | **Refused** [Excludes adjacent ranges and independent address spaces](../../core/decompile/input_overlap_tests.blood#L31) | Register and caller-stack inputs |
 | [overlapping-variables](features.tsv#L104) | **Refused** [Refuses invalid or over-budget reports without partial results](../../core/decompile/input_overlap_tests.blood#L50) | Physical storage query limits |
+| [hover-field](features.tsv#L283) | [Reports field type and offset through a source rename](../../core/decompile/source_field_hover_tests.blood#L55) | Authoritative structure declarations |
+| [hover-field](features.tsv#L283) | [Keeps the exact global member address with the selected field](../../core/decompile/source_field_hover_tests.blood#L141) | Linked global member references |
+| [hover-field](features.tsv#L283) | **Refused** [Withholds bit field evidence for weak or conflicting layouts](../../core/decompile/source_field_hover_tests.blood#L83) | Checked record layout |
+| [rename-on-retype](features.tsv#L121) | [Commits a local name and integer type as a single undoable change](../../core/requests/source_local_retype_tests.blood#L13) | Editable session capture with equal widths |
+| [rename-on-retype](features.tsv#L121) | **Refused** [Rejects stale selections, collisions and incompatible declarations](../../core/decompile/source_local_retype_tests.blood#L30) | One exact local |
+| [split-memory-access](features.tsv#L136) | [Splits one typed array fill and restores the original render](../../core/decompile/source_memory_access_tests.blood#L34) | One ordinary store in retained source |
+| [split-memory-access](features.tsv#L136) | [Keeps expanded assignments inside the original control-flow arm](../../core/decompile/source_memory_access_tests.blood#L76) | Unbraced statement body |
+| [split-memory-access](features.tsv#L136) | **Refused** [Rejects ambiguous or volatile stores and failed reprints](../../core/decompile/source_memory_access_tests.blood#L90) | Single-site array fill display |
 
 ## x86-64 instructions
 

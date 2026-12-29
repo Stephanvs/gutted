@@ -539,7 +539,11 @@ To annotate a unique local declaration, call [`select_local_comment`](../../core
 
 Use [`select_local`](../../core/decompile/source_local_comment.blood) or `select_quick_name` to choose a local by its name. Call `suggest_quick_name(mut lens, selected)` to preview a name inferred from the current declarations. Apply it with `set_quick_name(mut lens, selected, true)`. Select the new spelling and pass `false` to restore the previous one. Conflicting suggestions and names that shadow a linked global are unavailable.
 
+To change a local’s name and type together, enable `SourceOptions.editable_locals`, call `select_local` and pass the selection and a declaration such as `unsigned int count` to [`Session.retype_local`](../../core/requests/source_render.blood). The new integer type must have the same width. The session checks the capture and project revision before recording one undoable change. Render again to see the new declaration.
+
 For a declared structure field or bit field, call [`select_field`](../../core/decompile/source_slice.blood) on a member reference and pass the result to `rename_field(selected, spelling)`. The change follows that member throughout this render, including linked addresses such as `&record.count`. Both rename operations keep the saved program unchanged and invalidate previous selections on success.
+
+Use [`hover_field`](../../core/decompile/source_field_hover.blood) on a fresh selection to inspect the parent type, member type, byte offset and any bit range. A linked global member can also give its exact address. The result keeps the original declaration and the current spelling. Field comments are unavailable. The query requires a checked layout and at most 256 member tokens in the capture.
 
 Capture is limited to 4,000,000 bytes, 250,000 spans and 65,536 associations of each kind. A lower output limit still applies. A slice returns at most 10,000 nodes and edges combined. Invalid windows and over-budget queries return `.None` without partial results. A selection from another render raises `.OtherRender`.
 
@@ -562,6 +566,8 @@ Use `Decompiler.set_optimizations` to change `fold_branchless_idioms`, `substitu
 Three additional `OptimizationSwitches` are off by default. On System V x86-64, `split_combined_fields` can show one constant store as assignments to [adjacent unsigned fields](../../core/decompile/split_scalar_fields_tests.blood). `split_combined_elements` can do the same for [integer array elements](../../core/decompile/split_array_store_tests.blood) in a declared record. Both require complete, writable fields or elements and use the target byte order. The IR retains one store. The displayed C has several writes, so leave these options off when the number of observable writes matters.
 
 Use [`split_combined_copies`](../../core/decompile/split_array_copy_tests.blood) to show a transfer between two disjoint ranges of one declared array as individual element assignments. Gutted evaluates the base once. The IR retains the original load and store. A copy with possible overlap keeps its original form.
+
+For a single typed array fill, call [`select_memory_access`](../../core/decompile/source_memory_access.blood) at its byte offset in the rendered source. Pass the selection to `set_memory_access_split(selected, true)` to show each element assignment. Select the new block and pass `false` to undo. Other fills keep their original spelling. The executable IR still has one store. Volatile or shared stores are ineligible.
 
 Set `Decompiler.output_limit` to `.Some(bytes)` to bound the UTF-8 output of one C render. Raw, aligned and wrapped text must each fit. The limit also bounds span counts, comment preparation and source scans. If rendering runs out of space, the result contains a diagnostic and no partial text, spans or syntax rows. The default `.None` leaves rendering uncapped. The limit does not bound the memory needed for the initial analysis or for serializing a result.
 

@@ -6,6 +6,7 @@ pub struct SourceRenderReport {
     pub view: gutted.decompile.SourceRender
     pub warnings: Vec<gutted.decompile.Trouble>
     priv call_edits: Option<CallEditCapture> = .None
+    priv local_retype: Option<LocalRetypeCapture> = .None
 }
 
 pub struct SourceOptions {
@@ -18,6 +19,8 @@ pub struct SourceOptions {
     pub switch_size_limit: u64 = gutted.decompile.MAX_SWITCH_TABLE_ENTRIES
     /// Keep the project state needed to issue a ticket for editing a selected call.
     pub editable_calls: bool = false
+    /// Keep the project state needed for an atomic local declaration edit.
+    pub editable_locals: bool = false
     /// Attach evidence for unused positions at eligible direct calls.
     pub mark_unused_call_arguments: bool = false
 }
@@ -45,7 +48,10 @@ pub fn Session.source_render(
                 check_source_render_cancelled()?
                 .Some(CallEditCapture { render: view.id(), revision: session.program.revision(), state: move state })
             } else { .None }
-            SourceRenderReport { at, view: move view, warnings: move warnings, call_edits: move call_edits }
+            let local_retype: Option<LocalRetypeCapture> = if options.editable_locals {
+                .Some(LocalRetypeCapture { lineage: view.capture_id(), revision: session.program.revision(), state: call_edit_state(session) })
+            } else { .None }
+            SourceRenderReport { at, view: move view, warnings: move warnings, call_edits: move call_edits, local_retype: move local_retype }
         },
         .Err(warnings) => fail cannot_render(at, warnings),
     }
@@ -53,4 +59,61 @@ pub fn Session.source_render(
 
 priv fn check_source_render_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
     if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Source rendering cancelled." } }
+}
+
+priv struct LocalRetypeCapture {
+    lineage: gutted.decompile.SourceRenderId
+    revision: gutted.model.Revision
+    state: str
+}
+
+priv fn stale_local_retype() -> Refusal {
+    Refusal.bad_input("The local selection no longer matches this project or source capture.", "Render the function again and select its local.")
+}
+
+/// Commit both edits from one checked declaration as one undoable journal entry.
+/// Presentation-only comment and quick-name edits retain the capture lineage.
+pub fn Session.retype_local(
+    mut session: Session, report: SourceRenderReport, selected: gutted.decompile.SourceLocalSelection,
+    declaration: str, asker: Asker,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    if asker.stamp.id.is_empty() { fail Refusal.bad_input("The id of the request is empty.", "") }
+    let .Some(capture) = report.local_retype else {
+        fail Refusal.bad_input("The source capture does not support local edits.", "Render with editable_locals enabled.")
+    }
+    if capture.lineage != report.view.capture_id() { fail stale_local_retype() }
+    let selected_local = report.view.selected_local(selected) catch { _ => fail stale_local_retype() }
+    let local = selected_local ?? fail stale_local_retype()
+    if local.function != report.at { fail stale_local_retype() }
+    let key = "local-retype-v1:${std.json.encode(local)}:${std.json.encode(declaration)}:${capture.state}"
+    let digest = std.enc.hex_str(std.hash.blake3(key)[0..8])
+    if journal_of(session, asker.role).find(asker.stamp.id) is .Some(entry) {
+        if entry.stamp.request != digest { fail Refusal.bad_input("The id '${asker.stamp.id}' belongs to another request: ${entry.label}", "Each request needs an id of its own.") }
+        return Reply { answer: .Done(entry.label.clone()) }
+    }
+    check_source_render_cancelled()?
+    if capture.revision != session.program.revision() || capture.state != call_edit_state(session) {
+        fail stale_local_retype()
+    }
+    let lens = gutted.model.Lens.new(session.program)
+    let action = report.view.local_retype_action(mut lens, selected, session.target, declaration)
+    let edits = match move action {
+        .Ok(.Did(parts)) => move parts,
+        .Err(.OtherRender) => fail stale_local_retype(),
+        .Err(.UnavailableLocal) => fail stale_local_retype(),
+        .Err(.StaleProgram) => fail stale_local_retype(),
+        .Err(.InvalidDeclaration) => fail Refusal.bad_input("Expected one named C integer declaration.", ""),
+        .Err(.UnsupportedType) => fail Refusal.bad_input("This local edit supports only exact-width integer scalars.", ""),
+        .Err(.WidthMismatch) => fail Refusal.bad_input("The declaration width differs from the selected local.", ""),
+        .Err(.NameInUse) => fail Refusal.bad_input("The declared name conflicts with another source name.", ""),
+        .Err(.UnavailableEvidence) => fail Refusal.bad_input("The local's current type evidence is unavailable.", ""),
+        _ => fail Refusal.bad_input("The local edit could not be prepared.", ""),
+    }
+    check_source_render_cancelled()?
+    if capture.revision != session.program.revision() || capture.state != call_edit_state(session) {
+        fail stale_local_retype()
+    }
+    let author = Asker { role: asker.role, stamp: .{ request: move digest, ..asker.stamp.clone() } }
+    let label = "Retyped local in ${session.name_of(report.at)} as ${declaration.trim()}."
+    change(mut session, author, label, move edits)
 }
