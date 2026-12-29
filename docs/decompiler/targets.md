@@ -14,9 +14,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Windows x64](#windows-x64) | 10 | 15 |
 | [Intel macOS](#intel-macos) | 9 | 3 |
 | [ARM64 instructions](#arm64-instructions) | 9 | 18 |
-| [Apple Silicon](#apple-silicon) | 7 | 7 |
-| [Linux ARM64](#linux-arm64) | 14 | 16 |
-| [Windows ARM64](#windows-arm64) | 7 | 12 |
+| [Apple Silicon](#apple-silicon) | 7 | 8 |
+| [Linux ARM64](#linux-arm64) | 14 | 17 |
+| [Windows ARM64](#windows-arm64) | 7 | 13 |
 | [Linux i386](#linux-i386) | 9 | 18 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 10 |
 | [Linux ARM32](#linux-arm32) | 11 | 21 |
@@ -479,6 +479,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Leaves the old call binding in place for gaps or uncertain aliases](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L233) | Packed doubleword proof |
 | [variadic-arguments](features.tsv#L154) | [Binds named floating-point parameters and packed scalar spills before the unnamed stack tail](../../core/decompile/arm64_apple_variadic_scalar_tests.blood#L119) | Validated Apple Silicon direct calls |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Rejects unsupported declarations and unvalidated ABI metadata](../../core/decompile/arm64_apple_variadic_scalar_tests.blood#L157) | Named variadic floating-point parameters |
+| [variadic-arguments](features.tsv#L154) | [Binds a binary64 long double beside ordinary unnamed arguments](../../core/decompile/arm64_apple_variadic_long_double_tests.blood#L81) | Darwin formatted calls with a checked prefix |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Declines ambiguous long double conversions and weak prototypes](../../core/decompile/arm64_apple_variadic_long_double_tests.blood#L131) | Format and target evidence |
 
 ## Linux ARM64
 
@@ -525,7 +527,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Recovers floating stack arguments written in pieces](../../core/decompile/call_type_aarch64_linux_float_pieces_tests.blood#L114) | Fixed ELF AArch64 call type edit |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects missing, saved or uncertain stack bytes](../../core/decompile/call_type_aarch64_linux_float_pieces_tests.blood#L162) | Split floating-point stack argument proof |
 | [override-call-type](features.tsv#L160) | [Passes a 128-bit integer in an aligned register pair and returns both halves](../../core/decompile/call_type_aarch64_linux_register_pair_tests.blood#L93) | Fixed ELF AArch64 call edits |
-| [override-call-type](features.tsv#L160) | **Refused** [Rejects spilled pairs and by-value homogeneous aggregates](../../core/decompile/call_type_aarch64_linux_register_pair_tests.blood#L140) | Register-pair call override |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects uninitialized spilled pairs and by-value homogeneous aggregates](../../core/decompile/call_type_aarch64_linux_register_pair_tests.blood#L140) | Register-pair call override |
+| [override-call-type](features.tsv#L160) | [Recovers both halves of a 128-bit argument after eight GP registers](../../core/decompile/call_type_aarch64_linux_wide_stack_tests.blood#L113) | Aligned AAPCS64 stack pair |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects misalignment and incomplete spilled pairs](../../core/decompile/call_type_aarch64_linux_wide_stack_tests.blood#L159) | Full 16-byte stack proof |
 
 ## Windows ARM64
 
@@ -560,6 +564,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variadic-arguments](features.tsv#L154) | **Refused** [Refuses ambiguous or lossy long long arguments](../../tools/decompile_windows_arm64_printf_tests.blood#L351) | Windows ARM64 printf refinement |
 | [variadic-arguments](features.tsv#L154) | [Forwards a typed incoming stack double to printf](../../tools/decompile_windows_arm64_printf_tests.blood#L380) | Proven entry payload and literal format |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines a forwarded double with incomplete or ambiguous evidence](../../tools/decompile_windows_arm64_printf_tests.blood#L429) | Incoming stack slot provenance |
+| [override-call-type](features.tsv#L160) | [Binds mixed spilled scalars from stack word pairs](../../core/decompile/call_type_aarch64_windows_stack_pair_tests.blood#L115) | Windows ARM64 direct calls |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects incomplete or misaligned stack pairs and weak declarations](../../core/decompile/call_type_aarch64_windows_stack_pair_tests.blood#L170) | Mixed fixed parameters |
 
 ## Linux i386
 
