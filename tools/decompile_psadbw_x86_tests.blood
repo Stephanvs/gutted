@@ -1,0 +1,140 @@
+namespace gutted.tools.decompile
+
+priv fn psadbw_reference(left: u64, right: u64) -> u64 {
+    let total = 0u64
+    for i in 0u64..8 {
+        let a = left >> (8 * i) & 0xff
+        let b = right >> (8 * i) & 0xff
+        total += if a < b { b - a } else { a - b }
+    }
+    total
+}
+
+priv fn x86_vector_fixture_inputs(f: gutted.ir.Function, c: gutted.decompile.Convention, arguments: [u64], registers: [(u64, u64)] = []) -> Vec<u64> {
+    [match input {
+        .Parameter(i) => if i.to_u64() < arguments.len() { arguments[i] } else { 0u64 },
+        .Register(offset) => if c.arguments.find_index({ register => register == offset }) is .Some(i) {
+            if i < arguments.len() { arguments[i] } else { 0u64 }
+        } else if registers.find_index({ register => register.0 == offset }) is .Some(i) {
+            registers[i].1
+        } else { 0u64 },
+        _ => 0u64,
+    } for input in f.inputs]
+}
+
+test "x86-64 SSE2 PSADBW computes and zero pads two independent sums in register and memory forms" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let xmm8 = opened.processor.register_named("XMM8") ?? fail NotFound {}
+        let upper = [(xmm8.offset + 16, 0x0123_4567_89ab_cdefu64), (xmm8.offset + 24, 0xfedc_ba98_7654_3210u64)]
+        let forms: Vec<(bool, Vec<u8>)> = [
+            (false, [0x66, 0x45, 0x0f, 0xf6, 0xc1]),                         // psadbw xmm8,xmm9
+            (true, [0x66, 0x44, 0x0f, 0xf6, 0x06]),                          // psadbw xmm8,[rsi]
+            (true, [0x66, 0x44, 0x0f, 0xf6, 0x05, 0xf2, 0x1f, 0x00, 0x00]),  // psadbw xmm8,[rip+0x1ff2]
+        ]
+        for (memory, instruction) in forms {
+            let bytes: Vec<u8> = [0xf3, 0x44, 0x0f, 0x6f, 0x07] // movdqu xmm8,[rdi]
+            if !memory { bytes.append_copy([0xf3, 0x44, 0x0f, 0x6f, 0x0e]) } // movdqu xmm9,[rsi]
+            let psadbw_at = 0x1000 + bytes.len()
+            bytes.append_copy(instruction)
+            bytes.append_copy([
+                0xf3, 0x44, 0x0f, 0x7f, 0x02,             // movdqu [rdx],xmm8
+                0xc4, 0x63, 0x7d, 0x19, 0x42, 0x10, 0x01, // vextractf128 [rdx+16],ymm8,1
+                0x66, 0x4c, 0x0f, 0x7e, 0xc0,             // movq rax,xmm8
+                0xc3,
+            ])
+            let byte = gutted.model.Type.Integer { size: 1, signed: false }
+            let program = wide_x86_fragment(move bytes, .{
+                result: .Integer { size: 8, signed: false },
+                parameters: [
+                    .{ name: "left", of: .Pointer(.Const(byte.clone())) },
+                    .{ name: "right", of: .Pointer(.Const(byte.clone())) },
+                    .{ name: "out", of: .Pointer(move byte) },
+                ],
+            })
+            let (left, right, out) = (0x2000u64, 0x3000u64, 0x4000u64)
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty()
+                let inputs = x86_vector_fixture_inputs(f, d.convention, [left, right, out], upper)
+                for (alo, ahi, blo, bhi) in [
+                    (std.u64.MAX, 0u64, 0u64, 0u64),
+                    (0, 0, 0, std.u64.MAX),
+                    (0x80ff_7f00_fe01_55aa, 0xff80_0100_1166_ccdd, 0x7f80_ff80_01fe_aa55, 0x0080_0200_2266_99ee),
+                    (0x0123_4567_89ab_cdef, 0x12, 0x0123_4567_89ab_cdef, 0x12),
+                ] {
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 24
+                    world.store(left, 8, alo)
+                    world.store(left + 8, 8, ahi)
+                    world.store(right, 8, blo)
+                    world.store(right + 8, 8, bhi)
+                    world.store(out - 1, 1, 0x76)
+                    for i in 0u64..4 { world.store(out + 8 * i, 8, std.u64.MAX) }
+                    world.store(out + 32, 1, 0x67)
+                    let low = psadbw_reference(alo, blo)
+                    let high = psadbw_reference(ahi, bhi)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(low))
+                    assert world.load(out, 8) == low && world.load(out + 8, 8) == high
+                    assert world.load(out + 16, 8) == upper[0].1 && world.load(out + 24, 8) == upper[1].1
+                    assert world.load(out - 1, 1) == 0x76 && world.load(out + 32, 1) == 0x67
+                    if stage == .Lift {
+                        let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(psadbw_at)]
+                        assert !world.trace_overflow
+                        if memory {
+                            assert reads.len() == 1 && reads[0].address == right && reads[0].width == 16
+                        } else { assert reads.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "x86-64 SSE2 PSADBW with identical operands needs no input bytes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let program = wide_x86_fragment([
+            0x66, 0x0f, 0xf6, 0xc0,       // psadbw xmm0,xmm0
+            0xf3, 0x0f, 0x7f, 0x07,       // movdqu [rdi],xmm0
+            0x66, 0x48, 0x0f, 0x7e, 0xc0, // movq rax,xmm0
+            0xc3,
+        ], .{
+            result: .Integer { size: 8, signed: false },
+            parameters: [.{ name: "out", of: .Pointer(.Integer { size: 1, signed: false }) }],
+        })
+        let out = 0x2000u64
+        let pointer = gutted.ir.Input.Register(d.convention.arguments[0])
+        let f = wide_x86_ir(d, program, [(pointer, 8)])?
+        let world = gutted.ir.World.new()
+        world.store(out, 8, std.u64.MAX)
+        world.store(out + 8, 8, std.u64.MAX)
+        assert f.run(x86_vector_fixture_inputs(f, d.convention, [out]), mut world, 32) == .Returned(.Some(0))
+        assert world.load(out, 8) == 0 && world.load(out + 8, 8) == 0
+    }
+}
+
+test "x86-64 MMX and VEX or EVEX PSADBW forms retain their opaque operations" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let unsupported: Vec<(str, Vec<u8>)> = [
+            ("psadbw", [0x0f, 0xf6, 0xca]),                        // psadbw mm1,mm2
+            ("vpsadbw_avx", [0xc5, 0xf1, 0xf6, 0xc2]),              // vpsadbw xmm0,xmm1,xmm2
+            ("vpsadbw_avx2", [0xc5, 0xf5, 0xf6, 0xc2]),             // vpsadbw ymm0,ymm1,ymm2
+            ("vpsadbw_avx512vl", [0x62, 0xf1, 0x75, 0x08, 0xf6, 0xc2]), // vpsadbw xmm0,xmm1,xmm2
+        ]
+        for (name, opcode) in unsupported {
+            let bytes = opcode.clone()
+            bytes.push(0xc3)
+            let program = wide_x86_fragment(move bytes, .{ result: .Integer { size: 8, signed: false }, parameters: [] })
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+            assert f.values.any({ v => v.op is .Named && f.names[v.number] == name })
+            assert troubles.any({ trouble => trouble.what.contains(name) })
+        }
+    }
+}

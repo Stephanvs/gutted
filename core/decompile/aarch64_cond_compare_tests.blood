@@ -1,0 +1,123 @@
+namespace gutted.decompile
+
+priv fn aarch64_cond_compare_processor() -> gutted.processors.Processor needs { std.sys.Fs } fails {
+    NotFound, std.sys.IoError, gutted.processors.LoadError,
+} {
+    let folder = "library/Processors/AARCH64/data/languages"
+    let variants = gutted.processors.read_variants(std.sys.Fs.read("$folder/AARCH64.ldefs")?)?
+    let index = variants.find_index({ v => v.id == "AARCH64:LE:64:v8A" }) ?? fail NotFound {}
+    let v = variants[index]
+    gutted.processors.Processor.load(v, std.sys.Fs.read("$folder/${v.definition_file}")?,
+        std.sys.Fs.read("$folder/${v.specification_file}")?)?
+}
+
+test "AArch64 conditional compares preserve every flag on both paths at their encoded widths" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x2 = p.register_named("x2") ?? fail NotFound {}
+        let names = ["NG", "ZR", "CY", "OV"]
+        let flags: Vec<gutted.pcode.Varnode> = []
+        for name in names { flags.push(p.register_named(name) ?? fail NotFound {}) }
+        let address = 0x1000u64
+        let at = gutted.pcode.Address { space: p.code_space(), offset: address }
+        for (hex, left, right, calculated, preset, cond) in [
+            // ccmp w0,w2,#13,hi. The 32-bit subtraction overflows and does not borrow.
+            ("0d80427a", 0x1_8000_0000u64, 1u64, 3u64, 13u64, 8u64),
+            // ccmp x0,#2,#1,eq. Narrowing to W registers would incorrectly set Z.
+            ("010842fa", 0x1_0000_0002, 0, 2, 1, 0),
+            // ccmn w0,#2,#4,eq. The 32-bit addition wraps and carries.
+            ("0408423a", 0x1_ffff_fffe, 0, 6, 4, 0),
+            // ccmn x0,x2,#6,ge. The sum is negative and signed overflow is set.
+            ("06a042ba", 0x7fff_ffff_ffff_ffff, 1, 9, 6, 10),
+            // ccmp w0,wzr,#4,eq. WZR is emitted as a unique temporary containing zero.
+            ("04005f7a", 0x1_0000_0000, 1, 6, 4, 0),
+            // ccmp w0,#2,#15,nv. Always behaves like AL in this instruction class.
+            ("0ff8427a", 1, 0, 8, 15, 15),
+        ] {
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, address, p.default_context(address), mut instruction)?
+            let raw = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut raw)
+            assert raw.ops.any({ op => op.opcode == .BranchIf })
+            let lowered = raw.clone()
+            lower_aarch64_cond_compare(p, mut lowered, 0, bytes)
+            assert !lowered.ops.any({ op => op.opcode == .BranchIf })
+            assert lowered.ops.len() < raw.ops.len()
+            for i in 0..lowered.ops.len() {
+                assert lowered.ops[i].address == at && lowered.ops[i].index.to_u64() == i
+            }
+            let bodies = [move raw, move lowered]
+            for incoming in 0u64..16 {
+                let executes = match cond {
+                    0 => (incoming & 4) != 0,
+                    8 => (incoming & 6) == 2,
+                    10 => ((incoming & 8) != 0) == ((incoming & 1) != 0),
+                    _ => true,
+                }
+                let expected = if executes { calculated } else { preset }
+                let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+                e.jump(p, address)
+                for body in bodies {
+                    e.state.set(x0, left)?
+                    e.state.set(x2, right)?
+                    for i in 0u64..4 { e.state.set(flags[i], (incoming >> (3 - i).to_u32()) & 1)? }
+                    e.jump(p, address)
+                    assert e.run_code(p, body, 1).is_none()
+                    for i in 0u64..4 { assert e.state.get(flags[i]) == .Some((expected >> (3 - i).to_u32()) & 1) }
+                    assert e.state.get(x0) == .Some(left) && e.state.get(x2) == .Some(right)
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 conditional compare lowering refuses changed flow and a real conditional mask" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let address = 0x1000u64
+        let instruction = gutted.processors.Instruction.new()
+        for hex in ["0408427a", "e0139f5a"] {
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            p.decode(bytes, address, p.default_context(address), mut instruction)?
+            let code = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut code)
+            if hex == "0408427a" {
+                let branch = code.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+                code.redirect(branch, address + 8)
+            }
+            let before = code.clone()
+            lower_aarch64_cond_compare(p, mut code, 0, bytes)
+            assert before.ops == code.ops
+            for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+        }
+    }
+}
+
+test "AArch64 conditional compare lifts a deep signed comparison without a synthetic branch" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let convention = Convention.of(p) ?? fail NotFound {}
+        // cmp x0,#0; eor x4,x1,x2,lsl #13; add x4,x4,x3,lsl #6;
+        // eor x4,x4,x1,lsr #3; add x4,x4,x2,lsl #5; ccmp w4,w2,#13,ne; cset w0,lt; ret.
+        let bytes = std.text.from_hex("1f0000f1243402ca8418038b840c41ca8414028b8d10427ae0a79f1ac0035fd6") ?? fail NotFound {}
+        let size = bytes.len()
+        let program = gutted.model.Program.new(move bytes, [("file", .Loaded)])
+        says(mut program, "file", 0, [.Region { at: at(0x1000), mapped: .{
+            name: "code", size, access: .{ execute: true }, file_offset: 0, file_size: size,
+        } }])
+        let troubles: Vec<Trouble> = []
+        let .Some((f, _)) = lift(mut gutted.model.Lens.new(program), p, convention, 0x1000,
+            Map.new(), Map.new(), .Decompile(.None), .None, mut troubles, false, false, Map.new()) else { fail NotFound {} }
+        assert troubles.is_empty() && f.faults() == []
+        assert !f.blocks.any({ block => block.end is .Branch { .. } })
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x1 = p.register_named("x1") ?? fail NotFound {}
+        let world = gutted.ir.World.new()
+        for (gate, expected) in [(0u64, 0u64), (1, 1)] {
+            let inputs = [if input == .Register(x0.offset) { gate } else if input == .Register(x1.offset) { 0x8000_0000 } else { 0 } for input in f.inputs]
+            assert f.run(inputs, mut world, 4) == .Returned(.Some(expected))
+        }
+    }
+}

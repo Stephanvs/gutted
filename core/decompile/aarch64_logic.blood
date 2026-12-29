@@ -58,3 +58,109 @@ priv fn coalesce_aarch64_logic(mut code: gutted.pcode.Code, first: u64, spaces: 
         code.push(op.opcode, op.address, (words + i).to_u32(), op.output, [input])
     }
 }
+
+/// The decoder first installs the literal flags, then branches over the compare
+/// when the saved condition is false. Both paths finish this same instruction.
+priv fn lower_aarch64_cond_compare(
+    p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64, bytes: [u8],
+) {
+    if bytes.len() < 4 { return }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    if (word & 0x3fe0_0410) != 0x3a40_0000 { return }
+    let end = code.ops.len()
+    if end - first < 21 { return }
+    let math = end - 9
+    let branch = if code.ops[math - 1].opcode is .BranchIf { math - 1 } else { math - 2 }
+    if branch < first + 11 { return }
+    let address = code.ops[first].address
+    let spaces = p.spaces()
+    for i in first..end {
+        let op = code.ops[i]
+        if op.address != address || op.index.to_u64() != i - first { return }
+    }
+
+    let flags_at = branch - 10
+    let saved = code.ops[flags_at - 1]
+    let fallback = code.ops[flags_at]
+    let inverse = code.ops[branch - 1]
+    let skip = code.ops[branch]
+    let condition = saved.output ?? return
+    let mask = fallback.output ?? return
+    let not_condition = inverse.output ?? return
+    for op in code.ops.view_of()[first..flags_at] {
+        let out = op.output ?? return
+        if !(op.opcode is .Copy | .BoolNot | .BoolAnd | .BoolOr | .IntEqual | .IntNotEqual) ||
+            spaces[out.space.index].kind != .Unique { return }
+    }
+    let nzcv = (word & 15).to_u64()
+    let literal = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: nzcv }
+    if saved.opcode != .Copy || condition.size != 1 || fallback.opcode != .Copy || mask.size != 1 ||
+        spaces[mask.space.index].kind != .Unique || code.inputs(fallback) != [literal] ||
+        inverse.opcode != .BoolNot || not_condition.size != 1 || spaces[not_condition.space.index].kind != .Unique ||
+        code.inputs(inverse) != [condition] || skip.opcode != .BranchIf || skip.output.is_some() ||
+        code.inputs(skip) != [.{ space: address.space, size: 8, offset: address.offset.wrapping_add(4) }, not_condition] { return }
+
+    let subtract = (word & 0x4000_0000) != 0
+    let width: u32 = if (word & 0x8000_0000) == 0 { 4 } else { 8 }
+    let carry = code.ops[math]
+    let overflow = code.ops[math + 1]
+    let result = code.ops[math + 2]
+    let negative = code.ops[math + 3]
+    let zero = code.ops[math + 4]
+    let value = result.output ?? return
+    let args = code.inputs(result)
+    let zero_value = gutted.pcode.Varnode { offset: 0, size: width, ..literal }
+    if result.opcode != (if subtract { .IntSub } else { .IntAdd }) || value.size != width ||
+        spaces[value.space.index].kind != .Unique || args.len() != 2 || args[0].size != width || args[1].size != width ||
+        carry.opcode != (if subtract { .IntLessEqual } else { .IntCarry }) ||
+        code.inputs(carry) != (if subtract { [args[1], args[0]] } else { [args[0], args[1]] }) ||
+        overflow.opcode != (if subtract { .IntSignedBorrow } else { .IntSignedCarry }) || code.inputs(overflow) != args ||
+        negative.opcode != .IntSignedLess || code.inputs(negative) != [value, zero_value] ||
+        zero.opcode != .IntEqual || code.inputs(zero) != [value, zero_value] { return }
+    if math == branch + 2 {
+        let prepare = code.ops[branch + 1]
+        let out = prepare.output ?? return
+        if !(prepare.opcode is .Copy | .IntZeroExtend) || spaces[out.space.index].kind != .Unique || out != args[1] { return }
+    }
+
+    let scratch: Vec<gutted.pcode.Varnode> = []
+    let flags: Vec<gutted.pcode.Varnode> = []
+    let calculators = [negative, zero, carry, overflow]
+    let names = ["NG", "ZR", "CY", "OV"]
+    for i in 0u64..4 {
+        let dest = p.register_named(names[i]) ?? return
+        let bit = gutted.pcode.Varnode { offset: 8u64 >> i.to_u32(), ..literal }
+        let isolate = code.ops[flags_at + 1 + 2 * i]
+        let preset = code.ops[flags_at + 2 + 2 * i]
+        let work = isolate.output ?? return
+        let copy = code.ops[math + 5 + i]
+        let computed = calculators[i].output ?? return
+        if work.size != 1 || spaces[work.space.index].kind != .Unique || work == condition || work == not_condition ||
+            scratch.contains(work) || isolate.opcode != .IntAnd || code.inputs(isolate) != [mask, bit] ||
+            preset.opcode != .IntEqual || preset.output != .Some(dest) || code.inputs(preset) != [work, bit] ||
+            copy.opcode != .Copy || copy.output != .Some(dest) || code.inputs(copy) != [computed] { return }
+        // Reuse the removed mask temporaries. None may overlap the arithmetic operands or result.
+        for operand in [args[0], args[1], value] {
+            if operand.space == work.space && work.offset >= operand.offset && work.offset - operand.offset < operand.size.to_u64() { return }
+        }
+        scratch.push(work)
+        flags.push(dest)
+    }
+
+    let replacement = gutted.pcode.Code.new()
+    replacement.push(.BoolNot, address, (flags_at - first).to_u32(), .Some(not_condition), [condition])
+    for at in (branch + 1)..(math + 5) {
+        let op = code.ops[at]
+        let output: Option<gutted.pcode.Varnode> = if calculators.find_index({ candidate => candidate.index == op.index }) is .Some(i) {
+            .Some(scratch[i])
+        } else { op.output }
+        replacement.push(op.opcode, address, (flags_at - first + replacement.ops.len()).to_u32(), output, code.inputs(op))
+    }
+    for i in 0u64..4 {
+        let set = (nzcv & (8u64 >> i.to_u32())) != 0
+        replacement.push(if set { .BoolOr } else { .BoolAnd }, address,
+            (flags_at - first + replacement.ops.len()).to_u32(), .Some(flags[i]), [if set { not_condition } else { condition }, scratch[i]])
+    }
+    code.truncate(flags_at)
+    for op in replacement.ops { code.push(op.opcode, op.address, op.index, op.output, replacement.inputs(op)) }
+}

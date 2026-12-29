@@ -1,0 +1,174 @@
+namespace gutted.decompile
+
+priv fn half_move_processor() -> gutted.processors.Processor needs { std.sys.Fs } fails {
+    std.sys.IoError, gutted.processors.LoadError, NotFound,
+} {
+    let dir = "library/Processors/x86/data/languages"
+    for variant in gutted.processors.read_variants(std.sys.Fs.read("$dir/x86.ldefs")?)? {
+        if variant.id != "x86:LE:64:default" { continue }
+        return gutted.processors.Processor.load(variant, std.sys.Fs.read("$dir/${variant.definition_file}")?,
+            std.sys.Fs.read("$dir/${variant.specification_file}")?)?
+    }
+    fail NotFound {}
+}
+
+priv fn decode_half_move(
+    p: gutted.processors.Processor, bytes: [u8], mut code: gutted.pcode.Code, at: u64 = 0x1000,
+) -> gutted.pcode.Address {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length().to_u64() == bytes.len()
+    let targets: Vec<gutted.pcode.Address> = []
+    assert p.flow(mut instruction, mut targets).kind is .Next
+    p.write_pcode(mut instruction, mut code)
+    gutted.pcode.Address { space: p.code_space(), offset: at }
+}
+
+priv fn expect_half_move_copy(
+    code: gutted.pcode.Code, position: u64, index: u32, at: gutted.pcode.Address,
+    output: gutted.pcode.Varnode, input: gutted.pcode.Varnode,
+) {
+    let op = code.ops[position]
+    assert op.opcode == .Copy && op.output == .Some(output) && op.address == at && op.index == index
+    assert code.inputs(op) == [input]
+}
+
+priv fn expect_half_move_result(
+    code: gutted.pcode.Code, first: u64, after_prefix: u64, at: gutted.pcode.Address,
+    destination: gutted.pcode.Varnode, moved: gutted.pcode.Varnode, kept: gutted.pcode.Varnode, high: bool,
+) {
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 8 }
+    let high_offset = if high { 8u64 } else { 0 }
+    let moved_to = gutted.pcode.Varnode { offset: destination.offset + high_offset, size: 8, ..destination }
+    let kept_at = gutted.pcode.Varnode { offset: destination.offset + 8 - high_offset, size: 8, ..destination }
+    assert code.ops.len() == after_prefix + 8
+    expect_half_move_copy(code, after_prefix, (after_prefix - first).to_u32(), at, moved_to, moved)
+    expect_half_move_copy(code, after_prefix + 1, (after_prefix - first + 1).to_u32(), at, kept_at, kept)
+    for lane in 2u64..8 {
+        let upper = gutted.pcode.Varnode { offset: destination.offset + lane * 8, size: 8, ..destination }
+        expect_half_move_copy(code, after_prefix + lane, (after_prefix - first + lane).to_u32(), at, upper, zero)
+    }
+}
+
+test "decoded AVX register half moves preserve both sources when the destination aliases either" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let cases: [([u8], str, str, str, bool); 6] = [
+            (b"\xc5\xf0\x12\xc2", "XMM0", "XMM1", "XMM2", false),
+            (b"\xc5\xf0\x16\xc2", "XMM0", "XMM1", "XMM2", true),
+            (b"\xc5\xf8\x12\xc2", "XMM0", "XMM0", "XMM2", false),
+            (b"\xc5\xf0\x12\xc0", "XMM0", "XMM1", "XMM0", false),
+            (b"\xc5\xf0\x16\xc0", "XMM0", "XMM1", "XMM0", true),
+            (b"\xc4\x41\x00\x16\xff", "XMM15", "XMM15", "XMM15", true),
+        ]
+        for (bytes, dest_name, left_name, right_name, high) in cases {
+            let code = gutted.pcode.Code.new()
+            let _ = decode_half_move(p, b"\x48\x89\xf8", mut code, 0xffd)
+            let first = code.ops.len()
+            assert first == 1
+            let at = decode_half_move(p, bytes, mut code)
+            let before = code.clone()
+            let dest = p.register_named(dest_name) ?? fail NotFound {}
+            let left = p.register_named(left_name) ?? fail NotFound {}
+            let right = p.register_named(right_name) ?? fail NotFound {}
+            let input_offset = if high { 0u64 } else { 8 }
+
+            lower_x86_vector_half_move(p, mut code, first)
+
+            assert code.ops[0] == before.ops[0] && code.inputs(code.ops[0]) == before.inputs(before.ops[0])
+            expect_half_move_result(code, first, first, at, dest,
+                .{ offset: right.offset + input_offset, size: 8, ..right },
+                .{ offset: left.offset + input_offset, size: 8, ..left }, high)
+        }
+    }
+}
+
+test "decoded AVX memory half loads keep a single access before both register writes" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let xmm0 = p.register_named("XMM0") ?? fail NotFound {}
+        let xmm1 = p.register_named("XMM1") ?? fail NotFound {}
+        let cases: [([u8], bool, u64); 6] = [
+            (b"\xc5\xf0\x12\x47\x08", false, 2u64),
+            (b"\xc5\xf0\x16\x47\x08", true, 2),
+            (b"\xc5\xf1\x12\x47\x08", false, 2),
+            (b"\x64\xc5\xf1\x16\x47\x08", true, 3),
+            (b"\xc5\xf1\x12\x05\x08\x00\x00\x00", false, 0),
+            (b"\xc5\xf1\x16\x05\x08\x00\x00\x00", true, 0),
+        ]
+        for (bytes, high, prefix) in cases {
+            let code = gutted.pcode.Code.new()
+            let at = decode_half_move(p, bytes, mut code)
+            let before = code.clone()
+            let memory = code.inputs(code.ops[prefix])[2]
+            let kept_at = if high { 0u64 } else { 8 }
+            if prefix == 0 {
+                assert memory == gutted.pcode.Varnode { space: p.code_space(), offset: 0x1010, size: 8 }
+            } else {
+                let load = before.ops[prefix - 1]
+                assert load.opcode == .Load && load.output == .Some(memory) && memory.size == 8
+            }
+
+            lower_x86_vector_half_move(p, mut code, 0)
+
+            for i in 0..prefix {
+                assert code.ops[i] == before.ops[i] && code.inputs(code.ops[i]) == before.inputs(before.ops[i])
+            }
+            expect_half_move_result(code, 0, prefix, at, xmm0, memory, .{ offset: xmm1.offset + kept_at, size: 8, ..xmm1 }, high)
+        }
+    }
+}
+
+test "decoded AVX memory half stores write only the selected source lane" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let xmm0 = p.register_named("XMM0") ?? fail NotFound {}
+        let cases: [([u8], bool, bool); 6] = [
+            (b"\xc5\xf8\x13\x47\x08", false, true),
+            (b"\xc5\xf8\x17\x47\x08", true, true),
+            (b"\xc5\xf9\x13\x47\x08", false, true),
+            (b"\xc5\xf9\x17\x47\x08", true, true),
+            (b"\xc5\xf9\x13\x05\x08\x00\x00\x00", false, false),
+            (b"\xc5\xf9\x17\x05\x08\x00\x00\x00", true, false),
+        ]
+        for (bytes, high, indirect) in cases {
+            let code = gutted.pcode.Code.new()
+            let at = decode_half_move(p, bytes, mut code)
+            let before = code.clone()
+            let lane = gutted.pcode.Varnode { offset: xmm0.offset + (if high { 8u64 } else { 0 }), size: 8, ..xmm0 }
+
+            lower_x86_vector_half_move(p, mut code, 0)
+
+            if indirect {
+                assert code.ops.len() == 3 && code.ops[0].opcode == .IntAdd && code.ops[2].opcode == .Store
+                assert code.ops[0] == before.ops[0] && code.inputs(code.ops[0]) == before.inputs(before.ops[0])
+                let store = code.ops[2]
+                assert store.index == 2 && store.address == at && store.output.is_none()
+                let inputs = code.inputs(store)
+                assert inputs == before.inputs(before.ops[2])
+                let temporary = inputs[2]
+                expect_half_move_copy(code, 1, 1, at, temporary, lane)
+            } else {
+                assert code.ops.len() == 1
+                expect_half_move_copy(code, 0, 0, at, .{ space: p.code_space(), offset: 0x1010, size: 8 }, lane)
+            }
+        }
+    }
+}
+
+test "decoded legacy lane moves and AVX zero upper keep their existing p-code" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let cases: [[u8]; 3] = [b"\x66\x0f\x16\x47\x08", b"\x0f\x12\xc2", b"\xc5\xf8\x77"]
+        for bytes in cases {
+            let code = gutted.pcode.Code.new()
+            let _ = decode_half_move(p, bytes, mut code)
+            let before = code.clone()
+
+            lower_x86_vector_half_move(p, mut code, 0)
+
+            assert code.ops == before.ops
+            for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+        }
+    }
+}

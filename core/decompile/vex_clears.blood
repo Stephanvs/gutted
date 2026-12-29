@@ -20,13 +20,7 @@ priv fn lower_x86_vector_clear(mut code: gutted.pcode.Code, first: u64, spaces: 
     let words = out.size.to_u64() / 8
     if out.offset > std.u64.MAX - (out.size.to_u64() - 1) || extension.index > std.u32.MAX - (words - 1).to_u32() { return }
 
-    // Relative p-code branches can use the original operation count to leave the instruction.
-    for index in first..last {
-        let op = code.ops[index]
-        if op.address != extension.address || op.opcode is .Branch | .BranchIf | .BranchIndirect | .Call | .CallIndirect | .Return {
-            return
-        }
-    }
+    if !x86_vector_straight_line(code, first, last, extension.address) { return }
 
     code.truncate(last)
     let index = extension.index
@@ -35,10 +29,94 @@ priv fn lower_x86_vector_clear(mut code: gutted.pcode.Code, first: u64, spaces: 
         code.push(if input.size == 4 { .IntZeroExtend } else { .Copy }, extension.address, index, .Some(low), [input])
         index += 1
     }
-    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 8 }
     let start = if scalar { 1u64 } else { input.size.to_u64() / 8 }
-    for word in start..words {
+    clear_x86_vector_words(mut code, out, extension.address, start, index)
+}
+
+/// AVX half moves select one 64-bit lane from each source. A register result
+/// clears the high part of its ZMM slot. A memory destination gets one lane.
+priv fn lower_x86_vector_half_move(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64) {
+    if first >= code.ops.len() { return }
+    let last = code.ops.len() - 1
+    let tail = code.ops[last]
+    let transfer_at = match tail.opcode {
+        .IntZeroExtend | .Store if last > first => last - 1,
+        .CallOther => last,
+        _ => return,
+    }
+    let transfer = code.ops[transfer_at]
+    if transfer.opcode != .CallOther || tail.address != transfer.address || transfer.index.to_u64() != transfer_at - first { return }
+    let inputs = code.inputs(transfer)
+    if inputs.len() < 2 || inputs[0].space != gutted.pcode.CONSTANT { return }
+    let name = p.user_operation(inputs[0].offset) ?? return
+    let (to_high, register_pair) = match name {
+        "vmovhpd_avx" | "vmovhps_avx" => (true, false),
+        "vmovlpd_avx" | "vmovlps_avx" => (false, false),
+        "vmovlhps_avx" => (true, true),
+        "vmovhlps_avx" => (false, true),
+        _ => return,
+    }
+    let spaces = p.spaces()
+    let base = inputs[1]
+    let temporary = transfer.output ?? return
+    if base.size != 16 || base.offset % 64 != 0 || base.space.index >= spaces.len() || spaces[base.space.index].kind != .Register ||
+        temporary.space.index >= spaces.len() || !x86_vector_straight_line(code, first, transfer_at, transfer.address) { return }
+    let temporary_kind = spaces[temporary.space.index].kind
+    let moved_offset = if to_high { 8u64 } else { 0 }
+    if tail.opcode != .IntZeroExtend {
+        if register_pair || inputs.len() != 2 || temporary.size != 8 { return }
+        let lane = gutted.pcode.Varnode { offset: base.offset + moved_offset, size: 8, ..base }
+        if tail.opcode == .Store {
+            let args = code.inputs(tail)
+            if temporary_kind != .Unique || args.len() != 3 || args[2] != temporary || tail.output.is_some() { return }
+            let store = [args[0], args[1], args[2]]
+            code.truncate(transfer_at)
+            code.push(.Copy, transfer.address, transfer.index, .Some(temporary), [lane])
+            code.push(.Store, tail.address, tail.index, .None, store)
+        } else if temporary_kind == .Memory {
+            code.truncate(transfer_at)
+            code.push(.Copy, transfer.address, transfer.index, .Some(temporary), [lane])
+        }
+        return
+    }
+
+    let out = tail.output ?? return
+    if inputs.len() != 3 || temporary.size != 16 || temporary_kind != .Unique || code.inputs(tail) != [temporary] ||
+        out.space != base.space || out.size != 64 || out.offset % 64 != 0 || transfer.index > std.u32.MAX - 7 { return }
+    let moved = inputs[2]
+    if register_pair {
+        if moved.space != base.space || moved.offset % 64 != 0 || moved.size != 16 { return }
+    } else if moved.size != 8 || moved.space.index >= spaces.len() || !(spaces[moved.space.index].kind is .Unique | .Memory) { return }
+    let source_offset = if register_pair && !to_high { 8u64 } else { 0 }
+    let source = gutted.pcode.Varnode { offset: moved.offset + source_offset, size: 8, ..moved }
+    let kept_offset = 8 - moved_offset
+    let kept = gutted.pcode.Varnode { offset: base.offset + kept_offset, size: 8, ..base }
+    let dest = gutted.pcode.Varnode { offset: out.offset + moved_offset, size: 8, ..out }
+    let other = gutted.pcode.Varnode { offset: out.offset + kept_offset, size: 8, ..out }
+    code.truncate(transfer_at)
+    // Read the moved lane first. It can name memory or the destination's other lane.
+    code.push(.Copy, transfer.address, transfer.index, .Some(dest), [source])
+    code.push(.Copy, transfer.address, transfer.index + 1, .Some(other), [kept])
+    clear_x86_vector_words(mut code, out, transfer.address, 2, transfer.index + 2)
+}
+
+/// Relative branches may use the original operation count to leave the instruction.
+priv fn x86_vector_straight_line(code: gutted.pcode.Code, first: u64, end: u64, address: gutted.pcode.Address) -> bool {
+    for index in first..end {
+        let op = code.ops[index]
+        if op.address != address || op.opcode is .Branch | .BranchIf | .BranchIndirect | .Call | .CallIndirect | .Return {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clear_x86_vector_words(
+    mut code: gutted.pcode.Code, out: gutted.pcode.Varnode, address: gutted.pcode.Address, start: u64, index: u32,
+) {
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 8 }
+    for word in start..out.size.to_u64() / 8 {
         let dest = gutted.pcode.Varnode { offset: out.offset + word * 8, size: 8, ..out }
-        code.push(.Copy, extension.address, index + (word - start).to_u32(), .Some(dest), [zero])
+        code.push(.Copy, address, index + (word - start).to_u32(), .Some(dest), [zero])
     }
 }
