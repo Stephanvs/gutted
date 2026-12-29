@@ -1,0 +1,122 @@
+namespace gutted.tools.decompile
+
+test "x86-64 VPHADD and VPHSUB wrap or saturate pairs in source order within each lane" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let offsets: Vec<u64> = []
+        for r in 0u64..3 {
+            let register = opened.processor.register_named("YMM$r") ?? fail NotFound {}
+            offsets.push(register.offset)
+        }
+        let (base, source, out) = (0x3000u64, 0x3008u64, 0x4000u64)
+        let operations: [(u8, u64, bool, bool); 6] = [
+            (0x01, 2, false, false), (0x02, 4, false, false), (0x03, 2, false, true),
+            (0x05, 2, true, false), (0x06, 4, true, false), (0x07, 2, true, true),
+        ]
+        for (opcode, element, subtract, saturated) in operations {
+            let bits = 8 * element
+            let sign = 1i64 << (bits.to_i64() - 1)
+            let minimum = -sign
+            let maximum = sign - 1
+            let mask = 2 * sign - 1
+            let pairs: [[(i64, i64); 8]; 3] = [
+                [(0, 1), (12, -9), (3, 7), (-4, 2), (minimum, 1), (2, maximum), (1, -2), (0, -3)],
+                [(maximum, 1), (minimum, -1), (maximum, minimum), (minimum, maximum),
+                 (1, 9), (-7, 3), (minimum, minimum), (maximum, maximum)],
+                [(maximum, maximum), (minimum, minimum), (10, -11), (-12, 3), (-50, 5), (1, 0), (12, 1), (-5, -1)],
+            ]
+            let raw: [[u64; 4]; 3] = [[0; 4]; 3]
+            let reduced: [[u64; 2]; 3] = [[0; 2]; 3]
+            let registers: Vec<(u64, u64)> = []
+            let pairs_per_word = 32 / bits
+            let pairs_per_lane = 2 * pairs_per_word
+            for r in 0u64..3 {
+                for lane in 0u64..2 {
+                    for pair in 0u64..pairs_per_lane {
+                        let operands = pairs[r][lane * pairs_per_lane + pair]
+                        let word = 2 * lane + pair / pairs_per_word
+                        let at = 2 * bits * (pair % pairs_per_word)
+                        raw[r][word] |= (operands.0 & mask).to_u64() << at | (operands.1 & mask).to_u64() << (at + bits)
+                        let result = horizontal_fixture_pair(operands, subtract, saturated, minimum, maximum)
+                        reduced[r][lane] |= (result & mask).to_u64() << (bits * pair)
+                    }
+                }
+                for word in 0u64..4 { registers.push((offsets[r] + 8 * word, raw[r][word])) }
+            }
+            let forms: Vec<(u8, Vec<u8>, u64, u64, Option<u64>)> = [
+                (0x71, [0xc2], 1, 1, .Some(2)),
+                (0x79, [0xc2], 1, 0, .Some(2)),
+                (0x71, [0xc0], 1, 1, .Some(0)),
+                (0x79, [0xc0], 1, 0, .Some(0)),
+                (0x71, [0xc1], 1, 1, .Some(1)),
+                (0x75, [0xc2], 2, 1, .Some(2)),
+                (0x7d, [0xc2], 2, 0, .Some(2)),
+                (0x75, [0xc0], 2, 1, .Some(0)),
+                (0x7d, [0xc0], 2, 0, .Some(0)),
+                (0x75, [0xc1], 2, 1, .Some(1)),
+                (0x71, [0x46, 8], 1, 1, .None),              // xmm0,xmm1,[rsi+8]
+                (0x79, [0x46, 8], 1, 0, .None),              // xmm0,xmm0,[rsi+8]
+                (0x71, [0x05, 0xff, 0x1f, 0, 0], 1, 1, .None), // xmm0,xmm1,[0x3008]
+            ]
+            for (prefix, operands, lanes, left, right) in move forms {
+                let bytes: Vec<u8> = [0xc4, 0xe2, prefix, opcode]
+                bytes.append_copy(operands)
+                let tail: Vec<u8> = [
+                    0xf3, 0x0f, 0x7f, 0x02,                   // movdqu [rdx],xmm0
+                    0xc4, 0xe3, 0x7d, 0x19, 0x42, 0x10, 0x01, // vextractf128 [rdx+16],ymm0,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,        // movq rax,xmm0; ret
+                ]
+                bytes.append_copy(tail)
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                        .{ name: "right", of: .Pointer(.Void) },
+                        .{ name: "out", of: .Pointer(.Void) },
+                    ],
+                })
+                let r = right ?? 2
+                let expected: Vec<u64> = [
+                    reduced[left][0], reduced[r][0],
+                    if lanes == 2 { reduced[left][1] } else { 0u64 },
+                    if lanes == 2 { reduced[r][1] } else { 0u64 },
+                ]
+                let target = if right.is_none() { source } else { out }
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                    if stage is .Lift {
+                        let arithmetic: gutted.ir.Op = if subtract { .Sub } else { .Add }
+                        let width = if saturated { 2 * element } else { element }
+                        assert f.values.any({ v => v.op == arithmetic && v.width.to_u64() == width &&
+                            f.first_address(v.source_origin()) == .Some(0x1000) })
+                        if saturated {
+                            assert f.values.any({ v => v.op is .SignedLess && f.first_address(v.source_origin()) == .Some(0x1000) })
+                        }
+                    }
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 8
+                    world.store(target - 1, 1, 0x76)
+                    world.store(target + 32, 1, 0x67)
+                    for i in 0u64..4 { world.store(target + 8 * i, 8, ~expected[i]) }
+                    world.store(source, 8, raw[r][0])
+                    world.store(source + 8, 8, raw[r][1])
+                    let inputs = x86_vector_fixture_inputs(f, d.convention, [0, base, target], registers)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                    assert [world.load(target + 8 * i, 8) for i in 0u64..4] == expected
+                    assert world.load(target - 1, 1) == 0x76 && world.load(target + 32, 1) == 0x67
+                    let events: Vec<gutted.ir.MemoryEvent> = [event for event in world.trace if event.instruction == .Some(0x1000)]
+                    assert !world.trace_overflow
+                    if right.is_none() {
+                        assert events.len() == 1 && events[0].op == .Load && events[0].address == source && events[0].width == 16
+                        assert events[0].value == gutted.ir.Word { low: raw[r][0], high: raw[r][1] }
+                        assert world.trace.len() > 1 && world.trace[0] == events[0] &&
+                            world.trace[1].op == .Store && world.trace[1].address == source
+                    } else { assert events.is_empty() }
+                }
+            }
+        }
+    }
+}

@@ -9,11 +9,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 60 | 55 |
-| [x86-64 instructions](#x86-64-instructions) | 17 | 20 |
+| [x86-64 instructions](#x86-64-instructions) | 17 | 22 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 15 |
 | [Intel macOS](#intel-macos) | 9 | 3 |
-| [ARM64 instructions](#arm64-instructions) | 9 | 16 |
+| [ARM64 instructions](#arm64-instructions) | 9 | 18 |
 | [Apple Silicon](#apple-silicon) | 7 | 7 |
 | [Linux ARM64](#linux-arm64) | 14 | 16 |
 | [Windows ARM64](#windows-arm64) | 7 | 12 |
@@ -236,6 +236,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [forbid-propagation](features.tsv#L48) | [Materializes a single-use integer expression with linked reads and definition](../../tools/decompile_forbid_propagation_tests.blood#L40) | Pseudocode capture preview |
 | [forbid-propagation](features.tsv#L48) | **Refused** [Rejects stale values, effects and multiple reads](../../tools/decompile_forbid_propagation_tests.blood#L96) | Single-use scalar preview |
 | [field-names](features.tsv#L113) | [Displays the inferred field name in decoded source](../../core/decompile/inferred_field_names_tests.blood#L150) | Checked parameter assignment |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Excludes MMX, VEX and EVEX from the legacy XMM sign matcher](../../core/decompile/x86_packed_sign_tests.blood#L45) | SSSE3 operand proof |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Rejects malformed horizontal operands and wide memory inputs](../../core/decompile/x86_vex_horizontal_tests.blood#L69) | VEX packed add and subtract |
+| [intrinsics-sse](features.tsv#L206) | [Computes packed sign and absolute value including the signed minimum](../../tools/decompile_x86_packed_sign_tests.blood#L3) | Legacy XMM integer lanes |
+| [intrinsics-avx](features.tsv#L208) | [Preserves lane order, saturation and wraparound in horizontal arithmetic](../../tools/decompile_x86_vex_horizontal_tests.blood#L3) | VPHADD and VPHSUB |
 
 ## Linux x86-64
 
@@ -436,6 +440,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [flags-to-comparisons](features.tsv#L56) | **Refused** [Retains shared sums and comparisons with nonzero constants](../../core/decompile/aarch64_cond_compare_zero_sum_tests.blood#L57) | Conditional addition zero-test display |
 | [vector-lanes](features.tsv#L106) | [Rounds before narrowing each sum or difference and preserves untouched lanes](../../tools/decompile_arm64_rounded_high_tests.blood#L59) | RADDHN, RSUBHN and RSUBHN2 |
 | [vector-lanes](features.tsv#L106) | **Refused** [Leaves primitive, saturating and reserved neighbors separate](../../tools/decompile_arm64_rounded_high_tests.blood#L119) | Rounded high narrowing rules |
+| [flags-to-comparisons](features.tsv#L56) | [Renders a gated CCMN carry test as a width-correct unsigned comparison](../../core/decompile/aarch64_cond_compare_carry_display_tests.blood#L3) | Conditional addition |
+| [flags-to-comparisons](features.tsv#L56) | **Refused** [Leaves standalone carry and signed overflow expressions explicit](../../core/decompile/aarch64_cond_compare_carry_display_tests.blood#L60) | No equivalent comparison proved |
+| [vector-lanes](features.tsv#L106) | [Computes signed and unsigned absolute differences lane by lane](../../tools/decompile_arm64_absolute_difference_tests.blood#L35) | NEON integer vectors |
+| [vector-lanes](features.tsv#L106) | **Refused** [Keeps saturating and primitive neighbors outside the absolute difference matcher](../../tools/decompile_arm64_absolute_difference_tests.blood#L123) | NEON decoder selection |
 
 ## Apple Silicon
 

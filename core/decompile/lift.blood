@@ -1586,6 +1586,41 @@ priv fn Lifter.lift_aarch64_halving(
     true
 }
 
+priv fn Lifter.lift_aarch64_absolute_difference(
+    mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, name: str,
+    inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
+) -> bool {
+    let (first, signed) = match name {
+        "NEON_uabd" => (1u64, false),
+        "NEON_saba" => (2u64, true),
+        "NEON_uaba" => (2u64, false),
+        _ => return false,
+    }
+    let accumulate = first == 2
+    if inputs.len() != first + 3 || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
+        output.space != l.convention.registers || !aarch64_vector_register(p, output) ||
+        (accumulate && inputs[1] != output) { return false }
+    let left = inputs[first]
+    let right = inputs[first + 1]
+    if [left, right].any({ input => input.space != output.space || input.size != output.size ||
+        !aarch64_vector_register(p, input) }) { return false }
+    let lane = inputs[first + 2]
+    if lane.space != gutted.pcode.CONSTANT || lane.size != 1 || !(lane.offset is 1 | 2 | 4) { return false }
+    let size = lane.offset.to_u8()
+
+    // Canonical registers are disjoint or exactly equal. Read each word's inputs before writing it.
+    for i in 0..output.size.to_u64() / 8 {
+        let offset = 8 * i
+        let dest = gutted.pcode.Varnode { size: 8, offset: output.offset + offset, ..output }
+        let a = l.read(block, .{ size: 8, offset: left.offset + offset, ..left }, origin)
+        let b = l.read(block, .{ size: 8, offset: right.offset + offset, ..right }, origin)
+        let accumulator: Option<gutted.ir.ValueId> = if accumulate { .Some(l.read(block, dest, origin)) } else { .None }
+        let word = aarch64_absolute_difference_word(mut l.f, a, b, size, signed, accumulator, origin)
+        l.write(block, dest, word, origin)
+    }
+    true
+}
+
 priv fn Lifter.lift_aarch64_across_extreme(
     mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, comparison: gutted.ir.Op, minimum: bool,
     inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
@@ -1780,6 +1815,21 @@ priv fn Lifter.lift_x86_vex_average_lane(
     true
 }
 
+priv fn Lifter.lift_x86_horizontal_lane(
+    mut l: Lifter, block: gutted.ir.BlockId, left: gutted.pcode.Varnode, right: gutted.pcode.Varnode,
+    output: gutted.pcode.Varnode, operation: (u8, gutted.ir.Op, bool), origin: gutted.ir.OriginId,
+) {
+    let (lane, arithmetic, saturated) = operation
+    let a = l.read(block, left, origin)
+    let low = x86_horizontal_half(mut l.f, a, lane, arithmetic, saturated, origin)
+    let high = if right == left { low } else {
+        let b = l.read(block, right, origin)
+        x86_horizontal_half(mut l.f, b, lane, arithmetic, saturated, origin)
+    }
+    l.write(block, .{ size: 8, ..output }, low, origin)
+    l.write(block, .{ offset: output.offset + 8, size: 8, ..output }, high, origin)
+}
+
 /// A checked VEX pack narrows each original 128-bit source into its own output half.
 priv fn Lifter.lift_x86_vex_pack(
     mut l: Lifter, block: gutted.ir.BlockId, name: str, inputs: [gutted.pcode.Varnode],
@@ -1880,16 +1930,28 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && operation == "psadbw" && op.output is .Some(output) &&
         l.lift_x86_packed_sad(p, block, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
-        x86_legacy_horizontal_operation(operation) is .Some((lane, arithmetic, saturated)) &&
+        x86_legacy_packed_sign(operation) is .Some((lane, sign)) &&
+        destructive_xmm_source(p, l.convention.registers, inputs, output) is .Some(source) {
+        // PABS includes the old destination in p-code but only reads the source.
+        let control = l.read(block, source, origin)
+        let data = if sign is .Apply && source != output { l.read(block, output, origin) } else { control }
+        let result = x86_packed_sign(mut l.f, data, control, lane, sign, origin)
+        l.write(block, output, result, origin)
+        return
+    }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
+        x86_legacy_horizontal_operation(operation) is .Some(horizontal) &&
         destructive_xmm_source(p, l.convention.registers, inputs, output) is .Some(right) {
-        let a = l.read(block, output, origin)
-        let low = x86_horizontal_half(mut l.f, a, lane, arithmetic, saturated, origin)
-        let high = if right == output { low } else {
-            let b = l.read(block, right, origin)
-            x86_horizontal_half(mut l.f, b, lane, arithmetic, saturated, origin)
-        }
-        l.write(block, .{ size: 8, ..output }, low, origin)
-        l.write(block, .{ offset: output.offset + 8, size: 8, ..output }, high, origin)
+        l.lift_x86_horizontal_lane(block, output, right, output, horizontal, origin)
+        return
+    }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther &&
+        x86_vex_horizontal_operation(operation) is .Some(horizontal) &&
+        op.output is .Some(output) && output.size == 16 && output.space == l.convention.registers &&
+        inputs.len() == 3 && inputs[0].space == gutted.pcode.CONSTANT && inputs[0].size == 4 &&
+        inputs[1].size == 16 && inputs[1].space == l.convention.registers &&
+        inputs[2].size == 16 && inputs[2].space.index < l.spaces.len() && l.is_value(inputs[2]) {
+        l.lift_x86_horizontal_lane(block, inputs[1], inputs[2], output, horizontal, origin)
         return
     }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
@@ -1955,6 +2017,8 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         l.lift_aarch64_extreme(p, block, operation, inputs, output, origin) { return }
     if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") && op.output is .Some(output) &&
         l.lift_aarch64_halving(p, block, operation, inputs, output, origin) { return }
+    if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") && op.output is .Some(output) &&
+        l.lift_aarch64_absolute_difference(p, block, operation, inputs, output, origin) { return }
     if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") &&
         (operation is "NEON_rshrn" | "NEON_rshrn2") && op.output is .Some(output) &&
         l.lift_aarch64_rounded_narrow(p, block, operation == "NEON_rshrn2", inputs, output, origin) { return }

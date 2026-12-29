@@ -1,0 +1,113 @@
+namespace gutted.decompile
+
+test "decoded VPHADD and VPHSUB keep both source halves within each 128-bit lane" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let dest = p.register_named("ZMM15") ?? fail NotFound {}
+        let x = p.register_named("ZMM13") ?? fail NotFound {}
+        let y = p.register_named("ZMM14") ?? fail NotFound {}
+        let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 8 }
+        let operations: [(u8, str, u8, gutted.ir.Op, bool); 6] = [
+            (0x01, "vphaddw", 2, .Add, false), (0x02, "vphaddd", 4, .Add, false),
+            (0x03, "vphaddsw", 2, .Add, true), (0x05, "vphsubw", 2, .Sub, false),
+            (0x06, "vphsubd", 4, .Sub, false), (0x07, "vphsubsw", 2, .Sub, true),
+        ]
+        let forms: [(u8, str, u32); 2] = [(0x11, "avx", 16), (0x15, "avx2", 32)]
+        for (opcode, name, element, arithmetic, saturated) in operations {
+            for (prefix, suffix, width) in forms {
+                let bytes: Vec<u8> = [0xc4, 0x42, prefix, opcode, 0xfe]
+                let code = gutted.pcode.Code.new()
+                let _ = decode_half_move(p, b"\x48\x89\xf8", mut code, 0xffd)
+                let first = code.ops.len()
+                let at = decode_half_move(p, bytes, mut code)
+                let before = code.clone()
+                assert code.ops.len() == first + 2 && code.ops[first].opcode == .CallOther
+                let args = before.inputs(before.ops[first])
+                let expected_name = "${name}_$suffix"
+                assert p.user_operation(args[0].offset) == .Some(expected_name.clone())
+                assert x86_vex_horizontal_operation(expected_name) == .Some((element, arithmetic, saturated))
+                let left = gutted.pcode.Varnode { size: width, ..x }
+                let right = gutted.pcode.Varnode { size: width, ..y }
+                if arithmetic is .Sub {
+                    let old_dest = gutted.pcode.Varnode { size: width, ..dest }
+                    assert args == [args[0], old_dest, left, right]
+                } else { assert args == [args[0], left, right] }
+
+                lower_x86_vex_packed_bytes(p, mut code, first)
+
+                let lanes = width.to_u64() / 16
+                let clears = (64 - width.to_u64()) / 8
+                assert code.ops.len() == first + lanes + clears
+                assert code.ops[0] == before.ops[0] && code.inputs(code.ops[0]) == before.inputs(before.ops[0])
+                for lane in 0u64..lanes {
+                    let offset = 16 * lane
+                    let op = code.ops[first + lane]
+                    let output = gutted.pcode.Varnode { offset: dest.offset + offset, size: 16, ..dest }
+                    let a = gutted.pcode.Varnode { offset: x.offset + offset, size: 16, ..x }
+                    let b = gutted.pcode.Varnode { offset: y.offset + offset, size: 16, ..y }
+                    assert op.opcode == .CallOther && op.output == .Some(output) && code.inputs(op) == [args[0], a, b]
+                    assert op.address == at && op.index.to_u64() == lane
+                }
+                for i in 0u64..clears {
+                    let op = code.ops[first + lanes + i]
+                    let output = gutted.pcode.Varnode { offset: dest.offset + width.to_u64() + 8 * i, size: 8, ..dest }
+                    assert op.opcode == .Copy && op.output == .Some(output) && code.inputs(op) == [zero]
+                    assert op.address == at && op.index.to_u64() == lanes + i
+                }
+            }
+        }
+    }
+}
+
+priv fn expect_vex_horizontal_unchanged(p: gutted.processors.Processor, mut code: gutted.pcode.Code) {
+    let before = code.clone()
+    lower_x86_vex_packed_bytes(p, mut code, 0)
+    assert code.ops == before.ops
+    for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+}
+
+test "decoded VPHADD and VPHSUB decline wide memory, neighboring operations and malformed operands" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let refused: [[u8]; 9] = [
+            b"\xc4\xe2\x75\x01\x06",             // vphaddw ymm0,ymm1,[rsi]
+            b"\xc4\xe2\x75\x01\x05\xff\x1f\0\0", // vphaddw ymm0,ymm1,[0x3008]
+            b"\xc4\xe2\x75\x07\x06",             // vphsubsw ymm0,ymm1,[rsi]
+            b"\xc4\xe2\x75\x07\x05\xff\x1f\0\0", // vphsubsw ymm0,ymm1,[0x3008]
+            b"\x66\x0f\x38\x01\xc2",             // phaddw xmm0,xmm2
+            b"\x0f\x38\x07\xc2",                 // phsubsw mm0,mm2
+            b"\xc5\xf1\x7c\xc2",                 // vhaddpd xmm0,xmm1,xmm2
+            b"\xc5\xf1\x7d\xc2",                 // vhsubpd xmm0,xmm1,xmm2
+            b"\xc4\xe2\x71\x40\xc2",             // vpmulld xmm0,xmm1,xmm2
+        ]
+        for bytes in refused {
+            let code = gutted.pcode.Code.new()
+            let _ = decode_half_move(p, bytes, mut code)
+            expect_vex_horizontal_unchanged(p, mut code)
+        }
+
+        let registers: [([u8], bool); 2] = [(b"\xc4\xe2\x71\x01\xc2", false), (b"\xc4\xe2\x71\x07\xc2", true)]
+        for (bytes, subtract) in registers {
+            let code = gutted.pcode.Code.new()
+            let at = decode_half_move(p, bytes, mut code)
+            let temporary = code.ops[0].output ?? fail NotFound {}
+            let output = code.ops[1].output ?? fail NotFound {}
+            let args = code.inputs(code.ops[0])
+            let selector = args[0]
+            let left = args[args.len() - 2]
+            let right = args[args.len() - 1]
+            let dest = gutted.pcode.Varnode { size: 16, ..output }
+            let bad_inputs: Vec<Vec<gutted.pcode.Varnode>> = if subtract { [[selector, left, right], [selector, left, left, right]] }
+                else { [[selector, dest, left, right]] }
+            for inputs in bad_inputs {
+                let malformed = gutted.pcode.Code.new()
+                malformed.push(.CallOther, at, 0, .Some(temporary), inputs)
+                malformed.push(.IntZeroExtend, at, 1, .Some(output), [temporary])
+                expect_vex_horizontal_unchanged(p, mut malformed)
+            }
+            code.truncate(1)
+            code.push(.IntZeroExtend, at, 1, .Some(output), [.{ offset: temporary.offset + 16, ..temporary }])
+            expect_vex_horizontal_unchanged(p, mut code)
+        }
+    }
+}

@@ -1,0 +1,144 @@
+namespace gutted.tools.decompile
+
+priv fn aarch64_absdiff_decode(p: gutted.processors.Processor, bytes: [u8], at: u64) -> gutted.pcode.Code {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_absdiff_fixture(move bytes: Vec<u8>, arguments: u64) -> gutted.model.Program {
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0..arguments],
+    } }])
+}
+
+priv fn aarch64_absdiff_reference(old: u64, a: u64, b: u64, size: u8, signed: bool) -> u64 {
+    let bits = 8 * size.to_u64()
+    let mask = gutted.ir.mask_of(size)
+    let packed = 0u64
+    for i in 0u64..64 / bits {
+        let shift = i * bits
+        let x = if signed { gutted.ir.signed(a >> shift, size) } else { (a >> shift & mask).to_i64() }
+        let y = if signed { gutted.ir.signed(b >> shift, size) } else { (b >> shift & mask).to_i64() }
+        let delta = x - y
+        let magnitude = if delta < 0 { -delta } else { delta }
+        let sum = ((old >> shift) & mask) + magnitude.to_u64()
+        packed |= (sum & mask) << shift
+    }
+    packed
+}
+
+test "AArch64 NEON absolute difference uses independent wrapping integer lanes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let prefix: Vec<u8> = [
+            0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+            0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+            0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+            0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+            0x82, 0x00, 0x67, 0x9e, // fmov d2,x4
+            0xa2, 0x1c, 0x18, 0x4e, // mov v2.d[1],x5
+        ]
+        let at = 0x1000 + prefix.len()
+        let cases: [(str, bool, bool, u8, u8); 3] = [
+            ("NEON_uabd", false, false, 0x74, 0x2e),
+            ("NEON_saba", true, true, 0x7c, 0x0e),
+            ("NEON_uaba", false, true, 0x7c, 0x2e),
+        ]
+        for (name, signed, accumulate, second, fourth) in cases {
+            for words in [1u64, 2] {
+                for (size, size_bits, alias) in [(1u8, 0x20u8, (0u64, 2u64)), (2, 0x60, (1, 0)), (4, 0xa0, (0, 0))] {
+                    let mask = gutted.ir.mask_of(size)
+                    let repeat = std.u64.MAX / mask
+                    let minimum = repeat * gutted.ir.sign_of(size)
+                    let maximum = repeat * (gutted.ir.sign_of(size) - 1)
+                    let samples: [[u64; 6]; 3] = [
+                        [std.u64.MAX, std.u64.MAX, minimum, maximum, maximum, minimum],
+                        [0x8000_ffff_8000_ff7f, 0xff80_0203_0405_7fff, 0x7fff_fffc_0000_0000, 0x0780_ffff_8123_0180, 0x807f_03fe_0180_ff82, 0x027f_80ff_0380_7f01],
+                        [repeat, 0, std.u64.MAX, 0, 0, std.u64.MAX],
+                    ]
+                    for (left, right) in [(1u64, 2u64), alias] {
+                        let opcode: [u8; 4] = [
+                            (left << 5).to_u8(), second, size_bits | right.to_u8(),
+                            fourth | (if words == 2 { 0x40 } else { 0 }),
+                        ]
+                        let code = aarch64_absdiff_decode(p, opcode, at)
+                        let named: Vec<gutted.pcode.Op> = [op for op in code.ops if op.opcode == .CallOther]
+                        if !accumulate && words == 1 && size == 4 {
+                            // The decoder already expands UABD .2S.
+                            assert named.is_empty() && code.ops.any({ op => op.opcode == .IntSub })
+                        } else {
+                            assert named.len() == 1 && code.ops[0] == named[0]
+                            let args = code.inputs(named[0])
+                            let first = if accumulate { 2u64 } else { 1u64 }
+                            let register = if words == 1 { "d" } else { "q" }
+                            assert args.len() == first + 3 && p.user_operation(args[0].offset) == .Some(name.clone())
+                            assert named[0].output == p.register_named("${register}0")
+                            if accumulate { assert named[0].output == .Some(args[1]) }
+                            assert p.register_named("$register$left") == .Some(args[first])
+                            assert p.register_named("$register$right") == .Some(args[first + 1])
+                            assert args[first + 2] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: size.to_u64() }
+                        }
+
+                        for half in 0u64..2 {
+                            let bytes = prefix.clone()
+                            for byte in opcode { bytes.push(byte) }
+                            if half == 0 { bytes.append_copy([0x00, 0x00, 0x66, 0x9e]) } // fmov x0,d0
+                            else { bytes.append_copy([0x00, 0x3c, 0x18, 0x4e]) } // mov x0,v0.d[1]
+                            bytes.append_copy([0xc0, 0x03, 0x5f, 0xd6]) // ret
+                            let program = aarch64_absdiff_fixture(move bytes, 6)
+                            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                                let troubles: Vec<gutted.decompile.Trouble> = []
+                                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                                assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                                assert gutted.decompile.unmodeled_locations(f).is_empty()
+                                for sample in samples {
+                                    let inputs = [match input {
+                                        .Parameter(i) => sample[i],
+                                        .Register(offset) => if d.convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+                                        _ => 0u64,
+                                    } for input in f.inputs]
+                                    let expected = if half < words {
+                                        let old = if accumulate { sample[half] } else { 0u64 }
+                                        aarch64_absdiff_reference(old, sample[2 * left + half], sample[2 * right + half], size, signed)
+                                    } else { 0u64 }
+                                    let world = gutted.ir.World.new()
+                                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 NEON absolute difference keeps primitive and saturating neighbors distinct" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let sabd = aarch64_absdiff_decode(p, [0x20u8, 0x74, 0x22, 0x0e], 0x1000) // sabd v0.8b,v1.8b,v2.8b
+        assert !sabd.ops.any({ op => op.opcode == .CallOther }) && sabd.ops.any({ op => op.opcode == .IntSub })
+        let fabd = aarch64_absdiff_decode(p, [0x20u8, 0xd4, 0xa2, 0x2e], 0x1000) // fabd v0.2s,v1.2s,v2.2s
+        assert !fabd.ops.any({ op => op.opcode == .CallOther }) && fabd.ops.any({ op => op.opcode == .FloatAbs })
+
+        let opcode: [u8; 4] = [0x20, 0x0c, 0x22, 0x0e] // sqadd v0.8b,v1.8b,v2.8b
+        let code = aarch64_absdiff_decode(p, opcode, 0x1000)
+        let op = code.ops[0]
+        assert op.opcode == .CallOther && p.user_operation(code.inputs(op)[0].offset) == .Some("NEON_sqadd")
+        let bytes = opcode.to_vec()
+        bytes.append_copy([0x00, 0x00, 0x66, 0x9e, 0xc0, 0x03, 0x5f, 0xd6]) // fmov x0,d0; ret
+        let program = aarch64_absdiff_fixture(move bytes, 0)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let found = d.unmodeled(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+        assert found.contains(gutted.ir.UnmodeledLocation { at: 0x1000, kind: .Named("NEON_sqadd") })
+    }
+}

@@ -252,6 +252,8 @@ On A32, Gutted can lift the D-register forms of `VCNT.8`, unsigned `VPADDL`, `VA
 
 For AArch64 [conditional comparisons](../../core/decompile/aarch64_cond_compare_tests.blood), `CCMP` and `CCMN` test the incoming flags before setting new ones. Gutted keeps that condition and selects the four resulting flags from the comparison or the instruction's fallback bits. The recovered expression can use those flags without a separate branch. Gutted also recognizes [signed comparisons after conditional addition](../../core/decompile/aarch64_cond_compare_order_tests.blood), even when the sum overflows the register.
 
+A [conditional `CCMN` carry test](../../core/decompile/aarch64_cond_compare_carry_display_tests.blood) can appear as an unsigned comparison when the gate and the operand width agree. A standalone carry or signed overflow keeps its original flag expression.
+
 A gated [`CCMN` zero test](../../core/decompile/aarch64_cond_compare_zero_sum_tests.blood) can appear as `a == -(unsigned)b` for a 32-bit sum. Unsigned negation preserves the comparison across wraparound. If the sum has another use, it stays visible. Negating a pair of conditions keeps each comparison linked to its own instruction.
 
 AArch64 [`CINC`](../../core/decompile/aarch64_cond_increment_tests.blood), [`CINV`](../../core/decompile/aarch64_cond_invert_tests.blood) and [`CNEG`](../../core/decompile/aarch64_cond_negate_tests.blood) respectively increment, complement or negate a register when the condition holds. The result wraps at 32 or 64 bits and preserves the flags.
@@ -259,6 +261,8 @@ AArch64 [`CINC`](../../core/decompile/aarch64_cond_increment_tests.blood), [`CIN
 In [NEON `SDOT` and `UDOT`](../../tools/decompile_arm64_dot_tests.blood), each group of four byte products contributes to its own 32-bit accumulator. The indexed forms reuse one group of four source bytes across all result lanes, even when the source and destination overlap. Indexed `SUDOT` treats the first source as signed and the selected bytes as unsigned. Indexed `USDOT` reverses those roles. Bfloat and full-register `USDOT` operations still produce warnings.
 
 For [NEON integer minima and maxima](../../tools/decompile_arm64_pairwise_tests.blood), `SMINP`, `SMAXP`, `UMINP` and `UMAXP` compare adjacent pairs from each source in order. `SMINV`, `SMAXV`, `UMINV` and `UMAXV` reduce one vector to a scalar. The corresponding floating-point reductions still produce warnings.
+
+NEON [absolute differences](../../tools/decompile_arm64_absolute_difference_tests.blood) respect signed and unsigned lane types and keep each lane’s result at the encoded width.
 
 [NEON halving operations](../../tools/decompile_arm64_halving_arithmetic_tests.blood) widen each input before adding or subtracting. For example, `URHADD` of two unsigned bytes computes `(a + b + 1) >> 1` with room for the carry. The signed forms use an arithmetic right shift.
 
@@ -279,6 +283,8 @@ On x86-64, legacy SSE2 [`PSADBW`](../../tools/decompile_psadbw_x86_tests.blood) 
 [SSE2 `PMADDWD`](../../tools/decompile_x86_pmaddwd_tests.blood) multiplies signed 16-bit integers and adds each pair of products with 32-bit wraparound. [VEX `VPMADDWD`](../../tools/decompile_x86_vpmaddwd_tests.blood) keeps each 128-bit lane independent. [SSSE3 `PMADDUBSW`](../../tools/decompile_x86_pmaddubsw_tests.blood) multiplies unsigned by signed bytes, sums adjacent products and saturates each pair to a signed 16-bit result. [`VPMADDUBSW`](../../tools/decompile_x86_vpmaddubsw_tests.blood) applies the same operation within each 128-bit lane. [SSE2 `PMULHW` and `PMULHUW`](../../tools/decompile_x86_high_word_product_tests.blood) take the high 16 bits of signed and unsigned products respectively. The [VEX versions](../../tools/decompile_x86_vpmul_high_tests.blood) also handle YMM registers. [SSSE3 `PMULHRSW`](../../tools/decompile_x86_rounded_word_product_tests.blood) rounds the scaled signed product and keeps the low 16 bits. Multiplying two minimum inputs gives `0x8000`. [VEX `VPAVGB` and `VPAVGW`](../../tools/decompile_x86_vex_average_tests.blood) average unsigned bytes or words, rounding odd sums up. These VEX rules support register operands and one 16-byte memory read. A 32-byte memory operand still falls back to the decoded operation.
 
 [`VPMULHRSW`](../../tools/decompile_x86_vpmul_high_tests.blood) applies the rounded signed product to XMM or YMM lanes. The [SSSE3 horizontal operations](../../tools/decompile_x86_horizontal_tests.blood) instead add or subtract adjacent words or doublewords in each input. `PHADDSW` and `PHSUBSW` clamp each signed result to 16 bits.
+
+[VEX horizontal adds and subtracts](../../tools/decompile_x86_vex_horizontal_tests.blood) handle each 128-bit half independently. Legacy [`PSIGN` and `PABS`](../../tools/decompile_x86_packed_sign_tests.blood) preserve the signed minimum bit pattern when the magnitude does not fit.
 
 A [packed comparison](../../tools/decompile_x86_packed_compare_width_tests.blood) produces all ones for every matching word or doubleword. [VEX integer unpacks](../../tools/decompile_vpunpck_x86_tests.blood) interleave the low or high elements of two inputs. Each 128-bit half of a YMM register uses its own pair of inputs.
 
