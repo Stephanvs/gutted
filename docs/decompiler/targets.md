@@ -17,9 +17,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Apple Silicon](#apple-silicon) | 7 | 5 |
 | [Linux ARM64](#linux-arm64) | 14 | 14 |
 | [Windows ARM64](#windows-arm64) | 7 | 10 |
-| [Linux i386](#linux-i386) | 9 | 13 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 7 |
-| [Linux ARM32](#linux-arm32) | 10 | 14 |
+| [Linux i386](#linux-i386) | 9 | 15 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 8 |
+| [Linux ARM32](#linux-arm32) | 10 | 16 |
 
 ## Shared analysis and rendering
 
@@ -489,6 +489,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [extended-floats](features.tsv#L199) | [Renders exact zero, one and negative-zero x87 constants at declared width](../../tools/decompile_i386_x87_constant_return_tests.blood#L16) | Declared i386 x87 result |
 | [extended-floats](features.tsv#L199) | **Refused** [Keeps extended precision when an m80 store observes the result](../../tools/decompile_i386_x87_constant_return_tests.blood#L45) | Observable ten-byte store |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Leaves cycles and competing calls outside the single-call argument proof](../../core/decompile/i386_outgoing_paths_tests.blood#L38) | Single-call acyclic stack preparation |
+| [parameter-recovery](features.tsv#L150) | [Recovers reinitialized reservation slots for consecutive local calls](../../tools/decompile_i386_reused_slots_tests.blood#L81) | Complete fresh definition before each call |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Declines stale, partial, opaque or cyclic outgoing preparation](../../tools/decompile_i386_reused_slots_tests.blood#L115) | Reused outgoing reservation |
+| [extended-floats](features.tsv#L199) | [Recovers exact floating sums and reverse differences from narrow signed integers](../../tools/decompile_i386_x87_integer_arithmetic_tests.blood#L26) | Proved exact narrow integer operands |
+| [extended-floats](features.tsv#L199) | **Refused** [Keeps arithmetic with wider operands or an observing m80 store](../../tools/decompile_i386_x87_integer_arithmetic_tests.blood#L60) | Declared i386 x87 result |
 
 ## Windows x86 (32-bit)
 
@@ -512,6 +516,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-x86](features.tsv#L223) | [Carries fastcall copies and scaled LEA values through scratch registers](../../core/requests/windows_i386_scratch_machine_tests.blood#L10) | Declared PE32 leaf cases |
 | [target-x86](features.tsv#L223) | **Refused** [Rejects unproved scratch-register reads and bad cleanup](../../core/requests/windows_i386_scratch_machine_tests.blood#L52) | Bounded PE32 leaf subset |
 | [target-x86](features.tsv#L223) | [Tracks a declared thiscall receiver through LEA](../../core/requests/windows_i386_scratch_machine_tests.blood#L25) | Validated PE32 entry declaration |
+| [target-x86](features.tsv#L223) | [Matches declared stack extension payloads and cleanup against machine execution](../../core/requests/windows_i386_stack_extension_machine_tests.blood#L12) | Declared PE32 leaf cases |
+| [target-x86](features.tsv#L223) | **Refused** [Declines padding aliases and wrong cleanup](../../core/requests/windows_i386_stack_extension_machine_tests.blood#L38) | PE32 stack extension proof |
 
 ## Linux ARM32
 
@@ -559,6 +565,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Rejects partial or wrongly extended outgoing words](../../tools/decompile_arm32_branch_stack_call_tests.blood#L74) | A32 branch stack argument proof |
 | [parameter-recovery](features.tsv#L150) | [Shows contiguous VFP scalar spills alongside live core registers](../../tools/decompile_arm32_vfp_scalar_arguments_tests.blood#L15) | Validated fixed-signature VFP locations |
 | [parameter-recovery](features.tsv#L150) | [Keeps raw precision through a typed tail call with mixed spilled arguments](../../tools/decompile_arm32_vfp_scalar_arguments_tests.blood#L68) | Fixed-signature VFP arguments |
+| [indirect-return](features.tsv#L29) | [Returns through a popped saved link using BX r3](../../tools/decompile_thumb_return_link_tests.blood#L360) | Proved link and stack balance |
+| [indirect-return](features.tsv#L29) | **Refused** [Declines an overwritten saved link or unbalanced frame](../../tools/decompile_thumb_return_link_tests.blood#L387) | Thumb return proof |
+| [parameter-recovery](features.tsv#L150) | [Captures split outgoing words for mixed call arguments](../../tools/decompile_arm32_split_word_call_tests.blood#L97) | Proved aligned words and saved link |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Requires coverage, extension, alignment and a live saved link](../../tools/decompile_arm32_split_word_call_tests.blood#L132) | A32 split outgoing word proof |
 
 ## Reproduce the checks
 

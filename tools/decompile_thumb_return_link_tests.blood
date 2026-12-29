@@ -290,3 +290,125 @@ test "Thumb LDR.W PC larger post-index rejects wrong addressing and context" {
         assert_a32_mode_refused(d, wrong_mode, 0x1000, THUMB_POSTINDEX_RETURN)
     } }
 }
+
+priv const THUMB_POP_R3_CALL: u64 = 0x1004
+priv const THUMB_POP_R3_NEXT: u64 = 0x1008
+priv const THUMB_POP_R3_RETURN: u64 = 0x1018
+priv const THUMB_POP_R3_TARGET: u64 = 0x1040
+
+@derive(Copy)
+priv enum ThumbPopR3Case { Valid, Overwrite, Unbalanced, InIt, WrongMode }
+
+priv fn thumb_pop_r3_fixture(example: ThumbPopR3Case) -> (gutted.model.Program, Vec<u8>) {
+    let bytes = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0x4604, // mov r4,r0
+        0xf000, 0xf81c, // bl 0x1040 from 0x1004
+        0x4620, // mov r0,r4
+        0x2800, 0xd000, // cmp r0,#0; beq 0x1010
+        if example is .Overwrite { 0x9001 } else { 0x3001 }, // str r0,[sp,#4] or adds r0,#1
+        0xbc10, 0xbc08, // pop {r4}; pop {r3}
+        if example is .Unbalanced { 0xb081 } else { 0xbf00 }, // sub sp,#4 or nop
+        if example is .InIt { 0xbf08 } else { 0xbf00 }, // it eq or nop
+        0x4718, // bx r3
+    ])
+    if example is .InIt { bytes.append_copy([0x70, 0x47]) }
+    while bytes.len() < THUMB_POP_R3_TARGET - 0x1000 { bytes.push(0) }
+    bytes.append_copy(arm_call_bound_thumb_bytes([0x3007, 0x4770])) // adds r0,#7; bx lr
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(0x1000, 1), a32_mode_fact(THUMB_POP_R3_TARGET, 1),
+        thumb_test_range(0x1000, bytes.len(), .Thumb),
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: arm_call_bound_prototype(1) },
+        .Prototype { at: gutted.model.Address.new(THUMB_POP_R3_TARGET), prototype: arm_call_bound_prototype(1) },
+    ]
+    if example is .WrongMode { facts.push(a32_mode_fact(THUMB_POP_R3_RETURN, 0)) }
+    let program = a32_mode_program(bytes.clone(), move facts)
+    (move program, move bytes)
+}
+
+priv fn thumb_pop_r3_machine(p: gutted.processors.Processor, bytes: [u8], value: u64, link: u64, final_sp: u64)
+    -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r3 = p.register_named("r3") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 1)
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(sp, ARM_CALL_BOUND_STACK)?
+    e.state.set(lr, link)?
+    e.state.set(r0, value)?
+    e.state.set(r4, 0x55cc_1133)?
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(THUMB_POP_R3_NEXT)
+    assert e.run(p, 20) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - 8) && e.state.get(lr) == .Some(THUMB_POP_R3_NEXT | 1)
+    assert e.state.get(r0) == .Some((value + 7) & 0xffff_ffff) && e.state.get(r4) == .Some(value)
+    e.finish_at(link & ~1u64)
+    assert e.run(p, 20) == .Finished && e.program_counter() == (link & ~1u64)
+    assert e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(sp) == .Some(final_sp) && e.state.get(r4) == .Some(0x55cc_1133) && e.state.get(r3) == .Some(link)
+    assert e.state.get(.{ space, offset: ARM_CALL_BOUND_STACK - 4, size: 4 }) == .Some(link)
+    e.state.get(r0) ?? fail NotFound {}
+}
+
+test "Thumb BL returns through POP r3 and BX r3 using the saved mode bit" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let (program, bytes) = thumb_pop_r3_fixture(.Valid)
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+            assert arm_call_bound_site(f, THUMB_POP_R3_CALL, THUMB_POP_R3_TARGET, 1, -8)
+            assert f.blocks.any({ block => block.end is .Return { .. } &&
+                f.first_address(block.end_origin) == .Some(THUMB_POP_R3_RETURN) })
+            for (value, expected) in [(0u64, 0u64), (0xffff_fffd, 0xffff_fffe)] {
+                for link in [0x2000u64, 0x2003] {
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(THUMB_POP_R3_TARGET, [4u8])
+                    let inputs = thumb_capture_inputs(d, f, [value], ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                    assert world.calls.len() == 1 && world.calls[0].arguments == [value]
+                    assert thumb_pop_r3_machine(p, bytes, value, link, ARM_CALL_BOUND_STACK)? == expected
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb BX r3 refuses an overwritten saved link or an unbalanced frame" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbPopR3Case.Overwrite, .Unbalanced] {
+            let (program, bytes) = thumb_pop_r3_fixture(example)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_POP_R3_RETURN, what: "the ARM transfer does not have a proved return destination",
+            }]
+            if example is .Unbalanced {
+                assert thumb_pop_r3_machine(p, bytes, 0, 0x2003, ARM_CALL_BOUND_STACK - 4)? == 0
+            }
+        }
+    } }
+}
+
+test "Thumb BX r3 refuses IT and conflicting mode" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbPopR3Case.InIt, .WrongMode] {
+            let (program, _) = thumb_pop_r3_fixture(example)
+            assert_a32_mode_refused(d, program, 0x1000, THUMB_POP_R3_RETURN)
+        }
+    } }
+}

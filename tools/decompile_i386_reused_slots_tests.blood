@@ -1,0 +1,131 @@
+namespace gutted.tools.decompile
+
+/// Reserve two outgoing words once. Reinitialize both after the first call.
+/// Modes omit a word, partially overwrite it, add an opaque write, or loop.
+priv fn i386_reused_outgoing_machine(mode: u8) -> (gutted.model.Program, Vec<u8>, u64, u64) fails { NotFound } {
+    let caller: Vec<u8> = if mode == 4 {
+        [0x53u8, 0x56, 0x83, 0xec, 8, 0x8b, 0x74, 0x24, 20].to_vec() // save ebx/esi; counter from stack
+    } else { [0x53u8, 0x83, 0xec, 8].to_vec() }
+    let loop_start = caller.len()
+    caller.append_copy([0xc7u8, 0x04, 0x24, 1, 0, 0, 0, 0xc7, 0x44, 0x24, 4, 2, 0, 0, 0].to_vec())
+    caller.append_copy([0xf3u8, 0x0f, 0x7e, 0x04, 0x24, 0x66, 0x0f, 0x7e, 0xc3].to_vec()) // wide load; movd ebx
+    let first = 0x1000 + caller.len()
+    caller.append_copy([0xe8u8, (0x1080 - first - 5).to_u8(), 0, 0, 0].to_vec())
+    caller.append_copy([0xc7u8, 0x04, 0x24, 3, 0, 0, 0].to_vec())
+    if mode == 0 || mode == 3 || mode == 4 { caller.append_copy([0xc7u8, 0x44, 0x24, 4, 4, 0, 0, 0].to_vec()) }
+    if mode == 2 { caller.append_copy([0xc6u8, 0x44, 0x24, 4, 4].to_vec()) }
+    if mode == 3 { caller.append_copy([0xc6u8, 0x05, 0, 0x30, 0, 0, 0].to_vec()) }
+    caller.append_copy([0xf3u8, 0x0f, 0x7e, 0x04, 0x24, 0x66, 0x0f, 0x7e, 0xc3].to_vec())
+    let second = 0x1000 + caller.len()
+    caller.append_copy([0xe8u8, (0x1080 - second - 5).to_u8(), 0, 0, 0].to_vec())
+    if mode == 4 {
+        caller.push(0x4e) // dec esi
+        caller.push(0x75) // jne loop_start
+        let distance = caller.len() + 1 - loop_start
+        assert distance <= 128
+        caller.push((256 - distance).to_u8())
+    }
+    caller.append_copy([0x89u8, 0xd8, 0x83, 0xc4, 8].to_vec()) // return ebx; release reservation
+    if mode == 4 { caller.push(0x5e) }
+    caller.append_copy([0x5bu8, 0xc3].to_vec())
+    assert caller.len() < 0x80
+    let bytes = caller.clone()
+    while bytes.len() < 0x80 { bytes.push(0x90) }
+    bytes.append_copy([0x8bu8, 0x44, 0x24, 4, 0x03, 0x44, 0x24, 8, 0xc3].to_vec())
+    let facts = gutted.model.Draft.new()
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    let parameters: Vec<gutted.model.Parameter> = []
+    if mode == 4 { parameters.push(.{ name: "count", of: .Integer { size: 4, signed: false } }) }
+    facts.say(.Prototype { at: entry, prototype: .{ result: .Integer { size: 4, signed: false }, parameters: move parameters } })
+    let program = mapped_register_call(bytes.clone(), move facts)?
+    (move program, move bytes, first, second)
+}
+
+/// Observe each actual callee entry and execute both calls to completion.
+priv fn i386_reused_outgoing_execute(p: gutted.processors.Processor, bytes: [u8], first: u64)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    e.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, bytes)?
+    e.state.set(esp, 0x8000)?
+    e.state.set(ebx, 0xaabb_ccdd)?
+    let xmm = p.register_named("XMM0") ?? fail NotFound {}
+    e.state.set(xmm, 0)?
+    e.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 }, 0x90000)?
+    e.finish_at(0x90000)
+    e.jump(p, 0x1000)
+    for pass in 0..2u64 {
+        e.set_breakpoints([0x1080])
+        assert e.run(p, 200) == .Breakpoint(0x1080)
+        let stack = e.state.get(esp) ?? fail NotFound {}
+        for i in 0..2u64 {
+            let item = gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 + i * 4 }
+            assert e.state.get(item) == .Some(1 + pass * 2 + i)
+        }
+        if pass == 0 {
+            e.set_breakpoints([first + 5])
+            assert e.run(p, 200) == .Breakpoint(first + 5)
+        }
+    }
+    e.set_breakpoints([])
+    assert e.run(p, 200) == .Finished
+    assert e.state.get(eax) == .Some(3) && e.state.get(ebx) == .Some(0xaabb_ccdd)
+}
+
+test "i386 reinitialized reservation feeds consecutive direct calls beside wide reads" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let (program, machine, first, second) = i386_reused_outgoing_machine(0)?
+        i386_reused_outgoing_execute(opened.processor, machine, first)?
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Calls) ?? fail NotFound {}
+        let a = register_call_instruction(f, first) ?? fail NotFound {}
+        let b = register_call_instruction(f, second) ?? fail NotFound {}
+        assert f.faults() == [] && f.args(a).len() == 2 && f.args(b).len() == 2
+        for i in 0..2u64 {
+            assert f.constant(f.arg(a, i.to_u32())) == .Some(i + 1)
+            assert f.constant(f.arg(b, i.to_u32())) == .Some(i + 3)
+        }
+        for sp in [0x8000u64, 8] {
+            let world = gutted.ir.World.new()
+            world.counted.insert(0x1080, [4, 4])
+            world.store(0, 4, 0xa5a5_a5a5)
+            world.store(0x1_0000_0000, 4, 0xdead_beef)
+            world.trace_limit = 32
+            let inputs = [if input is .StackPointer { sp } else { 0u64 } for input in f.inputs]
+            assert f.run(inputs, mut world, 100) == .Returned(.Some(3))
+            assert world.calls.len() == 2 && world.calls[0].arguments == [1u64, 2] && world.calls[1].arguments == [3u64, 4]
+            assert world.trace.any({ event => event.op == .Load && event.width == 8 })
+            if sp == 8 { assert world.trace.any({ event => event.op == .Load && event.width == 8 && event.address == 0xffff_fffc }) }
+        }
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        for site in [first, second] { assert source.troubles.any({ warning => warning.at == site && warning.what.contains("stack arguments") }) }
+        assert program.prototype_at(gutted.model.Address.new(0x1080)).is_none()
+    } }
+}
+
+test "i386 reused reservation rejects stale partial opaque and cyclic preparation" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        for mode in [1u8, 2, 3, 4] {
+            let (program, _, _, second) = i386_reused_outgoing_machine(mode)?
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Calls) ?? fail NotFound {}
+            let call = register_call_instruction(f, second) ?? fail NotFound {}
+            assert f.faults() == [] && f.args(call).is_empty()
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.any({ warning => warning.at == second && warning.what.contains("stack arguments") })
+            assert program.prototype_at(gutted.model.Address.new(0x1080)).is_none()
+        }
+    } }
+}
