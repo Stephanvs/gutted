@@ -1,0 +1,112 @@
+namespace gutted.tools.decompile
+
+priv fn horizontal_fixture_pair(
+    operands: (i64, i64), subtract: bool, saturated: bool, lower: i64, upper: i64,
+) -> i64 {
+    let (a, b) = operands
+    let result = if subtract { a - b } else { a + b }
+    if saturated { std.num.max(lower, std.num.min(upper, result)) } else { result }
+}
+
+test "x86-64 legacy horizontal integer operations reduce adjacent lanes in operand order" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let xmm1 = opened.processor.register_named("XMM1") ?? fail NotFound {}
+        let xmm2 = opened.processor.register_named("XMM2") ?? fail NotFound {}
+        let (right, out) = (0x3000u64, 0x4000u64)
+        let upper = 0x0f1e_2d3c_4b5a_6978u64
+        let operations: [(u8, u64, bool, bool); 6] = [
+            (0x01, 2, false, false), (0x02, 4, false, false), (0x03, 2, false, true),
+            (0x05, 2, true, false), (0x06, 4, true, false), (0x07, 2, true, true),
+        ]
+        for (opcode, lane, subtract, saturated) in operations {
+            let bits = 8 * lane
+            let sign = 1i64 << (bits.to_i64() - 1)
+            let minimum = -sign
+            let maximum = sign - 1
+            let mask = (1i64 << bits.to_i64()) - 1
+            let values: [(i64, i64); 12] = [
+                (maximum, 1), (minimum, -1), (maximum, -1), (minimum, 1),
+                (minimum, maximum), (maximum, minimum), (7, -3), (-21, 67),
+                (minimum, minimum), (maximum, maximum), (0, 89), (12, 0),
+            ]
+            let forms: [(Vec<u8>, bool, bool, u64); 5] = [
+                ([0x66, 0x0f, 0x38, opcode, 0xca], false, false, right),                   // xmm1,xmm2
+                ([0x66, 0x0f, 0x38, opcode, 0xc9], false, true, right),                    // xmm1,xmm1
+                ([0x66, 0x0f, 0x38, opcode, 0x0e], true, false, right),                    // xmm1,[rsi]
+                ([0x66, 0x0f, 0x38, opcode, 0x4c, 0x8e, 0x21], true, false, right - 0x25), // xmm1,[rsi+rcx*4+0x21]
+                ([0x66, 0x0f, 0x38, opcode, 0x0d, 0xf7, 0x1f, 0, 0], true, false, right), // xmm1,[0x3000]
+            ]
+            for (instruction, memory, aliases, right_argument) in forms {
+                let bytes = instruction.clone()
+                bytes.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x0a,                   // movdqu [rdx],xmm1
+                    0xc4, 0xe3, 0x7d, 0x19, 0x4a, 0x10, 0x01, // vextractf128 [rdx+16],ymm1,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc8,             // movq rax,xmm1
+                    0xc3,
+                ])
+                let byte = gutted.model.Type.Integer { size: 1, signed: false }
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                        .{ name: "right", of: .Pointer(.Const(byte.clone())) },
+                        .{ name: "out", of: .Pointer(move byte) },
+                        .{ name: "index", of: .Integer { signed: false, size: 8 } },
+                    ],
+                })
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty()
+                    for sample in [0u64, 2, 4, 6, 8, 10] {
+                        let lhs = [0u64; 2]
+                        let rhs = [0u64; 2]
+                        let low = 0u64
+                        let high = 0u64
+                        let pairs_per_word = 32 / bits
+                        for i in 0u64..8 / lane {
+                            let a = values[(sample + i) % values.len()]
+                            let b = values[(sample + 5 + 3 * i) % values.len()]
+                            let word = i / pairs_per_word
+                            let at = 2 * bits * (i % pairs_per_word)
+                            lhs[word] |= (a.0 & mask).to_u64() << at | (a.1 & mask).to_u64() << (at + bits)
+                            rhs[word] |= (b.0 & mask).to_u64() << at | (b.1 & mask).to_u64() << (at + bits)
+                            let first = horizontal_fixture_pair(a, subtract, saturated, minimum, maximum)
+                            let second = horizontal_fixture_pair(if aliases { a } else { b }, subtract, saturated, minimum, maximum)
+                            low |= (first & mask).to_u64() << (bits * i)
+                            high |= (second & mask).to_u64() << (bits * i)
+                        }
+                        let registers = [
+                            (xmm1.offset, lhs[0]), (xmm1.offset + 8, lhs[1]),
+                            (xmm1.offset + 16, upper), (xmm1.offset + 24, ~upper),
+                            (xmm2.offset, rhs[0]), (xmm2.offset + 8, rhs[1]),
+                        ]
+                        let inputs = x86_vector_fixture_inputs(f, d.convention, [0, right_argument, out, 1], registers)
+                        let world = gutted.ir.World.new()
+                        world.trace_limit = 16
+                        world.store(right, 8, rhs[0])
+                        world.store(right + 8, 8, rhs[1])
+                        world.store(out - 1, 1, 0x76)
+                        world.store(out, 8, ~low)
+                        world.store(out + 8, 8, ~high)
+                        world.store(out + 16, 8, ~upper)
+                        world.store(out + 24, 8, upper)
+                        world.store(out + 32, 1, 0x67)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(low))
+                        assert world.load(out, 8) == low && world.load(out + 8, 8) == high
+                        assert world.load(out + 16, 8) == upper && world.load(out + 24, 8) == ~upper
+                        assert world.load(out - 1, 1) == 0x76 && world.load(out + 32, 1) == 0x67
+                        let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(0x1000)]
+                        assert !world.trace_overflow
+                        if memory {
+                            assert reads.len() == 1 && reads[0].address == right && reads[0].width == 16
+                            assert world.trace[0] == reads[0]
+                        } else { assert reads.is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -9,11 +9,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 54 | 47 |
-| [x86-64 instructions](#x86-64-instructions) | 10 | 15 |
+| [x86-64 instructions](#x86-64-instructions) | 10 | 16 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 14 |
 | [Intel macOS](#intel-macos) | 7 | 2 |
-| [ARM64 instructions](#arm64-instructions) | 9 | 14 |
+| [ARM64 instructions](#arm64-instructions) | 9 | 16 |
 | [Apple Silicon](#apple-silicon) | 7 | 6 |
 | [Linux ARM64](#linux-arm64) | 14 | 15 |
 | [Windows ARM64](#windows-arm64) | 7 | 11 |
@@ -200,10 +200,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | [Saturates mixed byte pairs through aliases and XMM loads](../../tools/decompile_x86_vpmaddubsw_tests.blood#L19) | VEX XMM and YMM register forms and XMM memory |
 | [divide-by-constant](features.tsv#L68) | [Recovers division by three from a decoded signed product and sign mask](../../core/decompile/x86_signed_high_sign_correction_machine_tests.blood#L3) | x86-64 register fixture |
 | [intrinsics-sse](features.tsv#L206) | [Rounds signed products and preserves the wrap at two minimum operands](../../tools/decompile_x86_rounded_word_product_tests.blood#L3) | Legacy SSSE3 XMM register and memory forms |
-| [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, rounded products and mismatched zero extension](../../core/decompile/x86_vex_high_product_tests.blood#L54) | VEX high product rule |
-| [intrinsics-avx](features.tsv#L208) | [Lifts high word products with aliases and independent 128-bit lanes](../../tools/decompile_x86_vpmul_high_tests.blood#L16) | VEX XMM and YMM register forms and XMM memory |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Declines wide memory, EVEX and mismatched zero extension](../../core/decompile/x86_vex_high_product_tests.blood#L56) | VEX high product rule |
+| [intrinsics-avx](features.tsv#L208) | [Lifts high word products with aliases, signed rounding and independent 128-bit lanes](../../tools/decompile_x86_vpmul_high_tests.blood#L18) | VEX XMM and YMM registers and XMM memory |
 | [inline-function](features.tsv#L165) | [Displays a proved two-register helper as unsigned arithmetic and preserves the call in IR](../../tools/decompile_inline_function_tests.blood#L70) | System V direct calls with simple arguments |
 | [inline-function](features.tsv#L165) | **Refused** [Keeps calls with untrusted bodies or effectful arguments](../../tools/decompile_inline_function_tests.blood#L139) | System V register-only helper proof |
+| [intrinsics-sse](features.tsv#L206) | [Combines adjacent lanes in operand order with wrapping or signed saturation](../../tools/decompile_x86_horizontal_tests.blood#L11) | Six legacy SSSE3 horizontal XMM forms |
+| [intrinsics-sse](features.tsv#L206) | **Refused** [Declines MMX, VEX and nearby operations in the legacy selector](../../core/decompile/x86_horizontal_tests.blood#L44) | SSSE3 horizontal arithmetic |
 
 ## Linux x86-64
 
@@ -395,6 +397,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [conditional-expressions](features.tsv#L93) | **Refused** [Keeps an increment arm as a conditional choice](../../core/decompile/aarch64_cond_negate_display_tests.blood#L68) | Conditional negation display rule |
 | [conditional-expressions](features.tsv#L93) | [Displays a full-width conditional XOR as a complement choice](../../core/decompile/aarch64_cond_invert_display_tests.blood#L3) | Proved Boolean mask and register operand |
 | [conditional-expressions](features.tsv#L93) | **Refused** [Retains a wide XOR when the predicate mask covers only the low word](../../core/decompile/aarch64_cond_invert_display_tests.blood#L52) | Partial mask exclusion |
+| [flags-to-comparisons](features.tsv#L56) | [Recovers a modular comparison from a gated CCMN zero test](../../core/decompile/aarch64_cond_compare_zero_sum_tests.blood#L3) | 32- and 64-bit register sums |
+| [flags-to-comparisons](features.tsv#L56) | **Refused** [Retains shared sums and comparisons with nonzero constants](../../core/decompile/aarch64_cond_compare_zero_sum_tests.blood#L57) | Conditional addition zero-test display |
+| [vector-lanes](features.tsv#L106) | [Rounds before narrowing each sum or difference and preserves untouched lanes](../../tools/decompile_arm64_rounded_high_tests.blood#L59) | RADDHN, RSUBHN and RSUBHN2 |
+| [vector-lanes](features.tsv#L106) | **Refused** [Leaves primitive, saturating and reserved neighbors separate](../../tools/decompile_arm64_rounded_high_tests.blood#L119) | Rounded high narrowing rules |
 
 ## Apple Silicon
 

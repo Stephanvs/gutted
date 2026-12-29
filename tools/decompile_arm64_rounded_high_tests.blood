@@ -1,0 +1,150 @@
+namespace gutted.tools.decompile
+
+priv fn aarch64_rounded_high_decode(p: gutted.processors.Processor, bytes: [u8], at: u64) -> gutted.pcode.Code {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_rounded_high_fixture(opcode: [u8; 4], half: u64) -> gutted.model.Program {
+    let bytes: Vec<u8> = [
+        0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+        0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+        0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+        0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+        0x82, 0x00, 0x67, 0x9e, // fmov d2,x4
+        0xa2, 0x1c, 0x18, 0x4e, // mov v2.d[1],x5
+    ]
+    for byte in opcode { bytes.push(byte) }
+    let result: Vec<u8> = if half == 0 { [0x00, 0x00, 0x66, 0x9e] } else { [0x00, 0x3c, 0x18, 0x4e] }
+    for byte in result { bytes.push(byte) }
+    for byte in [0xc0u8, 0x03, 0x5f, 0xd6] { bytes.push(byte) }
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0u64..6],
+    } }])
+}
+
+priv fn aarch64_rounded_high_inputs(f: gutted.ir.Function, convention: gutted.decompile.Convention, sample: [u64]) -> Vec<u64> {
+    [match input {
+        .Parameter(i) => sample[i],
+        .Register(offset) => if convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+        _ => 0u64,
+    } for input in f.inputs]
+}
+
+priv fn aarch64_rounded_high_reference(a: u64, b: u64, wide: u8, subtract: bool) -> u64 {
+    let bits = 4 * wide.to_u64()
+    let radix = 1u64 << bits
+    let mask = radix - 1
+    let packed = 0u64
+    for i in 0u64..8 / wide.to_u64() {
+        let start = 2 * bits * i
+        let a_low = (a >> start & mask).to_i64()
+        let b_low = (b >> start & mask).to_i64()
+        let a_high = (a >> (start + bits) & mask).to_i64()
+        let b_high = (b >> (start + bits) & mask).to_i64()
+        let low = if subtract { a_low - b_low } else { a_low + b_low }
+        let rounded = low + (radix / 2).to_i64()
+        let carry = if rounded < 0 { -1i64 } else { rounded / radix.to_i64() }
+        let high = if subtract { a_high - b_high } else { a_high + b_high }
+        packed |= ((high + carry).to_u64() & mask) << (i * bits)
+    }
+    packed
+}
+
+test "AArch64 rounded high narrowing preserves lane wraps and partial destinations" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = 0x1018u64
+        let cases: [(str, bool, bool, u8, u8); 3] = [
+            ("NEON_raddhn", false, false, 0x40, 0x2e),
+            ("NEON_rsubhn", true, false, 0x60, 0x2e),
+            ("NEON_rsubhn2", true, true, 0x60, 0x6e),
+        ]
+        for (name, subtract, upper, second, fourth) in cases {
+            for (wide, size_bits) in [(2u8, 0x20u8), (4, 0x60), (8, 0xa0)] {
+                for (left, right) in [(1u64, 2u64), (0, 2), (1, 0), (0, 0)] {
+                    let opcode: [u8; 4] = [(left << 5).to_u8(), second, size_bits | right.to_u8(), fourth]
+                    let code = aarch64_rounded_high_decode(p, opcode, at)
+                    let op = code.ops[0]
+                    let args = code.inputs(op)
+                    let output = p.register_named(if upper { "q0" } else { "d0" }) ?? fail NotFound {}
+                    assert op.opcode == .CallOther && args.len() == 5 && op.output == .Some(output)
+                    assert p.user_operation(args[0].offset) == .Some(name.clone())
+                    assert args[1] == output && p.register_named("q$left") == .Some(args[2]) && p.register_named("q$right") == .Some(args[3])
+                    assert args[4] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: wide.to_u64() }
+                    assert code.ops.len() == (if upper { 3 } else { 4 })
+                    for i in 1u64..code.ops.len() {
+                        let clear = code.ops[i]
+                        let target = gutted.pcode.Varnode { size: 8, offset: output.offset + output.size.to_u64() + 8 * (i - 1), ..output }
+                        let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
+                        assert clear.opcode == .Copy && clear.output == .Some(target) && code.inputs(clear) == [zero]
+                    }
+                    for half in 0u64..2 {
+                        let program = aarch64_rounded_high_fixture(opcode, half)
+                        let edge = 1u64 << (4 * wide.to_u64() - 1)
+                        let samples: [[u64; 6]; 3] = [
+                            [0xffff_1234_8900_0203, 0xabcd_fedc_08ff_1011, 0xf0f0_8001_0123_ffff, 0x0708_0506_0304_0102, 0x0123_4567_89ab_cdef, 0x8000_ffff_8000_ff7f],
+                            [std.u64.MAX, 0, std.u64.MAX, 0, 1, std.u64.MAX],
+                            [edge - 1, edge, edge, edge - 1, 0, edge + 1],
+                        ]
+                        for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                            let troubles: Vec<gutted.decompile.Trouble> = []
+                            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                            assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                            assert gutted.decompile.unmodeled_locations(f).is_empty()
+                            for sample in samples {
+                                let inputs = aarch64_rounded_high_inputs(f, d.convention, sample)
+                                let low = aarch64_rounded_high_reference(sample[2 * left], sample[2 * right], wide, subtract)
+                                let high = aarch64_rounded_high_reference(sample[2 * left + 1], sample[2 * right + 1], wide, subtract)
+                                let packed = low | (high << 32)
+                                let result: [u64; 2] = if upper { [sample[0], packed] } else { [packed, 0] }
+                                let world = gutted.ir.World.new()
+                                assert f.run(inputs, mut world, 32) == .Returned(.Some(result[half]))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 rounded high narrowing leaves primitive saturating and reserved neighbors separate" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = 0x1018u64
+        let invalid = gutted.processors.Instruction.new()
+        for opcode in [[0x20u8, 0x40, 0xe2, 0x2e], [0x20, 0x60, 0xe2, 0x6e]] {
+            assert (try p.decode(opcode, at, p.default_context(at), mut invalid)).is_err()
+        }
+
+        // RADDHN2 is already a primitive decoder sequence.
+        let primitive: [u8; 4] = [0x20, 0x40, 0x22, 0x6e]
+        let code = aarch64_rounded_high_decode(p, primitive, at)
+        assert code.ops[0].opcode == .IntAdd
+        let program = aarch64_rounded_high_fixture(primitive, 1)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+        let sample: [u64; 6] = [11, 0, 0x0000_ffff_0080_007f, 0x0080, 0, 0]
+        let inputs = aarch64_rounded_high_inputs(f, d.convention, sample)
+        let world = gutted.ir.World.new()
+        assert troubles.is_empty() && f.faults().is_empty()
+        assert f.run(inputs, mut world, 32) == .Returned(.Some(0x0000_0001_0000_0100u64))
+
+        // SQRSHRN may update QC and retains its named effect.
+        let saturating: [u8; 4] = [0x20, 0x9c, 0x08, 0x0f]
+        let saturating_program = aarch64_rounded_high_fixture(saturating, 0)
+        let saturating_troubles: Vec<gutted.decompile.Trouble> = []
+        let found = d.unmodeled(mut gutted.model.Lens.new(saturating_program), 0x1000, mut saturating_troubles) ?? fail NotFound {}
+        assert found.contains(gutted.ir.UnmodeledLocation { at, kind: .Named("NEON_sqrshrn") })
+    }
+}
