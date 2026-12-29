@@ -166,6 +166,7 @@ pub struct Machine {
     /// A completed leaf violated a checked floating ABI preservation rule.
     abi_problem: str = ""
     arm32_volatile_traffic: Vec<Arm32VolatileAccess> = []
+    arm32_literals: Map<u64, Arm32Literal> = Map.new()
 }
 
 priv fn in_memory(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: p.code_space(), size, offset } }
@@ -471,11 +472,110 @@ priv fn arm32_access(address: u64, size: u64, write: bool, parameters: [gutted.d
     true
 }
 
-priv fn arm32_trace_safe(world: gutted.ir.World, parameters: [gutted.decompile.CType], slots: [(u64, u64)]) -> bool {
+@derive(Copy)
+priv struct Arm32Literal { address: u64, opcode: u64, bits: u64 }
+
+priv fn arm32_word_bytes(bytes: [u8]) -> u64 {
+    bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24
+}
+
+/// The ARM encoding of a pre-indexed immediate word LDR from PC, with no writeback.
+priv fn arm32_literal_ldr(opcode: u64) -> bool {
+    opcode & 0x0F7F_0000 == 0x051F_0000 && opcode >> 28 != 15 && (opcode >> 12) & 15 != 15
+}
+
+priv fn arm32_literal_address(instruction: u64, opcode: u64) -> Option<u64> {
+    if instruction % 4 != 0 || instruction > std.u32.MAX.to_u64() - 8 { return .None }
+    let pc = instruction + 8
+    let offset = opcode & 0xFFF
+    let target = if opcode & 0x0080_0000 != 0 { pc + offset } else {
+        if offset > pc { return .None }
+        pc - offset
+    }
+    if target % 4 != 0 || target > std.u32.MAX.to_u64() - 3 { return .None }
+    .Some(target)
+}
+
+/// Literal words cannot share the checker's synthetic pointer or stack storage.
+priv fn arm32_literal_storage(address: u64) -> bool {
+    !(address >= BUFFERS && address < BUFFERS + BUFFER_COUNT * BUFFER ||
+        address >= STACK - 0x10000 && address < STACK + 16 * 8 || address == RETURN_TO)
+}
+
+/// A word must be present in exactly one image part and match even when it contains zero bytes.
+priv fn arm32_literal_image(image: [(u64, Vec<u8>)], address: u64, expected: [u8]) -> bool {
+    let found = false
+    for (first, bytes) in image {
+        if bytes.is_empty() { continue }
+        if first >= 0x1_0000_0000 || bytes.len() > 0x1_0000_0000 - first { return false }
+        let end = first + bytes.len()
+        if first >= address + 4 || end <= address { continue }
+        if found || first > address || end < address + 4 { return false }
+        let skip = address - first
+        if bytes[skip..skip + 4] != expected { return false }
+        found = true
+    }
+    found
+}
+
+/// Confirm a word in the loader's visible main-space mapping, in the file and in the image.
+priv fn arm32_mapped_word(program: gutted.model.Program, image: [(u64, Vec<u8>)], address: u64, code: bool) -> Option<u64> {
+    if !arm32_literal_storage(address) { return .None }
+    let at = gutted.model.Address.new(address)
+    let span = gutted.model.Extent.new(at, 4)?
+    let mapped = program.region_at(at)?
+    if program.layer(mapped.by).strength != .Loaded || !mapped.value.access.read || mapped.value.access.write ||
+        code && !mapped.value.access.execute || mapped.value.hex_pairs ||
+        !mapped.extent.contains(span.last()) || !program.fixups_in(span).is_empty() { return .None }
+    let skip = address - mapped.begins.offset()
+    let backed = mapped.value.backed_size(program.file.len())
+    if skip > backed || backed - skip < 4 { return .None }
+    for i in 0u64..4 {
+        let byte = at.space.at(address + i)
+        if program.import_at(byte).is_some() { return .None }
+        // A data, code or other cover is outside the unannotated pool model.
+        if !code && (program.cover_at(byte).is_some() ||
+            program.decode_range_at(byte) is .Some(range) && range.value.kind != .Data) { return .None }
+    }
+    let file = mapped.value.file_offset + skip
+    let bytes: [u8; 4] = [0; 4]
+    if program.read(at, mut bytes[..]) != 4 || bytes[..] != program.file[file..file + 4] ||
+        !arm32_literal_image(image, address, bytes[..]) { return .None }
+    .Some(arm32_word_bytes(bytes[..]))
+}
+
+priv fn arm32_literal_reads(
+    program: gutted.model.Program, image: [(u64, Vec<u8>)], instructions: [u64],
+) -> Option<Map<u64, Arm32Literal>> {
+    let literals: Map<u64, Arm32Literal> = Map.new()
+    let code: Set<u64> = Set.new()
+    for instruction in instructions { let _ = code.insert(instruction) }
+    let bytes: [u8; 4] = [0; 4]
+    for instruction in instructions {
+        if program.read(gutted.model.Address.new(instruction), mut bytes[..]) != 4 { return .None }
+        let opcode = arm32_word_bytes(bytes[..])
+        if !arm32_literal_ldr(opcode) { continue }
+        let address = arm32_literal_address(instruction, opcode)?
+        if code.contains(address) || arm32_mapped_word(program, image, instruction, true) != .Some(opcode) { return .None }
+        let bits = arm32_mapped_word(program, image, address, false)?
+        literals.insert(instruction, .{ address, opcode, bits })
+    }
+    .Some(move literals)
+}
+
+priv fn arm32_trace_safe(
+    world: gutted.ir.World, parameters: [gutted.decompile.CType], slots: [(u64, u64)],
+    literals: Map<u64, Arm32Literal> = Map.new(),
+) -> bool {
     !world.trace_overflow && !world.trace.any({ event =>
-        let size = event.width.to_u64()
-        let access: gutted.ir.MemoryAccess = if arm32_volatile_buffer(event.address, size, parameters) { .Volatile } else { .Ordinary }
-        event.access != access || !arm32_access(event.address, size, event.op is .Store, parameters, slots)
+        if event.instruction is .Some(at) && literals.lookup(at) is .Some(literal) {
+            event.op != .Load || event.access != .Ordinary || event.width != 4 ||
+                event.address != literal.address || event.value.low != literal.bits || event.value.high != 0
+        } else {
+            let size = event.width.to_u64()
+            let access: gutted.ir.MemoryAccess = if arm32_volatile_buffer(event.address, size, parameters) { .Volatile } else { .Ordinary }
+            event.access != access || !arm32_access(event.address, size, event.op is .Store, parameters, slots)
+        }
     })
 }
 
@@ -846,6 +946,16 @@ priv fn run_machine_value(
             },
             .Condition if arm32 => { m.abi_problem = "the A32 checker does not execute Thumb"; return .None },
             .DivisionByZero if arm32 => { m.abi_problem = "division by zero in an A32 input"; return .None },
+            .Watch { place, access } if arm32 && m.arm32_literals.lookup(m.e.program_counter()).is_some() => {
+                let at = m.e.program_counter()
+                let literal = m.arm32_literals.lookup(at) ?? return .None
+                let instruction = in_memory(p, at, 4)
+                if access != .Read || place != in_memory(p, literal.address, 4) ||
+                    m.e.state.get(instruction) != .Some(literal.opcode) || m.e.state.get(place) != .Some(literal.bits) {
+                    m.abi_problem = "the A32 literal access differs from the verified image"
+                    return .None
+                }
+            },
             .Limit if arm32 => { m.abi_problem = "the A32 instruction limit was reached"; return .None },
             .Watch { place, access } if arm32 => {
                 if !arm32_access(place.offset, place.size.to_u64(), access is .Write, parameters, physical_slots) {
@@ -1155,6 +1265,7 @@ pub fn check_function(
         checked.troubles.push(.{ at: address, what: "the A32 checker requires a validated processor and convention" })
         return checked
     }
+    let arm_literals: Map<u64, Arm32Literal> = Map.new()
     if arm32 {
         let declaration = lens.prototype_declaration_at(gutted.model.Address.new(address))
         if !(declaration is .Some((known, strength)) && strength is .Stated | .Debug | .Loaded && !known.variadic) {
@@ -1171,6 +1282,10 @@ pub fn check_function(
         }
         if subject.stages.is_empty() || !arm32_integer_code(p, decompiler.convention, program, subject.stages[0].1.instructions) {
             checked.troubles.push(.{ at: address, what: "the A32 checker cannot validate non-integer or undecodable instructions" })
+            return checked
+        }
+        arm_literals = arm32_literal_reads(program, image, subject.stages[0].1.instructions) ?? {
+            checked.troubles.push(.{ at: address, what: "the A32 checker cannot verify a read-only literal against the mapped image" })
             return checked
         }
     }
@@ -1215,6 +1330,7 @@ pub fn check_function(
         if program.prototype_at(gutted.model.Address.new(to)) is .Some(known) { blank.counted.insert(to, [gutted.decompile.size_of(parameter.of) for parameter in known.value.parameters]) }
     }
     let m = Machine.new(p, decompiler.convention.clone(), image)?
+    m.arm32_literals = move arm_literals
     m.e.replace_calls(targets.clone())
     m.e.set_breakpoints([to for to in targets if to != address])
     checked.good = [(stage.0.clone(), 0) for stage in subject.stages]
@@ -1266,7 +1382,7 @@ pub fn check_function(
                 detail = "expected ST0 $expected, got $outcome"
             } else {
                 let outcome = run_stage(subject.stages[at].1, m.convention, given, mut other, subject.parameters)
-                let within = (!arm32 || arm32_trace_safe(other, subject.parameters, arm_slots)) &&
+                let within = (!arm32 || arm32_trace_safe(other, subject.parameters, arm_slots, m.arm32_literals)) &&
                     (!sysv_bounded || sysv64_trace_safe(other, sysv64_stack(case), subject.parameters))
                 let volatile_same = !arm32 || arm32_volatile_trace(other, subject.parameters) == m.arm32_volatile_traffic
                 same = within && volatile_same && same_result(outcome, expected.low, mask, i386 || rv32 || arm32 || sysv_bounded)
