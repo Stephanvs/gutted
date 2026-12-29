@@ -1,0 +1,209 @@
+namespace gutted.decompile
+
+/// The low-bit ARM lowering reverses each input byte, then packs those bytes in reverse order.
+/// Return the 32-bit source word only when every byte and packing bit is accounted for.
+priv fn arm_rbit_reversed_word(
+    mut f: gutted.ir.Function, reversed: gutted.ir.ValueId, width: u8,
+    mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<gutted.ir.ValueId> {
+    if width != 4 || f.width(reversed) != 4 { return .None }
+    let leaves: Vec<gutted.ir.ValueId> = []
+    let inner_nodes = 0u8
+    if !arm_rbit_leaves(f, reversed, 0, mut inner_nodes, mut leaves, mut parts) ||
+        leaves.len() != 4 || inner_nodes != 3 { return .None }
+    let base: Option<gutted.ir.ValueId> = .None
+    let projected: Option<gutted.ir.ValueId> = .None
+    let group: Option<u64> = .None
+    let offsets: Set<u64> = Set.new()
+    for leaf in leaves {
+        let local: Vec<gutted.ir.ValueId> = []
+        let .Some((byte, output_shift)) = arm_rbit_pack(f, leaf, mut local) else { return .None }
+        let .Some((word, input_shift)) = arm_rbit_byte(f, byte, mut local) else { return .None }
+        if input_shift >= 8 * f.width(word).to_u64() || input_shift & 7 != 0 { return .None }
+        let total = input_shift + output_shift
+        if total != 24 && total != 56 { return .None }
+        // A byte wholly below bit 32 is the same before or after taking the low word.
+        let source = if f.width(word) == 4 && f.op(word) is .Truncate && f.args(word).len() == 1 && f.width(f.arg(word, 0)) == 8 {
+            if projected.is_none() { projected = .Some(word) }
+            f.arg(word, 0)
+        } else { word }
+        if base is .Some(known) && known != source { return .None }
+        base = .Some(source)
+        if group is .Some(known) && known != total { return .None }
+        group = .Some(total)
+        if !offsets.insert(input_shift) { return .None }
+        parts.append_copy(local)
+        parts.push(leaf)
+    }
+    let .Some(source) = base else { return .None }
+    let .Some(total) = group else { return .None }
+    let low = total == 24
+    if low {
+        if !offsets.contains(0) || !offsets.contains(8) || !offsets.contains(16) || !offsets.contains(24) { return .None }
+    } else if !offsets.contains(32) || !offsets.contains(40) || !offsets.contains(48) || !offsets.contains(56) { return .None }
+    if f.width(source) == 4 && low { return .Some(source) }
+    if f.width(source) != 8 { return .None }
+    let origin = f.values[reversed.index].origin
+    if low {
+        if projected.is_some() { return projected }
+        let projection = f.push(.Truncate, 4, [source], 0, origin)
+        parts.push(projection)
+        return .Some(projection)
+    }
+    let shift = f.push(.Constant, 8, [], 32, gutted.ir.NOWHERE)
+    let high = f.push(.Shr, 8, [source, shift], 0, origin)
+    let projection = f.push(.Truncate, 4, [high], 0, origin)
+    parts.push(shift)
+    parts.push(high)
+    parts.push(projection)
+    .Some(projection)
+}
+
+/// Flatten only the 4-byte ORs that combine packed reverse-byte lanes.
+priv fn arm_rbit_leaves(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, depth: u8, mut inner_nodes: u8,
+    mut leaves: Vec<gutted.ir.ValueId>, mut parts: Vec<gutted.ir.ValueId>,
+) -> bool {
+    if depth > 3 || f.width(id) != 4 { return false }
+    if f.op(id) == .Or {
+        if f.args(id).len() != 2 || inner_nodes >= 3 { return false }
+        inner_nodes += 1
+        parts.push(id)
+        arm_rbit_leaves(f, f.arg(id, 0), depth + 1, mut inner_nodes, mut leaves, mut parts) &&
+            arm_rbit_leaves(f, f.arg(id, 1), depth + 1, mut inner_nodes, mut leaves, mut parts)
+    } else if leaves.len() < 4 {
+        leaves.push(id)
+        true
+    } else { false }
+}
+
+/// The packed component and its output byte shift.
+priv fn arm_rbit_pack(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    let component = id
+    let shift = 0u64
+    if f.op(id) is .Mul | .Shl && f.args(id).len() == 2 {
+        let a = f.arg(id, 0)
+        let b = f.arg(id, 1)
+        let (word, amount) = if f.op(id) == .Mul && f.constant(a).is_some() { (b, a) } else { (a, b) }
+        shift = fixed_left_distance(f.op(id), f.constant(amount)?)?
+        if !(shift is 8 | 16 | 24) { return .None }
+        component = word
+        parts.push(id)
+        parts.push(amount)
+    }
+    if f.width(component) != 4 || f.op(component) != .ZeroExtend || f.args(component).len() != 1 { return .None }
+    let byte = f.arg(component, 0)
+    if f.width(byte) != 1 { return .None }
+    parts.push(component)
+    .Some((byte, shift))
+}
+
+/// Decode one byte assembled from its bits in reverse order.
+priv fn arm_rbit_byte(
+    f: gutted.ir.Function, reversed: gutted.ir.ValueId, mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    if f.width(reversed) != 1 { return .None }
+    let current = reversed
+    let bit = 7u64
+    let byte_source: Option<gutted.ir.ValueId> = .None
+    let source_shift = 0u64
+    while bit > 0 {
+        if f.op(current) != .Or || f.width(current) != 1 || f.args(current).len() != 2 { return .None }
+        let a = f.arg(current, 0)
+        let b = f.arg(current, 1)
+        let doubled = if arm_rbit_double(f, a) { a } else if arm_rbit_double(f, b) { b } else { return .None }
+        let source_bit = if doubled == a { b } else { a }
+        let .Some((source, at)) = arm_rbit_source_bit(f, source_bit, bit, mut parts) else { return .None }
+        let .Some(previous) = arm_rbit_double_input(f, doubled, mut parts) else { return .None }
+        if f.op(previous) == .Constant { return .None }
+        if bit == 7 { byte_source = .Some(source); source_shift = at }
+        else if byte_source != .Some(source) || source_shift != at { return .None }
+        parts.push(current)
+        bit -= 1
+        current = previous
+    }
+    let .Some((source, at)) = arm_rbit_bit_zero(f, current, mut parts) else { return .None }
+    if byte_source != .Some(source) || source_shift != at { return .None }
+    .Some((source, at))
+}
+
+priv fn arm_rbit_double(f: gutted.ir.Function, id: gutted.ir.ValueId) -> bool {
+    if f.width(id) != 1 || f.args(id).len() != 2 { return false }
+    if f.op(id) == .Mul { return f.constant(f.arg(id, 0)) == .Some(2) || f.constant(f.arg(id, 1)) == .Some(2) }
+    f.op(id) == .Shl && f.constant(f.arg(id, 1)) == .Some(1)
+}
+
+priv fn arm_rbit_double_input(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<gutted.ir.ValueId> {
+    parts.push(id)
+    if f.op(id) == .Mul {
+        let a = f.arg(id, 0)
+        let b = f.arg(id, 1)
+        let factor = if f.constant(a) == .Some(2) { a } else { b }
+        parts.push(factor)
+        .Some(if factor == a { b } else { a })
+    } else if f.op(id) == .Shl {
+        parts.push(f.arg(id, 1))
+        .Some(f.arg(id, 0))
+    } else { .None }
+}
+
+priv fn arm_rbit_source_bit(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, bit: u64,
+    mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    let shifted = if bit == 7 { id } else {
+        if f.op(id) != .And || f.width(id) != 1 { return .None }
+        let a = f.arg(id, 0)
+        let b = f.arg(id, 1)
+        let value = if f.constant(a) == .Some(1) { b } else if f.constant(b) == .Some(1) { a } else { return .None }
+        parts.push(if value == a { b } else { a })
+        parts.push(id)
+        value
+    }
+    arm_rbit_shifted_bit(f, shifted, bit, mut parts)
+}
+
+priv fn arm_rbit_bit_zero(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    if f.op(id) != .And || f.width(id) != 1 { return .None }
+    let a = f.arg(id, 0)
+    let b = f.arg(id, 1)
+    let source = if f.constant(a) == .Some(1) { b } else if f.constant(b) == .Some(1) { a } else { return .None }
+    parts.push(id)
+    parts.push(if source == a { b } else { a })
+    arm_rbit_source_byte(f, source, mut parts)
+}
+
+priv fn arm_rbit_shifted_bit(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, bit: u64,
+    mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    if f.op(id) != .Shr || f.width(id) != 1 || f.args(id).len() != 2 || f.constant(f.arg(id, 1)) != .Some(bit) { return .None }
+    let byte = f.arg(id, 0)
+    let .Some((source, offset)) = arm_rbit_source_byte(f, byte, mut parts) else { return .None }
+    parts.push(f.arg(id, 1))
+    parts.push(id)
+    .Some((source, offset))
+}
+
+priv fn arm_rbit_source_byte(
+    f: gutted.ir.Function, byte: gutted.ir.ValueId, mut parts: Vec<gutted.ir.ValueId>,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    if f.op(byte) != .Truncate || f.width(byte) != 1 { return .None }
+    let raw = f.arg(byte, 0)
+    let source = if f.op(raw) == .Shr {
+        if f.args(raw).len() != 2 { return .None }
+        let .Some(offset) = f.constant(f.arg(raw, 1)) else { return .None }
+        parts.push(raw)
+        parts.push(f.arg(raw, 1))
+        (f.arg(raw, 0), offset)
+    } else { (raw, 0u64) }
+    if !(f.width(source.0) is 4 | 8) { return .None }
+    parts.push(byte)
+    .Some(source)
+}

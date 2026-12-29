@@ -1,0 +1,176 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum ArmRbitVariant { Exact, WrongBit, WrongPack, OtherWord, Partial, DeepPacking, FarInputShift }
+
+priv fn arm_rbit_word(
+    mut f: gutted.ir.Function, input: gutted.ir.ValueId, variant: ArmRbitVariant,
+    products: bool, commute: bool, base_shift: u64 = 0, low_word: Option<gutted.ir.ValueId> = .None,
+) -> gutted.ir.ValueId {
+    let width = f.width(input)
+    let bytes = 4u64
+    let reversed_bytes: Vec<gutted.ir.ValueId> = []
+    let other = if variant is .OtherWord { f.input(.Register(8), width) } else { input }
+    for byte_index in 0u64..bytes {
+        let source_shift = base_shift + byte_index * 8
+        let base = if variant is .OtherWord && byte_index == 2 { other }
+            else if byte_index != 0 { low_word ?? input } else { input }
+        let amount = if variant is .FarInputShift && byte_index == 0 { std.u64.MAX } else { source_shift }
+        let source = if amount == 0 { base } else {
+            let distance = f.push(.Constant, f.width(base), [], amount, gutted.ir.NOWHERE)
+            let shifted = f.push(.Shr, f.width(base), [base, distance], 0, f.one_origin(0x100 + source_shift))
+            shifted
+        }
+        let byte = f.push(.Truncate, 1, [source], 0, f.one_origin(0x101 + source_shift))
+        let one = f.push(.Constant, 1, [], 1, gutted.ir.NOWHERE)
+        let two = f.push(.Constant, 1, [], 2, gutted.ir.NOWHERE)
+        let first_mask = if byte_index == 0 && variant is .WrongBit { f.push(.Constant, 1, [], 2, gutted.ir.NOWHERE) } else { one }
+        let first = f.push(.And, 1, [byte, first_mask], 0, f.one_origin(0x110 + source_shift))
+        let reversed = first
+        for bit in 1u64..8 {
+            if variant is .Partial && byte_index == 0 && bit == 7 { continue }
+            let amount = f.push(.Constant, 1, [], bit + if variant is .WrongBit && byte_index == 1 && bit == 3 { 1 } else { 0 }, gutted.ir.NOWHERE)
+            let shifted_bit = f.push(.Shr, 1, [byte, amount], 0, f.one_origin(0x120 + source_shift + bit))
+            let one_bit = if bit == 7 { shifted_bit } else { f.push(.And, 1, [shifted_bit, one], 0, f.one_origin(0x121 + source_shift + bit)) }
+            let doubled = if products {
+                f.push(.Mul, 1, [reversed, two], 0, f.one_origin(0x122 + source_shift + bit))
+            } else {
+                let one_shift = f.push(.Constant, 1, [], 1, gutted.ir.NOWHERE)
+                f.push(.Shl, 1, [reversed, one_shift], 0, f.one_origin(0x122 + source_shift + bit))
+            }
+            reversed = f.push(.Or, 1, if commute { [one_bit, doubled] } else { [doubled, one_bit] }, 0, f.one_origin(0x123 + source_shift + bit))
+        }
+        let extended = f.push(.ZeroExtend, 4, [reversed], 0, f.one_origin(0x130 + source_shift))
+        let output_shift = 24 - byte_index * 8
+        let packed = if output_shift == 0 { extended } else {
+            let amount = f.push(.Constant, 4, [], if variant is .WrongPack && byte_index == 0 { output_shift - 8 } else { output_shift }, gutted.ir.NOWHERE)
+            if products {
+                let factor = f.push(.Constant, 4, [], 1u64 << if variant is .WrongPack && byte_index == 0 { output_shift - 8 } else { output_shift }, gutted.ir.NOWHERE)
+                f.push(.Mul, 4, if commute { [factor, extended] } else { [extended, factor] }, 0, f.one_origin(0x140 + source_shift))
+            } else { f.push(.Shl, 4, [extended, amount], 0, f.one_origin(0x140 + source_shift)) }
+        }
+        reversed_bytes.push(packed)
+    }
+    let pieces = reversed_bytes
+    let result = pieces[0]
+    for piece in pieces[1..] { result = f.push(.Or, 4, if commute { [piece, result] } else { [result, piece] }, 0, f.one_origin(0x190)) }
+    if variant is .DeepPacking {
+        let zero = f.push(.Constant, 4, [], 0, gutted.ir.NOWHERE)
+        result = f.push(.Or, 4, [result, zero], 0, f.one_origin(0x1e0))
+    }
+    result
+}
+
+priv fn arm_rbit_fixture(width: u8, variant: ArmRbitVariant, products: bool, commute: bool) -> (gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x100)
+    let input = f.input(.Register(0), width)
+    let word = arm_rbit_word(mut f, input, variant, products, commute)
+    let count = f.push(.LeadingZeros, 4, [word], 0, f.one_origin(0x1f0))
+    f.blocks.push(.{ end: .Return { value: .Some(count) } })
+    assert f.faults() == []
+    (move f, input, count)
+}
+
+test "ARM bit-by-bit RBIT then CLZ folds to width-4 CTZ" {
+    for width in [4u8] {
+        for products in [true, false] {
+            for commute in [true, false] {
+                let (f, input, count) = arm_rbit_fixture(width, .Exact, products, commute)
+                let original = f.clone()
+                assert recover_trailing_reverse(mut f)
+                assert !recover_trailing_reverse(mut f)
+                assert f.op(count) == .TrailingZeros && f.width(count) == 4 && f.args(count) == [input]
+                let origins = f.addresses(f.values[count.index].origin)
+                assert origins.contains(0x1f0) && origins.contains(0x110) && origins.contains(0x140) && origins.contains(0x190)
+                let world = gutted.ir.World.new()
+                let cases = [0u64, 1, 2, 0x80000000, 0xffff_ffff, 0x5555_5555, 0x8000_0001]
+                for value in cases {
+                    assert original.run([value], mut world, 1) == .Returned(.Some(if value == 0 { 32 } else { value.trailing_zeros() }))
+                    assert f.run([value], mut world, 1) == .Returned(.Some(if value == 0 { 32 } else { value.trailing_zeros() }))
+                }
+                for bit in 0u64..32 { assert f.run([1u64 << bit], mut world, 1) == .Returned(.Some(bit)) }
+            }
+        }
+    }
+}
+
+test "ARM RBIT recognition rejects altered bits, packing offsets and operands" {
+    for variant in [ArmRbitVariant.WrongBit, .WrongPack, .OtherWord, .Partial, .DeepPacking] {
+        let (f, _, count) = arm_rbit_fixture(4, variant, true, false)
+        assert !recover_trailing_reverse(mut f)
+        assert f.op(count) == .LeadingZeros
+    }
+}
+
+test "ARM RBIT accepts a pre-extracted high 32-bit word" {
+    let f = gutted.ir.Function.new(0x100)
+    let input = f.input(.Register(0), 8)
+    let shift = f.push(.Constant, 8, [], 32, gutted.ir.NOWHERE)
+    let high_bits = f.push(.Shr, 8, [input, shift], 0, f.one_origin(0x200))
+    let high_word = f.push(.Truncate, 4, [high_bits], 0, f.one_origin(0x201))
+    let reversed = arm_rbit_word(mut f, high_word, .Exact, true, false)
+    let count = f.push(.LeadingZeros, 4, [reversed], 0, f.one_origin(0x1f0))
+    f.blocks.push(.{ end: .Return { value: .Some(count) } })
+    let original = f.clone()
+    assert f.faults() == []
+    assert recover_trailing_reverse(mut f)
+    assert !recover_trailing_reverse(mut f)
+    assert f.op(count) == .TrailingZeros && f.arg(count, 0) == high_word
+    let world = gutted.ir.World.new()
+    for value in [0u64, 1, 0x0000_0001_0000_0000, 0x8000_0000_0000_0000, std.u64.MAX] {
+        let high = (value >> 32) & 0xffff_ffff
+        let expected = if high == 0 { 32 } else { high.trailing_zeros() }
+        assert original.run([value], mut world, 1) == .Returned(.Some(expected))
+        assert f.run([value], mut world, 1) == .Returned(.Some(expected))
+    }
+}
+
+test "ARM RBIT low and high 32-bit words retain independent CTZ widths" {
+    let f = gutted.ir.Function.new(0x100)
+    let input = f.input(.Register(0), 8)
+    let reversed_low = arm_rbit_word(mut f, input, .Exact, true, false, 0)
+    let reversed_high = arm_rbit_word(mut f, input, .Exact, true, false, 32)
+    let low_count = f.push(.LeadingZeros, 4, [reversed_low], 0, f.one_origin(0x1f0))
+    let high_count = f.push(.LeadingZeros, 4, [reversed_high], 0, f.one_origin(0x1f4))
+    let result = f.push(.Add, 4, [low_count, high_count], 0, f.one_origin(0x1f8))
+    f.blocks.push(.{ end: .Return { value: .Some(result) } })
+    let original = f.clone()
+    assert recover_trailing_reverse(mut f)
+    assert !recover_trailing_reverse(mut f)
+    let low = f.arg(low_count, 0)
+    let high = f.arg(high_count, 0)
+    assert f.op(low_count) == .TrailingZeros && f.width(low_count) == 4 && f.width(low) == 4
+    assert f.op(high_count) == .TrailingZeros && f.width(high_count) == 4 && f.width(high) == 4
+    assert f.op(low) == .Truncate && f.arg(low, 0) == input
+    assert f.op(high) == .Truncate && f.op(f.arg(high, 0)) == .Shr
+    assert f.arg(f.arg(high, 0), 0) == input && f.constant(f.arg(f.arg(high, 0), 1)) == .Some(32)
+    let world = gutted.ir.World.new()
+    for value in [0u64, 1, 0x0000_0001_0000_0000, 0x8000_0000_0000_0000, std.u64.MAX] {
+        assert f.run([value], mut world, 1) == original.run([value], mut world, 1)
+    }
+}
+
+test "ARM RBIT recognizes the low byte of a pair alongside bytes of its narrowed word" {
+    let f = gutted.ir.Function.new(0x100)
+    let input = f.input(.Register(0), 8)
+    let low = f.push(.Truncate, 4, [input], 0, f.one_origin(0x200))
+    let reversed = arm_rbit_word(mut f, input, .Exact, true, false, 0, .Some(low))
+    let count = f.push(.LeadingZeros, 4, [reversed], 0, f.one_origin(0x1f0))
+    f.blocks.push(.{ end: .Return { value: .Some(count) } })
+    let original = f.clone()
+    assert f.faults() == [] && recover_trailing_reverse(mut f)
+    assert f.op(count) == .TrailingZeros && f.arg(count, 0) == low
+    let world = gutted.ir.World.new()
+    for bit in 0u64..64 {
+        let expected = if bit < 32 { bit } else { 32 }
+        let value = 1u64 << bit
+        assert f.run([value], mut world, 1) == .Returned(.Some(expected))
+        assert original.run([value], mut world, 1) == .Returned(.Some(expected))
+    }
+}
+
+test "ARM RBIT rejects an input shift beyond the word before adding the output shift" {
+    let (f, _, count) = arm_rbit_fixture(8, .FarInputShift, true, false)
+    assert !recover_trailing_reverse(mut f)
+    assert f.op(count) == .LeadingZeros
+}
