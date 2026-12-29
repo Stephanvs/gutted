@@ -8,7 +8,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 46 | 33 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 46 | 36 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 13 |
 | [Linux x86-64](#linux-x86-64) | 23 | 17 |
 | [Windows x64](#windows-x64) | 10 | 14 |
@@ -119,6 +119,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [split-combined-fields](features.tsv#L134) | **Refused** [Declines unsafe or ambiguous wide scalar stores](../../core/decompile/split_scalar_fields_tests.blood#L90) | Checked layout and effect guards |
 | [split-combined-elements](features.tsv#L135) | [Splits opted-in array stores while retaining order and origins](../../core/decompile/split_array_store_tests.blood#L3) | Checked typed array range in the C view |
 | [split-combined-elements](features.tsv#L135) | **Refused** [Rejects padding, uncertain bounds and qualified effects](../../core/decompile/split_array_store_tests.blood#L70) | Array element split guards |
+| [divide-by-constant](features.tsv#L68) | [Recovers signed constant division from a high product and sign correction](../../core/ir/signed_high_sign_correction_tests.blood#L27) | Full 64-bit dividend and proved divisor |
+| [divide-by-constant](features.tsv#L68) | **Refused** [Retains arithmetic when the correction or multiplier cannot prove a divisor](../../core/ir/signed_high_sign_correction_tests.blood#L52) | Signed high product rule |
+| [switch-from-comparisons](features.tsv#L189) | [Groups consecutive bounded tests and preserves per-edge inputs](../../core/decompile/switch_range_chain_tests.blood#L93) | One selector with an agreed default |
+| [switch-from-comparisons](features.tsv#L189) | **Refused** [Declines conflicting ranges, effects and defaults](../../core/decompile/switch_range_chain_tests.blood#L127) | Consecutive range dispatch |
+| [offset-references](features.tsv#L141) | [Links an interior address to the global and its scalar record member](../../core/decompile/global_record_members_tests.blood#L29) | Authoritative struct with natural layout |
+| [offset-references](features.tsv#L141) | **Refused** [Leaves addresses numeric for conflicting or unsupported record layouts](../../core/decompile/global_record_members_tests.blood#L79) | Global member address proof |
 
 ## x86-64 instructions
 
@@ -164,6 +170,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-sse](features.tsv#L206) | [Preserves independent signed and unsigned high word products](../../tools/decompile_x86_high_word_product_tests.blood#L8) | Legacy SSE2 XMM forms |
 | [intrinsics-sse](features.tsv#L206) | **Refused** [Declines incompatible high word product encodings](../../core/decompile/x86_packed_high_product_tests.blood#L43) | Legacy selector rule |
 | [intrinsics-avx](features.tsv#L208) | [Saturates mixed byte pairs through aliases and XMM loads](../../tools/decompile_x86_vpmaddubsw_tests.blood#L19) | VEX XMM and YMM register forms and XMM memory |
+| [divide-by-constant](features.tsv#L68) | [Recovers division by three from a decoded signed product and sign mask](../../core/decompile/x86_signed_high_sign_correction_machine_tests.blood#L3) | x86-64 register fixture |
 
 ## Linux x86-64
 

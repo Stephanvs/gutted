@@ -1,0 +1,146 @@
+namespace gutted.ir
+
+@derive(Copy, Eq)
+priv enum SignedHighCorrectionForm { Exact, BadMagic, WrongSource, UnsignedHigh, LogicalMain, TruncatedHigh, ShortSign, Unknown }
+
+priv fn signed_high_correction_fixture(divisor: u64, form: SignedHighCorrectionForm) -> (Function, ValueId) {
+    let f = Function.new(32)
+    let x = if form is .Unknown { f.push(.Unknown, 8, [], 0, f.one_origin(0x08)) } else { f.input(.Parameter(0), 8) }
+    if !(form is .Unknown) { f.values[x.index].origin = f.one_origin(0x08) }
+    let y = if form is .WrongSource { f.input(.Parameter(1), 8) } else { x }
+    let magic = if divisor == 3 { 0x5555_5555_5555_5556u64 } else { 0x4924_9249_2492_4925u64 }
+    let literal = f.literal(8, if form is .BadMagic { magic + 1 } else { magic }, f.one_origin(0x10))
+    let product = f.push(if form is .UnsignedHigh { .MulHigh } else { .SignedMulHigh }, 8, [x, literal], 0, f.one_origin(0x14))
+    let high = if form is .TruncatedHigh {
+        let small = f.push(.Truncate, 4, [product], 0, NOWHERE)
+        f.push(.SignExtend, 8, [small], 0, NOWHERE)
+    } else { product }
+    let count = f.literal(8, if divisor == 3 { 0 } else { 1 }, f.one_origin(0x18))
+    let main = if divisor == 3 { high } else { f.push(if form is .LogicalMain { .Shr } else { .Sar }, 8, [high, count], 0, f.one_origin(0x1c)) }
+    let sign_count = f.literal(8, if form is .ShortSign { 62 } else { 63 }, f.one_origin(0x20))
+    let sign = f.push(.Sar, 8, [y, sign_count], 0, f.one_origin(0x24))
+    let result = f.push(.Sub, 8, [main, sign], 0, f.one_origin(0x28))
+    f.blocks.push(.{ end: .Return { value: .Some(result) } })
+    (move f, result)
+}
+
+test "signed high product minus input sign mask recovers constant division" {
+    let rules = Rules.new(true)?
+    for divisor in [3u64, 7] {
+        let (f, _) = signed_high_correction_fixture(divisor, .Exact)
+        let baseline = f.clone().normalize(rules)
+        assert baseline.op(result_of(baseline)?) == .Sub
+        let reduced = f.clone().simplify(rules)
+        let stable = reduced.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == [] && stable.faults() == []
+        let id = result_of(reduced)?
+        assert reduced.op(id) == .SignedDiv && reduced.width(id) == 8 && reduced.constant(reduced.arg(id, 1)) == .Some(divisor)
+        assert reduced.addresses(reduced.values[reduced.arg(id, 0).index].origin) == [0x08]
+        let origins = reduced.addresses(reduced.values[id.index].origin)
+        for at in [0x10u64, 0x14, 0x20, 0x24, 0x28] { assert origins.contains(at) }
+        if divisor == 7 { assert origins.contains(0x18) && origins.contains(0x1c) }
+        assert stable.op(result_of(stable)?) == .SignedDiv && stable.values.len() == reduced.values.len()
+        let world = World.new()
+        for n in [0u64, 1, divisor - 1, divisor, divisor + 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0x8000_0000_0000_0001, std.u64.MAX] {
+            let expected = fold(.SignedDiv, 8, 8, n, divisor, 0) ?? fail NotFound {}
+            assert f.run([n], mut world, 1) == .Returned(.Some(expected))
+            assert reduced.run([n], mut world, 1) == .Returned(.Some(expected))
+        }
+    }
+}
+
+test "signed high sign correction rejects nearby wrong expressions" {
+    let rules = Rules.new(true)?
+    for form in [SignedHighCorrectionForm.BadMagic, .WrongSource, .UnsignedHigh, .LogicalMain, .TruncatedHigh, .ShortSign, .Unknown] {
+        let divisor = if form is .LogicalMain { 7u64 } else { 3u64 }
+        let (f, root) = signed_high_correction_fixture(divisor, form)
+        signed_high_sign_correction(mut f)
+        assert f.settled(root) == root
+        let reduced = f.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == []
+        let world = World.new()
+        for n in [0u64, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, std.u64.MAX] {
+            assert reduced.run([n, 123], mut world, 1) == f.run([n, 123], mut world, 1)
+        }
+        if form is .BadMagic {
+            let minimum = 0x8000_0000_0000_0000u64
+            let expected = fold(.SignedDiv, 8, 8, minimum, 3, 0) ?? fail NotFound {}
+            assert f.run([minimum], mut world, 1) != .Returned(.Some(expected))
+        }
+    }
+}
+
+test "signed high sign correction keeps volatile inputs ordered" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let x = f.push(.Load, 8, [address], 0, f.one_origin(0x30))
+    let seven = f.literal(8, 7, NOWHERE)
+    let store = f.push(.Store, 0, [address, seven], 0, f.one_origin(0x34))
+    for effect in [x, store] { f.mark_volatile(effect) }
+    let magic = f.literal(8, 0x5555_5555_5555_5556, NOWHERE)
+    let high = f.push(.SignedMulHigh, 8, [x, magic], 0, NOWHERE)
+    let top = f.literal(8, 63, NOWHERE)
+    let sign = f.push(.Sar, 8, [x, top], 0, NOWHERE)
+    let root = f.push(.Sub, 8, [high, sign], 0, NOWHERE)
+    f.blocks.push(.{ effects: [x, store], end: .Return { value: .Some(root) } })
+    let reduced = f.clone().simplify(Rules.new(true)?)
+    assert f.faults() == [] && reduced.faults() == []
+    let id = result_of(reduced)?
+    assert reduced.op(id) == .SignedDiv && reduced.arg(id, 0) == reduced.blocks[0].effects[0]
+    let before = World.new()
+    let after = World.new()
+    before.trace_limit = 2
+    after.trace_limit = 2
+    before.store(16, 8, 0xffff_ffff_ffff_fff7)
+    after.store(16, 8, 0xffff_ffff_ffff_fff7)
+    assert f.run([16], mut before, 1) == .Returned(.Some(0xffff_ffff_ffff_fffd))
+    assert reduced.run([16], mut after, 1) == .Returned(.Some(0xffff_ffff_ffff_fffd))
+    assert before.trace == after.trace && after.trace.len() == 2 && !after.trace_overflow
+    assert [event.instruction for event in after.trace] == [.Some(0x30u64), .Some(0x34)]
+}
+
+test "signed high sign correction leaves shared high products alone" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let x = f.input(.Parameter(1), 8)
+    let magic = f.literal(8, 0x5555_5555_5555_5556, NOWHERE)
+    let high = f.push(.SignedMulHigh, 8, [x, magic], 0, f.one_origin(0x10))
+    let store = f.push(.Store, 0, [address, high], 0, f.one_origin(0x14))
+    f.mark_volatile(store)
+    let top = f.literal(8, 63, NOWHERE)
+    let sign = f.push(.Sar, 8, [x, top], 0, f.one_origin(0x18))
+    let root = f.push(.Sub, 8, [high, sign], 0, f.one_origin(0x1c))
+    f.blocks.push(.{ effects: [store], end: .Return { value: .Some(root) } })
+    assert f.faults() == []
+    signed_high_sign_correction(mut f)
+    assert f.settled(root) == root && f.addresses(f.values[high.index].origin) == [0x10]
+    let reduced = f.clone().simplify(Rules.new(true)?)
+    assert reduced.faults() == []
+    let before = World.new()
+    let after = World.new()
+    before.trace_limit = 1
+    after.trace_limit = 1
+    assert f.run([16, 9], mut before, 1) == .Returned(.Some(3))
+    assert reduced.run([16, 9], mut after, 1) == .Returned(.Some(3))
+    assert before.trace == after.trace && after.trace.len() == 1 && !after.trace_overflow
+}
+
+test "signed high sign correction declines other widths" {
+    let f = Function.new(0)
+    let x = f.input(.Parameter(0), 4)
+    let magic = f.literal(4, 0x5555_5556, NOWHERE)
+    let high = f.push(.SignedMulHigh, 4, [x, magic], 0, NOWHERE)
+    let count = f.literal(4, 31, NOWHERE)
+    let sign = f.push(.Sar, 4, [x, count], 0, NOWHERE)
+    let root = f.push(.Sub, 4, [high, sign], 0, NOWHERE)
+    f.blocks.push(.{ end: .Return { value: .Some(root) } })
+    assert f.faults() == []
+    signed_high_sign_correction(mut f)
+    assert f.settled(root) == root
+    let reduced = f.clone().simplify(Rules.new(true)?)
+    assert reduced.faults() == []
+    let world = World.new()
+    for n in [0u64, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+        assert reduced.run([n], mut world, 1) == f.run([n], mut world, 1)
+    }
+}
