@@ -1,0 +1,90 @@
+namespace gutted.tools.decompile
+
+priv fn pshufb_reference_word(data: [u64], controls: u64, word: u64) -> u64 {
+    let result = 0u64
+    let lane = word & ~1u64
+    for i in 0u64..8 {
+        let control = controls >> (8 * i) & 0xff
+        if control & 0x80 == 0 {
+            let index = control & 0x0f
+            let byte = data[lane + index / 8] >> (8 * (index % 8)) & 0xff
+            result |= byte << (8 * i)
+        }
+    }
+    result
+}
+
+test "x86-64 VPSHUFB selects bytes within each lane, including aliased register operands and one XMM memory read" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let offsets: Vec<u64> = []
+        for i in 0u64..3 {
+            let register = opened.processor.register_named("YMM$i") ?? fail NotFound {}
+            offsets.push(register.offset)
+        }
+        let forms: [([u8], u64, u64, Option<u64>); 11] = [
+            (b"\xc4\xe2\x71\x00\xc2", 2, 1, .Some(2)), // xmm0,xmm1,xmm2
+            (b"\xc4\xe2\x79\x00\xc2", 2, 0, .Some(2)), // xmm0,xmm0,xmm2
+            (b"\xc4\xe2\x71\x00\xc0", 2, 1, .Some(0)), // xmm0,xmm1,xmm0
+            (b"\xc4\xe2\x79\x00\xc0", 2, 0, .Some(0)), // xmm0,xmm0,xmm0
+            (b"\xc4\xe2\x75\x00\xc2", 4, 1, .Some(2)), // ymm0,ymm1,ymm2
+            (b"\xc4\xe2\x7d\x00\xc2", 4, 0, .Some(2)), // ymm0,ymm0,ymm2
+            (b"\xc4\xe2\x75\x00\xc0", 4, 1, .Some(0)), // ymm0,ymm1,ymm0
+            (b"\xc4\xe2\x7d\x00\xc0", 4, 0, .Some(0)), // ymm0,ymm0,ymm0
+            (b"\xc4\xe2\x71\x00\x46\x08", 2, 1, .None), // xmm0,xmm1,[rsi+8]
+            (b"\xc4\xe2\x79\x00\x46\x08", 2, 0, .None), // xmm0,xmm0,[rsi+8]
+            (b"\xc4\xe2\x71\x00\x05\xff\x1f\0\0", 2, 1, .None), // xmm0,xmm1,[0x3008]
+        ]
+        let words: [[u64; 4]; 3] = [
+            [0x760e_2081_4902_3e07, 0x0983_008f_0d04_0b01, 0x015c_0f6f_8008_0800, 0x0e70_057b_0203_8104],
+            [0x2817_1605_1403_4201, 0x2fc0_bdae_1bfa_9988, 0x7776_7574_7372_7170, 0xcfce_cdcc_cbca_c9c8],
+            [0x7f08_8707_7080_1100, 0x0f07_080f_0f00_ff30, 0x010f_008f_0210_1708, 0x3f08_e002_0b8d_0201],
+        ]
+        let registers: Vec<(u64, u64)> = []
+        for r in 0u64..3 {
+            for i in 0u64..4 { registers.push((offsets[r] + 8 * i, words[r][i])) }
+        }
+        let (base, control_address, out) = (0x3000u64, 0x3008u64, 0x4000u64)
+        for (instruction, groups, left, right) in forms {
+            let bytes = instruction.to_vec()
+            bytes.append_copy([
+                0xf3, 0x0f, 0x7f, 0x02,                   // movdqu [rdx],xmm0
+                0xc4, 0xe3, 0x7d, 0x19, 0x42, 0x10, 0x01, // vextractf128 [rdx+16],ymm0,1
+                0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,        // movq rax,xmm0 and ret
+            ])
+            let program = wide_x86_fragment(move bytes, .{
+                result: .Integer { signed: false, size: 8 },
+                parameters: [
+                    .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                    .{ name: "control", of: .Pointer(.Void) },
+                    .{ name: "out", of: .Pointer(.Void) },
+                ],
+            })
+            let controls = words[right ?? 2]
+            let expected: Vec<u64> = [if i < groups { pshufb_reference_word(words[left], controls[i], i) } else { 0 } for i in 0u64..4]
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                for target in [out, control_address] {
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 8
+                    for i in 0u64..4 { world.store(target + 8 * i, 8, std.u64.MAX) }
+                    world.store(control_address, 8, controls[0])
+                    world.store(control_address + 8, 8, controls[1])
+                    let inputs = x86_vector_fixture_inputs(f, d.convention, [0, base, target], registers)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                    assert [world.load(target + 8 * i, 8) for i in 0u64..4] == expected
+                    let events = [event for event in world.trace if event.instruction == .Some(0x1000)]
+                    assert !world.trace_overflow
+                    if right.is_none() {
+                        assert events.len() == 1 && events[0].op == .Load && events[0].address == control_address && events[0].width == 16
+                        assert events[0].value == gutted.ir.Word { low: controls[0], high: controls[1] }
+                        assert world.trace[0] == events[0]
+                    } else { assert events.is_empty() }
+                }
+            }
+        }
+    }
+}

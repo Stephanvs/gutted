@@ -206,7 +206,7 @@ For AArch64 [conditional comparisons](../../core/decompile/aarch64_cond_compare_
 
 AArch64 [`CINC`](../../core/decompile/aarch64_cond_increment_tests.blood), [`CINV`](../../core/decompile/aarch64_cond_invert_tests.blood) and [`CNEG`](../../core/decompile/aarch64_cond_negate_tests.blood) respectively increment, complement or negate a register when the condition holds. The result wraps at 32 or 64 bits and preserves the flags.
 
-In [NEON `SDOT` and `UDOT`](../../tools/decompile_arm64_dot_tests.blood), each group of four byte products contributes to its own 32-bit accumulator. The indexed forms reuse one group of four source bytes across all result lanes, even when the source and destination overlap. Indexed bfloat and mixed signedness operations still produce warnings.
+In [NEON `SDOT` and `UDOT`](../../tools/decompile_arm64_dot_tests.blood), each group of four byte products contributes to its own 32-bit accumulator. The indexed forms reuse one group of four source bytes across all result lanes, even when the source and destination overlap. Indexed `SUDOT` treats the first source as signed and the selected bytes as unsigned. Indexed `USDOT` reverses those roles. Bfloat and full-register `USDOT` operations still produce warnings.
 
 On Linux, Windows and Intel macOS, [scalar SSE and AVX arithmetic](../../tools/decompile_x64_scalar_arithmetic_tests.blood) can appear as plain C. For example, both `ADDSD xmm0, xmm1` and `VADDSD xmm0, xmm0, xmm1` can produce `return a + b;` for two `double` arguments.
 
@@ -214,7 +214,7 @@ On x86-64, legacy SSE2 [`PSADBW`](../../tools/decompile_psadbw_x86_tests.blood) 
 
 [`VPSADBW`](../../tools/decompile_vpsadbw_x86_tests.blood) computes two sums for XMM and four for YMM, then clears the unused upper words. [`PMOVMSKB` and `VPMOVMSKB`](../../tools/decompile_pmovmskb_x86_tests.blood) collect the high bit of each byte in order. A [packed byte comparison followed by a mask and bit scan](../../tools/decompile_x86_byte_scan_tests.blood) can find the first matching byte. [`VPCMPGTB`](../../tools/decompile_vpcmpgtb_x86_tests.blood) compares signed bytes, so `0x7f` is greater than `0x80`.
 
-The [AVX immediate shuffles](../../tools/decompile_avx_shuffle_tests.blood) preserve the original source lanes when the destination aliases the source. The 128-bit memory form reads 16 bytes once. AVX2 register forms shuffle each 128-bit half of a YMM register independently. The 32-byte memory forms of the sums, byte comparisons and shuffles remain unmodeled.
+The [AVX immediate shuffles](../../tools/decompile_avx_shuffle_tests.blood) preserve the original source lanes when the destination aliases the source. The 128-bit memory form reads 16 bytes once. AVX2 register forms shuffle each 128-bit half of a YMM register independently. [`VPSHUFB`](../../tools/decompile_vpshufb_x86_tests.blood) uses the low four bits of each control byte to select a byte from the same 128-bit lane. A set high bit produces zero. The 32-byte memory forms of the sums, byte comparisons and shuffles remain unmodeled.
 
 When A32 loads masks from a literal pool, the C view can use the values of immutable file-backed words. The IR retains the loads. The machine checker verifies each PC-relative word load against its instruction, effective address and bytes in the file and mapped image.
 
