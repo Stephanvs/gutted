@@ -8,20 +8,18 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared) | 20 | 5 |
-| [x86-64 instructions](#x86-64) | 5 | 4 |
-| [Linux x86-64](#linux-x86_64) | 14 | 1 |
-| [Windows x64](#windows-x86_64) | 6 | 3 |
-| [Intel macOS](#macos-x86_64) | 4 | 0 |
-| [ARM64 instructions](#arm64) | 5 | 2 |
-| [Apple Silicon](#macos-arm64) | 7 | 0 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 20 | 5 |
+| [x86-64 instructions](#x86-64-instructions) | 5 | 4 |
+| [Linux x86-64](#linux-x86-64) | 14 | 1 |
+| [Windows x64](#windows-x64) | 6 | 3 |
+| [Intel macOS](#intel-macos) | 4 | 0 |
+| [ARM64 instructions](#arm64-instructions) | 5 | 2 |
+| [Apple Silicon](#apple-silicon) | 7 | 0 |
 | [Linux ARM64](#linux-arm64) | 11 | 2 |
 | [Windows ARM64](#windows-arm64) | 5 | 3 |
-| [Linux i386](#linux-x86) | 8 | 2 |
-| [Windows x86 (32-bit)](#windows-x86) | 2 | 3 |
+| [Linux i386](#linux-i386) | 8 | 2 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 3 |
 | [Linux ARM32](#linux-arm32) | 7 | 0 |
-
-<a id="shared"></a>
 
 ## Shared analysis and rendering
 
@@ -53,8 +51,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [loops](features.tsv#L175) | **Refused** [Keeps a jump that must run a final store before the loop test](../../core/decompile/loop_foot_continue_tests.blood#L65) | Volatile store in the loop |
 | [parameter-recovery](features.tsv#L150) | [Tracks a live incoming value through a phi without a printed entry read](../../core/decompile/source_parameters_tests.blood#L33) | Retained source and IR |
 
-<a id="x86-64"></a>
-
 ## x86-64 instructions
 
 | Feature | Tested behavior | Scope |
@@ -73,8 +69,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves wider memory and masked byte shuffle encodings unchanged](../../core/decompile/x86_vex_byte_shuffle_tests.blood#L37) | This lowering handles unmasked VEX with at most one 16-byte read |
 | [choose-union-field](features.tsv#L132) | [Changes the selected field without changing load or store order](../../tools/decompile_source_union_tests.blood#L39) | One floating load, addition and store |
 | [choose-union-field](features.tsv#L132) | **Refused** [Rejects edits to stores through a const pointer](../../tools/decompile_source_union_tests.blood#L83) | The original load remains selectable |
-
-<a id="linux-x86_64"></a>
 
 ## Linux x86-64
 
@@ -105,8 +99,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [unused-arguments](features.tsv#L156) | [Distinguishes unused integer arguments from live reads without removing positions](../../tools/decompile_source_parameter_use_tests.blood#L41) | Small declared leaf with register operands |
 | [unused-arguments](features.tsv#L156) | **Refused** [Leaves unproved arguments unknown when the saved instruction context disagrees](../../tools/decompile_source_parameter_use_tests.blood#L163) | Stored x86 decode context |
 
-<a id="windows-x86_64"></a>
-
 ## Windows x64
 
 | Feature | Tested behavior | Scope |
@@ -128,8 +120,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a short write and a write inside the home area](../../core/decompile/call_type_windows_stack_tests.blood#L164) | Checks the fifth argument |
 | [override-call-type](features.tsv#L160) | [Excludes a nonreturning branch from the stack proof at a later call](../../core/decompile/call_type_windows_probe_flow_tests.blood#L23) | Both the ordinary call and its requested override stop |
 
-<a id="macos-x86_64"></a>
-
 ## Intel macOS
 
 | Feature | Tested behavior | Scope |
@@ -141,8 +131,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Edits one allocation call in loaded Mach-O and checks sibling and undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O2 Mach-O sample |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [override-call-type](features.tsv#L160) | [Reads mixed stack values at two frame depths using the Intel macOS convention](../../core/decompile/call_type_sysv64_stack_bias_tests.blood#L149) | Synthetic caller with four stack arguments |
-
-<a id="arm64"></a>
 
 ## ARM64 instructions
 
@@ -157,8 +145,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [lift-instructions](features.tsv#L3) | **Refused** [Leaves other conditional-select encodings and a changed branch distance unchanged](../../core/decompile/aarch64_cond_invert_tests.blood#L51) | Refusal is specific to the CINV lowering rule |
 | [lift-instructions](features.tsv#L3) | [Negates a register conditionally without changing the flags](../../core/decompile/aarch64_cond_negate_tests.blood#L3) | 32-bit and 64-bit CNEG, including the signed minimum |
 | [invert-branches](features.tsv#L182) | [Negates a floating comparison without losing its unordered case](../../tools/source_branch_machine_tests.blood#L9) | A decoded ARM64 function |
-
-<a id="macos-arm64"></a>
 
 ## Apple Silicon
 
@@ -176,8 +162,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
 | [variadic-arguments](features.tsv#L154) | [Recovers stack-passed string operands at two fortified snprintf calls](../../core/requests/fortified_tests.blood#L3) | Two literal formats in one unoptimized executable |
 | [override-call-type](features.tsv#L160) | [Packs narrow stack arguments and aligns the following double](../../core/decompile/call_type_arm64_apple_alignment_tests.blood#L137) | Fixed arguments with independent integer and floating banks |
-
-<a id="linux-arm64"></a>
 
 ## Linux ARM64
 
@@ -199,8 +183,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Reads spilled scalars in signature order and keeps later register arguments](../../core/decompile/call_type_aarch64_linux_stack_tests.blood#L123) | Direct BL on little-endian LP64 ELF |
 | [parameter-recovery](features.tsv#L150) | [Distinguishes reads of an incoming argument from reads of padding](../../tools/decompile_source_parameter_use_tests.blood#L192) | The ninth integer occupies four bytes |
 
-<a id="windows-arm64"></a>
-
 ## Windows ARM64
 
 | Feature | Tested behavior | Scope |
@@ -216,8 +198,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines variadic entries and calls](../../tools/decompile_arm64_windows_tests.blood#L80) | Windows ARM64 needs a different variadic layout |
 | [override-call-type](features.tsv#L160) | [Changes one call to pass a ninth integer at SP and restores the original source on undo](../../core/requests/retype_call_aarch64_windows_stack_tests.blood#L40) | Loaded native PE with two calls to the same function |
 | [override-call-type](features.tsv#L160) | [Recovers the first spilled fixed float at a direct call](../../core/decompile/call_type_aarch64_windows_stack_tests.blood#L113) | Native Windows ARM64 convention |
-
-<a id="linux-x86"></a>
 
 ## Linux i386
 
@@ -237,8 +217,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Leaves an incomplete outgoing word out of a tentative argument list](../../tools/decompile_i386_consumed_tests.blood#L272) | A second argument with only part of its slot written |
 | [x87-stack](features.tsv#L196) | **Refused** [Stops assigning depths after an unsupported state change or a stack fault](../../tools/decompile_i386_x87_depth_tests.blood#L29) | Includes MMX instructions, underflow and overflow |
 
-<a id="windows-x86"></a>
-
 ## Windows x86 (32-bit)
 
 | Feature | Tested behavior | Scope |
@@ -248,8 +226,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines unsupported conventions, variadic declarations and uncertain sizes](../../core/requests/windows_i386_storage_tests.blood#L58) | No generic slot guesses after an unknown argument |
 | [target-x86](features.tsv#L223) | **Refused** [Rejects a GCC layout relabeled with the wrong machine metadata](../../tools/decompile_i386_convention_tests.blood#L44) | The default Windows specification alone does not establish cdecl |
 | [target-x86](features.tsv#L223) | **Refused** [Refuses a cdecl leaf with callee cleanup, a nested call or an incomplete frame](../../core/requests/windows_i386_leaf_tests.blood#L79) | A bounded straight-line instruction subset |
-
-<a id="linux-arm32"></a>
 
 ## Linux ARM32
 

@@ -190,6 +190,8 @@ For parallel development, give each independent change a checkout with its own `
 
 Run `python -B tools/plan_work.py --jobs 24 --order coverage --avoid-edits --briefs` to select up to 24 independent assignments and print a JSON brief for each. The [parallel development guide](docs/roadmap.md#work-in-parallel) covers file ownership, focused checks, command generation and delivery measurements. Run `python -B -m unittest discover -s tools -p 'test_*.py'` to test the development tools.
 
+Run `blood run gutted.tools.native.main` for the full native suite. It splits the tests into four parallel `blood test` processes and fails if any listed test is missing, refused or built from source that changed during the run. Pass `-- --shards 2` to use less memory or `-- --fresh` to ignore cached results. Each shard keeps a Blood store in `build/native-shards/`, so the first run takes longer. Use plain `blood test` for a few tests.
+
 When edits would interrupt a long native run, use `python -B tools/check_snapshot.py --rev HEAD`. It resolves the commit once, unpacks its tracked files into a temporary directory, checks the package lock and runs the tests there. Append `-- -k "comparison"` for a focused run. The temporary directory starts with a fresh build cache and excludes uncommitted changes. Only run it on trusted commits. Tests have your normal permissions and uncached packages may require network access.
 
 Add `--workflows` to check, lint and build the CLI while the native tests run. The two processes use separate copies of the same archive, each with its own Blood store. You can keep editing the checkout. The command succeeds only if both suites pass and their package locks remain unchanged.
