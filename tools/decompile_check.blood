@@ -170,6 +170,9 @@ pub struct Machine {
     /// Filled by the checker after the Thumb leaf passes admission.
     thumb_contexts: Map<u64, gutted.processors.Context> = Map.new()
     arm32_literals: Map<u64, Arm32Literal> = Map.new()
+    arm32_scalar: Option<Arm32ScalarSite> = .None
+    arm32_scalar_code: Set<u64> = Set.new()
+    arm32_scalar_result: Option<u64> = .None
 }
 
 priv fn in_memory(p: gutted.processors.Processor, offset: u64, size: u32) -> gutted.pcode.Varnode { gutted.pcode.Varnode { space: p.code_space(), size, offset } }
@@ -553,8 +556,10 @@ priv fn arm32_access(address: u64, size: u64, write: bool, parameters: [gutted.d
 @derive(Copy)
 priv struct Arm32Literal { address: u64, opcode: u64, bits: u64 }
 
-priv fn arm32_word_bytes(bytes: [u8]) -> u64 {
-    bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24
+priv fn arm32_word_bytes(bytes: [u8], thumb: bool = false) -> u64 {
+    let word = bytes[0].to_u64() | bytes[1].to_u64() << 8 | bytes[2].to_u64() << 16 | bytes[3].to_u64() << 24
+    // Thumb-2 stores the high instruction halfword first.
+    if thumb { (word & 0xFFFF) << 16 | word >> 16 } else { word }
 }
 
 /// The ARM encoding of a pre-indexed immediate word LDR from PC, with no writeback.
@@ -906,8 +911,10 @@ priv fn Machine.record_arm32_volatile_access(
 
 priv fn arm32_execution_allowed(
     e: gutted.emulate.Emulator, p: gutted.processors.Processor, contexts: Map<u64, gutted.processors.Context>,
+    scalar_code: Set<u64>,
 ) -> bool {
     let pc = e.program_counter()
+    if pc != RETURN_TO && !scalar_code.is_empty() && !scalar_code.contains(pc) { return false }
     if contexts.is_empty() || pc == RETURN_TO { return !arm32_thumb(e, p) }
     contexts.get_view(pc) is .Some(context) && e.context() == context
 }
@@ -918,6 +925,7 @@ priv fn run_machine_value(
 ) -> Option<gutted.ir.Word> fails { gutted.emulate.MemoryFull } {
     m.abi_problem = ""
     m.arm32_volatile_traffic.clear()
+    m.arm32_scalar_result = .None
     let rv32 = validated_rv32(p, m.convention)
     let arm32 = validated_arm32(p, m.convention)
     let thumb = arm32 && !m.thumb_contexts.is_empty()
@@ -941,6 +949,10 @@ priv fn run_machine_value(
     } else { Ilp32Arguments {} }
     let i386 = gutted.decompile.is_i386_cdecl(m.convention)
     if !m.e.go_back(p, m.ready) { return .None }
+    if arm32 && m.arm32_scalar.is_some() {
+        let control = fpscr ?? return .None
+        m.e.state.set(control, 0)?
+    }
     if arm32 || sysv_bounded {
         m.e.set_watches([.{ space: p.code_space(), first: 0, last: std.u64.MAX, access } for access in [gutted.emulate.Access.Read, .Write]])
     } else if sysv { m.e.set_watches([]) }
@@ -991,14 +1003,16 @@ priv fn run_machine_value(
     // A watch stops once per memory operation, including every private
     // spill in a loop. Bound the total instruction count across resumptions.
     let stops = if arm32 || sysv_bounded { MOST_STEPS } else { 500 }
-    let mode_problem = if thumb { "Thumb execution left its verified instruction set or context" }
+    let mode_problem = if m.arm32_scalar.is_some() { "ARM scalar execution left the verified code or instruction mode" }
+        else if thumb { "Thumb execution left its verified instruction set or context" }
         else { "the A32 checker does not execute Thumb" }
     for _ in 0..stops {
         let stop = if arm32 {
             let contexts: view Map<u64, gutted.processors.Context> = m.thumb_contexts
+            let scalar_code: view Set<u64> = m.arm32_scalar_code
             // The context and instruction start must also agree on a watch resume.
-            if !arm32_execution_allowed(m.e, p, contexts) { m.abi_problem = mode_problem.clone(); return .None }
-            m.e.run_until(p, MOST_STEPS.saturating_sub(m.e.finished_instructions), { e => !arm32_execution_allowed(e, p, contexts) })
+            if !arm32_execution_allowed(m.e, p, contexts, scalar_code) { m.abi_problem = mode_problem.clone(); return .None }
+            m.e.run_until(p, MOST_STEPS.saturating_sub(m.e.finished_instructions), { e => !arm32_execution_allowed(e, p, contexts, scalar_code) })
         } else if sysv_bounded { m.e.run(p, MOST_STEPS.saturating_sub(m.e.finished_instructions)) }
         else { m.e.run(p, MOST_STEPS) }
         match stop {
@@ -1017,6 +1031,13 @@ priv fn run_machine_value(
                     }
                 }
                 if arm32 {
+                    if m.arm32_scalar.is_some() {
+                        let control = fpscr ?? return .None
+                        if m.arm32_scalar_result.is_none() || m.e.state.get(control) != .Some(0) {
+                            m.abi_problem = "the ARM scalar case did not execute its verified operation with default FPSCR"
+                            return .None
+                        }
+                    }
                     if arm32_thumb(m.e, p) || m.e.state.get(in_register(m.convention, m.convention.stack_pointer)) != .Some(STACK) {
                         m.abi_problem = if thumb { "the Thumb leaf did not return to the A32 sentinel with its entry stack pointer" }
                             else { "the A32 leaf did not return in A32 mode with its entry stack pointer" }
@@ -1119,6 +1140,32 @@ priv fn run_machine_value(
             },
             // A jump to another function is its last call, and only a breakpoint sees it.
             .Breakpoint { address: target } => {
+                if arm32 && m.arm32_scalar is .Some(site) && target == site.address {
+                    let control = fpscr ?? return .None
+                    if m.arm32_scalar_result.is_some() || m.e.state.get(control) != .Some(0) {
+                        m.abi_problem = "the ARM scalar operation was repeated or FPSCR was non-default"
+                        return .None
+                    }
+                    let .Some(left) = m.e.state.get(site.left) else {
+                        m.abi_problem = "the ARM scalar operation read an undefined operand"
+                        return .None
+                    }
+                    let .Some(right) = m.e.state.get(site.right) else {
+                        m.abi_problem = "the ARM scalar operation read an undefined operand"
+                        return .None
+                    }
+                    if arguments.len() < 2 || !(left == arguments[0] && right == arguments[1] ||
+                        left == arguments[1] && right == arguments[0]) {
+                        m.abi_problem = "the ARM scalar operation did not receive the two supplied bit patterns"
+                        return .None
+                    }
+                    let .Some(bits) = arm32_scalar_reference(site.op, site.left.size, left, right) else {
+                        m.abi_problem = "an ARM scalar operand is outside the exact finite sample domain"
+                        return .None
+                    }
+                    m.arm32_scalar_result = .Some(bits)
+                    continue
+                }
                 if i386 || rv32 || arm32 || sysv_bounded { return .None }
                 let given = [m.e.state.get(in_register(m.convention, register)) ?? 0 for register in m.convention.arguments]
                 let answer = world.call(target, given)
@@ -1403,7 +1450,7 @@ priv fn arm32_return_mode_switch(p: gutted.processors.Processor, bytes: [u8], co
 /// VMOV between a D register and two core registers is decoded as either a
 /// split or a join. Only these bit-preserving forms can cross the two banks.
 priv fn arm32_double_move(p: gutted.processors.Processor, code: gutted.pcode.Code, word: u64) -> bool {
-    // Unconditional A32 VMOV with D0-D15 and distinct R0-R12.
+    // Unconditional VMOV with D0-D15 and distinct R0-R12, in A32 word order.
     if word & 0xffe0_0ff0 != 0xec40_0b10 { return false }
     let a = (word >> 12) & 15
     let b = (word >> 16) & 15
@@ -1412,7 +1459,9 @@ priv fn arm32_double_move(p: gutted.processors.Processor, code: gutted.pcode.Cod
     let low = p.register_named("r$a") ?? return false
     let high = p.register_named("r$b") ?? return false
     let wide = p.register_named("d$d") ?? return false
-    if wide.size != 8 || low.size != 4 || high.size != 4 { return false }
+    if wide.size != 8 || low.size != 4 || high.size != 4 ||
+        low.space != wide.space || high.space != wide.space ||
+        wide.offset != 0x300 + 8 * d || low.offset != 0x20 + 4 * a || high.offset != 0x20 + 4 * b { return false }
     if word & 0x0010_0000 != 0 {
         if code.ops.len() != 2 { return false }
         let upper = code.ops[0]
@@ -1472,7 +1521,7 @@ priv fn arm32_transport_operation(
 
 priv fn arm32_integer_code(
     p: gutted.processors.Processor, c: gutted.decompile.Convention, program: gutted.model.Program,
-    addresses: [u64], fp_moves: bool = false, neon: bool = false,
+    addresses: [u64], fp_moves: bool = false, neon: bool = false, scalar: Option<gutted.ir.Op> = .None,
 ) -> bool {
     if addresses.is_empty() { return false }
     let fpscr = p.register_named("fpscr") ?? return false
@@ -1486,7 +1535,8 @@ priv fn arm32_integer_code(
         if count < 4 || !(try p.decode(bytes[..count], address, p.default_context(address), mut instruction)).is_ok() || instruction.length() != 4 { return false }
         code.clear()
         p.write_pcode(mut instruction, mut code)
-        if fp_moves && arm32_double_move(p, code, arm32_word_bytes(bytes)) { continue }
+        if fp_moves && (arm32_double_move(p, code, arm32_word_bytes(bytes)) ||
+            arm32_scalar_site(c, address, bytes[..count], false, code, scalar).is_some()) { continue }
         if allow_neon {
             let word = arm32_word_bytes(bytes[..4]).to_u32()
             if arm32_neon_instruction(word) is .Some(vector) {
@@ -1507,7 +1557,7 @@ priv fn arm32_integer_code(
 /// Revalidate the proved listing against the bytes and contexts the machine will execute.
 priv fn thumb_transport_contexts(
     e: gutted.emulate.Emulator, p: gutted.processors.Processor, c: gutted.decompile.Convention,
-    program: gutted.model.Program, entry: u64, addresses: [u64], fp_moves: bool,
+    program: gutted.model.Program, entry: u64, addresses: [u64], fp_moves: bool, scalar: Option<gutted.ir.Op> = .None,
 ) -> Option<Map<u64, gutted.processors.Context>> {
     let lens = gutted.model.Lens.new(program)
     let contexts = gutted.decompile.thumb_leaf_contexts(mut lens, p, entry, addresses)?
@@ -1538,6 +1588,12 @@ priv fn thumb_transport_contexts(
         if targets.any({ target => target.space != p.code_space() || !contexts.contains(target.offset) }) ||
             (flow.next is .Some(next) && !contexts.contains(next)) { return .None }
         if flow.kind is .End | .ConditionalEnd | .ComputedJump { found_return = true }
+        if fp_moves && !c.arm32_vfp && width == 4 && flow.kind == .Next && targets.is_empty() &&
+            arm32_double_move(p, code, arm32_word_bytes(bytes[..width], true)) {
+            if code.ops.any({ op => arm32_op_touches_register(code, op, fpscr) }) { return .None }
+            continue
+        }
+        if fp_moves && arm32_scalar_site(c, address, bytes[..width], true, code, scalar).is_some() { continue }
         for op in code.ops {
             if gutted.ir.Op.from_float_opcode(op.opcode).is_some() ||
                 !arm32_transport_operation(c, code, op, fp_moves, register_space, fpscr) { return .None }
@@ -1547,7 +1603,9 @@ priv fn thumb_transport_contexts(
     .Some(move contexts)
 }
 
-priv fn arm32_checker_issue(subject: Subject, result: gutted.decompile.CType, writes_c: bool) -> Option<str> {
+priv fn arm32_checker_issue(
+    subject: Subject, result: gutted.decompile.CType, writes_c: bool, scalar: Option<gutted.ir.Op> = .None,
+) -> Option<str> {
     if writes_c { return .Some("C output is unsupported by the A32 checker") }
     if !arm32_parameter(result) || !arm32_parameters(subject.parameters) {
         return .Some("the A32 checker requires up to 32 scalar parameters, at most 16 non-floating, with single-level integer pointers allowed in the first eight positions")
@@ -1556,7 +1614,7 @@ priv fn arm32_checker_issue(subject: Subject, result: gutted.decompile.CType, wr
     for (_, f) in subject.stages {
         if i386_float(result) && !scalar_result_width(f, result.size()) { return .Some("the A32 floating result is absent or truncated") }
         if !f.calls.is_empty() || f.float_result.is_some() && (!i386_float(result) || f.float_result != .Some(result.size())) { return .Some("the A32 checker supports only matching scalar leaf results") }
-        if f.values.any({ v => v.op.is_float() || v.op is .Named ||
+        if f.values.any({ v => v.op.is_float() && scalar != .Some(v.op) || v.op is .Named ||
             v.op is .Input && (v.number >= f.inputs.len() || !fp_signature &&
                 f.inputs[v.number] is .Register(offset) && offset >= 0x300 && offset < 0x400) }) {
             return .Some("the A32 checker does not model floating arithmetic or opaque operations")
@@ -1636,6 +1694,7 @@ pub fn check_function(
     let thumb = arm32 && lens.mode_agrees(gutted.model.Address.new(address), "TMode", 1, true)
     let arm_fp = arm32 && (result.tree.result.is_float() || subject.parameters.any({ of => of.is_float() }))
     let arm_literals: Map<u64, Arm32Literal> = Map.new()
+    let arm_scalar: Option<gutted.ir.Op> = .None
     if arm32 {
         let declaration = lens.prototype_declaration_at(gutted.model.Address.new(address))
         if !(declaration is .Some((known, strength)) && strength is .Stated | .Debug | .Loaded && !known.variadic) {
@@ -1661,13 +1720,14 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: "the A32 checker requires a validated floating register layout" })
             return checked
         }
-        if arm32_checker_issue(subject, result.tree.result, writes_c) is .Some(what) {
+        if arm_fp && checked.faults.is_empty() { arm_scalar = arm32_scalar_op(subject, result.tree.result) }
+        if arm32_checker_issue(subject, result.tree.result, writes_c, arm_scalar) is .Some(what) {
             checked.troubles.push(.{ at: address, what: move what })
             return checked
         }
         if !thumb {
             let neon = arm32_integer(result.tree.result) && subject.parameters.all({ of => arm32_integer(of) })
-            if subject.stages.is_empty() || !arm32_integer_code(p, decompiler.convention, program, subject.stages[0].1.instructions, arm_fp, neon) {
+            if subject.stages.is_empty() || !arm32_integer_code(p, decompiler.convention, program, subject.stages[0].1.instructions, arm_fp, neon, arm_scalar) {
                 checked.troubles.push(.{ at: address, what: "the A32 checker cannot validate non-integer or undecodable instructions" })
                 return checked
             }
@@ -1726,14 +1786,27 @@ pub fn check_function(
             checked.troubles.push(.{ at: address, what: "the Thumb checker requires a complete proved leaf with a scalar return" })
             return checked
         }
-        let .Some(contexts) = thumb_transport_contexts(m.e, p, decompiler.convention, program, address, subject.stages[0].1.instructions, arm_fp) else {
+        let .Some(contexts) = thumb_transport_contexts(
+            m.e, p, decompiler.convention, program, address, subject.stages[0].1.instructions, arm_fp, arm_scalar,
+        ) else {
             checked.troubles.push(.{ at: address, what: "the Thumb checker could not validate the instruction set against the machine image" })
             return checked
         }
         m.thumb_contexts = move contexts
     }
+    let breakpoints = [to for to in targets if to != address]
+    if arm_scalar is .Some(kind) {
+        let .Some((site, code)) = arm32_scalar_plan(m.e, p, decompiler.convention, program,
+            subject.stages[0].1.instructions, m.thumb_contexts, kind, result.tree.result.size()) else {
+            checked.troubles.push(.{ at: address, what: "the ARM scalar checker requires one verified arithmetic instruction and an exact image" })
+            return checked
+        }
+        m.arm32_scalar = .Some(site)
+        m.arm32_scalar_code = move code
+        breakpoints.push(site.address)
+    }
     m.e.replace_calls(targets.clone())
-    m.e.set_breakpoints([to for to in targets if to != address])
+    m.e.set_breakpoints(breakpoints)
     checked.good = [(stage.0.clone(), 0) for stage in subject.stages]
     // The first stages do not know yet how much of the register is the result.
     if subject.stages.is_empty() { return checked }
@@ -1755,6 +1828,12 @@ pub fn check_function(
             continue
         }
         checked.ran += 1
+        if m.arm32_scalar.is_some() && m.arm32_scalar_result != .Some(expected.low) {
+            if checked.first_wrong.is_empty() {
+                checked.first_wrong = "case $case: the physical ARM scalar result differs from the exact reference, arguments $given"
+            }
+            continue
+        }
         if sysv_bounded && result.tree.result == gutted.decompile.BOOL && (expected.low & 0xff) > 1 {
             if checked.first_wrong.is_empty() { checked.first_wrong = "case $case: the physical bool result is neither zero nor one" }
             continue

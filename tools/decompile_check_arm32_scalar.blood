@@ -1,0 +1,138 @@
+namespace gutted.tools.decompile_check
+
+@derive(Copy)
+priv struct Arm32ScalarSite {
+    address: u64
+    op: gutted.ir.Op
+    left: gutted.pcode.Varnode
+    right: gutted.pcode.Varnode
+}
+
+/// Every stage must compute one floating-point result at the declared precision.
+priv fn arm32_scalar_op(subject: Subject, result: gutted.decompile.CType) -> Option<gutted.ir.Op> {
+    let width = result.size()
+    if !i386_float(result) || subject.parameters.len() != 2 ||
+        !subject.parameters.all({ of => i386_float(of) && of.size() == width }) { return .None }
+    let kind: Option<gutted.ir.Op> = .None
+    for (_, f) in subject.stages {
+        let found = false
+        for i in 0..f.values.len() {
+            let value = f.values[i]
+            if !value.op.is_float() { continue }
+            if found || !(value.op is .FloatAdd | .FloatSub | .FloatMult) ||
+                value.width != width || value.access != .Ordinary ||
+                (kind.is_some() && kind != .Some(value.op)) { return .None }
+            let args = f.args(gutted.ir.ValueId { index: i.to_u32() })
+            if args.len() != 2 || !args.all({ id => id.index < f.values.len() && f.width(id) == width }) { return .None }
+            kind = .Some(value.op)
+            found = true
+        }
+        if !found { return .None }
+    }
+    kind
+}
+
+priv fn arm32_scalar_register(
+    c: gutted.decompile.Convention, node: gutted.pcode.Varnode, width: u32, field: u64, extension: u64,
+) -> bool {
+    // The extra register bit is the low bit for S registers and the high bit for D registers.
+    let index = if width == 4 { (field & 15) << 1 | (extension & 1) } else { (field & 15) | (extension & 1) << 4 }
+    node.space == c.registers && node.size == width && index * width.to_u64() < 0x80 &&
+        node.offset == 0x300 + index * width.to_u64()
+}
+
+/// Scalar VADD, VSUB and VMUL decode to one operation on S or D registers.
+priv fn arm32_scalar_site(
+    c: gutted.decompile.Convention, address: u64, bytes: [u8], thumb: bool,
+    code: gutted.pcode.Code, expected: Option<gutted.ir.Op>,
+) -> Option<Arm32ScalarSite> {
+    let op = expected?
+    if bytes.len() < 4 || code.ops.len() != 1 { return .None }
+    let word = arm32_word_bytes(bytes, thumb)
+    let encoding: u64 = match op {
+        .FloatAdd => 0xEE30_0A00,
+        .FloatSub => 0xEE30_0A40,
+        .FloatMult => 0xEE20_0A00,
+        _ => return .None,
+    }
+    if word & 0xFFB0_0E50 != encoding { return .None }
+    let decoded = code.ops[0]
+    if decoded.address.offset != address || decoded.index != 0 || gutted.ir.Op.from_float_opcode(decoded.opcode) != .Some(op) { return .None }
+    let width: u32 = if word & 0x100 == 0 { 4 } else { 8 }
+    let out = decoded.output?
+    let inputs = code.inputs(decoded)
+    if inputs.len() != 2 || !arm32_scalar_register(c, out, width, word >> 12, word >> 22) ||
+        !arm32_scalar_register(c, inputs[0], width, word >> 16, word >> 7) ||
+        !arm32_scalar_register(c, inputs[1], width, word, word >> 5) { return .None }
+    .Some(Arm32ScalarSite { address, op, left: inputs[0], right: inputs[1] })
+}
+
+/// Confirm the image for every instruction that can run with seeded FPSCR.
+priv fn arm32_scalar_plan(
+    e: gutted.emulate.Emulator, p: gutted.processors.Processor, c: gutted.decompile.Convention,
+    program: gutted.model.Program, addresses: [u64], contexts: Map<u64, gutted.processors.Context>,
+    expected: gutted.ir.Op, width: u8,
+) -> Option<(Arm32ScalarSite, Set<u64>)> {
+    let thumb = !contexts.is_empty()
+    let starts: Set<u64> = Set.new()
+    let selected: Option<Arm32ScalarSite> = .None
+    let instruction = gutted.processors.Instruction.new()
+    let code = gutted.pcode.Code.new()
+    let bytes: [u8; 4] = [0; 4]
+    for address in addresses {
+        if address > 0xFFFF_FFFC || !starts.insert(address) ||
+            !arm32_literal_storage(address) || !arm32_literal_storage(address + 3) { return .None }
+        let context = if thumb { contexts.get_cloned(address)? } else { p.default_context(address) }
+        let count = program.read(gutted.model.Address.new(address), mut bytes)
+        if !(try p.decode(bytes[..count], address, context, mut instruction)).is_ok() { return .None }
+        let size = instruction.length().to_u64()
+        if !(size == 4 || thumb && size == 2) || size > count { return .None }
+        for i in 0..size {
+            if e.state.get(in_memory(p, address + i, 1)) != .Some(bytes[i].to_u64()) { return .None }
+        }
+        code.clear()
+        p.write_pcode(mut instruction, mut code)
+        if arm32_scalar_site(c, address, bytes[..size], thumb, code, .Some(expected)) is .Some(site) {
+            if selected.is_some() || site.left.size != width.to_u32() || !instruction.changes().is_empty() { return .None }
+            selected = .Some(site)
+        }
+    }
+    .Some((selected?, move starts))
+}
+
+/// The generated samples are multiples of a quarter in [-32, 32].
+/// Add, subtract and multiply on this grid are exact in both binary formats.
+priv fn arm32_scalar_units(bits: u64, width: u32) -> Option<i64> {
+    let absolute = bits & ~gutted.ir.sign_of(width.to_u8())
+    let least_normal: u64 = if width == 4 { 0x0080_0000 } else { 0x0010_0000_0000_0000 }
+    if absolute != 0 && absolute < least_normal { return .None }
+    let value = if width == 4 { std.f32.from_bits(bits.to_u32()).to_f64() } else { std.f64.from_bits(bits) }
+    if !value.is_finite() || value < -32.0 || value > 32.0 { return .None }
+    let scaled = value * 4.0
+    let units = scaled.to_i64()
+    if scaled != units.to_f64() { return .None }
+    .Some(units)
+}
+
+priv fn arm32_scalar_reference(op: gutted.ir.Op, width: u32, left: u64, right: u64) -> Option<u64> {
+    if !(width is 4 | 8) { return .None }
+    let a = arm32_scalar_units(left, width)?
+    let b = arm32_scalar_units(right, width)?
+    let sign = gutted.ir.sign_of(width.to_u8())
+    let value = match op {
+        .FloatAdd => {
+            if left == sign && right == sign { return .Some(sign) }
+            (a + b).to_f64() * 0.25
+        },
+        .FloatSub => {
+            if left == sign && right == 0 { return .Some(sign) }
+            (a - b).to_f64() * 0.25
+        },
+        .FloatMult => {
+            if a * b == 0 && (left ^ right) & sign != 0 { return .Some(sign) }
+            (a * b).to_f64() * 0.0625
+        },
+        _ => return .None,
+    }
+    .Some(if width == 4 { value.to_f32().to_bits().to_u64() } else { value.to_bits() })
+}
