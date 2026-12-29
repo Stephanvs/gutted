@@ -609,6 +609,10 @@ Capture is limited to 4,000,000 bytes, 250,000 spans and 65,536 associations of 
 
 ## Preview an assumption or edit
 
+To find uses of a field in several functions, pass their entry addresses, the record's type ID and a byte offset to [`Decompiler.global_field_references`](../../core/decompile/global_field_references.blood). Each result keeps the source it refers to. The query checks up to 32 supplied addresses and returns up to 256 uses. Check `incomplete` for missing evidence and `truncated` for a limit before concluding that there are no other uses. Two bitfields at the same offset need a more specific selection.
+
+In a retained render, [`select_blank_line`](../../core/decompile/source_blank_line.blood) selects a statement by a byte offset. Use `set_blank_line_after` to insert or remove a blank line. Select again after the edit because the byte offsets change. You can also [split a wide store](../../core/decompile/source_record_store_tests.blood) across adjacent fields when their layout and evaluation order are known. Both edits affect the displayed C only.
+
 [`Decompiler.capture_pseudocode`](../../core/decompile/assertion_render.blood) retains the final executable IR and borrows the engine and program used for the analysis. Use `capture_pseudocode_in` to keep the original byte extent as well. Choose the value and block through `capture.listing()`. Then call `capture.assert_value(value, block, after_effects, width, bits)`. The width is in bytes and the bit pattern is a `gutted.ir.Word`. A count of zero places the assumption just after the block's phi assignments. A count of one places it after the first scheduled effect.
 
 The assumption applies on every visit to that point. A preview can simplify later uses and discard an impossible branch while retaining earlier reads and reachable writes. An assertion on one path into a join changes only the corresponding phi operand. Each preview starts from the original capture and uses the remaining analysis budget. Release the capture before editing the program or its declarations.
@@ -698,6 +702,8 @@ The JSON answer is a `SyntaxTree` with the function address, nodes in preorder a
 Each function has a limit of 16,384 rows and 64 levels of descent. A case shows up to 64 values and a text literal up to 4,096 bytes. A `Truncated` row identifies an omission. To browse the same nodes alongside the code, use `gut export html gcd main --callees --syntax > tree.html` and press **Alt+T** in the [offline report](../interface/README.md#browse-an-offline-report).
 
 ## Format pseudocode
+
+In Blood, set [`Style.builtin_names`](../../core/decompile/style.blood) to `.Microsoft` to print recognized unsigned byte swaps with Microsoft intrinsic names. This requires the corresponding compiler declarations when compiling the output. The default keeps the existing helper names.
 
 Use these options with `decompile`, `export c` and the pseudocode pane of `export html`. The single-token option `--literal` is specific to `decompile`. The display option `--string-limit` works in `decompile` and HTML reports. Formatting affects this request only. Instruction links use byte offsets in the resulting UTF-8 text.
 
@@ -923,9 +929,14 @@ Use `gut export c` to write the project's functions in address order. To choose 
 ```sh
 gut export c gcd classify > selected.c
 gut export c main --callees > from-main.c
+gut export c --bookmark-group review --globals > review.c
 gut export c > program.c
 gut --json export c --limit 50 > page.json
 ```
+
+Use `--bookmark-group review` to select functions whose **entry** has a bookmark in the exact group `review`. Interior bookmarks do not count. The filter applies before paging, so `--limit` counts matching functions. With `--callees`, traversal stops at an unmatched callee.
+
+Add `--globals` to put `extern` declarations before the functions. For example, two functions that refer to `&sample_words[1]` can share a single `extern unsigned int sample_words[3];`. Gutted uses typed, linked references in the emitted code and refuses ambiguous names. Check raw numeric addresses and missing type definitions separately. In JSON, the optional `globals` field has its own source links, so offsets in each function stay unchanged.
 
 Add `--callees` to follow known calls from one or more selected functions. Gutted visits call sites in order and writes each local function once, before the caller that first reached it. Recursive calls can refer to a function later in the listing. Imported functions and their stubs stay as calls. Unresolved indirect calls can leave functions out. The control flow sample exports eleven functions from `main`, including just one copy of `fibonacci`.
 
