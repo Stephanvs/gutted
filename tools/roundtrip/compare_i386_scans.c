@@ -51,6 +51,9 @@ static void initialize(unsigned length, int has_terminator)
 
 int main(void)
 {
+    // The recovered end pointer must bypass even pointer arithmetic at zero.
+    check_u32("zero_bound_length", 0, 0, 0, recovered_i386_strnlen32(NULL, 0));
+    check_u32("zero_bound_end", 0, 0, 1, recovered_i386_strnend(NULL, 0) == NULL);
     for (unsigned length = 0; length <= 64; ++length) {
         initialize(length, 1);
         const char *original_start = (const char *)&original.bytes[GUARD];

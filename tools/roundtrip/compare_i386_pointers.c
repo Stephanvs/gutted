@@ -62,6 +62,12 @@ static void check(const char *name, unsigned sample, uint32_t expected, uint32_t
 
 int main(void)
 {
+    // Cross both the signed boundary and a full unsigned wrap.
+    static uint16_t maximum[65538];
+    for (unsigned i = 0; i < 65538; ++i)
+        maximum[i] = UINT16_MAX;
+    check("pointer_sum_u16", 32769, UINT32_C(0x80007fff), recovered_pointer_sum_u16(maximum, 0, 32769, 1));
+    check("pointer_sum_u16", 65538, UINT32_C(0x0000fffe), recovered_pointer_sum_u16(maximum, 0, 65538, 1));
     for (unsigned sample = 0; sample < 1000; ++sample) {
         memset(&original_bytes, 0xa5, sizeof original_bytes);
         memset(&original_i16, 0xa5, sizeof original_i16);
