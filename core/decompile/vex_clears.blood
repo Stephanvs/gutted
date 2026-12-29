@@ -107,7 +107,7 @@ priv fn x86_vector_register(p: gutted.processors.Processor, value: gutted.pcode.
     name.starts_with(prefix) && p.register_named(name) == .Some(value)
 }
 
-/// A VEX.128 immediate shuffle selects four lanes within the source and clears the high ZMM words.
+/// A VEX immediate shuffle selects four elements independently in each 128-bit lane.
 priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64) {
     let end = code.ops.len()
     if first >= end || end - first < 2 { return }
@@ -118,10 +118,13 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
     let args = code.inputs(shuffle)
     if args.len() != 3 || args[0].space != gutted.pcode.CONSTANT || args[0].size != 4 { return }
     let name = p.user_operation(args[0].offset) ?? return
-    let (lane, base) = match name {
-        "vpshufd_avx" => (4u64, 0u64),
-        "vpshuflw_avx" => (2u64, 0u64),
-        "vpshufhw_avx" => (2u64, 8u64),
+    let (width, element, base): (u32, u64, u64) = match name {
+        "vpshufd_avx" => (16u32, 4u64, 0u64),
+        "vpshuflw_avx" => (16, 2, 0),
+        "vpshufhw_avx" => (16, 2, 8),
+        "vpshufd_avx2" => (32, 4, 0),
+        "vpshuflw_avx2" => (32, 2, 0),
+        "vpshufhw_avx2" => (32, 2, 8),
         _ => return,
     }
     let source = args[1]
@@ -129,14 +132,20 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
     let temporary = shuffle.output ?? return
     let out = extension.output ?? return
     let spaces = p.spaces()
+    let last_byte = width.to_u64() - 1
     if control.space != gutted.pcode.CONSTANT || control.size != 1 || control.offset > 0xff ||
-        source.size != 16 || source.space.index >= spaces.len() || temporary.size != 16 || temporary.offset % 16 != 0 ||
+        source.size != width || source.space.index >= spaces.len() || temporary.size != width || temporary.offset % 16 != 0 ||
         temporary.space.index >= spaces.len() || spaces[temporary.space.index].kind != .Unique || code.inputs(extension) != [temporary] ||
-        out.size != 64 || !x86_vector_register(p, out, "ZMM") || source.offset > std.u64.MAX - 15 ||
-        shuffle.index.to_u64() != at - first || shuffle.index > std.u32.MAX - 11 || extension.index != shuffle.index + 1 { return }
+        out.size != 64 || !x86_vector_register(p, out, "ZMM") || source.offset > std.u64.MAX - last_byte ||
+        temporary.offset > std.u64.MAX - last_byte || shuffle.index.to_u64() != at - first ||
+        shuffle.index > std.u32.MAX - 15 || extension.index != shuffle.index + 1 { return }
     let kind = spaces[source.space.index].kind
     if kind == .Register {
-        if at != first || source.space != out.space || !x86_vector_register(p, source, "XMM") { return }
+        let prefix = if width == 16 { "XMM" } else { "YMM" }
+        if at != first || source.space != out.space || !x86_vector_register(p, source, prefix) { return }
+    } else if width != 16 {
+        // A 32-byte memory operand exceeds the maximum IR access width.
+        return
     } else if kind == .Unique {
         if source.offset % 16 != 0 || at == first { return }
         let load = code.ops[at - 1]
@@ -149,29 +158,34 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
 
     code.truncate(at)
     let index = shuffle.index
-    let xmm = gutted.pcode.Varnode { size: 16, ..out }
-    // Read a direct memory operand as one 16-byte access. Also snapshot a register
-    // that the selected lanes can overwrite before all of its old lanes are read.
-    let input = if kind == .Memory || source == xmm {
-        code.push(.Copy, shuffle.address, index, .Some(temporary), [source])
-        index += 1
-        temporary
-    } else { source }
-    for i in 0u64..4 {
-        let selected = control.offset >> (2 * i) & 3
-        let from = gutted.pcode.Varnode { offset: input.offset + base + lane * selected, size: lane.to_u32(), ..input }
-        let to = gutted.pcode.Varnode { offset: out.offset + base + lane * i, size: lane.to_u32(), ..out }
-        code.push(.Copy, shuffle.address, index, .Some(to), [from])
-        index += 1
+    let snapshot = kind == .Memory || source.space == out.space && source.offset == out.offset
+    for lane in 0u64..width.to_u64() / 16 {
+        let offset = 16 * lane
+        let from_lane = gutted.pcode.Varnode { offset: source.offset + offset, size: 16, ..source }
+        // A direct memory form reads once. In-place writes can only overwrite the current lane.
+        let input = if snapshot {
+            let saved = gutted.pcode.Varnode { offset: temporary.offset + offset, size: 16, ..temporary }
+            code.push(.Copy, shuffle.address, index, .Some(saved), [from_lane])
+            index += 1
+            saved
+        } else { from_lane }
+        let dest = out.offset + offset
+        for i in 0u64..4 {
+            let selected = control.offset >> (2 * i) & 3
+            let from = gutted.pcode.Varnode { offset: input.offset + base + element * selected, size: element.to_u32(), ..input }
+            let to = gutted.pcode.Varnode { offset: dest + base + element * i, size: element.to_u32(), ..out }
+            code.push(.Copy, shuffle.address, index, .Some(to), [from])
+            index += 1
+        }
+        if element == 2 {
+            let unchanged = 8 - base
+            let from = gutted.pcode.Varnode { offset: input.offset + unchanged, size: 8, ..input }
+            let to = gutted.pcode.Varnode { offset: dest + unchanged, size: 8, ..out }
+            code.push(.Copy, shuffle.address, index, .Some(to), [from])
+            index += 1
+        }
     }
-    if lane == 2 {
-        let unchanged = 8 - base
-        let from = gutted.pcode.Varnode { offset: input.offset + unchanged, size: 8, ..input }
-        let to = gutted.pcode.Varnode { offset: out.offset + unchanged, size: 8, ..out }
-        code.push(.Copy, shuffle.address, index, .Some(to), [from])
-        index += 1
-    }
-    clear_x86_vector_words(mut code, out, shuffle.address, 2, index)
+    clear_x86_vector_words(mut code, out, shuffle.address, width.to_u64() / 8, index)
 }
 
 /// Relative branches may use the original operation count to leave the instruction.

@@ -8,14 +8,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared) | 13 | 1 |
-| [x86-64 instructions](#x86-64) | 3 | 0 |
-| [Linux x86-64](#linux-x86_64) | 11 | 1 |
+| [Shared analysis and rendering](#shared) | 15 | 2 |
+| [x86-64 instructions](#x86-64) | 4 | 2 |
+| [Linux x86-64](#linux-x86_64) | 11 | 0 |
 | [Windows x64](#windows-x86_64) | 6 | 2 |
 | [Intel macOS](#macos-x86_64) | 4 | 0 |
-| [ARM64 instructions](#arm64) | 2 | 0 |
+| [ARM64 instructions](#arm64) | 5 | 2 |
 | [Apple Silicon](#macos-arm64) | 7 | 0 |
-| [Linux ARM64](#linux-arm64) | 10 | 3 |
+| [Linux ARM64](#linux-arm64) | 10 | 2 |
 | [Windows ARM64](#windows-arm64) | 5 | 3 |
 | [Linux i386](#linux-x86) | 8 | 2 |
 | [Windows x86 (32-bit)](#windows-x86) | 2 | 3 |
@@ -41,6 +41,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [value-ranges](features.tsv#L52) | [Checks bounded comparisons for every pair of bytes](../../core/ir/bounds_tests.blood#L3) | Signed and unsigned comparisons in both operand orders |
 | [volatile-memory](features.tsv#L60) | [Keeps a volatile wide read while simplifying selected bits](../../core/ir/word_slice_tests.blood#L57) | One volatile load |
 | [extended-floats](features.tsv#L199) | **Refused** [Keeps excess precision and later ordered effects when a C cast would change the return](../../core/decompile/x87_return_storage_tests.blood#L83) | Constructed IR with 32-bit and 64-bit inputs |
+| [invert-branches](features.tsv#L182) | [Swaps both branch arms and preserves their comments in a source render](../../core/decompile/source_branch_positive_tests.blood#L3) | A fresh selection on a single branch with two nonempty arms |
+| [invert-branches](features.tsv#L182) | **Refused** [Rejects ineligible edits without changing the source render](../../core/decompile/source_branch_refusal_tests.blood#L6) | Includes absent arms, shared statements, a render limit and a literal selection |
+| [short-circuit](features.tsv#L174) | [Preserves short-circuit evaluation when a branch is inverted](../../core/decompile/source_branch_short_circuit_tests.blood#L3) | Source-render branch edit with an effectful right operand |
 
 <a id="x86-64"></a>
 
@@ -52,6 +55,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-sse](features.tsv#L206) | [Prints scalar SSE addition, subtraction, multiplication and division as C operators](../../tools/decompile_x64_scalar_arithmetic_tests.blood#L3) | Register operands with float and double on Linux, Windows and Intel macOS |
 | [vector-lanes](features.tsv#L106) | [Keeps both input lanes when an AVX half move aliases either source](../../core/decompile/vex_half_move_tests.blood#L53) | Six register encodings |
 | [vector-lanes](features.tsv#L106) | [Stores only the selected half of a vector](../../core/decompile/vex_half_move_tests.blood#L122) | Eight-byte AVX stores |
+| [vector-lanes](features.tsv#L106) | [Lifts packed byte equality and movemask before a first-match bit scan](../../tools/decompile_x86_byte_scan_tests.blood#L3) | Legacy XMM and VEX XMM and YMM registers and 16-byte memory operands |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves unsupported packed byte comparison encodings unchanged](../../core/decompile/x86_vex_byte_compare_tests.blood#L64) | YMM memory and EVEX forms are not lowered by this rule |
+| [vector-lanes](features.tsv#L106) | [Applies immediate shuffles independently in each 128-bit half of a YMM register](../../tools/decompile_avx_shuffle_tests.blood#L72) | Register forms of VPSHUFD, VPSHUFHW and VPSHUFLW |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves YMM memory and masked EVEX immediate shuffles unlowered](../../tools/decompile_avx_shuffle_tests.blood#L126) | Test covers VPSHUFD encodings |
+| [vector-lanes](features.tsv#L106) | [Builds masks from signed byte comparisons](../../tools/decompile_vpcmpgtb_x86_tests.blood#L3) | XMM register and memory sources and YMM register sources |
+| [invert-branches](features.tsv#L182) | [Moves a comment with its call while keeping the shared cleanup after the branch](../../tools/source_branch_machine_tests.blood#L45) | A decoded x86-64 function |
 
 <a id="linux-x86_64"></a>
 
@@ -73,11 +82,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [stack-variables](features.tsv#L97) | [Promotes disjoint spills when the index is bounded between them](../../tools/decompile_x64_red_zone_tests.blood#L60) | A masked index and one remaining store |
 | [variadic-arguments](features.tsv#L154) | [Recovers integer variadic arguments from registers and stack](../../tools/decompile_format_tests.blood#L28) | Byte fixture with declared printf prototype |
 | [vector-lanes](features.tsv#L106) | [Executes AVX half moves with overlapping input and output buffers](../../tools/decompile_avx_half_moves_tests.blood#L3) | Checks both live 64-bit lanes and the cleared upper half |
-| [vector-lanes](features.tsv#L106) | [Computes both unsigned SSE2 byte-distance sums with one source read](../../tools/decompile_psadbw_x86_tests.blood#L25) | Legacy PSADBW with XMM operands |
+| [vector-lanes](features.tsv#L106) | [Computes both unsigned SSE2 byte-distance sums with one source read](../../tools/decompile_psadbw_x86_tests.blood#L26) | Legacy PSADBW with XMM operands |
 | [vector-lanes](features.tsv#L106) | [Packs byte sign bits in order and zeroes the upper result bits](../../tools/decompile_pmovmskb_x86_tests.blood#L3) | XMM and VEX YMM register sources |
 | [vector-lanes](features.tsv#L106) | [Keeps the original input when a shuffle writes back to its source](../../tools/decompile_avx_shuffle_tests.blood#L3) | VPSHUFD, VPSHUFLW and VPSHUFHW with a register or one 16-byte read |
 | [vector-lanes](features.tsv#L106) | [Computes independent sums of absolute byte differences and clears the unused words](../../tools/decompile_vpsadbw_x86_tests.blood#L3) | VEX XMM and AVX2 YMM register sources |
-| [intrinsics-avx](features.tsv#L208) | **Refused** [Leaves wider and masked shuffles visible as unmodeled instructions](../../tools/decompile_avx_shuffle_tests.blood#L72) | YMM and masked EVEX VPSHUFD |
 
 <a id="windows-x86_64"></a>
 
@@ -121,6 +129,12 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [branchless-conditions](features.tsv#L91) | [Lifts a conditional compare without introducing a branch](../../core/decompile/aarch64_cond_compare_tests.blood#L98) | One signed predicate and two outcomes |
 | [branchless-conditions](features.tsv#L91) | [Adds zero or one at the encoded width without changing the flags](../../core/decompile/aarch64_cond_increment_tests.blood#L3) | W and X register forms of CINC |
 | [flags-to-comparisons](features.tsv#L56) | [Selects four flags from the comparison or the fallback literal](../../core/decompile/aarch64_cond_compare_tests.blood#L14) | Six CCMP and CCMN forms with all sixteen initial flag states |
+| [vector-lanes](features.tsv#L106) | [Accumulates indexed signed or unsigned byte dot products into word lanes](../../tools/decompile_arm64_dot_tests.blood#L118) | All four lane selections and register aliases for SDOT and UDOT by element |
+| [vector-lanes](features.tsv#L106) | **Refused** [Reports bfloat and mixed signedness indexed dot products as unmodeled](../../tools/decompile_arm64_dot_tests.blood#L201) | Tested BFDOT and USDOT examples |
+| [lift-instructions](features.tsv#L3) | [Lifts conditional inversion at its encoded width while preserving flags](../../core/decompile/aarch64_cond_invert_tests.blood#L3) | 32-bit and 64-bit CINV forms exercised by the test |
+| [lift-instructions](features.tsv#L3) | **Refused** [Leaves other conditional-select encodings and a changed branch distance unchanged](../../core/decompile/aarch64_cond_invert_tests.blood#L51) | Refusal is specific to the CINV lowering rule |
+| [lift-instructions](features.tsv#L3) | [Negates a register conditionally without changing the flags](../../core/decompile/aarch64_cond_negate_tests.blood#L3) | 32-bit and 64-bit CNEG, including the signed minimum |
+| [invert-branches](features.tsv#L182) | [Negates a floating comparison without losing its unordered case](../../tools/source_branch_machine_tests.blood#L9) | A decoded ARM64 function |
 
 <a id="macos-arm64"></a>
 
@@ -159,7 +173,6 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [vector-lanes](features.tsv#L106) | [Accumulates four signed or unsigned byte products per wrapping 32-bit lane](../../tools/decompile_arm64_dot_tests.blood#L37) | SDOT and UDOT with 64-bit and 128-bit register operands |
 | [override-call-type](features.tsv#L160) | **Refused** [Ignores overrides on indirect calls and tail branches](../../core/decompile/call_type_aarch64_linux_tests.blood#L194) | Includes a resolved BLR destination |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a ninth floating-point register argument and variadic edits](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L78) | Also checks the original fall-through |
-| [vector-lanes](features.tsv#L106) | **Refused** [Leaves indexed integer and bfloat operations unmodeled](../../tools/decompile_arm64_dot_tests.blood#L118) | One SDOT and one BFDOT with a lane index |
 
 <a id="windows-arm64"></a>
 

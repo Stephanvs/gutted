@@ -1,0 +1,106 @@
+namespace gutted.decompile
+
+test "AArch64 CINV preserves NZCV and complements only the encoded register width" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x1 = p.register_named("x1") ?? fail NotFound {}
+        let flags: Vec<gutted.pcode.Varnode> = []
+        for name in ["NG", "ZR", "CY", "OV"] { flags.push(p.register_named(name) ?? fail NotFound {}) }
+        let address = 0x1000u64
+        for (hex, width, source, le) in [
+            ("0070805a", 4u8, x0, false), // cinv w0,w0,vs
+            ("007080da", 8, x0, false),   // cinv x0,x0,vs
+            ("20c0815a", 4, x1, true),    // cinv w0,w1,le
+            ("20c081da", 8, x1, true),    // cinv x0,x1,le
+        ] {
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, address, p.default_context(address), mut instruction)?
+            let raw = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut raw)
+            assert raw.ops.any({ op => op.opcode == .BranchIf })
+            let lowered = raw.clone()
+            lower_aarch64_cond_update(mut lowered, 0, p.spaces(), bytes)
+            assert !lowered.ops.any({ op => op.opcode == .BranchIf })
+            let bodies = [move raw, move lowered]
+            let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+            for incoming in 0u64..16 {
+                let zero = (incoming & 4) != 0
+                let negative = (incoming & 8) != 0
+                let overflow = (incoming & 1) != 0
+                let complements = if le { zero || negative != overflow } else { overflow }
+                for input in [0u64, 0x1_8000_0000, 0x7fff_ffff_ffff_ffff, std.u64.MAX] {
+                    let expected = (if complements { ~input } else { input }) & gutted.ir.mask_of(width)
+                    for body in bodies {
+                        e.state.set(x0, std.u64.MAX)?
+                        e.state.set(source, input)?
+                        for i in 0u64..4 { e.state.set(flags[i], (incoming >> (3 - i).to_u32()) & 1)? }
+                        e.jump(p, address)
+                        assert e.run_code(p, body, 1).is_none()
+                        assert e.state.get(x0) == .Some(expected)
+                        if source != x0 { assert e.state.get(source) == .Some(input) }
+                        for i in 0u64..4 { assert e.state.get(flags[i]) == .Some((incoming >> (3 - i).to_u32()) & 1) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 CINV refuses other conditional select encodings and a changed branch distance" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let address = 0x1000u64
+        let instruction = gutted.processors.Instruction.new()
+        for hex in ["0010825a", "00e0805a", "00f080da", "e0139f5a", "0014825a", "0070805a"] {
+            // CSINV with different sources, AL, or NV. Then CSETM, two-source CSNEG, and a damaged CINV translation.
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            p.decode(bytes, address, p.default_context(address), mut instruction)?
+            let code = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut code)
+            if hex == "0070805a" {
+                let branch = code.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+                code.redirect(branch, 1)
+            }
+            let before = code.clone()
+            lower_aarch64_cond_update(mut code, 0, p.spaces(), bytes)
+            assert code.ops == before.ops
+            for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+        }
+    }
+}
+
+test "AArch64 CINV lifts overflow tests without a branch and keeps 32-bit upper bits clear" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let convention = Convention.of(p) ?? fail NotFound {}
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x1 = p.register_named("x1") ?? fail NotFound {}
+        for (hex, width) in [("3f0400310070805ac0035fd6", 4u8), ("3f0400b1007080dac0035fd6", 8)] {
+            // cmn {w1,x1},#1; cinv {w0,x0},{w0,x0},vs; ret.
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let size = bytes.len()
+            let program = gutted.model.Program.new(move bytes, [("file", .Loaded)])
+            says(mut program, "file", 0, [.Region { at: at(0x1000), mapped: .{
+                name: "code", size, access: .{ execute: true }, file_offset: 0, file_size: size,
+            } }])
+            let troubles: Vec<Trouble> = []
+            let .Some((f, _)) = lift(mut gutted.model.Lens.new(program), p, convention, 0x1000,
+                Map.new(), Map.new(), .Decompile(.None), .None, mut troubles, false, false, Map.new()) else { fail NotFound {} }
+            assert troubles.is_empty() && f.faults() == []
+            assert !f.blocks.any({ block => block.end is .Branch { .. } })
+            assert f.values.any({ v => v.op == .Xor && v.width == width && f.addresses(v.origin) == [0x1004] })
+            let world = gutted.ir.World.new()
+            let a = 0x1234_5678_aabb_ccddu64
+            for (b, result32, result64) in [
+                (0x7fff_ffffu64, 0x5544_3322u64, a),
+                (0x7fff_ffff_ffff_ffff, 0xaabb_ccdd, 0xedcb_a987_5544_3322),
+                (std.u64.MAX, 0xaabb_ccdd, a),
+            ] {
+                let inputs = [if input == .Register(x0.offset) { a } else if input == .Register(x1.offset) { b } else { 0 } for input in f.inputs]
+                assert f.run(inputs, mut world, 4) == .Returned(.Some(if width == 4 { result32 } else { result64 }))
+            }
+        }
+    }
+}
