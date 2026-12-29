@@ -1,0 +1,260 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_CAPTURE_WORKER: u64 = 0x200f4
+priv const THUMB_CAPTURE_STACK: u64 = 0x8000
+priv const THUMB_CAPTURE_LINK: u64 = 0x9001
+
+@derive(Copy)
+priv struct ThumbCapturedCaller {
+    words: u64
+    entry: u64
+    call_at: u64
+    return_at: u64
+    frame: i64
+    overwrite_at: u64
+}
+
+@derive(Copy)
+priv enum ThumbCaptureChange { Original, SavedLr, KeptR4 }
+
+priv fn thumb_captured_callers(optimized: bool) -> Vec<ThumbCapturedCaller> {
+    if optimized { return [
+        .{ words: 6, entry: 0x20108, call_at: 0x20116, return_at: 0x20124, frame: -16, overwrite_at: 0x20122 },
+        .{ words: 7, entry: 0x20126, call_at: 0x2013a, return_at: 0x20150, frame: -24, overwrite_at: 0x2014c },
+    ] }
+    [
+        .{ words: 6, entry: 0x20120, call_at: 0x2013e, return_at: 0x20154, frame: -32, overwrite_at: 0x20126 },
+        .{ words: 7, entry: 0x20156, call_at: 0x20178, return_at: 0x20196, frame: -32, overwrite_at: 0x2015c },
+    ]
+}
+
+priv fn thumb_capture_replace(mut text: Vec<u8>, at: u64, bytes: [u8]) {
+    let start = at - THUMB_CAPTURE_WORKER
+    for i in 0..bytes.len() { text[start + i] = bytes[i] }
+}
+
+priv fn thumb_capture_code(optimized: bool, hard: bool, caller: ThumbCapturedCaller, change: ThumbCaptureChange) -> Vec<u8> {
+    let text = thumb_nonleaf_text(optimized, hard)
+    match change {
+        .Original => {},
+        .SavedLr => {
+            // Replace a dead incoming load at O0 or the last arithmetic at O2.
+            let store: Vec<u8> = if !optimized { [0x78,0x60, 0x00,0xbf] } // str r0,[r7,#4]; nop
+                else if caller.words == 6 { [0x03,0x90] }                  // str r0,[sp,#12]
+                else { [0x05,0x90] }                                      // str r0,[sp,#20]
+            thumb_capture_replace(mut text, caller.overwrite_at, store)
+        },
+        .KeptR4 => {
+            // The replacements preserve the worker's arithmetic while changing r4.
+            if optimized { thumb_capture_replace(mut text, 0x200f4, [0x4c,0x00, 0x21,0x44]) } // lsls r4,r1,#1; add r1,r4
+            else { thumb_capture_replace(mut text, 0x200f6, [0x04,0x46]) } // mov r4,r0 replaces the unused mov r7,sp
+        },
+    }
+    move text
+}
+
+priv fn thumb_capture_program(move code: Vec<u8>, callers: [ThumbCapturedCaller]) -> gutted.model.Program fails { NotFound } {
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("elf", .Loaded), ("person", .Stated)])
+    let elf = program.layer_of("elf") ?? fail NotFound {}
+    let person = program.layer_of("person") ?? fail NotFound {}
+    let mapped = gutted.model.Draft.new()
+    let signatures = gutted.model.Draft.new()
+    let worker = gutted.model.Address.new(THUMB_CAPTURE_WORKER)
+    mapped.say(.Region { at: worker, mapped: .{
+        name: ".text", size, file_offset: 0, file_size: size, access: .{ read: true, execute: true },
+    } })
+    mapped.say(.DecodeRange { at: worker, mapping: .{ size, kind: .Thumb } })
+    let functions: [(u64, gutted.model.Prototype); 3] = [
+        (THUMB_CAPTURE_WORKER, a32_capture_signature(["a", "b", "c", "d"])),
+        (callers[0].entry, a32_capture_signature(["keep0", "a", "b", "c", "d", "keep1"])),
+        (callers[1].entry, a32_capture_signature(["keep0", "keep1", "a", "b", "c", "d", "keep2"])),
+    ]
+    for (entry, prototype) in functions {
+        let at = gutted.model.Address.new(entry)
+        mapped.say(.Function(at))
+        mapped.say(.Mode { at, mode: .{ variable: "TMode", value: 1, evidence: .Specified } })
+        signatures.say(.Prototype { at, prototype: prototype.clone() })
+    }
+    let _ = program.absorb(elf, .Whole, move mapped)
+    let _ = program.absorb(person, .Whole, move signatures)
+    move program
+}
+
+priv fn thumb_capture_word(words: [u64]) -> u64 {
+    (words[0] + 3 * words[1] + 5 * words[2] + 7 * words[3]) & 0xffff_ffff
+}
+
+priv fn thumb_capture_machine(
+    p: gutted.processors.Processor, code: [u8], caller: ThumbCapturedCaller, arguments: [u64], lifted: [u64], change: ThumbCaptureChange,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let registers: Vec<gutted.pcode.Varnode> = []
+    for i in 0u64..13 { registers.push(p.register_named("r$i") ?? fail NotFound {}) }
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let tmode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(caller.entry)
+    context.set(variables[tmode], 1)
+    e.state.write(.{ space, offset: THUMB_CAPTURE_WORKER, size: code.len().to_u32() }, code)?
+    for i in 0u64..registers.len() { e.state.set(registers[i], if i < 4 { arguments[i] } else { 0x50c0_0000 + i })? }
+    for i in 4u64..arguments.len() {
+        e.state.set(.{ space, offset: THUMB_CAPTURE_STACK + (i - 4) * 4, size: 4 }, arguments[i])?
+    }
+    e.state.set(sp, THUMB_CAPTURE_STACK)?
+    e.state.set(lr, THUMB_CAPTURE_LINK)?
+    e.set_filling(.Some(.{ seed: 0x1030_0130, registers: true, regions: [] }))
+    e.jump_with(p, caller.entry, context)
+    e.finish_at(THUMB_CAPTURE_WORKER)
+    assert e.run(p, 64) == .Finished && e.context().get(variables[tmode]) == 1
+    let continuation = caller.call_at + 4
+    let worker_sp = THUMB_CAPTURE_STACK.wrapping_add(caller.frame.to_u64())
+    assert e.state.get(lr) == .Some(continuation | 1) && e.state.get(sp) == .Some(worker_sp)
+    for i in 0u64..4 { assert e.state.get(registers[i]) == .Some(lifted[i]) }
+    let kept = [e.state.get(registers[i]) for i in 4u64..12]
+    e.finish_at(continuation)
+    assert e.run(p, 64) == .Finished && e.context().get(variables[tmode]) == 1
+    let worker_answer = e.state.get(registers[0]) ?? fail NotFound {}
+    assert e.state.get(sp) == .Some(worker_sp)
+    let spilled = caller.frame == -32
+    if change is .KeptR4 {
+        let changed = if spilled { lifted[0] } else { (lifted[1] << 1) & 0xffff_ffff }
+        assert e.state.get(registers[4]) == .Some(changed) && kept[0] != .Some(changed)
+        for i in 5u64..12 { assert e.state.get(registers[i]) == kept[i - 4] }
+    } else {
+        assert [e.state.get(registers[i]) for i in 4u64..12] == kept
+    }
+    let slot = gutted.pcode.Varnode { space, offset: THUMB_CAPTURE_STACK - 4, size: 4 }
+    if change is .SavedLr {
+        e.finish_at(caller.return_at)
+        assert e.run(p, 64) == .Finished
+        assert e.state.get(slot).is_some() && e.state.get(slot) != .Some(THUMB_CAPTURE_LINK)
+        return worker_answer
+    }
+    e.finish_at(THUMB_CAPTURE_LINK & ~1u64)
+    assert e.run(p, 64) == .Finished && e.context().get(variables[tmode]) == 1
+    assert e.state.get(sp) == .Some(THUMB_CAPTURE_STACK) && e.state.get(slot) == .Some(THUMB_CAPTURE_LINK)
+    // The O0 callers push only r7 and LR. The O2 callers restore their own r4.
+    for i in 4u64..12 {
+        let leaked = change is .KeptR4 && spilled && i == 4
+        assert e.state.get(registers[i]) == .Some(if leaked { lifted[0] } else { 0x50c0_0000 + i })
+    }
+    assert e.state.get(registers[0]) == .Some(a32_capture_result(caller.words == 7, arguments, worker_answer))
+    worker_answer
+}
+
+priv fn thumb_capture_inputs(
+    d: gutted.decompile.Decompiler, f: gutted.ir.Function, arguments: [u64], stack: u64, lr: u64, link: u64, mut world: gutted.ir.World,
+) -> Vec<u64> {
+    for i in 4u64..arguments.len() { world.store(stack + (i - 4) * 4, 4, arguments[i]) }
+    [match input {
+        .Parameter(index) => arguments[index],
+        .StackPointer => stack,
+        .Stack(offset) => world.load(stack.wrapping_add(offset.to_u64()), 4),
+        .Register(offset) if offset == lr => link,
+        .Register(offset) => if d.convention.arguments.find_index({ reg => reg == offset }) is .Some(i) { arguments[i] } else { 0u64 },
+    } for input in f.inputs]
+}
+
+test "linked Thumb O0 and O2 scalar calls replay four arguments and both tagged returns" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for hard in [false, true] {
+            let d = a32_proved_link_decompiler(p, if hard { 0x0500_0400 } else { 0x0500_0200 })?
+            for optimized in [false, true] {
+                let callers = thumb_captured_callers(optimized)
+                let code = thumb_nonleaf_text(optimized, hard)
+                let program = thumb_capture_program(code.clone(), callers)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_CAPTURE_WORKER, mut troubles, .Optimized) ?? fail NotFound {}
+                assert troubles.is_empty() && leaf.calls.is_empty() && leaf.faults().is_empty()
+                for caller in callers {
+                    let raw = d.at_stage(mut gutted.model.Lens.new(program), caller.entry, mut troubles, .Lift) ?? fail NotFound {}
+                    assert troubles.is_empty() && raw.faults().is_empty() && raw.calls.len() == 1
+                    let site = raw.calls[0]
+                    assert site.target == .Some(THUMB_CAPTURE_WORKER) && site.instruction == caller.call_at && !site.is_jump
+                    assert site.preserved_frame_from == .Some(caller.frame)
+                    let node = register_call_instruction(raw, caller.call_at) ?? fail NotFound {}
+                    assert raw.width(node) == 4 && raw.args(node).len() == 4 && raw.args(node).all({ id => raw.width(id) == 4 })
+                    assert raw.blocks.any({ block => block.end is .Return { value: .Some(_) } &&
+                        raw.first_address(block.end_origin) == .Some(caller.return_at) })
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), caller.entry, mut troubles, .Optimized) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty()
+                    for words in [[1u64, 2, 3, 5, 7, 11, 13],
+                        [0x8000_0000u64, 0xffff_ffff, 0x8000_0001, 0xfedc_ba98, 0xf1a5_f00d, 0x3130_573d, 0xbbbb_aaaa]] {
+                        let arguments = words[..caller.words]
+                        let start = caller.words - 5
+                        let world = gutted.ir.World.new()
+                        world.counted.insert(THUMB_CAPTURE_WORKER, [4, 4, 4, 4])
+                        let inputs = thumb_capture_inputs(d, f, arguments, THUMB_CAPTURE_STACK, lr.offset, THUMB_CAPTURE_LINK, mut world)
+                        let result = f.run(inputs, mut world, 32)
+                        assert world.calls.len() == 1 && world.calls[0].target == THUMB_CAPTURE_WORKER
+                        let call = world.calls[0]
+                        assert call.arguments == arguments[start..start + 4]
+                        assert result == .Returned(.Some(a32_capture_result(caller.words == 7, arguments, call.answer)))
+                        let leaf_world = gutted.ir.World.new()
+                        let worker_sp = THUMB_CAPTURE_STACK.wrapping_add(caller.frame.to_u64())
+                        let leaf_inputs = thumb_capture_inputs(d, leaf, call.arguments, worker_sp, lr.offset, (caller.call_at + 4) | 1, mut leaf_world)
+                        let machine_answer = thumb_capture_machine(p, code, caller, arguments, call.arguments, .Original)?
+                        assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(machine_answer))
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "the captured Thumb worker implements the source RSB arithmetic" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for hard in [false, true] {
+            let d = a32_proved_link_decompiler(p, if hard { 0x0500_0400 } else { 0x0500_0200 })?
+            for optimized in [false, true] {
+                let callers = thumb_captured_callers(optimized)
+                let program = thumb_capture_program(thumb_nonleaf_text(optimized, hard), callers)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_CAPTURE_WORKER, mut troubles, .Optimized) ?? fail NotFound {}
+                assert troubles.is_empty() && leaf.calls.is_empty() && leaf.faults().is_empty()
+                for words in [[2u64, 3, 5, 7], [0xffff_ffffu64, 0x8000_0001, 0xfedc_ba98, 0xf1a5_f00d]] {
+                    let world = gutted.ir.World.new()
+                    let inputs = thumb_capture_inputs(d, leaf, words, THUMB_CAPTURE_STACK, lr.offset, THUMB_CAPTURE_LINK, mut world)
+                    assert leaf.run(inputs, mut world, 32) == .Returned(.Some(thumb_capture_word(words)))
+                }
+            }
+        }
+    } }
+}
+
+test "linked Thumb scalar calls refuse caller LR overwrite and callee r4 clobber" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for hard in [false, true] {
+            let d = a32_proved_link_decompiler(p, if hard { 0x0500_0400 } else { 0x0500_0200 })?
+            for optimized in [false, true] {
+                let callers = thumb_captured_callers(optimized)
+                let original = thumb_nonleaf_text(optimized, hard)
+                for caller in callers {
+                    let words: [u64; 7] = [0x31, 0x43, 0x59, 0x61, 0x71, 0x89, 0x97]
+                    let arguments = words[..caller.words]
+                    let start = caller.words - 5
+                    let outgoing = arguments[start..start + 4]
+                    let expected = thumb_capture_machine(p, original, caller, arguments, outgoing, .Original)?
+                    for change in [ThumbCaptureChange.SavedLr, .KeptR4] {
+                        let code = thumb_capture_code(optimized, hard, caller, change)
+                        assert thumb_capture_machine(p, code, caller, arguments, outgoing, change)? == expected
+                        let program = thumb_capture_program(move code, callers)?
+                        let troubles: Vec<gutted.decompile.Trouble> = []
+                        assert d.at_stage(mut gutted.model.Lens.new(program), caller.entry, mut troubles, .Lift).is_none()
+                        assert troubles == [gutted.decompile.Trouble {
+                            at: caller.return_at, what: "the ARM transfer does not have a proved return destination",
+                        }]
+                    }
+                }
+            }
+        }
+    } }
+}

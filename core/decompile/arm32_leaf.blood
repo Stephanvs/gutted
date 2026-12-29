@@ -1,0 +1,230 @@
+namespace gutted.decompile
+
+/// Check a bounded local leaf in the caller's instruction mode and the
+/// call site's exact outgoing stack extent.
+priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter) -> Map<u64, i64> {
+    let limits: Map<u64, i64> = Map.new()
+    if !is_arm32_aapcs(l.convention) || p.id != "ARM:LE:32:v8" || l.call_stacks.is_empty() ||
+        l.f.calls.len() > 64 || l.f.values.len() > 8192 || l.f.blocks.len() > 1024 ||
+        l.listing.instructions.len() > 8192 ||
+        !(l.listing.mode is .Decompile(_)) || !private_spill_frame(l.f) ||
+        !lens.begin_best_effort(50_000, 20_000) { return move limits }
+    let thumb = l.listing.thumb_mode
+    let entry = if thumb { thumb_leaf_context(mut lens, p, l.f.address, true) }
+        else { arm_a32_context(mut lens, p, l.f.address, true) }
+    if entry.is_none() {
+        let _ = lens.end_best_effort()
+        return move limits
+    }
+    let .Some(caller) = arm32_caller_halfwords(mut lens, l.listing.instructions) else {
+        let _ = lens.end_best_effort()
+        return move limits
+    }
+    let offsets = lift_stack_addresses(l.f, 4, true)
+    // Each successful leaf occupies [entry, exclusive end).
+    let leaves: Map<u64, Option<u64>> = Map.new()
+    for i in 0..l.f.calls.len() {
+        if !lens.step() { break }
+        let stack = l.call_stacks.lookup(i) ?? continue
+        let .At(base) = offsets[stack.index] else { continue }
+        if base < -MOST_SPILL_DISTANCE || base >= 0 || base % 8 != 0 { continue }
+        let site = l.f.calls[i]
+        let target = site.target ?? continue
+        let bound = l.callees.get_view(target) ?? continue
+        if site.is_jump || target == l.f.address || !bound.arm32_direct_integer_prototype { continue }
+        let index = l.listing.by_address.lookup(site.instruction) ?? continue
+        let decoded = l.listing.instructions[index]
+        if decoded.length != 4 || !immutable_leaf_code(mut lens, site.instruction, 4) { continue }
+        if thumb {
+            if l.listing.thumb_calls.lookup(site.instruction) != .Some(target) { continue }
+        } else {
+            if arm_a32_context(mut lens, p, site.instruction, false).is_none() { continue }
+            let bytes: [u8; 4] = [0; 4]
+            if lens.read(gutted.model.Address.new(site.instruction), mut bytes) != 4 { continue }
+            if !arm_a32_bl_matches(p, l.listing.code, decoded, arm_a32_word(bytes), target) { continue }
+        }
+        if caller.contains(target) {
+            let _ = lens.end_best_effort()
+            return Map.new()
+        }
+        let body = leaves.lookup(target) ?? {
+            if leaves.len() >= 8 { break }
+            let checked = arm32_private_leaf(mut lens, p, l.convention, target, bound, thumb)
+            if checked is .Some(end) && !arm32_callee_disjoint(caller, leaves, target, end) {
+                let _ = lens.end_best_effort()
+                return Map.new()
+            }
+            leaves.insert(target, checked)
+            checked
+        }
+        if body.is_none() { continue }
+        let end = 0i64
+        for (place, _) in bound.arguments {
+            if place is .Stack(offset) { end = std.num.max(end, offset + 4) }
+        }
+        limits.insert(i, base + end)
+    }
+    if !lens.end_best_effort() { return Map.new() }
+    move limits
+}
+
+/// Index both halves of each wide instruction. Synthetic tail blocks have no bytes.
+priv fn arm32_caller_halfwords(mut lens: gutted.model.Lens, instructions: [Decoded]) -> Option<Set<u64>> {
+    let occupied: Set<u64> = Set.new()
+    for item in instructions {
+        if !lens.step() { return .None }
+        if item.tail.is_some() { continue }
+        let width = item.length.to_u64()
+        if !item.decoded || !(width is 2 | 4) || item.address % 2 != 0 ||
+            item.address > 0x1_0000_0000 - width || !occupied.insert(item.address) { return .None }
+        if width == 4 && !occupied.insert(item.address + 2) { return .None }
+    }
+    .Some(move occupied)
+}
+
+/// The leaf checker establishes a contiguous body of at most 96 instructions.
+priv fn arm32_callee_disjoint(caller: Set<u64>, leaves: Map<u64, Option<u64>>, entry: u64, end: u64) -> bool {
+    for halfword in 0..(end - entry) / 2 {
+        if caller.contains(entry + halfword * 2) { return false }
+    }
+    for other in leaves.keys_view() {
+        if other != entry && leaves.lookup(other) is .Some(.Some(other_end)) &&
+            entry < other_end && other < end { return false }
+    }
+    true
+}
+
+/// Accept only authoritative fixed signatures whose representations are full words.
+priv fn arm32_integer_type(of: gutted.model.Type, void_ok: bool, depth: u64 = 0) -> bool {
+    if depth >= 64 { return false }
+    match of {
+        .Integer { size: 4, .. } => true,
+        .Void => void_ok,
+        .Const { of: inner } => arm32_integer_type(inner, void_ok, depth + 1),
+        _ => false,
+    }
+}
+
+/// Mark the exact bound signature used by the lifter while its source is known.
+priv fn arm32_call_signature(known: gutted.model.Prototype, bound: BoundSignature) -> bool {
+    if known.variadic || !arm32_integer_type(known.result, true) || known.parameters.len() > 16 { return false }
+    for parameter in known.parameters { if !arm32_integer_type(parameter.of, false) { return false } }
+    if bound.variadic || bound.has_float_parameters || bound.floating_result || bound.result_high.is_some() ||
+        bound.x87_result.is_some() || !bound.high.is_empty() || !bound.wide_stack.is_empty() || !bound.extensions.is_empty() ||
+        bound.result_extension.is_some() || !(bound.width is 0 | 4) { return false }
+    for (place, width) in bound.arguments {
+        if width != 4 { return false }
+        match place {
+            .Register(_) => {},
+            .Stack(offset) if offset >= 0 && offset <= 64 && offset % 4 == 0 => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn arm32_private_leaf(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, target: u64, bound: BoundSignature, thumb: bool,
+) -> Option<u64> {
+    if !bound.arm32_direct_integer_prototype { return .None }
+    let entry = if thumb { thumb_leaf_context(mut lens, p, target, true) }
+        else { arm_a32_context(mut lens, p, target, true) }
+    if entry.is_none() { return .None }
+    // The shared decoder requires a specified, non-conflicting entry mode and
+    // rejects unsupported context changes before returning a listing.
+    let listing = list_code(mut lens, p, target, Map.new(), Map.new(), .Discover(96), true)
+    if listing.thumb_mode != thumb || listing.mode_refused || !listing.troubles.is_empty() ||
+        listing.instructions.is_empty() || listing.code.ops.len() > 4096 { return .None }
+    let next = target
+    for item in listing.instructions {
+        let width = item.length.to_u64()
+        if !item.decoded || item.address != next || width != 4 && !(thumb && width == 2) ||
+            next + width - 1 > std.u32.MAX.to_u64() { return .None }
+        next += width
+    }
+    if !immutable_leaf_code(mut lens, target, next - target) { return .None }
+    let final_instruction = listing.instructions[listing.instructions.len() - 1]
+    if final_instruction.first >= final_instruction.end { return .None }
+    let end = final_instruction.end - 1
+    let terminal = listing.code.ops[end]
+    if !(terminal.opcode is .Return | .BranchIndirect) { return .None }
+    let exchange = arm_exchange(p, listing.code, end)?
+    for i in 0..listing.code.ops.len().to_u32() {
+        let op = listing.code.ops[i]
+        if !arm32_leaf_opcode(op.opcode, i == exchange.first + 2, i == end) { return .None }
+        if op.output is .Some(output) && !arm32_leaf_varnode(p, output) { return .None }
+        for input in listing.code.inputs(op) { if !arm32_leaf_varnode(p, input) { return .None } }
+    }
+    let issues: Vec<Trouble> = []
+    let (leaf, link, order, exits) = lift_registers(mut lens, p, abi, target, move listing, Map.new(), .Some(bound.clone()), mut issues)?
+    if !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() || leaf.f.values.len() > 8192 ||
+        leaf.f.blocks.len() > 1024 || order.len() != 2 || exits.len() != 1 ||
+        !(leaf.f.blocks[exits[0].block.index].end is .Return { .. }) { return .None }
+    let stack = read_place(mut leaf.places, mut leaf.f, exits[0].block, abi.registers.index,
+        abi.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE)
+    close_places(mut leaf.places, mut leaf.f)
+    let offsets = lift_stack_addresses(leaf.f, 4, true)
+    if offsets[stack.index] != .At(0) || !private_link_slot(leaf.f, offsets, [exits[0].target]) { return .None }
+    let register = link?
+    let roots = [exits[0].target]
+    let (direct, loads) = incoming_links(leaf.f, register, roots, Set.new(), false, 4)
+    if !direct.contains(roots[0]) {
+        let saved = reloaded_links(leaf.f, register, roots, loads, false, 4, Set.new(), [], true)
+        let (restored, _) = incoming_links(leaf.f, register, roots, saved, false, 4)
+        if !restored.contains(roots[0]) { return .None }
+    }
+    if !word_leaf_effects(leaf.f, order, abi, bound, offsets, register, leaf.places, exits[0].block) { return .None }
+    .Some(next)
+}
+
+/// Admit only core integer operations and the exact terminal exchange.
+priv fn arm32_leaf_opcode(op: gutted.pcode.Opcode, exchange: bool, terminal: bool) -> bool {
+    match op {
+        .Copy | .Load | .Store | .IntEqual | .IntNotEqual | .IntSignedLess | .IntSignedLessEqual |
+        .IntLess | .IntLessEqual | .IntZeroExtend | .IntSignExtend | .IntAdd | .IntSub |
+        .IntCarry | .IntSignedCarry | .IntSignedBorrow | .IntNegate | .IntNot | .IntXor |
+        .IntAnd | .IntOr | .IntLeft | .IntRight | .IntSignedRight | .IntMult |
+        .BoolNot | .BoolXor | .BoolAnd | .BoolOr | .Piece | .SubPiece => true,
+        .CallOther => exchange,
+        .Return | .BranchIndirect => terminal,
+        _ => false,
+    }
+}
+
+/// The supplied A32 definition uses 0x80 as its address scratch register.
+/// Reject VFP, system and other hidden register lanes before lifting.
+priv fn arm32_leaf_varnode(p: gutted.processors.Processor, v: gutted.pcode.Varnode) -> bool {
+    let kind = p.spaces()[v.space.index].kind
+    if kind is .Constant | .Unique { return true }
+    if !(kind is .Register) || v.size == 0 || v.offset > std.u64.MAX - v.size.to_u64() { return false }
+    let end = v.offset + v.size.to_u64()
+    v.offset >= 0x20 && end <= 0x60 || v.offset >= 0x60 && end <= 0x6a && v.size == 1 ||
+        v.offset == 0x80 && v.size == 4
+}
+
+/// The A32 PC used by BL is two words ahead. The link still points to the
+/// next word. Reject a wrapped destination or a wrapped return address.
+priv fn arm_a32_bl_target(at: u64, word: u32) -> Option<u64> {
+    if !arm_a32_address(at) || at > 0xffff_fff8 || word >> 24 != 0xeb { return .None }
+    let displacement = ((word & 0x00ff_ffff) << 2).to_i64() - ((word >> 23 & 1) << 26).to_i64()
+    let target = at.to_i64() + 8 + displacement
+    if target < 0 || !arm_a32_address(target.to_u64()) { .None } else { .Some(target.to_u64()) }
+}
+
+/// Match the entire expansion. A conditional call or an exchange also
+/// contains a direct CALL but cannot use this unconditional link proof.
+priv fn arm_a32_bl_matches(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, decoded: Decoded, word: u32, target: u64,
+) -> bool {
+    let at = decoded.address
+    if arm_a32_bl_target(at, word) != .Some(target) || decoded.next != .Some(at + 4) ||
+        decoded.end != decoded.first + 2 { return false }
+    let link = code.ops[decoded.first]
+    let call = code.ops[decoded.first + 1]
+    let lr = p.register_named("lr") ?? return false
+    let address = gutted.pcode.Address { space: p.code_space(), offset: at }
+    link.address == address && link.opcode == .Copy && link.output == .Some(lr) && lr.size == 4 &&
+        code.inputs(link) == [.{ space: gutted.pcode.CONSTANT, offset: at + 4, size: 4 }] &&
+        call.address == address && call.opcode == .Call && call.output.is_none() &&
+        code.inputs(call) == [.{ space: p.code_space(), offset: target, size: 4 }]
+}

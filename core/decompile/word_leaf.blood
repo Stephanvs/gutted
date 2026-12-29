@@ -1,0 +1,91 @@
+namespace gutted.decompile
+
+/// RV32 and ARM32 call proofs rely on one immutable executable mapping.
+priv fn immutable_leaf_code(mut lens: gutted.model.Lens, address: u64, length: u64) -> bool {
+    if length == 0 || address % 2 != 0 || address > std.u32.MAX.to_u64() { return false }
+    let start = gutted.model.Address.new(address)
+    let span = gutted.model.Extent.new(start, length) ?? return false
+    let mapping = lens.region_at(start) ?? return false
+    if !mapping.value.access.execute || mapping.value.access.write || !mapping.extent.contains(span.last()) ||
+        span.last().offset() > std.u32.MAX.to_u64() || !lens.fixups_in(span).is_empty() { return false }
+    for i in 1u64..length {
+        if lens.is_exhausted() { return false }
+        let mapped = lens.region_at(gutted.model.Address.new(address + i)) ?? return false
+        if mapped.extent != mapping.extent || !mapped.value.access.execute || mapped.value.access.write { return false }
+    }
+    true
+}
+
+/// Verify the live inputs, stack reads and writes, and preserved registers
+/// of a straight-line 32-bit leaf, after proving its return and final SP.
+priv fn word_leaf_effects(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], abi: Convention, bound: BoundSignature,
+    offsets: [StackAddress], link: u64, places: Places, exit: gutted.ir.BlockId,
+) -> bool {
+    let declared = bound_input_places(bound)
+    let (values, live) = f.live_values(order)
+    let saves: Set<gutted.ir.ValueId> = Set.new()
+    for id in values {
+        let value = f.values[id.index]
+        if value.op is .Unknown | .Named | .Call { return false }
+        if value.op != .Input { continue }
+        let input = f.inputs[value.number]
+        if input is .StackPointer || declared.contains(input) { continue }
+        if !(input is .Register(offset) && (offset == link || abi.kept.contains(offset))) { return false }
+        let _ = saves.insert(id)
+    }
+    // Incoming callee-saved registers can be spilled, never used as arguments.
+    for id in values {
+        if f.op(id) != .Store && f.args(id).any({ arg => saves.contains(arg) }) { return false }
+    }
+    let initialized: Map<i64, gutted.ir.ValueId> = Map.new()
+    let restores: Map<gutted.ir.ValueId, gutted.ir.ValueId> = Map.new()
+    for block in order {
+        let body = f.blocks[block.index]
+        if body.end.reads() is .Some(id) && saves.contains(id) { return false }
+        for id in body.effects {
+            let op = f.op(id)
+            if !(op is .Load | .Store) { continue }
+            let size = memory_access_width(f, id) ?? return false
+            let .At(at) = offsets[f.arg(id, 0).index] else { return false }
+            if !(size is 1 | 2 | 4 | 8) || at % size.to_i64() != 0 || at < -MOST_SPILL_DISTANCE { return false }
+            if at >= 0 {
+                if op != .Load || !word_argument_bytes(bound, at, size.to_i64()) { return false }
+                continue
+            }
+            if at + size.to_i64() > 0 { return false }
+            if op == .Store {
+                for i in 0..size.to_u64() { initialized.insert(at + i.to_i64(), id) }
+                continue
+            }
+            let first = initialized.lookup(at) ?? return false
+            let whole = f.width(f.arg(first, 1)) == size
+            for i in 0..size.to_u64() {
+                let store = initialized.lookup(at + i.to_i64()) ?? return false
+                if live[id.index] && saves.contains(f.arg(store, 1)) { return false }
+                if store != first { whole = false }
+            }
+            if whole { restores.insert(id, f.arg(first, 1)) }
+        }
+    }
+    // A caller can use a preserved register as a frame pointer after the
+    // call. Check even writes that are dead inside the callee itself.
+    for i in 0..places.ranges.len().to_u32() {
+        let place = places.ranges[i]
+        if place.space != abi.registers.index || place.lost || place.offset == abi.stack_pointer.to_i64() { continue }
+        let written = places.ends.lookup((exit.index, i)) ?? continue
+        let source = restores.lookup(written) ?? written
+        if f.width(source).to_u32() != place.size || f.op(source) != .Input ||
+            f.inputs[f.values[source.index].number] != .Register(place.offset.to_u64()) { return false }
+    }
+    true
+}
+
+priv fn word_argument_bytes(bound: BoundSignature, start: i64, size: i64) -> bool {
+    for i in 0..bound.arguments.len() {
+        let (place, width) = bound.arguments[i]
+        if place is .Stack(at) && start >= at && start + size <= at + std.num.max(4i64, width.to_i64()) { return true }
+        if bound.high.lookup(i) is .Some(.Stack(at)) && start >= at && start + size <= at + 4 { return true }
+    }
+    false
+}

@@ -16,7 +16,8 @@ priv struct Listing {
     calls: Map<u64, u64>
     troubles: Vec<Trouble>
     mode_refused: bool = false
-    thumb_leaf: bool = false
+    thumb_mode: bool = false
+    thumb_calls: Map<u64, u64> = Map.new()
     thumb_contexts: Map<u64, gutted.processors.Context> = Map.new()
 }
 
@@ -69,7 +70,7 @@ priv fn list_code(
         return listing
     }
     let thumb = arm && lens.mode_agrees(gutted.model.Address.new(address), "TMode", 1, true)
-    listing.thumb_leaf = thumb
+    listing.thumb_mode = thumb
     if thumb && !thumb_it_outside(mut lens, address) {
         refuse_arm_a32(mut listing, address)
         return listing
@@ -155,7 +156,16 @@ priv fn list_code(
                 }
                 if in_it { let _ = thumb_it_slots.insert(at) }
                 thumb_it = move next_it
-            } else if !thumb_leaf_instruction(p, instruction, at, bytes[..available], flow, listing.code, first) {
+            } else if flow.kind is .Call {
+                let direct = lower_thumb_bl(p, instruction, at, bytes[..available], flow, targets, mut listing.code, first)
+                if direct is .Some(target) && target != address &&
+                    thumb_leaf_context(mut lens, p, target, true).is_some() && thumb_it_outside(mut lens, target) {
+                    listing.thumb_calls.insert(at, target)
+                } else {
+                    refuse_arm_a32(mut listing, at)
+                    return listing
+                }
+            } else if !thumb_leaf_instruction(p, instruction, at, bytes[..available], flow, mut listing.code, first) {
                 refuse_arm_a32(mut listing, at)
                 return listing
             }
@@ -167,7 +177,7 @@ priv fn list_code(
                 }
                 let _ = thumb_interiors.insert(second)
             }
-            if !in_it && header == 0 {
+            if !in_it && header == 0 && flow.kind != .Call {
                 for target in targets {
                     if target.space != p.code_space() || !thumb_leaf_address(target.offset) ||
                         thumb_it_slots.contains(target.offset) || !thumb_it_outside(mut lens, target.offset) ||
@@ -231,7 +241,8 @@ pub fn thumb_leaf_contexts(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, entry: u64, addresses: [u64],
 ) -> Option<Map<u64, gutted.processors.Context>> {
     let listing = list_code(mut lens, p, entry, Map.new(), Map.new(), .Decompile(.None), true, true)
-    if !listing.thumb_leaf || listing.mode_refused || !listing.troubles.is_empty() || addresses.len() != listing.instructions.len() { return .None }
+    if !listing.thumb_mode || listing.mode_refused || !listing.thumb_calls.is_empty() ||
+        !listing.troubles.is_empty() || addresses.len() != listing.instructions.len() { return .None }
     let seen: Set<u64> = Set.new()
     for at in addresses {
         if !listing.thumb_contexts.contains(at) || !seen.insert(at) { return .None }
@@ -332,7 +343,7 @@ priv struct Lifter {
     integer_result_width: Option<u8> = .None
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
-    /// Entry SP for each direct RV32 call, before any register clobbers.
+    /// Entry SP for each direct RV32 or ARM32 call, before any register clobbers.
     call_stacks: Map<u64, gutted.ir.ValueId> = Map.new()
     consumed: Map<u64, I386Word> = Map.new()
     spaces: Vec<gutted.pcode.Space>
@@ -359,8 +370,17 @@ priv fn lift(
     let incoming = if !exits.is_empty() && mode is .Decompile(_) && is_arm32_aapcs(convention) && entry is .Some(bound) {
         link_parameter_ranges(mut lens, l.f.address, bound)
     } else { [] }
-    if link is .Some(register) && !exits.is_empty() { l.finish_indirect_exits(mut lens, p, register, exits, outside, incoming) }
-    if l.listing.thumb_leaf && !l.listing.troubles.is_empty() {
+    if link is .Some(register) && !exits.is_empty() {
+        let arm32_entry = entry is .Some(bound) && bound.arm32_direct_integer_prototype
+        l.finish_indirect_exits(mut lens, p, register, exits, outside, incoming, arm32_entry)
+    }
+    if l.listing.thumb_mode && l.listing.troubles.is_empty() {
+        // A no-return path can finish without ever running the saved-link proof.
+        if l.f.calls.find_index({ call => call.preserved_frame_from.is_none() }) is .Some(index) {
+            refuse_arm_a32(mut l.listing, l.f.calls[index].instruction)
+        }
+    }
+    if l.listing.thumb_mode && !l.listing.troubles.is_empty() {
         troubles.append_cloned(l.listing.troubles)
         return .None
     }
@@ -940,24 +960,29 @@ priv fn reloaded_links(
 /// Leaving blocks have no successors, so a deferred tail call cannot clobber any other block's registers.
 priv fn Lifter.finish_indirect_exits(
     mut l: Lifter, mut lens: gutted.model.Lens, p: gutted.processors.Processor, register: u64, exits: [IndirectExit], outside: Set<gutted.ir.ValueId>,
-    incoming: [(i64, i64)],
+    incoming: [(i64, i64)], arm32_entry: bool,
 ) {
     let roots = [exit.target for exit in exits]
     let riscv = l.convention.rv32 || l.convention.rv64
     let arm32 = is_arm32_aapcs(l.convention) && p.id == "ARM:LE:32:v8"
     let width = if l.convention.rv32 || arm32 { 4u8 } else { 8 }
     let (proven, loads) = incoming_links(l.f, register, roots, Set.new(), riscv, width)
-    // Callers may keep LR in a callee-saved register, but the body of an
-    // unknown callee has not been proved to preserve that register.
-    if arm32 && !l.f.calls.is_empty() { proven = Set.new() }
-    if !loads.is_empty() && (l.f.calls.is_empty() || l.convention.rv32) {
-        let safe_above = rv32_call_limits(mut lens, p, l)
+    let arm_calls = arm32 && !l.f.calls.is_empty()
+    if arm_calls { proven = Set.new() }
+    if !loads.is_empty() && (l.f.calls.is_empty() || l.convention.rv32 || arm_calls && arm32_entry) {
+        let safe_above = if arm_calls { arm32_call_limits(mut lens, p, l) } else { rv32_call_limits(mut lens, p, l) }
         for i in safe_above.keys_view() { l.f.calls[i].preserved_frame_from = safe_above.lookup(i) }
-        let reloaded = reloaded_links(l.f, register, roots, loads, riscv, width, outside, incoming, arm32)
-        if !reloaded.is_empty() {
-            let (checked, _) = incoming_links(l.f, register, roots, reloaded, riscv, width)
-            // An RV32 branch can restore its incoming link even if another branch jumps elsewhere.
-            if l.convention.rv32 || arm32 || roots.all({ id => checked.contains(id) }) { proven = move checked }
+        // A kept register can carry the link before the save or after the load.
+        // Prove all reachable calls before relying on register preservation.
+        if !arm_calls || safe_above.len() == l.f.calls.len() {
+            let guarded_outside = if arm_calls { Set.new() } else { outside }
+            let reloaded = reloaded_links(l.f, register, roots, loads, riscv, width, guarded_outside, incoming, arm32)
+            if !reloaded.is_empty() {
+                let (checked, _) = incoming_links(l.f, register, roots, reloaded, riscv, width)
+                if arm_calls {
+                    for root in roots { if reloaded.contains(root) && checked.contains(root) { let _ = proven.insert(root) } }
+                } else if l.convention.rv32 || arm32 || roots.all({ id => checked.contains(id) }) { proven = move checked }
+            }
         }
     }
     for exit in exits {
@@ -1430,6 +1455,8 @@ priv fn Lifter.call_sizes(
                 troubles.push(Trouble { at: op.address.offset, what: "the x87 call result needs an authoritative prototype" })
                 return .None
             }
+            bound.arm32_direct_integer_prototype = is_arm32_aapcs(l.convention) &&
+                owner == target && authoritative_declaration(strength) && arm32_call_signature(known, bound)
             signature_accesses(l.convention, bound, mut accesses)
             if bound.variadic {
                 for at in bound.integer_slots..l.convention.arguments.len() {
@@ -1530,7 +1557,9 @@ priv fn Lifter.call(
             args.push(read_place(mut l.places, mut l.f, block, registers, register.to_i64(), place.size, origin))
         }
     }
-    if l.convention.rv32 && !is_last && !is_open && target.is_some() && !l.listing.calls.contains(instruction) {
+    let arm_bl = is_arm32_aapcs(l.convention) && (!l.listing.thumb_mode || l.listing.thumb_calls.contains(instruction))
+    if (l.convention.rv32 || arm_bl) &&
+        !is_last && !is_open && target.is_some() && !l.listing.calls.contains(instruction) {
         l.call_stacks.insert(l.f.calls.len(), stack)
     }
     l.f.calls.push(gutted.ir.CallSite { target, instruction, is_jump: is_last, double_arguments, witnessed_text_word, x87_result })
