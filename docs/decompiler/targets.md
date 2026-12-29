@@ -18,7 +18,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Linux ARM64](#linux-arm64) | 10 | 3 |
 | [Windows ARM64](#windows-arm64) | 5 | 3 |
 | [Linux i386](#linux-x86) | 7 | 1 |
-| [Windows x86 (32-bit)](#windows-x86) | 0 | 1 |
+| [Windows x86 (32-bit)](#windows-x86) | 2 | 3 |
 | [Linux ARM32](#linux-arm32) | 7 | 0 |
 
 <a id="shared"></a>
@@ -194,7 +194,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Feature | Tested behavior | Scope |
 |---|---|---|
-| [target-x86](features.tsv#L223) | **Refused** [Declines the Windows convention in the i386 decompiler](../../tools/decompile_i386_convention_tests.blood#L44) | The GCC ELF stack model cannot establish Windows call cleanup |
+| [parameter-recovery](features.tsv#L150) | [Locates fixed cdecl and stdcall scalar parameters relative to entry ESP](../../core/requests/windows_i386_storage_tests.blood#L23) | PE32 compiler metadata and the imported Sleep declaration |
+| [target-x86](features.tsv#L223) | [Recovers an explicitly declared cdecl integer addition in C and IR](../../core/requests/windows_i386_leaf_tests.blood#L35) | PE32 add with two incoming stack words and a matched EBP frame |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Declines unsupported conventions, variadic declarations and uncertain sizes](../../core/requests/windows_i386_storage_tests.blood#L58) | No generic slot guesses after an unknown argument |
+| [target-x86](features.tsv#L223) | **Refused** [Rejects a GCC layout relabeled with the wrong machine metadata](../../tools/decompile_i386_convention_tests.blood#L44) | The default Windows specification alone does not establish cdecl |
+| [target-x86](features.tsv#L223) | **Refused** [Refuses a cdecl leaf with callee cleanup, a nested call or an incomplete frame](../../core/requests/windows_i386_leaf_tests.blood#L79) | A bounded straight-line instruction subset |
 
 <a id="linux-arm32"></a>
 

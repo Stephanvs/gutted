@@ -42,7 +42,21 @@ Run `gut decompile main` on the same sample to see calls such as `printf("classi
 
 The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the decompiler recovers lengths and end pointers from loops that read one byte at a time. Both the counter and the address use 32-bit arithmetic. A bounded scan checks its limit before reading the first byte.
 
-Windows x86 and the bodies of variadic i386 functions remain unsupported.
+The bodies of variadic i386 functions remain unsupported.
+
+### Inspect a Windows x86 leaf
+
+Open `samples/bin/windows-x86/data_types-O2.exe`. The PE32 sample contains an eleven-byte addition at `0x401530`. Declare its calling convention and inspect the inputs and result.
+
+```text
+gut retype 0x401530 "int __cdecl add(int a, int b)"
+gut argument-storage 0x401530
+gut decompile 0x401530 --entry --size 11
+```
+
+The two inputs occupy `[ESP + 0x4]` and `[ESP + 0x8]` on entry. The C view returns `b + a`. The decompiler checks the compiler specification, the declared stack words, the frame setup and restore, and a bare near return. It accepts a limited set of straight-line integer instructions with a 32-bit result in EAX. Calls, branches and callee cleanup are outside this subset.
+
+`gut argument-storage` also handles fixed scalar `__stdcall` declarations, including the imported `Sleep` function. A stack location alone cannot establish how the function returns or who removes the arguments.
 
 ### Realigned x86 stack frames
 
