@@ -1,0 +1,153 @@
+namespace gutted.tools.decompile
+
+priv fn aarch64_mlal_decode(p: gutted.processors.Processor, bytes: [u8], at: u64) -> gutted.pcode.Code {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_mlal_fixture(opcode: [u8; 4], half: u64) -> gutted.model.Program {
+    let bytes: Vec<u8> = [
+        0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+        0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+        0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+        0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+        0x82, 0x00, 0x67, 0x9e, // fmov d2,x4
+        0xa2, 0x1c, 0x18, 0x4e, // mov v2.d[1],x5
+    ]
+    for byte in opcode { bytes.push(byte) }
+    let result: Vec<u8> = if half == 0 { [0x00, 0x00, 0x66, 0x9e] } else { [0x00, 0x3c, 0x18, 0x4e] }
+    for byte in result { bytes.push(byte) }
+    for byte in [0xc0u8, 0x03, 0x5f, 0xd6] { bytes.push(byte) }
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0u64..6],
+    } }])
+}
+
+priv fn aarch64_mlal_inputs(f: gutted.ir.Function, convention: gutted.decompile.Convention, sample: [u64]) -> Vec<u64> {
+    [match input {
+        .Parameter(i) => sample[i],
+        .Register(offset) => if convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+        _ => 0u64,
+    } for input in f.inputs]
+}
+
+priv fn aarch64_mlal_reference(a: u64, b: u64, accumulator: u64, size: u8, half: u64, signed: bool) -> u64 {
+    let bits = 8 * size.to_u64()
+    let sign = 1u64 << (bits - 1)
+    let mask = 2 * sign - 1
+    let wide_mask = gutted.ir.mask_of(2 * size)
+    let lanes = 32 / bits
+    let packed = 0u64
+    for i in 0u64..lanes {
+        let shift = (half * lanes + i) * bits
+        let x = a >> shift & mask
+        let y = b >> shift & mask
+        let product = if signed {
+            let left = (x ^ sign).to_i64() - sign.to_i64()
+            let right = (y ^ sign).to_i64() - sign.to_i64()
+            (left * right).to_u64()
+        } else { x * y }
+        let position = 2 * i * bits
+        let previous = accumulator >> position & wide_mask
+        let sum = previous.wrapping_add(product) & wide_mask
+        packed |= sum << position
+    }
+    packed
+}
+
+test "AArch64 SMLAL and UMLAL use original source halves and wrap each accumulator lane" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = 0x1018u64
+        for (size, size_bits) in [(1u8, 0x20u8), (2, 0x60), (4, 0xa0)] {
+            for signed in [false, true] {
+                for upper in [false, true] {
+                    for (left, right) in [(1u64, 2u64), (0, 2), (1, 0), (0, 0)] {
+                        let top = if signed { 0x0eu8 } else { 0x2eu8 }
+                        let opcode: [u8; 4] = [
+                            (left << 5).to_u8(), 0x80, size_bits | right.to_u8(), top | (if upper { 0x40 } else { 0 }),
+                        ]
+                        let code = aarch64_mlal_decode(p, opcode, at)
+                        let extension: gutted.pcode.Opcode = if signed { .IntSignExtend } else { .IntZeroExtend }
+                        let lanes = 8 / size.to_u64()
+                        assert [op for op in code.ops if op.opcode == extension].len() == 2 * lanes
+                        let adds = [op for op in code.ops if op.opcode == .IntAdd]
+                        assert adds.len() == lanes
+                        let output = p.register_named("q0") ?? fail NotFound {}
+                        let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
+                        for i in 0u64..2 {
+                            let clear = code.ops[code.ops.len() - 2 + i]
+                            let target = gutted.pcode.Varnode { size: 8, offset: output.offset + 16 + 8 * i, ..output }
+                            assert clear.opcode == .Copy && clear.output == .Some(target) && code.inputs(clear) == [zero]
+                        }
+                        for i in 0..adds.len() {
+                            let lane = gutted.pcode.Varnode { size: 2 * size.to_u32(), offset: output.offset + 2 * i * size.to_u64(), ..output }
+                            assert adds[i].output == .Some(lane) && code.inputs(adds[i])[0] == lane
+                        }
+                        for half in 0u64..2 {
+                            let program = aarch64_mlal_fixture(opcode, half)
+                            let sign = gutted.ir.sign_of(size)
+                            let samples: [[u64; 6]; 3] = [
+                                [0x8000_ffff_8000_ff7f, 0x7fff_8000_017f_feff, 0x80ff_807f_8001_fffe, 0x0780_ffff_8123_0180, 0x807f_03fe_0180_ff82, 0x027f_80ff_0380_7f01],
+                                [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX],
+                                [sign - 1, std.u64.MAX, std.u64.MAX, sign, sign + 1, sign],
+                            ]
+                            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                                let troubles: Vec<gutted.decompile.Trouble> = []
+                                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                                assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                                assert gutted.decompile.unmodeled_locations(f).is_empty()
+                                if stage == .Lift {
+                                    let (live, _) = f.live_values(f.order())
+                                    // The packed path replaces the decoder's partial destination writes.
+                                    assert !live.any({ id => f.op(id) == .And &&
+                                        f.addresses(f.values[id.index].origin).contains(at) })
+                                    assert live.any({ id => f.op(id) == .Add && f.width(id) == 2 * size &&
+                                        f.addresses(f.values[id.index].origin).contains(at) })
+                                }
+                                for sample in samples {
+                                    let inputs = aarch64_mlal_inputs(f, d.convention, sample)
+                                    let source = if upper { 1u64 } else { 0u64 }
+                                    let expected = aarch64_mlal_reference(sample[2 * left + source], sample[2 * right + source], sample[half], size, half, signed)
+                                    let world = gutted.ir.World.new()
+                                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 widening multiply-accumulate leaves doubled subtracting and reserved forms separate" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = 0x1018u64
+        let invalid = gutted.processors.Instruction.new()
+        assert (try p.decode([0x20u8, 0x80, 0xe2, 0x0e], at, p.default_context(at), mut invalid)).is_err()
+        for (opcode, expected) in [
+            ([0x20u8, 0x90, 0xa2, 0x0e], 23u64), // sqdmlal v0.2d,v1.2s,v2.2s
+            ([0x20u8, 0xa0, 0xa2, 0x0e], 5u64),  // smlsl v0.2d,v1.2s,v2.2s
+        ] {
+            let program = aarch64_mlal_fixture(opcode, 0)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+            let sample: [u64; 6] = [11, 0, 2, 0, 3, 0]
+            let inputs = aarch64_mlal_inputs(f, d.convention, sample)
+            let world = gutted.ir.World.new()
+            assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+        }
+    }
+}

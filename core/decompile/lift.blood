@@ -36,7 +36,7 @@ priv struct Decoded {
     first: u32 = 0
     end: u32 = 0
     fusion: Option<ScalarFusion> = .None
-    signed_multiply: Option<Aarch64SignedMultiply> = .None
+    widening_multiply: Option<Aarch64WideningMultiply> = .None
     arm_vfp_pop: Option<u64> = .None
     thumb_extended_postindex: bool = false
     next: Option<u64> = .None
@@ -250,8 +250,8 @@ priv fn list_code(
         let fusion: Option<ScalarFusion> = if flow.kind is .Next && (aarch64 || x86 || riscv) {
             scalar_fusion(p, mut instruction, bytes[..count], listing.code, first)
         } else { .None }
-        let signed_multiply: Option<Aarch64SignedMultiply> = if aarch64 && flow.kind is .Next {
-            aarch64_signed_multiply(p, listing.code, first.to_u64(), bytes[..count])
+        let widening_multiply: Option<Aarch64WideningMultiply> = if aarch64 && flow.kind is .Next {
+            aarch64_widening_multiply(p, listing.code, first.to_u64(), bytes[..count])
         } else { .None }
         listing.by_address.insert(at, listing.instructions.len().to_u32())
         let arm_vfp_pop: Option<u64> = if arm && flow.kind is .Next {
@@ -259,7 +259,7 @@ priv fn list_code(
         } else { .None }
         let thumb_extended_postindex = thumb && (thumb_pc_postincrement(bytes[..available]) ?? 0) > 8
         listing.instructions.push(Decoded { address: at, decoded: true, length: instruction.length(), first,
-            end: listing.code.ops.len().to_u32(), next: flow.next, fusion, signed_multiply, arm_vfp_pop, thumb_extended_postindex })
+            end: listing.code.ops.len().to_u32(), next: flow.next, fusion, widening_multiply, arm_vfp_pop, thumb_extended_postindex })
         for target in targets {
             if flow.kind is .Jump | .ConditionalJump && !outside_lifted_function(mode, mut lens, address, target.offset) { open.push(target.offset) }
         }
@@ -1154,9 +1154,10 @@ priv fn Lifter.fill(
             }
             continue
         }
-        if instruction.signed_multiply is .Some(product) && product.output.space == l.convention.registers && entry.1 < product.end {
+        if instruction.widening_multiply is .Some(product) && product.output.space == l.convention.registers && entry.1 < product.end {
             if entry.1 == instruction.first {
-                l.lift_aarch64_widening_multiply(block, product.left, product.right, product.output, product.size, .SignExtend, origin)
+                l.lift_aarch64_widening_multiply(block, product.left, product.right, product.output,
+                    product.size, product.extend, product.accumulate, origin)
             }
             continue
         }
@@ -1419,13 +1420,18 @@ priv fn Lifter.aarch64_pairwise_source(
 
 priv fn Lifter.lift_aarch64_widening_multiply(
     mut l: Lifter, block: gutted.ir.BlockId, left: gutted.pcode.Varnode, right: gutted.pcode.Varnode,
-    output: gutted.pcode.Varnode, size: u8, extend: gutted.ir.Op, origin: gutted.ir.OriginId,
+    output: gutted.pcode.Varnode, size: u8, extend: gutted.ir.Op, accumulate: bool, origin: gutted.ir.OriginId,
 ) {
-    // Both output words use the original source halves even when registers alias.
+    // Both output words use the original sources and accumulator even when registers alias.
     let a = l.read(block, left, origin)
     let b = l.read(block, right, origin)
+    let accumulator: [Option<gutted.ir.ValueId>; 2] = if accumulate {
+        let low = l.read(block, .{ size: 8, ..output }, origin)
+        let high = l.read(block, .{ size: 8, offset: output.offset + 8, ..output }, origin)
+        [.Some(low), .Some(high)]
+    } else { [.None, .None] }
     for i in 0u64..2 {
-        let word = aarch64_widening_multiply_word(mut l.f, a, b, 4 * i, size, extend, origin)
+        let word = aarch64_widening_multiply_word(mut l.f, a, b, 4 * i, size, extend, accumulator[i], origin)
         l.write(block, .{ size: 8, offset: output.offset + 8 * i, ..output }, word, origin)
     }
 }
@@ -1440,7 +1446,7 @@ priv fn lift_aarch64_umull(
         !aarch64_vector_register(p, input) }) { return false }
     let lane = inputs[3]
     if lane.space != gutted.pcode.CONSTANT || lane.size != 1 || !(lane.offset is 1 | 2 | 4) { return false }
-    l.lift_aarch64_widening_multiply(block, inputs[1], inputs[2], output, lane.offset.to_u8(), .ZeroExtend, origin)
+    l.lift_aarch64_widening_multiply(block, inputs[1], inputs[2], output, lane.offset.to_u8(), .ZeroExtend, false, origin)
     true
 }
 
@@ -1789,6 +1795,15 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         l.lift_x86_sign_mask(block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && operation == "psadbw" && op.output is .Some(output) &&
         l.lift_x86_packed_sad(p, block, inputs, output, origin) { return }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
+        x86_legacy_high_word_product(operation) is .Some(product) &&
+        destructive_xmm_source(p, l.convention.registers, inputs, output) is .Some(right) {
+        let a = l.read(block, output, origin)
+        let b = if right == output { a } else { l.read(block, right, origin) }
+        let result = x86_packed_high_words(mut l.f, a, b, product, origin)
+        l.write(block, output, result, origin)
+        return
+    }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && (operation is "pmaddwd" | "pmaddubsw") &&
         op.output is .Some(output) && destructive_xmm_source(p, l.convention.registers, inputs, output) is .Some(right) {
         let a = l.read(block, output, origin)
@@ -1798,7 +1813,8 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         l.write(block, output, result, origin)
         return
     }
-    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && (operation is "vpmaddwd_avx" | "vpmaddwd_avx2") &&
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther &&
+        (operation is "vpmaddwd_avx" | "vpmaddwd_avx2" | "vpmaddubsw_avx" | "vpmaddubsw_avx2") &&
         op.output is .Some(output) && output.size == 16 && output.space == l.convention.registers &&
         inputs.len() == 3 && inputs[0].space == gutted.pcode.CONSTANT && inputs[0].size == 4 &&
         inputs[1].size == 16 && inputs[1].space == l.convention.registers &&
@@ -1806,7 +1822,8 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         // The packed matcher emits one complete 128-bit lane. Both inputs precede any write.
         let a = l.read(block, inputs[1], origin)
         let b = if inputs[2] == inputs[1] { a } else { l.read(block, inputs[2], origin) }
-        let result = x86_packed_multiply_add(mut l.f, a, b, 2, origin)
+        let source_width = if operation is "vpmaddubsw_avx" | "vpmaddubsw_avx2" { 1u8 } else { 2u8 }
+        let result = x86_packed_multiply_add(mut l.f, a, b, source_width, origin)
         l.write(block, output, result, origin)
         return
     }
