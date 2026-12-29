@@ -658,17 +658,19 @@ The `returns` setting controls whether execution continues after the call. Use `
 
 To keep the override in the [edit journal](../../core/model/call_type_tests.blood), wrap the fact in `Edit.Say`. Use `Edit.Withdraw(.CallType(key))` to reveal lower layers again or `Edit.Deny(.CallType(key))` to hide their overrides. Recover the function again after editing.
 
-Use fixed integer or pointer arguments that each fit one register and an integer, pointer or void result. Gutted checks the processor and calling convention before accepting an override.
+Use a fixed list of integers, pointers, `float` or `double` values that each fit one register. The result can use one of those types or `void`. Gutted checks the processor and the compiler's register layout before accepting an override.
 
-| Target | Argument registers |
-|---|---|
-| System V x86-64 on Linux and Intel macOS | RDI, RSI, RDX, RCX, R8, R9 |
-| [Windows x64](../../core/decompile/call_type_windows_tests.blood) | RCX, RDX, R8, R9 |
-| [Linux ARM64](../../core/decompile/call_type_aarch64_linux_tests.blood) with little-endian LP64 ELF | x0 through x7 |
-| [Apple Silicon](../../core/requests/retype_call_arm64_apple_tests.blood) with a 64-bit ARM Mach-O file | x0 through x7 |
-| [Windows ARM64](../../core/requests/retype_call_aarch64_windows_tests.blood) with a native ARM64 PE file | x0 through x7 |
+| Target | Integer and pointer arguments | Floating-point arguments |
+|---|---|---|
+| [System V x86-64](../../core/decompile/call_type_sysv64_float_tests.blood) on Linux and Intel macOS | RDI, RSI, RDX, RCX, R8, R9 | XMM0 through XMM7 |
+| [Windows x64](../../core/decompile/call_type_windows_float_tests.blood) | RCX, RDX, R8, R9 | XMM0 through XMM3, sharing the four positions |
+| [Linux ARM64](../../core/decompile/call_type_aarch64_linux_float_tests.blood) with little-endian LP64 ELF | x0 through x7 | s0 through s7 or d0 through d7 |
+| [Apple Silicon](../../core/requests/retype_call_arm64_apple_tests.blood) with a 64-bit ARM Mach-O file | x0 through x7 | s0 through s7 or d0 through d7 |
+| [Windows ARM64](../../core/requests/retype_call_aarch64_windows_tests.blood) with a native ARM64 PE file | x0 through x7 | s0 through s7 or d0 through d7 |
 
-Indirect calls and tail jumps do not use this override. A conflicting convention, split value, stack argument, floating-point type or variadic signature makes the edit fail. If such a declaration already exists in the project, Gutted reports a warning and uses the ordinary binding.
+For example, the Windows x64 call `double worker(float sample, int count, double scale, int choice)` reads XMM0, EDX, XMM2 and R9D. The result uses XMM0. When a wrapper passes a scalar through unchanged, [the decompiler checks each branch](../../tools/decompile_forwarded_override_tests.blood) before inferring the wrapper's signature, even if both branches call the same address.
+
+Indirect calls and tail jumps do not use this override. A conflicting convention, split value, stack argument, extended floating-point type or variadic signature makes the edit fail. If such a declaration already exists in the project, Gutted reports a warning and uses the ordinary binding.
 
 ## Inspect calls and recovery quality
 

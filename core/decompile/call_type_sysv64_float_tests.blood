@@ -1,0 +1,165 @@
+namespace gutted.decompile
+
+priv const MIXED_CALL_ENTRY: u64 = 0x1000
+priv const MIXED_CALL_FIRST: u64 = 0x1001
+priv const MIXED_CALL_SECOND: u64 = 0x1010
+priv const MIXED_CALL_TARGET: u64 = 0x1040
+
+priv fn mixed_call_signature(width: u8) -> gutted.model.Prototype {
+    let integer = gutted.model.Type.Integer { size: 4, signed: true }
+    .{ result: .Float(width), parameters: [
+        .{ name: "tag", of: integer.clone() }, .{ name: "left", of: .Float(width) },
+        .{ name: "count", of: move integer }, .{ name: "right", of: .Float(width) },
+    ] }
+}
+
+priv fn mixed_call_program(width: u8) -> gutted.model.Program {
+    // push rbx; call worker; movq rbx,xmm0; mov edi,33; call worker;
+    // movq xmm0,rbx; pop rbx; ret. RDI, RSI and XMM0, XMM1 are
+    // independent incoming banks. The second call uses the global int(int).
+    let bytes: Vec<u8> = [
+        0x53, 0xe8, 0x3a, 0, 0, 0,
+        0x66, 0x48, 0x0f, 0x7e, 0xc3,
+        0xbf, 33, 0, 0, 0, 0xe8, 0x2b, 0, 0, 0,
+        0x66, 0x48, 0x0f, 0x6e, 0xc3, 0x5b, 0xc3,
+    ]
+    while bytes.len() < MIXED_CALL_TARGET - MIXED_CALL_ENTRY { bytes.push(0x90) }
+    bytes.push(0xc3)
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("elf", .Loaded)])
+    let entry = gutted.model.Address.new(MIXED_CALL_ENTRY)
+    let target = gutted.model.Address.new(MIXED_CALL_TARGET)
+    says(mut program, "elf", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry), .Function(target),
+        .Prototype { at: entry, prototype: mixed_call_signature(width) },
+        .Name { at: target, name: .{ text: "worker" } },
+        .Prototype { at: target, prototype: .{ result: .Integer { size: 4, signed: true }, parameters: [
+            .{ name: "ordinary", of: .Integer { size: 4, signed: true } }
+        ] } },
+    ])
+    program
+}
+
+priv fn mixed_call_fact(width: u8) -> gutted.model.Fact {
+    .CallType { call: call_type_key(MIXED_CALL_ENTRY, MIXED_CALL_FIRST), override: .{
+        target: gutted.model.Address.new(MIXED_CALL_TARGET), prototype: mixed_call_signature(width),
+    } }
+}
+
+priv fn mixed_call_effect(f: gutted.ir.Function, instruction: u64) -> gutted.ir.ValueId fails { NotFound } {
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            let value = f.values[id.index]
+            if value.op == .Call && f.calls[value.number].instruction == instruction { return id }
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn mixed_call_execute(f: gutted.ir.Function, abi: Convention, width: u8, sibling_width: u8) fails { NotFound } {
+    let first = mixed_call_effect(f, MIXED_CALL_FIRST)?
+    let second = mixed_call_effect(f, MIXED_CALL_SECOND)?
+    assert f.calls[f.values[first.index].number].overridden && !f.calls[f.values[second.index].number].overridden
+    assert f.width(first) == width && f.width(second) == sibling_width
+    assert [f.width(arg) for arg in f.args(first)] == [4u8, width, 4, width]
+    assert f.args(second).len() == 1 && f.faults().is_empty()
+    let bits = if width == 4 { [11u64, 0x3fc0_0000, 22, 0xc010_0000] }
+        else { [11u64, 0x3ff8_0000_0000_0000, 22, 0xc002_0000_0000_0000] }
+    let inputs = [match input {
+        .Parameter(index) => bits[index],
+        .StackPointer => 0x8000u64,
+        .Register(offset) if offset == abi.arguments[0] => bits[0],
+        .Register(offset) if offset == abi.float_arguments[0] => bits[1],
+        .Register(offset) if offset == abi.arguments[1] => bits[2],
+        .Register(offset) if offset == abi.float_arguments[1] => bits[3],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.counted.insert(MIXED_CALL_TARGET, [4, width, 4, width])
+    let outcome = f.run(inputs, mut world, 100)
+    assert world.calls.len() == 2
+    assert world.calls[0].target == MIXED_CALL_TARGET && world.calls[0].arguments == bits.to_vec()
+    assert world.calls[1].target == MIXED_CALL_TARGET && world.calls[1].arguments == [33u64]
+    assert outcome == .Returned(.Some(world.calls[0].answer & gutted.ir.mask_of(width)))
+}
+
+test "System V mixed scalar call override binds independent lanes and XMM return at both IR stages" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        assert is_sysv64(d.convention)
+        for width in [4u8, 8] {
+            let program = mixed_call_program(width)
+            says(mut program, "person", 0, [mixed_call_fact(width)])
+            for stage in [IrStage.Lift, IrStage.Optimized] {
+                let troubles: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), MIXED_CALL_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.float_result == .Some(width)
+                // The sibling call survives optimization, but its unused result does not.
+                mixed_call_execute(f, d.convention, width, if stage == .Lift { 4 } else { 0 })?
+            }
+            let text = d.pseudocode(mut gutted.model.Lens.new(program), MIXED_CALL_ENTRY)
+            assert text.troubles.is_empty()
+            assert text.text.text.contains("worker")
+            let sibling = call_type_key(MIXED_CALL_ENTRY, MIXED_CALL_SECOND)
+            assert program.call_type_at(sibling).is_none()
+            assert program.prototype_at(gutted.model.Address.new(MIXED_CALL_TARGET)) is .Some(known) &&
+                known.value.result == .Integer { size: 4, signed: true } && known.value.parameters.len() == 1
+        }
+    }
+}
+
+test "a suggested floating call edit cannot establish a wrapper signature from the global declaration" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let code: Vec<u8> = [
+            0x48, 0x83, 0xec, 0x08, 0xe8, 0x37, 0, 0, 0, // sub rsp, 8; call 0x1040
+            0x48, 0x83, 0xc4, 0x08, 0xc3,               // add rsp, 8; ret
+        ]
+        let size = code.len()
+        let program = gutted.model.Program.new(move code, [("person", .Stated), ("assistant", .Suggested), ("file", .Loaded)])
+        let target = at(0x1040)
+        let signature = gutted.model.Prototype { result: .Float(8), parameters: [.{ name: "value", of: .Float(8) }] }
+        says(mut program, "file", 0, [
+            .Region { at: at(0x1000), mapped: .{ name: "text", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(at(0x1000)), .Function(target), .Prototype { at: target, prototype: signature.clone() },
+        ])
+        let edit = gutted.model.Fact.CallType { call: call_type_key(0x1000, 0x1004), override: .{ target, prototype: move signature } }
+        for author in ["assistant", "person"] {
+            says(mut program, author, 0, [edit.clone()])
+            let issues: Vec<Trouble> = []
+            let lens = gutted.model.Lens.new(program)
+            let f = d.lifted(mut lens, 0x1000, mut issues) ?? fail NotFound {}
+            assert issues.is_empty() && f.calls.len() == 1 && f.calls[0].overridden
+            let result = d.pseudocode(mut lens, 0x1000)
+            let signature = result.tree.recovered_prototype().ok() ?? fail NotFound {}
+            if author == "person" {
+                assert signature.result == .Float(8) && signature.parameters.len() == 1 && signature.parameters[0].of == .Float(8)
+            } else {
+                assert !(signature.result is .Float(_)) && !signature.parameters.any({ parameter => parameter.of is .Float(_) })
+            }
+        }
+    }
+}
+
+test "System V scalar call overrides reject variadics and either exhausted register bank" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        for width in [4u8, 8] {
+            let variadic = mixed_call_signature(width)
+            variadic.variadic = true
+            assert bind_call_type(d.convention, variadic).is_err()
+            let floats = gutted.model.Prototype { result: .Void, parameters: [
+                gutted.model.Parameter { name: "v$i", of: .Float(width) } for i in 0u64..9
+            ] }
+            assert bind_call_type(d.convention, floats).is_err()
+            let integers = gutted.model.Prototype { result: .Float(width), parameters: [
+                gutted.model.Parameter { name: "v$i", of: .Integer { size: 4, signed: true } } for i in 0u64..7
+            ] }
+            assert bind_call_type(d.convention, integers).is_err()
+        }
+    }
+}
