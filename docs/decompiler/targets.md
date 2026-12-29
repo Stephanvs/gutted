@@ -17,8 +17,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Apple Silicon](#apple-silicon) | 7 | 8 |
 | [Linux ARM64](#linux-arm64) | 14 | 17 |
 | [Windows ARM64](#windows-arm64) | 7 | 13 |
-| [Linux i386](#linux-i386) | 9 | 18 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 2 | 10 |
+| [Linux i386](#linux-i386) | 9 | 20 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 3 | 11 |
 | [Linux ARM32](#linux-arm32) | 11 | 21 |
 
 ## Shared analysis and rendering
@@ -624,6 +624,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Reuses the outgoing area for calls of different arities](../../tools/decompile_i386_mixed_reuse_tests.blood#L71) | One to four words per call |
 | [float-sign-idioms](features.tsv#L90) | [Applies a shared x87 sign operation after exact return paths merge](../../tools/decompile_i386_x87_shared_sign_tests.blood#L45) | FCHS and FABS |
 | [float-sign-idioms](features.tsv#L90) | **Refused** [Keeps extended precision for a mismatched input or an observable ten-byte store](../../tools/decompile_i386_x87_shared_sign_tests.blood#L73) | Shared x87 sign operations |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Declines unmatched reaching pushes across alternative branches](../../core/decompile/i386_branch_push_tests.blood#L39) | Shared outgoing words |
+| [parameter-recovery](features.tsv#L150) | [Recovers matching pushes on two branches followed by stack reuse](../../tools/decompile_i386_branch_push_tests.blood#L71) | Caller cleanup between calls |
+| [extended-floats](features.tsv#L199) | [Projects an exact bounded integer sum as a double expression](../../tools/decompile_i386_x87_bounded_int32_tests.blood#L43) | x87 FILD and FIADD |
+| [extended-floats](features.tsv#L199) | **Refused** [Preserves a possibly rounded or observed extended result](../../tools/decompile_i386_x87_bounded_int32_tests.blood#L63) | Wide mask or ten-byte store |
 
 ## Windows x86 (32-bit)
 
@@ -656,6 +660,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Resolves stdcall stack arguments after register saves](../../core/requests/windows_i386_saved_register_machine_tests.blood#L19) | With and without a frame pointer |
 | [parameter-recovery](features.tsv#L150) | [Checks fastcall register restores on both return paths](../../core/requests/windows_i386_saved_register_machine_tests.blood#L37) | Saved integer registers |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Rejects unbalanced restores and uninitialized register reads](../../core/requests/windows_i386_saved_register_machine_tests.blood#L54) | Saved EBX, ESI and EDI |
+| [parameter-recovery](features.tsv#L150) | [Reads stdcall arguments above an EBP frame with a local reserve](../../core/requests/windows_i386_frame_machine_tests.blood#L3) | Fixed argument offsets |
+| [parameter-recovery](features.tsv#L150) | [Preserves thiscall argument locations across register saves and LEAVE](../../core/requests/windows_i386_frame_machine_tests.blood#L20) | EBP-based locals |
+| [prologue-epilogue](features.tsv#L36) | [Checks both fastcall epilogues independently](../../core/requests/windows_i386_frame_machine_tests.blood#L39) | Frame and register restoration |
+| [prologue-epilogue](features.tsv#L36) | **Refused** [Declines unproved register restores or aliased argument slots](../../core/requests/windows_i386_frame_machine_tests.blood#L63) | Fixed EBP frame |
 
 ## Linux ARM32
 
