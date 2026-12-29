@@ -2,15 +2,55 @@ namespace gutted.decompile
 
 // A jump through a table is only known once the values around it are: the table is a constant, and the test in
 // front of the jump says how long it is. The code behind the table is new, so lifting starts again with it. That
-// code can lead back to the jump with other values, so a later round may add ways to it. Ways never go away, so
-// this ends.
+// code can lead back to the jump with other values, so a later round may add ways to it. A switch that
+// exceeds its budget after adding another path is withdrawn for the rest of the recovery.
 
-/// Tables with more entries than this are not believed.
-priv const MOST_CASES: u64 = 1024
+/// Default and hard ceiling for automatic switch table recovery.
+pub const MAX_SWITCH_TABLE_ENTRIES: u64 = 1024
+priv const SWITCH_LIMIT_TROUBLE: str = "jump table candidate exceeds the entry limit"
 
-/// Adds the ways of indirect jumps that can be found now, and answers whether there was a new one.
+priv struct SwitchRecovery {
+    maximum: u64 = MAX_SWITCH_TABLE_ENTRIES
+    /// Withdrawn tables stay blocked so relifting cannot reintroduce a partial table.
+    blocked: Map<u64, u64> = Map.new()
+    /// Only candidates present in the last successful lift contribute diagnostics.
+    refused: Map<u64, u64> = Map.new()
+    withdrew: bool = false
+}
+
+priv fn switch_entry_limit(requested: u64) -> u64 { std.num.min(requested, MAX_SWITCH_TABLE_ENTRIES) }
+
+priv fn SwitchRecovery.reject(mut recovery: SwitchRecovery, at: u64, count: u64, mut jumps: Map<u64, Vec<u64>>) -> bool {
+    recovery.refused.insert(at, count)
+    if jumps.remove(at).is_none() { return false }
+    recovery.blocked.insert(at, count)
+    recovery.withdrew = true
+    true
+}
+
+priv fn note_switch_limits(recovery: SwitchRecovery, mut troubles: Vec<Trouble>) {
+    let maximum = switch_entry_limit(recovery.maximum)
+    let ordered: Vec<(u64, u64)> = []
+    recovery.refused.for_each { at, count => ordered.push((at, count)) }
+    ordered.sort()
+    for (at, count) in ordered {
+        troubles.push(Trouble { at, what: "$SWITCH_LIMIT_TROUBLE ($count entries, limit $maximum)" })
+    }
+}
+
 priv fn find_jumps(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut jumps: Map<u64, Vec<u64>>) -> bool {
-    let is_new = false
+    let recovery = SwitchRecovery {}
+    find_jumps_with_limit(mut lens, f, mut jumps, mut recovery)
+}
+
+/// Answers whether any automatic destination list changed and the code needs another lift.
+priv fn find_jumps_with_limit(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, mut jumps: Map<u64, Vec<u64>>, mut recovery: SwitchRecovery,
+) -> bool {
+    let changed = false
+    recovery.refused.clear()
+    recovery.withdrew = false
+    let maximum = switch_entry_limit(recovery.maximum)
     let parents = f.dominators(f.order())
     for block in f.order() {
         let found: Vec<(u64, gutted.ir.ValueId)> = []
@@ -21,33 +61,59 @@ priv fn find_jumps(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut jumps
         }
         if f.blocks[block.index].end is .Switch { index, .. } && f.first_address(f.blocks[block.index].end_origin) is .Some(at) { found.push((at, f.settled(index))) }
         for (instruction, pointer) in found {
-            let .Some(solved) = solve_jump(mut lens, f, parents, block, pointer) else { continue }
+            if recovery.blocked.lookup(instruction) is .Some(count) {
+                recovery.refused.insert(instruction, count)
+                continue
+            }
+            let too_large: Option<u64> = .None
+            let .Some(solved) = solve_jump(mut lens, f, parents, block, pointer, maximum, mut too_large) else {
+                if too_large is .Some(count) && recovery.reject(instruction, count, mut jumps) { changed = true }
+                continue
+            }
+            let _ = recovery.refused.remove(instruction)
             let targets = jumps.lookup(instruction) ?? []
             let before = targets.len()
             targets.append_copy(solved.targets)
             targets.sort()
             targets.dedup()
+            // A fixed destination is allowed even when indexed tables are disabled.
+            if targets.len() > std.num.max(1, maximum) {
+                if recovery.reject(instruction, targets.len(), mut jumps) { changed = true }
+                continue
+            }
             if targets.len() == before { continue }
             jumps.insert(instruction, move targets)
-            is_new = true
+            changed = true
         }
     }
-    is_new
+    changed
 }
 
 /// An index, the values that it can have, and the address that the jump goes to for each. `guard` is the branch
 /// right in front that keeps all other values away, with the way that they take.
-priv struct Solved { index: gutted.ir.ValueId, numbers: Vec<u64>, targets: Vec<u64>, guard: Option<(gutted.ir.BlockId, gutted.ir.BlockId)> }
+priv struct Solved {
+    index: gutted.ir.ValueId
+    numbers: Vec<u64>
+    targets: Vec<u64>
+    guard: Option<(gutted.ir.BlockId, gutted.ir.BlockId)>
+    /// An enumerated range can use the pointer itself as its selector.
+    fixed: bool = false
+}
 
 /// Operations that finding one value may take. Hostile code can share operands so that a walk never ends.
 priv const MOST_STEPS: u32 = 200
 
-priv fn solve_jump(mut lens: gutted.model.Lens, f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId, pointer: gutted.ir.ValueId) -> Option<Solved> {
+priv fn solve_jump(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId,
+    pointer: gutted.ir.ValueId, maximum: u64, mut too_large: Option<u64>,
+) -> Option<Solved> {
     // An index that is known by now leaves one way.
     let nothing = gutted.ir.ValueId { index: gutted.ir.NOT_THERE }
     if work_out(mut lens, f, pointer, nothing, 0) is .Some(to) {
         let place = lens.region_at(gutted.model.Address.new(to))
-        return if place is .Some(there) && there.value.access.execute { .Some(Solved { index: pointer, numbers: [0], targets: [to], guard: .None }) } else { .None }
+        return if place is .Some(there) && there.value.access.execute {
+            .Some(Solved { index: pointer, numbers: [0], targets: [to], guard: .None, fixed: true })
+        } else { .None }
     }
     let parts: Vec<gutted.ir.ValueId> = [pointer]
     let at: u64 = 0
@@ -59,7 +125,11 @@ priv fn solve_jump(mut lens: gutted.model.Lens, f: gutted.ir.Function, parents: 
     }
     for index in parts {
         if f.op(index) is .Constant | .Load && index == pointer { continue }
-        let .Some((count, guard, added)) = count_of(f, parents, block, index) else { continue }
+        let rejected: Option<u64> = .None
+        let .Some((count, guard, added)) = count_of(f, parents, block, index, maximum, mut rejected) else {
+            if rejected is .Some(count) { too_large = .Some(std.num.min(too_large ?? count, count)) }
+            continue
+        }
         let (numbers, targets): (Vec<u64>, Vec<u64>) = ([], [])
         let fits = for tested in 0..count {
             let number = tested.wrapping_sub(added) & gutted.ir.mask_of(f.width(index))
@@ -108,8 +178,16 @@ priv fn guard_in_front(mut lens: gutted.model.Lens, f: gutted.ir.Function, block
 }
 
 /// How many values an index can have here, and the branch that says so with its way out.
-priv fn count_of(f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId, index: gutted.ir.ValueId) -> Option<(u64, Option<(gutted.ir.BlockId, gutted.ir.BlockId)>, u64)> {
+priv fn count_of(
+    f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId, index: gutted.ir.ValueId,
+    maximum: u64, mut rejected: Option<u64>,
+) -> Option<(u64, Option<(gutted.ir.BlockId, gutted.ir.BlockId)>, u64)> {
     if f.op(index) is .Constant { return .None }
+    // Choose the tightest supported bound before applying the user's cap.
+    // Raising it must not make a short, masked table read past its end.
+    let best: Option<u64> = .None
+    let guard: Option<(gutted.ir.BlockId, gutted.ir.BlockId)> = .None
+    let bias = 0u64
     let at = block
     for _ in 0u32..64 {
         let above = gutted.ir.BlockId { index: parents[at.index] }
@@ -121,16 +199,29 @@ priv fn count_of(f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId
             let added = if is_moved { f.constant(f.arg(tested, 1)) ?? 0 } else { 0 }
             let count: Option<u64> = if yes == at && (left == index || is_moved) {
                 f.constant(right)
-            } else if no == at && (right == index || is_moved) && f.constant(left) is .Some(limit) && limit < MOST_CASES {
+            } else if no == at && (right == index || is_moved) && f.constant(left) is .Some(limit) && limit != std.u64.MAX {
                 .Some(limit + 1)
             } else { .None }
-            if count is .Some(number) && number > 0 && number <= MOST_CASES { return .Some((number, .Some((above, if yes == at { no } else { yes })), added)) }
+            if count is .Some(number) && number > 0 && (best.is_none() || number < (best ?? number)) {
+                best = .Some(number)
+                guard = .Some((above, if yes == at { no } else { yes }))
+                bias = added
+            }
         }
         at = above
     }
-    // Without a test, a mask or a condition says how many there can be.
     let bits = f.bits(index)
-    if bits < 8 || (f.op(index) is .And && bits == 8) { .Some((1u64 << bits, .None, 0)) } else { .None }
+    if bits < 8 || (f.op(index) is .And && bits == 8) {
+        let count = 1u64 << bits
+        if count < (best ?? std.u64.MAX) {
+            best = .Some(count)
+            guard = .None
+            bias = 0
+        }
+    }
+    let count = best?
+    if count > maximum { rejected = .Some(count); return .None }
+    .Some((count, guard, bias))
 }
 
 /// The value of `id` when `index` is `number`. Only stable loads read from the image.
@@ -164,26 +255,48 @@ priv fn work_out_in(mut lens: gutted.model.Lens, f: gutted.ir.Function, id: gutt
 
 /// Makes every switch choose by its index and not by the address of the code, and takes the test in front of
 /// it into the switch.
-priv fn name_cases(mut lens: gutted.model.Lens, mut f: gutted.ir.Function) {
-    let parents = f.dominators(f.order())
-    for block in f.order() {
+priv fn name_cases(mut lens: gutted.model.Lens, mut f: gutted.ir.Function, switch_size_limit: u64 = MAX_SWITCH_TABLE_ENTRIES) {
+    if f.tables.is_empty() { return }
+    let users = Vec.filled(f.tables.len(), 0u32)
+    for b in f.blocks {
+        if b.end is .Switch { table, .. } { users[table] += 1 }
+    }
+    let maximum = switch_entry_limit(switch_size_limit)
+    let order = f.order()
+    let parents = f.dominators(order)
+    for block in order {
         let .Switch { index: pointer, table, other } = f.blocks[block.index].end else { continue }
-        let .Some(solved) = solve_jump(mut lens, f, parents, block, f.settled(pointer)) else { continue }
-        if solved.index == f.settled(pointer) {
-            // There is only one way, so this is no choice.
-            for gone in f.targets(block) { if gone != f.tables[table].targets[0] { f.drop_edge(block, gone) } }
-            f.blocks[block.index].end = .Jump(f.tables[table].targets[0])
+        let too_large: Option<u64> = .None
+        let .Some(solved) = solve_jump(mut lens, f, parents, block, f.settled(pointer), maximum, mut too_large) else { continue }
+        if solved.fixed {
+            // Earlier lifts may have discovered several destinations. Choose
+            // by address, including the original default for an unlisted one.
+            let entry = f.tables[table].values.find_index({ v => v == solved.targets[0] })
+            let to = if entry is .Some(i) { f.tables[table].targets[i] } else { other }
+            for gone in f.targets(block) { if gone != to { f.drop_edge(block, gone) } }
+            f.blocks[block.index].end = .Jump(to)
             continue
         }
-        let old = f.tables[table].clone()
+        if solved.index == f.settled(pointer) { continue }
+        let old = f.tables[table]
         let new = gutted.ir.Table { values: [], targets: [] }
         for entry in 0..solved.targets.len() {
-            let .Some(at) = old.values.find_index({ v => v == solved.targets[entry] }) else { continue }
+            let .Some(at) = old.values.find_index({ v => v == solved.targets[entry] }) else { break }
             new.values.push(solved.numbers[entry])
             new.targets.push(old.targets[at])
         }
-        f.tables[table] = move new
+        // A missing destination would turn a real case into the default.
+        if new.targets.len() != solved.targets.len() { continue }
+        let previous = f.targets(block)
+        if users[table] > 1 {
+            users[table] -= 1
+            table = f.tables.len().to_u32()
+            f.tables.push(move new)
+        } else {
+            f.tables[table] = move new
+        }
         f.blocks[block.index].end = .Switch { index: solved.index, table, other }
+        drop_lost_switch_edges(mut f, block, previous)
         let .Some((guard, way_out)) = solved.guard else { continue }
         let is_alone = f.blocks[block.index].before.len() == 1 && f.blocks[block.index].before[0] == guard && f.blocks[block.index].phis.is_empty()
         for effect in f.blocks[block.index].effects {
@@ -195,7 +308,7 @@ priv fn name_cases(mut lens: gutted.model.Lens, mut f: gutted.ir.Function) {
         f.blocks.push(gutted.ir.Block { end: .Jump(way_out), before: [guard] })
         for before in mut f.blocks[way_out.index].before { if before == guard { before = between } }
         for effect in f.blocks[block.index].effects.clone() { f.blocks[guard.index].effects.push(effect) }
-        f.drop_edge(block, other)
+        if !f.tables[table].targets.contains(other) { f.drop_edge(block, other) }
         f.blocks[guard.index].end = .Switch { index: solved.index, table, other: between }
         for to in f.targets(guard) { for before in mut f.blocks[to.index].before { if before == block { before = guard } } }
         f.blocks[block.index] = gutted.ir.Block {}

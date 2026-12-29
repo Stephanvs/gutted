@@ -1,0 +1,280 @@
+namespace gutted.decompile
+
+priv fn guarded_switch_example(op: gutted.ir.Op, threshold: u64, reversed: bool, on_yes: bool, labels: [u64]) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    let limit = f.push(.Constant, 1, [], threshold, gutted.ir.NOWHERE)
+    let args = if reversed { [limit, x] } else { [x, limit] }
+    let check = f.push(op, 1, args, 0, f.one_origin(0x10))
+    let hit_value = f.push(.Constant, 1, [], 10, gutted.ir.NOWHERE)
+    let other_value = f.push(.Constant, 1, [], 20, gutted.ir.NOWHERE)
+    let bypass_value = f.push(.Constant, 1, [], 30, gutted.ir.NOWHERE)
+    let dispatch = gutted.ir.BlockId { index: 1 }
+    let hit = gutted.ir.BlockId { index: 2 }
+    let other = gutted.ir.BlockId { index: 3 }
+    let bypass = gutted.ir.BlockId { index: 4 }
+    let targets: Vec<gutted.ir.BlockId> = []
+    for _ in labels { targets.push(hit) }
+    f.tables.push(.{ values: labels.to_vec(), targets: move targets })
+    f.blocks.push(.{ end: .Branch { condition: check, yes: if on_yes { dispatch } else { bypass }, no: if on_yes { bypass } else { dispatch } } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Switch { index: x, table: 0, other } })
+    f.blocks.push(.{ before: [dispatch], end: .Return { value: .Some(hit_value) } })
+    f.blocks.push(.{ before: [dispatch], end: .Return { value: .Some(other_value) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(bypass_value) } })
+    f
+}
+
+test "guarded switch preserves both unsigned edges and every byte" {
+    let labels: [u64; 6] = [0, 1, 3, 4, 5, 255]
+    for (on_yes, expected) in [(true, [0u64, 1, 3]), (false, [4, 5, 255])] {
+        let original = guarded_switch_example(.Less, 4, false, on_yes, labels)
+        assert original.faults() == []
+        let changed = original.clone()
+        prune_dead_switch_cases(mut changed)
+        assert changed.faults() == []
+        let .Switch { table, other, .. } = changed.blocks[1].end else { fail NotFound {} }
+        assert changed.tables[table].values == expected && other == .{ index: 3 }
+        let normalized = changed.clone().simplify(gutted.ir.Rules.none())
+        assert normalized.faults() == []
+        for n in 0u64..256 {
+            let before = gutted.ir.World.new()
+            let after = gutted.ir.World.new()
+            let later = gutted.ir.World.new()
+            let result = original.run([n], mut before, 16)
+            assert changed.run([n], mut after, 16) == result
+            assert normalized.run([n], mut later, 16) == result
+        }
+    }
+}
+
+test "signed guards handle minima maxima reversed operands and false edges" {
+    let labels: [u64; 5] = [0, 127, 128, 254, 255]
+    for on_yes in [false, true] {
+        let expected: Vec<u64> = if on_yes { [128, 254] } else { [0, 127, 255] }
+        let original = guarded_switch_example(.SignedLess, 255, false, on_yes, labels)
+        let changed = original.clone()
+        prune_dead_switch_cases(mut changed)
+        assert changed.faults() == []
+        let .Switch { table, .. } = changed.blocks[1].end else { fail NotFound {} }
+        assert changed.tables[table].values == expected
+        for n in 0u64..256 {
+            let before = gutted.ir.World.new()
+            let after = gutted.ir.World.new()
+            assert original.run([n], mut before, 12) == changed.run([n], mut after, 12)
+        }
+    }
+    // -128 < x excludes the minimum; the true-edge test reverses operands.
+    let reversed = guarded_switch_example(.SignedLess, 128, true, true, labels)
+    prune_dead_switch_cases(mut reversed)
+    let .Switch { table, .. } = reversed.blocks[1].end else { fail NotFound {} }
+    assert reversed.tables[table].values == [0, 127, 254, 255]
+}
+
+test "guards never follow reconverged paths" {
+    let f = guarded_switch_example(.Less, 4, false, true, [0, 5])
+    let x = f.input(.Parameter(0), 1)
+    let dispatch = gutted.ir.BlockId { index: 1 }
+    let bridge = gutted.ir.BlockId { index: 4 }
+    f.blocks[bridge.index].end = .Jump(dispatch)
+    f.blocks[dispatch.index].before.push(bridge)
+    assert f.faults() == []
+    let original = f.clone()
+    prune_dead_switch_cases(mut f)
+    assert f.faults() == []
+    let .Switch { index, table, .. } = f.blocks[dispatch.index].end else { fail NotFound {} }
+    assert index == x && f.tables[table].values == [0, 5]
+    for n in [0u64, 5, 255] {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        assert original.run([n], mut before, 12) == f.run([n], mut after, 12)
+    }
+}
+
+test "a guard does not describe a different SSA input" {
+    let f = guarded_switch_example(.Less, 4, false, true, [0, 5])
+    let y = f.input(.Parameter(1), 1)
+    let .Switch { table, other, .. } = f.blocks[1].end else { fail NotFound {} }
+    f.blocks[1].end = .Switch { index: y, table, other }
+    assert f.faults() == []
+    let original = f.clone()
+    prune_dead_switch_cases(mut f)
+    let .Switch { table: kept, .. } = f.blocks[1].end else { fail NotFound {} }
+    assert f.tables[kept].values == [0, 5]
+    let before = gutted.ir.World.new()
+    let after = gutted.ir.World.new()
+    assert original.run([1, 5], mut before, 12) == f.run([1, 5], mut after, 12)
+    assert f.run([1, 5], mut after, 12) == .Returned(.Some(10))
+}
+
+test "a loop switch respects its current phi guard and ignores the guard on the initial input" {
+    let f = gutted.ir.Function.new(0)
+    let initial = f.input(.Parameter(0), 1)
+    let one = f.push(.Constant, 1, [], 1, gutted.ir.NOWHERE)
+    let three = f.push(.Constant, 1, [], 3, gutted.ir.NOWHERE)
+    let zero = f.push(.Constant, 1, [], 0, gutted.ir.NOWHERE)
+    let start = f.push(.Less, 1, [initial, three], 0, gutted.ir.NOWHERE)
+    let phi = f.push(.Phi, 1, [], 0, gutted.ir.NOWHERE)
+    let next = f.push(.Add, 1, [phi, one], 0, gutted.ir.NOWHERE)
+    f.set_args(phi, [initial, next])
+    let check = f.push(.LessEqual, 1, [phi, three], 0, gutted.ir.NOWHERE)
+    let head = gutted.ir.BlockId { index: 1 }
+    let dispatch = gutted.ir.BlockId { index: 2 }
+    let body = gutted.ir.BlockId { index: 3 }
+    let hit = gutted.ir.BlockId { index: 4 }
+    let done = gutted.ir.BlockId { index: 5 }
+    f.tables.push(.{ values: [3, 4], targets: [hit, hit] })
+    f.blocks.push(.{ end: .Branch { condition: start, yes: head, no: done } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, body], phis: [phi], end: .Branch { condition: check, yes: dispatch, no: hit } })
+    f.blocks.push(.{ before: [head], end: .Switch { index: phi, table: 0, other: body } })
+    f.blocks.push(.{ before: [dispatch], end: .Jump(head) })
+    f.blocks.push(.{ before: [head, dispatch], end: .Return { value: .Some(phi) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(zero) } })
+    assert f.faults() == []
+    let original = f.clone()
+    prune_dead_switch_cases(mut f)
+    assert f.faults() == []
+    let .Switch { table, .. } = f.blocks[dispatch.index].end else { fail NotFound {} }
+    assert f.tables[table].values == [3]
+    let normalized = f.clone().simplify(gutted.ir.Rules.none())
+    assert normalized.faults().is_empty()
+    for n in [0u64, 1, 2, 3] {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        let later = gutted.ir.World.new()
+        let result = original.run([n], mut before, 32)
+        assert result == .Returned(.Some(if n == 3 { 0 } else { 3 }))
+        assert f.run([n], mut after, 32) == result
+        assert normalized.run([n], mut later, 32) == result
+    }
+}
+
+test "64 bit guard endpoints use the IR signed comparison" {
+    let f = gutted.ir.Function.new(0)
+    let x = f.input(.Parameter(0), 8)
+    let zero = f.push(.Constant, 8, [], 0, gutted.ir.NOWHERE)
+    let compare = f.push(.SignedLess, 1, [x, zero], 0, gutted.ir.NOWHERE)
+    let .Some(check) = case_test(f, compare) else { fail NotFound {} }
+    let negative = [SwitchGuard { check, taken: true }]
+    let nonnegative = [SwitchGuard { check, taken: false }]
+    assert switch_guard_allows(f, x, 0x8000_0000_0000_0000, negative)
+    assert switch_guard_allows(f, x, 0xffff_ffff_ffff_ffff, negative)
+    assert !switch_guard_allows(f, x, 0, negative)
+    assert !switch_guard_allows(f, x, 0x7fff_ffff_ffff_ffff, negative)
+    assert !switch_guard_allows(f, x, 0x8000_0000_0000_0000, nonnegative)
+    assert switch_guard_allows(f, x, 0x7fff_ffff_ffff_ffff, nonnegative)
+}
+
+test "a later volatile reload is not constrained by an earlier guard" {
+    let f = gutted.ir.Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let first = f.push(.Load, 1, [address], 0, f.one_origin(0x10))
+    let second = f.push(.Load, 1, [address], 0, f.one_origin(0x30))
+    f.mark_volatile(first)
+    f.mark_volatile(second)
+    let four = f.push(.Constant, 1, [], 4, gutted.ir.NOWHERE)
+    let eight = f.push(.Constant, 1, [], 8, gutted.ir.NOWHERE)
+    let check = f.push(.Less, 1, [first, four], 0, gutted.ir.NOWHERE)
+    let write = f.push(.Store, 0, [address, eight], 0, f.one_origin(0x20))
+    f.mark_volatile(write)
+    let dispatch = gutted.ir.BlockId { index: 1 }
+    let hit = gutted.ir.BlockId { index: 2 }
+    let other = gutted.ir.BlockId { index: 3 }
+    f.tables.push(.{ values: [8], targets: [hit] })
+    f.blocks.push(.{ effects: [first], end: .Branch { condition: check, yes: dispatch, no: other } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [write, second], end: .Switch { index: second, table: 0, other } })
+    f.blocks.push(.{ before: [dispatch], end: .Return { value: .Some(eight) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, dispatch], end: .Return { value: .Some(four) } })
+    assert f.faults() == []
+    let original = f.clone()
+    prune_dead_switch_cases(mut f)
+    assert f.faults() == []
+    let .Switch { table, .. } = f.blocks[dispatch.index].end else { fail NotFound {} }
+    assert f.tables[table].values == [8]
+    let before = gutted.ir.World.new()
+    let after = gutted.ir.World.new()
+    before.write(0x100, 1)
+    after.write(0x100, 1)
+    before.trace_limit = 8
+    after.trace_limit = 8
+    let result = original.run([0x100], mut before, 10)
+    assert result == .Returned(.Some(8))
+    assert f.run([0x100], mut after, 10) == result
+    assert before.trace.len() == 3 && before.trace == after.trace
+}
+
+test "equality inequality and inclusive guard bounds work on either edge" {
+    let labels: [u64; 4] = [0, 3, 4, 5]
+    for (op, on_yes) in [(gutted.ir.Op.Eq, true), (.Eq, false), (.Ne, true), (.Ne, false), (.LessEqual, true), (.LessEqual, false)] {
+        let original = guarded_switch_example(op, 4, false, on_yes, labels)
+        let changed = original.clone()
+        prune_dead_switch_cases(mut changed)
+        assert changed.faults() == []
+        let .Switch { table, .. } = changed.blocks[1].end else { fail NotFound {} }
+        let expected: Vec<u64> = []
+        for label in labels {
+            let answer = gutted.ir.fold(op, 1, 1, label, 4, 0) ?? fail NotFound {}
+            if (answer != 0) == on_yes { expected.push(label) }
+        }
+        assert changed.tables[table].values == expected
+        for n in 0u64..256 {
+            let before = gutted.ir.World.new()
+            let after = gutted.ir.World.new()
+            assert original.run([n], mut before, 12) == changed.run([n], mut after, 12)
+        }
+    }
+}
+
+test "a dominating guard remains valid through a single predecessor relay" {
+    let f = guarded_switch_example(.Less, 4, false, true, [0, 3, 5])
+    let dispatch = gutted.ir.BlockId { index: 1 }
+    let bypass = gutted.ir.BlockId { index: 4 }
+    let relay = gutted.ir.BlockId { index: 5 }
+    let .Branch { condition, .. } = f.blocks[0].end else { fail NotFound {} }
+    f.blocks[0].end = .Branch { condition, yes: relay, no: bypass }
+    f.blocks[dispatch.index].before = [relay]
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(dispatch) })
+    assert f.faults() == []
+    let original = f.clone()
+    prune_dead_switch_cases(mut f)
+    assert f.faults() == []
+    let .Switch { table, .. } = f.blocks[dispatch.index].end else { fail NotFound {} }
+    assert f.tables[table].values == [0, 3]
+    for n in [0u64, 3, 5, 255] {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        assert original.run([n], mut before, 12) == f.run([n], mut after, 12)
+    }
+}
+
+test "a guard-pruned last target removes only its predecessor and phi input" {
+    let f = gutted.ir.Function.new(0)
+    let x = f.input(.Parameter(0), 1)
+    let four = f.push(.Constant, 1, [], 4, gutted.ir.NOWHERE)
+    let eleven = f.push(.Constant, 1, [], 11, gutted.ir.NOWHERE)
+    let twenty_two = f.push(.Constant, 1, [], 22, gutted.ir.NOWHERE)
+    let thirty = f.push(.Constant, 1, [], 30, gutted.ir.NOWHERE)
+    let condition = f.push(.Less, 1, [x, four], 0, gutted.ir.NOWHERE)
+    let phi = f.push(.Phi, 1, [eleven, twenty_two], 0, gutted.ir.NOWHERE)
+    let dispatch = gutted.ir.BlockId { index: 1 }
+    let bypass = gutted.ir.BlockId { index: 2 }
+    let join = gutted.ir.BlockId { index: 3 }
+    let other = gutted.ir.BlockId { index: 4 }
+    f.tables.push(.{ values: [0, 5], targets: [other, join] })
+    f.blocks.push(.{ end: .Branch { condition, yes: dispatch, no: bypass } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Switch { index: x, table: 0, other } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+    f.blocks.push(.{ before: [dispatch, bypass], phis: [phi], end: .Return { value: .Some(phi) } })
+    f.blocks.push(.{ before: [dispatch], end: .Return { value: .Some(thirty) } })
+    assert f.faults() == []
+    let original = f.clone()
+    prune_dead_switch_cases(mut f)
+    assert f.faults() == []
+    let .Switch { table, other: still, .. } = f.blocks[dispatch.index].end else { fail NotFound {} }
+    assert f.tables[table].values == [0] && still == other
+    assert f.blocks[join.index].before == [bypass] && f.args(phi) == [twenty_two]
+    for n in [0u64, 3, 4, 5, 255] {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        assert original.run([n], mut before, 12) == f.run([n], mut after, 12)
+    }
+}
