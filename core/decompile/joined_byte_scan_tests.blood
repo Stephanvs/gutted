@@ -1,0 +1,167 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum JoinedScanCase {
+    Valid, ReverseTests, SignedBound, WrongReadEdge, NonzeroCap, WrongByteTest,
+    NonBooleanArm, WrongMask, WrongReturn, Ahead, Volatile, Preserved, ExtraEffect, Untrusted,
+}
+
+/// Bounded Thumb-O0 graph with the critical cap edge split and the byte
+/// flag promoted before testing its low bit through the high-bit multiply.
+priv fn joined_scan_fixture(returns_pointer: bool, example: JoinedScanCase) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x20124)
+    let base = f.input(.Parameter(0), 4)
+    let bound = f.input(.Parameter(1), 4)
+    let zero = f.push(.Constant, 4, [], 0, gutted.ir.NOWHERE)
+    let one = f.push(.Constant, 4, [], 1, gutted.ir.NOWHERE)
+    let two = f.push(.Constant, 4, [], 2, gutted.ir.NOWHERE)
+    let index = f.push(.Phi, 4, [zero, zero], 0, gutted.ir.NOWHERE)
+    let step = f.push(.Add, 4, [index, one], 0, f.one_origin(0x2015c))
+    f.set_args(index, [zero, step])
+    let reverse = example == .ReverseTests
+    let comparison: gutted.ir.Op = match example { .ReverseTests => .Less, .SignedBound => .SignedLessEqual, _ => .LessEqual }
+    let guard = f.push(comparison, 1, if reverse { [index, bound] } else { [bound, index] }, 0, f.one_origin(0x2013e))
+    let address = f.push(.Add, 4, [base, if example == .Ahead { step } else { index }], 0, f.one_origin(0x20146))
+    let byte = f.push(.Load, 1, [address], 0, f.one_origin(0x20146))
+    if example == .Volatile { f.mark_volatile(byte) }
+    if example == .Preserved { f.preserve_reads() }
+    let compare_to = f.push(.Constant, 1, [], if example == .WrongByteTest { 255 } else { 0 }, gutted.ir.NOWHERE)
+    let test_byte = f.push(if reverse { .Ne } else { .Eq }, 1, [byte, compare_to], 0, f.one_origin(0x20148))
+    let wide = f.push(.ZeroExtend, 4, [byte], 0, f.one_origin(0x2014c))
+    let on_nonzero = if example == .NonBooleanArm { two } else { one }
+    let selected = f.push(.Select, 4, if reverse { [test_byte, on_nonzero, wide] } else { [test_byte, wide, on_nonzero] },
+        0, f.one_origin(0x2014c))
+    let flag = f.push(.Phi, 4, [if example == .NonzeroCap { one } else { zero }, selected], 0, gutted.ir.NOWHERE)
+    let mask = f.push(.Constant, 4, [], if example == .WrongMask { 0 } else { 0x8000_0000 }, gutted.ir.NOWHERE)
+    let product = f.push(.Mul, 4, [flag, mask], 0, f.one_origin(0x20154))
+    let repeat = f.push(if reverse { .Ne } else { .Eq }, 1, [product, zero], 0, f.one_origin(0x20156))
+    let head = gutted.ir.BlockId { index: 1 }
+    let read = gutted.ir.BlockId { index: 2 }
+    let cap = gutted.ir.BlockId { index: 3 }
+    let join = gutted.ir.BlockId { index: 4 }
+    let done = gutted.ir.BlockId { index: 5 }
+    let back = gutted.ir.BlockId { index: 6 }
+    let (yes, no) = if reverse || example == .WrongReadEdge { (read, cap) } else { (cap, read) }
+    let (more, stop) = if reverse { (back, done) } else { (done, back) }
+    let result = if example == .WrongReturn { step } else if returns_pointer { address } else { index }
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, back], phis: [index], end: .Branch { condition: guard, yes, no } })
+    f.blocks.push(.{ before: [head], effects: [byte], end: .Jump(join) })
+    f.blocks.push(.{ before: [head], end: .Jump(join) })
+    f.blocks.push(.{ before: [cap, read], phis: [flag], end: .Branch { condition: repeat, yes: more, no: stop }, end_origin: f.one_origin(0x20156) })
+    f.blocks.push(.{ before: [join], end: .Return { value: .Some(result) } })
+    f.blocks.push(.{ before: [join], end: .Jump(head) })
+    if example == .ExtraEffect {
+        let store = f.push(.Store, 0, [address, byte], 0, f.one_origin(0x2014e))
+        f.blocks[read.index].effects.push(store)
+    }
+    assert f.faults() == []
+    (move f, if example == .Untrusted { bound } else { base })
+}
+
+test "the joined Thumb byte test preserves the exact cap and NUL reads" {
+    let rules = gutted.ir.Rules.none()
+    let source = 0x8000_0200u64
+    for returns_pointer in [false, true] {
+        for example in [JoinedScanCase.Valid, .ReverseTests] {
+            let (f, base) = joined_scan_fixture(returns_pointer, example)
+            let view = strnlen_view(f, rules, bounded_string_bases(base), 4) ?? fail NotFound {}
+            assert view.faults() == [] && simple_loops(view).is_empty()
+            let calls: Vec<gutted.ir.ValueId> = []
+            for block in view.order() { calls.append_copy(view.blocks[block.index].effects) }
+            assert calls.len() == 1 && view.op(calls[0]) == .Named
+            let call = view.values[calls[0].index]
+            assert view.names[call.number] == "gutted_strnlen" && call.width == 4
+            for at in [0x2013eu64, 0x20146, 0x20156, 0x2015c] { assert view.addresses(call.origin).contains(at) }
+
+            for (bound, nul, offset, reads) in [(0u64, 0u64, 0u64, 0u64), (5, 0, 0, 1), (5, 2, 2, 3), (2, 2, 2, 2), (5, 6, 5, 5)] {
+                let world = gutted.ir.World.new()
+                for at in 0u64..5 { world.write(source + at, if at == nul { 0 } else { 0x80 + at.to_u8() }) }
+                world.trace_limit = 16
+                let expected = if returns_pointer { source + offset } else { offset }
+                assert f.run([source, bound], mut world, 128) == .Returned(.Some(expected))
+                assert [e.address for e in world.trace if e.op == .Load] == [source + at for at in 0u64..reads]
+            }
+            for empty in [0u64, 0xFFFF_FFFF] {
+                let world = gutted.ir.World.new()
+                world.trace_limit = 16
+                let expected = if returns_pointer { empty } else { 0 }
+                assert f.run([empty, 0], mut world, 24) == .Returned(.Some(expected)) && world.trace.is_empty()
+                if returns_pointer {
+                    assert view.run([empty, 0], mut world, 24) == .Returned(.Some(expected)) && world.calls.is_empty() && world.trace.is_empty()
+                } else {
+                    world.counted.insert(call.number, [4, 4])
+                    let _ = view.run([empty, 0], mut world, 24)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == [empty, 0] && world.trace.is_empty()
+                }
+            }
+
+            let world = gutted.ir.World.new()
+            world.counted.insert(call.number, [4, 4])
+            let outcome = view.run([source, 3], mut world, 32)
+            assert world.calls.len() == 1 && world.calls[0].arguments == [source, 3]
+            let answer = world.calls[0].answer
+            assert outcome == .Returned(.Some(if returns_pointer { (source + answer) & 0xFFFF_FFFF } else { answer & 0xFFFF_FFFF }))
+        }
+    }
+}
+
+test "joined byte scan recognition requires the guarding edge, exact flags, return, and ordinary load" {
+    let rules = gutted.ir.Rules.none()
+    for example in [JoinedScanCase.SignedBound, .WrongReadEdge, .NonzeroCap, .WrongByteTest,
+        .NonBooleanArm, .WrongMask, .WrongReturn, .Ahead, .Volatile, .Preserved, .ExtraEffect, .Untrusted] {
+        let (f, base) = joined_scan_fixture(false, example)
+        assert strnlen_view(f, rules, bounded_string_bases(base), 4).is_none()
+    }
+}
+
+priv fn thumb_unbounded_scan(returns_pointer: bool) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x200fc)
+    let base = f.input(.Parameter(0), 4)
+    let pointer = f.push(.Phi, 4, [base, base], 0, gutted.ir.NOWHERE)
+    let byte = f.push(.Load, 1, [pointer], 0, f.one_origin(0x2010c))
+    let one = f.push(.Constant, 4, [], 1, gutted.ir.NOWHERE)
+    let zero = f.push(.Constant, 1, [], 0, gutted.ir.NOWHERE)
+    let step = f.push(.Add, 4, [pointer, one], 0, f.one_origin(0x20114))
+    let nul = f.push(.Eq, 1, [byte, zero], 0, f.one_origin(0x2010e))
+    let result = if returns_pointer { pointer } else { f.push(.Sub, 4, [pointer, base], 0, f.one_origin(0x20120)) }
+    let head = gutted.ir.BlockId { index: 1 }
+    let done = gutted.ir.BlockId { index: 2 }
+    let back = gutted.ir.BlockId { index: 3 }
+    f.set_args(pointer, [base, step])
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, back], phis: [pointer], effects: [byte], end: .Branch { condition: nul, yes: done, no: back } })
+    f.blocks.push(.{ before: [head], end: .Return { value: .Some(result) } })
+    f.blocks.push(.{ before: [head], end: .Jump(head) })
+    assert f.faults() == []
+    (move f, base)
+}
+
+test "the four captured Thumb scan forms render with byte-scan helpers" {
+    let rules = gutted.ir.Rules.new(true)?
+    for returns_pointer in [false, true] {
+        for bounded in [false, true] {
+            let (f, base) = if bounded { joined_scan_fixture(returns_pointer, .Valid) } else { thumb_unbounded_scan(returns_pointer) }
+            let bases = bounded_string_bases(base)
+            let view = (if bounded { strnlen_view(f, rules, bases, 4) } else { strlen_view(f, rules, bases, 4) }) ?? fail NotFound {}
+            let char_pointer = gutted.model.Type.Pointer(.Const(.Character(1)))
+            let word = gutted.model.Type.Integer { size: 4, signed: false }
+            let parameters: Vec<gutted.model.Parameter> = [.{ name: "start", of: char_pointer.clone() }]
+            let layout = InputLayout { places: [.Parameter(0)] }
+            if bounded {
+                layout.places.push(.Parameter(1))
+                parameters.push(.{ name: "bound", of: word.clone() })
+            }
+            let program = gutted.model.Program.new([], [("debug", .Debug)])
+            says(mut program, "debug", 0, [.Prototype { at: at(view.address), prototype: .{
+                result: if returns_pointer { move char_pointer } else { move word }, parameters: move parameters,
+            } }])
+            let abi = return_abi()
+            abi.word_size = 4
+            let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move view, false, false, layout)
+            let code = tree.write_c(source).text
+            assert code.contains(if bounded { "gutted_strnlen(start, bound)" } else { "__builtin_strlen(start)" })
+            assert !code.contains("while (") && !code.contains("for (")
+        }
+    }
+}
