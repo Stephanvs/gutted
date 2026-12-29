@@ -1,0 +1,114 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum X64RealignmentCase { Private, Mask8, Mask16, Mask64, Alias64, NearAlias, FarAlias, Escape, Volatile, Preserved, DifferentMask, NoSave, Unwritten }
+
+priv fn x64_realignment_example(case: X64RealignmentCase) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x1000)
+    let sp = f.input(.StackPointer, 8)
+    let rbp = f.input(.Register(0x28), 8)
+    let saved = address_in_frame(mut f, sp, -8)
+    let bits: u64 = match case {
+        .Mask8 => 0xffff_ffff_ffff_fff8,
+        .Mask16 => 0xffff_ffff_ffff_fff0,
+        .Mask64 | .Alias64 => 0xffff_ffff_ffff_ffc0,
+        .DifferentMask => 0xffff_ffff_ffff_ffd0,
+        _ => 0xffff_ffff_ffff_ffe0,
+    }
+    let mask = f.push(.Constant, 8, [], bits, gutted.ir.NOWHERE)
+    let root = f.push(.And, 8, [saved, mask], 0, f.one_origin(0x1004))
+    let slot = address_in_frame(mut f, root, -8)
+    let stored = f.push(.Constant, 8, [], 0x1234, gutted.ir.NOWHERE)
+    let saved_rbp = f.push(.Store, 0, [saved, rbp], 0, f.one_origin(0x1000))
+    let write = f.push(.Store, 0, [slot, stored], 0, f.one_origin(0x1008))
+    let read = f.push(.Load, 8, [slot], 0, f.one_origin(0x100c))
+    let effects: Vec<gutted.ir.ValueId> = []
+    if !(case is .NoSave) { effects.push(saved_rbp) }
+    if !(case is .Unwritten) { effects.push(write) }
+    if case is .NearAlias | .FarAlias | .Alias64 {
+        let same_on_one_residue = address_in_frame(mut f, sp, if case is .NearAlias { -16 } else if case is .Alias64 { -64 } else { -32 })
+        let replacement = f.push(.Constant, 8, [], 0x4321, gutted.ir.NOWHERE)
+        effects.push(f.push(.Store, 0, [same_on_one_residue, replacement], 0, f.one_origin(0x1010)))
+    }
+    if case is .Volatile { f.mark_volatile(read) }
+    if case is .Preserved { f.values[read.index].access = .PreserveRead }
+    effects.push(read)
+    f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(if case is .Escape { slot } else { read }) } })
+    f
+}
+
+priv fn x64_realignment_abi() -> Convention {
+    Convention { registers: .{ index: 1 }, arguments: [0x38, 0x30, 0x10, 0x08, 0x80, 0x88], result: 0,
+        stack_pointer: 0x20, kept: [0x20, 0x28], popped: 8, stack_arguments: 8, x64_sysv_frame_pointer: .Some(0x28) }
+}
+
+priv fn x64_frame_test_run(f: gutted.ir.Function, stack: u64) -> gutted.ir.Outcome {
+    let inputs = [if input is .StackPointer { stack } else { 0x1234_5678u64 } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    f.run(inputs, mut world, 4)
+}
+
+test "System V x64 private realigned spills promote for both legal residues and across wrapping" {
+    let f = x64_realignment_example(.Private)
+    let original = f.clone()
+    assert f.faults() == [] && promote_stack(mut f, x64_realignment_abi(), [0])
+    assert f.blocks[0].effects.len() == 1 && f.op(f.blocks[0].effects[0]) == .Store
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults() == []
+    assert promote_stack(mut f, x64_realignment_abi(), [0])
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults() == [] && f.blocks[0].effects.is_empty()
+    assert !f.inputs.any({ input => input is .Stack(_) })
+    for stack in [8u64, 24, 0x4008, 0x4018, 0xffff_ffff_ffff_ffe8, 0xffff_ffff_ffff_fff8] {
+        assert x64_frame_test_run(original, stack) == .Returned(.Some(0x1234))
+        assert x64_frame_test_run(f, stack) == .Returned(.Some(0x1234))
+    }
+}
+
+test "System V x64 checks all four possible residues for 64-byte alignment" {
+    let f = x64_realignment_example(.Mask64)
+    let original = f.clone()
+    let alias = x64_realignment_example(.Alias64)
+    assert promote_stack(mut f, x64_realignment_abi(), [0])
+    assert !promote_stack(mut alias, x64_realignment_abi(), [0])
+    f = f.simplify(gutted.ir.Rules.new(false)?)
+    assert f.faults().is_empty() && f.blocks[0].effects.len() == 1
+    for stack in [0x4008u64, 0x4018, 0x4028, 0x4038] {
+        assert x64_frame_test_run(f, stack) == x64_frame_test_run(original, stack)
+        assert x64_frame_test_run(alias, stack) == .Returned(.Some(if stack == 0x4038 { 0x4321 } else { 0x1234 }))
+    }
+}
+
+test "System V x64 refuses unsafe or unsupported realigned spills" {
+    for case in [X64RealignmentCase.NearAlias, .FarAlias, .Escape, .Volatile, .Preserved, .DifferentMask, .NoSave, .Unwritten] {
+        let f = x64_realignment_example(case)
+        let effects = f.blocks[0].effects.clone()
+        assert f.faults() == [] && !promote_stack(mut f, x64_realignment_abi(), [0])
+        assert f.blocks[0].effects == effects
+        if case is .NearAlias | .FarAlias {
+            assert x64_frame_test_run(f, 0x4008) == .Returned(.Some(if case is .NearAlias { 0x4321 } else { 0x1234 }))
+            assert x64_frame_test_run(f, 0x4018) == .Returned(.Some(if case is .FarAlias { 0x4321 } else { 0x1234 }))
+        }
+    }
+}
+
+test "System V x64 preserves observed stack reads after removing an identity alignment mask" {
+    for case in [X64RealignmentCase.Mask8, .Mask16] {
+        let f = x64_realignment_example(case)
+        let read = f.blocks[0].effects[2]
+        f.mark_volatile(read)
+        let original = f.clone()
+        let rules = gutted.ir.Rules.new(false)?
+        assert promote_stack(mut f, x64_realignment_abi(), [0])
+        f = f.simplify(rules)
+        assert f.faults() == [] && !f.values.any({ value => value.op == .And })
+        let _ = promote_stack(mut f, x64_realignment_abi(), [0])
+        f = f.simplify(rules)
+        assert f.faults() == []
+        assert f.blocks[0].effects.any({ id => f.op(id) == .Load && f.is_volatile(id) })
+        for stack in [8u64, 24, 0x4008, 0x4018] {
+            assert x64_frame_test_run(original, stack) == .Returned(.Some(0x1234))
+            assert x64_frame_test_run(f, stack) == .Returned(.Some(0x1234))
+        }
+    }
+}

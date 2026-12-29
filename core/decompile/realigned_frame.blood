@@ -1,0 +1,158 @@
+namespace gutted.decompile
+
+/// A masked SP has fixed aligned-relative offsets and a range of possible
+/// entry-relative offsets. Keep these coordinates separate until alias checks.
+@derive(Copy)
+priv struct RealignedFrame {
+    root: gutted.ir.ValueId
+    earliest: i64
+    latest: i64
+    alignment: i64
+}
+
+@derive(Copy)
+priv enum RealignedAddress { Other, Entry(i64), Aligned(i64) }
+
+priv const MOST_REALIGNED_DISTANCE: i64 = 65_536
+priv const MOST_REALIGNED_ACCESSES: u64 = 512
+
+/// A stack alignment test used only as a comparison does not create an
+/// alternate address base. Keep ordinary frame promotion available there.
+priv fn address_masks(f: gutted.ir.Function, order: [gutted.ir.BlockId], word: u8) -> Vec<gutted.ir.ValueId> {
+    if !f.values.any({ v => v.op == .And && (v.width == 4 || v.width == word) }) { return [] }
+    let (values, live) = f.live_values(order)
+    let masks: Set<gutted.ir.ValueId> = Set.new()
+    for id in values {
+        if f.op(id) is .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual { continue }
+        for arg in f.args(id) {
+            let value = f.settled(arg)
+            if f.op(value) == .And { let _ = masks.insert(value) }
+        }
+    }
+    for block in order {
+        for id in f.blocks[block.index].phis {
+            if !live[id.index] { continue }
+            for arg in f.args(id) { let _ = masks.insert(f.settled(arg)) }
+        }
+        if f.blocks[block.index].end.reads() is .Some(id) { let _ = masks.insert(f.settled(id)) }
+    }
+    [id for id in values if f.op(id) == .And && (f.width(id) == 4 || f.width(id) == word) && masks.contains(id)]
+}
+
+/// No particular incoming ESP residue is assumed. Clearing the low bits
+/// subtracts between zero and alignment minus one in native arithmetic.
+priv fn i386_realigned_frame(f: gutted.ir.Function, order: [gutted.ir.BlockId]) -> Option<RealignedFrame> {
+    for root in address_masks(f, order, 4) {
+        let a = f.arg(root, 0)
+        let b = f.arg(root, 1)
+        let (base, mask) = if f.constant(a).is_some() { (b, a) } else { (a, b) }
+        if f.width(base) != 4 || f.width(mask) != 4 { continue }
+        let .Some(bits) = f.constant(mask) else { continue }
+        let dropped = gutted.ir.mask_of(4) ^ bits
+        if dropped == 0 || dropped > 0x7fff_ffff || (dropped & (dropped + 1)) != 0 { continue }
+        let .Some(latest) = frame_offset(f, base) else { continue }
+        return .Some(RealignedFrame { root, earliest: latest - dropped.to_i64(), latest, alignment: dropped.to_i64() + 1 })
+    }
+    .None
+}
+
+priv fn RealignedAddress.shifted(address: RealignedAddress, delta: i64, word: u8) -> RealignedAddress {
+    match address {
+        .Entry(start) => .Entry(gutted.ir.signed(start.wrapping_add(delta).to_u64(), word)),
+        .Aligned(start) => .Aligned(gutted.ir.signed(start.wrapping_add(delta).to_u64(), word)),
+        .Other => .Other,
+    }
+}
+
+/// All uses of either base must be constant adjustments or memory addresses.
+/// Values which join stack addresses or expose them as data keep the frame in memory.
+priv fn realigned_addresses(f: gutted.ir.Function, order: [gutted.ir.BlockId], frame: RealignedFrame) -> Option<Vec<RealignedAddress>> {
+    let word = f.width(frame.root)
+    let (values, live) = f.live_values(order)
+    let offsets = Vec.filled(f.values.len(), RealignedAddress.Other)
+    for id in values {
+        if f.width(id) == word {
+            if id == frame.root { offsets[id.index] = .Aligned(0) }
+            else if is_stack_pointer(f, id) { offsets[id.index] = .Entry(0) }
+            else if stack_adjustment(f, id) is .Some((base, delta)) && f.width(base) == word {
+                offsets[id.index] = offsets[f.settled(base).index].shifted(delta, word)
+            }
+        }
+        if !(offsets[id.index] is .Other) { continue }
+        let first = if f.op(id) is .Load | .Store { 1u64 } else { 0 }
+        for arg in f.args(id)[first..] { if !(offsets[f.settled(arg).index] is .Other) { return .None } }
+    }
+    for block in order {
+        let body = f.blocks[block.index]
+        if body.end is .Stop { return .None }
+        for phi in body.phis {
+            if !live[phi.index] { continue }
+            for arg in f.args(phi) { if !(offsets[f.settled(arg).index] is .Other) { return .None } }
+        }
+        if body.end.reads() is .Some(id) && !(offsets[f.settled(id).index] is .Other) { return .None }
+    }
+    .Some(move offsets)
+}
+
+/// Promote only fixed, initialized private cells. Ordinary entry-relative
+/// effects remain available to the regular stack pass after simplification.
+priv fn promote_realigned_slots(
+    mut f: gutted.ir.Function, order: [gutted.ir.BlockId], frame: RealignedFrame,
+    exact_base: Option<gutted.ir.ValueId> = .None,
+) -> bool {
+    if frame.earliest < -MOST_REALIGNED_DISTANCE || frame.latest < frame.earliest || frame.latest > 0 { return false }
+    let offsets = realigned_addresses(f, order, frame) ?? return false
+    let slots: Vec<(i64, u8)> = []
+    let entry: Vec<(i64, i64)> = []
+    let loads: Vec<(gutted.ir.ValueId, gutted.ir.ValueId)> = []
+    let removed: Set<gutted.ir.ValueId> = Set.new()
+    for block in order {
+        let stores: Map<(i64, u8), gutted.ir.ValueId> = Map.new()
+        for effect in f.blocks[block.index].effects {
+            if f.op(effect) is .Call | .Named { return false }
+            let width = memory_access_width(f, effect) ?? continue
+            if width == 0 || slots.len() + entry.len() >= MOST_REALIGNED_ACCESSES { return false }
+            let size = width.to_i64()
+            let offset = offsets[f.settled(f.arg(effect, 0)).index]
+            match offset {
+                .Entry(start) => {
+                    if start < -MOST_REALIGNED_DISTANCE || start > MOST_REALIGNED_DISTANCE - size { return false }
+                    entry.push((start, start + size))
+                },
+                .Aligned(start) => {
+                    if exact_base.is_none() && retains_memory_access(f, effect) { return false }
+                    if !(width is 1 | 2 | 4 | 8) || size > frame.alignment || start % size != 0 ||
+                        start < -MOST_REALIGNED_DISTANCE - frame.earliest || start > -frame.latest - size { return false }
+                    let cell = (start, width)
+                    slots.push(cell)
+                    if f.op(effect) is .Load {
+                        let source = stores.lookup(cell) ?? return false
+                        loads.push((effect, source))
+                    } else { stores.insert(cell, f.arg(effect, 1)) }
+                    let _ = removed.insert(effect)
+                },
+                .Other => return false,
+            }
+        }
+    }
+    if removed.is_empty() { return false }
+    slots.sort()
+    slots.dedup()
+    let end = std.i64.MIN
+    for (start, width) in slots {
+        if start < end { return false }
+        end = start + width.to_i64()
+        let lo = frame.earliest + start
+        let hi = frame.latest + end
+        if entry.any({ interval => interval.0 < hi && lo < interval.1 }) { return false }
+    }
+    // An identity mask changes no address. Keep observable transfers and
+    // let the regular pass process the now entry-relative memory effects.
+    if exact_base is .Some(base) {
+        f.redirect(frame.root, base)
+        return true
+    }
+    for (load, source) in loads { f.redirect(load, source) }
+    for block in order { f.blocks[block.index].effects.retain({ id => !removed.contains(id) }) }
+    true
+}
