@@ -18,6 +18,14 @@ Use `gut comment gcd "Greatest common divisor" --position header` to annotate th
 
 The [decompiler](../design/decompiler.md) uses the program's calling convention to recover integer and pointer arguments and declared `float` and `double` values on x86-64, little-endian AArch64 and Linux RISC-V with the ILP32, ILP32F, ILP32D, LP64, LP64F or LP64D ABI. It follows typedefs and uses the width and signedness of enums. For example, `gut show push` can retain `uint32_t id` from DWARF while the pseudocode prints `unsigned id`.
 
+### ARM64 on Windows, Linux and Apple Silicon
+
+In the [Windows ARM64 example](../../samples/bin/windows-aarch64/control_flow-O2.exe), run `gut decompile 0x14000118c --entry` to see the loop in `gcd`. The [stage comparison](../../tools/decompile_check_tests.blood) checks this function and seven others against the original instructions.
+
+Fixed scalar signatures use separate banks for integer and floating-point values. Windows ARM64 passes its first eight integers and pointers in x0 through x7 and its first eight floating-point values in the low lanes of v0 through v7. A Windows `long` occupies four bytes. The first spilled argument starts at the entry stack pointer. The Windows compiler specification accepts `__stdcall` as an alias for `__cdecl`. Gutted declines declared variadic signatures and hybrid ARM64EC or ARM64X layouts.
+
+On Apple Silicon, spilled fixed arguments follow their natural alignment. Consecutive byte arguments can occupy adjoining bytes on the stack. Linux and Windows use eight-byte slots for these arguments. [Inspect their locations](../types/README.md#inspect-parameter-locations) with `gut argument-storage`.
+
 ### Linux i386
 
 Open `samples/bin/linux-x86/control_flow-O2` and run `gut decompile 0x118f0`. The two unsigned arguments come from `ESP + 4` and `ESP + 8` on entry. The loop computes the remainder with `a % b` and returns the greatest common divisor.
