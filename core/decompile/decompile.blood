@@ -1,12 +1,24 @@
 /// From the machine code of a function to C.
 namespace gutted.decompile
 
+/// Select which optional rewrites this engine applies.
+@derive(Copy)
+pub struct OptimizationSwitches {
+    /// Recognize branchless arithmetic and bit-counting idioms during IR normalization.
+    pub fold_branchless_idioms: bool = true
+    /// Replace proven byte scans, fills, copies and buffer initializers in the C view.
+    pub substitute_byte_operations: bool = true
+    /// Replace proven loads from read-only scalars, constant pools and guarded lookup tables in C.
+    pub fold_read_only_scalars: bool = true
+}
+
 /// Everything that is the same for all functions of a processor. One can serve many threads.
 pub struct Decompiler {
     processor: view gutted.processors.Processor
     pub convention: Convention
     rules: gutted.ir.Rules
     last_rules: gutted.ir.Rules
+    optimizations: OptimizationSwitches = .{}
     /// Prints the text at an address instead of the address.
     pub shows_texts: bool = true
     /// Label direct call arguments with the names in the callee's prototype.
@@ -15,6 +27,9 @@ pub struct Decompiler {
     pub keep_unused_reads: bool = false
     /// Preserve machine divisions with a possible zero divisor on processors where they can fault.
     pub keep_unused_divisions: bool = false
+    /// Maximum UTF-8 bytes per C rendering stage, including intermediate output.
+    /// Also bounds rendering scratch space. None keeps the ordinary unlimited writer.
+    pub output_limit: Option<u64> = .None
     pub style: Style = Style {}
     /// Collect typed tree rows while instruction origins are still available.
     pub include_syntax: bool = false
@@ -42,6 +57,13 @@ pub fn Decompiler.new(processor: gutted.processors.Processor) -> Decompiler fail
 pub fn Decompiler.for_convention(processor: gutted.processors.Processor, convention: gutted.library.Convention) -> Decompiler fails { NoConvention, gutted.ir.BadRule } {
     let .Some(abi) = Convention.from_library(processor, convention) else { fail NoConvention {} }
     Decompiler { processor, convention: move abi, rules: gutted.ir.Rules.new(false)?, last_rules: gutted.ir.Rules.new(true)? }
+}
+
+/// Use these settings for subsequent renders and IR inspection on this engine.
+pub fn Decompiler.set_optimizations(mut d: Decompiler, options: OptimizationSwitches) {
+    d.optimizations = options
+    d.rules.fold_branchless_idioms = options.fold_branchless_idioms
+    d.last_rules.fold_branchless_idioms = options.fold_branchless_idioms
 }
 
 /// How often a stage may reveal work for the ones before it. Each round needs a new slot or a new block, so
@@ -243,7 +265,7 @@ pub fn Decompiler.lifted(d: Decompiler, mut lens: gutted.model.Lens, address: u6
 
 /// Stop at the requested rewrite boundary, after rediscovering all reachable code.
 pub fn Decompiler.at_stage(d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>, stage: IrStage) -> Option<gutted.ir.Function> {
-    let (f, _) = d.rewrite(mut lens, address, mut troubles, .One(stage), { _, _ => {} })?
+    let (f, _) = rewrite_source(d, mut lens, address, mut troubles, .One(stage), { _, _ => {} })?
     if stage != .Optimized { note_missing_code(f, mut troubles) }
     .Some(move f)
 }
@@ -251,10 +273,10 @@ pub fn Decompiler.at_stage(d: Decompiler, mut lens: gutted.model.Lens, address: 
 /// The function as values, after all rewriting, and the boundaries of saved registers. `watch` sees the
 /// function after every stage.
 pub fn Decompiler.analyze(d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>, watch: (str, gutted.ir.Function) -> ()) -> Option<(gutted.ir.Function, Vec<i64>)> {
-    d.rewrite(mut lens, address, mut troubles, .All, watch)
+    rewrite_source(d, mut lens, address, mut troubles, .All, watch)
 }
 
-priv fn Decompiler.rewrite(
+priv fn rewrite_source(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>,
     stages: Stages, watch: (str, gutted.ir.Function) -> (), span: Option<gutted.model.Extent> = .None,
 ) -> Option<(gutted.ir.Function, Vec<i64>)> {
@@ -346,8 +368,10 @@ priv fn Decompiler.rewrite(
     watch("signs", f)
     let shared_returns = if is_arm32_aapcs(d.convention) { merge_predicated_effects(mut f) } else { Set.new() }
     split_returns(mut f, shared_returns)
-    let _ = recover_trailing_reverse(mut f)
-    let _ = recover_lane_popcount(mut f)
+    if d.optimizations.fold_branchless_idioms {
+        let _ = recover_trailing_reverse(mut f)
+        let _ = recover_lane_popcount(mut f)
+    }
     f = f.simplify(d.last_rules)
     ask_next(mut f)
     split_edges(mut f)
@@ -500,13 +524,15 @@ priv enum ByteOperation { Length, BoundedLength, Fill, Move }
 /// Rewriting one loop can renumber the inputs of the next. Resolve storage
 /// against the current view before collecting its trusted byte pointers.
 priv fn recover_byte_operations(
-    d: Decompiler, mut lens: gutted.model.Lens, mut f: gutted.ir.Function, known: gutted.model.Prototype, layout: InputLayout,
+    convention: Convention, rules: gutted.ir.Rules, mut lens: gutted.model.Lens, mut f: gutted.ir.Function,
+    known: gutted.model.Prototype, layout: InputLayout, options: OptimizationSwitches,
 ) {
+    if !options.substitute_byte_operations { return }
     let loops = f.blocks.any({ block => !block.phis.is_empty() && block.end is .Branch { .. } })
     let copies = f.blocks.any({ block => block.effects.len() >= 4 })
     if !loops && !copies { return }
-    let width = d.convention.word_size
-    let inputs = find_parameters(f, d.convention, .Some(known.clone()), layout)
+    let width = convention.word_size
+    let inputs = find_parameters(f, convention, .Some(known.clone()), layout)
     let changed = false
     for operation in [ByteOperation.Length, .BoundedLength, .Fill, .Move] {
         if width != 8 && (operation is .Fill | .Move) { continue }
@@ -525,28 +551,56 @@ priv fn recover_byte_operations(
             if !of.points_to_const { let _ = destinations.insert(base) }
         }
         let viewed = match operation {
-            .Length => strlen_view(f, d.last_rules, sources, width),
-            .BoundedLength => strnlen_view(f, d.last_rules, sources, width),
-            .Fill => memset_view(f, d.last_rules, destinations),
-            .Move => memmove_view(f, d.last_rules, sources, destinations),
+            .Length => strlen_view(f, rules, sources, width),
+            .BoundedLength => strnlen_view(f, rules, sources, width),
+            .Fill => memset_view(f, rules, destinations),
+            .Move => memmove_view(f, rules, sources, destinations),
         }
         let .Some(next) = move viewed else { continue }
         if !changed && has_local_edits(mut lens, f, inputs) { return }
         f = move next
         changed = true
-        if !(operation is .Move) { inputs = find_parameters(f, d.convention, .Some(known.clone()), layout) }
+        if !(operation is .Move) { inputs = find_parameters(f, convention, .Some(known.clone()), layout) }
     }
 }
 
-priv fn Decompiler.render(
-    d: Decompiler, mut lens: gutted.model.Lens, address: u64, stages: Stages,
-    watch: (str, gutted.ir.Function) -> (), span: Option<gutted.model.Extent> = .None,
+priv struct SourceInput {
+    f: gutted.ir.Function
+    saved: Vec<i64>
+    parameters: InputLayout
+    prototype: Option<gutted.model.Prototype>
+    wide_integers: bool
+}
+
+/// Types and their evidence in the same IR that the source writer types.
+/// This builds the typing plan once and keeps its warnings without emitting C.
+pub fn Decompiler.ir_types(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>,
     layout: Option<gutted.types.Target> = .None,
-) -> Decompiled {
-    let troubles: Vec<Trouble> = []
-    let .Some((f, saved)) = d.rewrite(mut lens, address, mut troubles, stages, watch, span) else {
-        return Decompiled { text: gutted.model.Text {}, tree: Tree {}, troubles: move troubles }
-    }
+) -> Option<IrTypeView> {
+    let source = d.source_input(mut lens, address, .Final, { _, _ => {} }, .None, mut troubles)?
+    let SourceInput { f, parameters, .. } = move source
+    let prepared = prepare_typing(mut lens, d.convention, d.shows_texts, move f, d.argument_names,
+        d.processor.id.contains(":BE:"), parameters, layout, true)
+    let TypedPlan { typing, plan, .. } = move prepared
+    typed_ir_view(move typing, move plan)
+}
+
+priv fn Decompiler.source_input(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, stages: Stages,
+    watch: (str, gutted.ir.Function) -> (), span: Option<gutted.model.Extent>, mut troubles: Vec<Trouble>,
+) -> Option<SourceInput> {
+    let (f, saved) = rewrite_source(d, mut lens, address, mut troubles, stages, watch, span)?
+    .Some(prepare_source(d, mut lens, move f, move saved, mut troubles))
+}
+
+/// The recovered function can also come from a retained executable capture.
+priv fn prepare_source(
+    d: Decompiler, mut lens: gutted.model.Lens, move f: gutted.ir.Function, move saved: Vec<i64>,
+    mut troubles: Vec<Trouble>, preserve_effects: bool = false,
+) -> SourceInput {
+    let address = f.address
+    if preserve_effects { f.preserve_reads() }
     let parameters = InputLayout {}
     let wide_integers = false
     let prototype: Option<gutted.model.Prototype> = .None
@@ -565,30 +619,36 @@ priv fn Decompiler.render(
     }
     note_missing_values(d, parameters.places, f, mut troubles)
     note_open_arguments(mut lens, d.convention, f, parameters.places, mut troubles)
-    if d.style.hide_nan_checks && comparison_view(f, d.last_rules) is .Some(viewed) {
+    if !preserve_effects && d.style.hide_nan_checks && comparison_view(f, d.last_rules) is .Some(viewed) {
         let inputs = find_parameters(f, d.convention, prototype, parameters)
         if !has_local_edits(mut lens, f, inputs) {
             f = move viewed
             if prototype.is_none() { parameters = recover_float_inputs(mut lens, f, d.convention) ?? InputLayout {} }
         }
     }
+    let options = d.optimizations
+    let fold_read_only_scalars = options.fold_read_only_scalars
     // Keep the original loop and memory accesses available to the interpreter.
     // Shorten the C only when the complete function proves a total bit count.
-    if !d.keep_unused_reads && f.blocks.len() is 3 | 4 {
-        let view = if f.blocks.len() == 4 { trailing_loop_view(f) }
-            else { trailing_table_view(mut lens, f, d.processor.id.contains(":BE:")) }
+    if !preserve_effects && !d.keep_unused_reads && f.blocks.len() is 3 | 4 {
+        let view: Option<gutted.ir.Function> = if f.blocks.len() == 4 { trailing_loop_view(f, options.fold_branchless_idioms) }
+            else if fold_read_only_scalars {
+                trailing_table_view(mut lens, f, d.processor.id.contains(":BE:"), options.fold_branchless_idioms)
+            }
+            else { .None }
         if view is .Some(viewed) {
             let inputs = find_parameters(f, d.convention, prototype, parameters)
             if !has_local_edits(mut lens, f, inputs) { f = move viewed }
         }
     }
-    if trusted && !d.keep_unused_reads && prototype is .Some(known) &&
+    if !preserve_effects && trusted && !d.keep_unused_reads && prototype is .Some(known) &&
         (known.convention.trim().is_empty() || known.convention == d.convention.name) {
         if is_i386_cdecl(d.convention) {
             let copied = i386_argument_copy_view(f, d.convention, known, saved, d.last_rules)
             let candidate: Option<gutted.ir.Function> = match move copied {
-                .Some(view) => .Some(i386_double_argument_copy_view(mut lens, view, d.convention, saved, d.last_rules) ?? move view),
-                .None => i386_double_argument_copy_view(mut lens, f, d.convention, saved, d.last_rules),
+                .Some(view) => .Some(i386_double_argument_copy_view(mut lens, view, d.convention, saved, d.last_rules,
+                    fold_read_only_scalars) ?? move view),
+                .None => i386_double_argument_copy_view(mut lens, f, d.convention, saved, d.last_rules, fold_read_only_scalars),
             }
             match move candidate {
                 .Some(viewed) => {
@@ -605,22 +665,44 @@ priv fn Decompiler.render(
         }
         if is_arm32_aapcs(d.convention) && !known.variadic && known.parameters.len() == 1 &&
             known.parameters[0].of is .Integer { size: input_width, .. } && known.result is .Integer { size: result_width, .. } &&
-            pool_popcount_view(mut lens, f, d.last_rules, input_width, result_width) is .Some(viewed) {
+            pool_popcount_view(mut lens, f, d.last_rules, input_width, result_width, fold_read_only_scalars) is .Some(viewed) {
             let inputs = find_parameters(f, d.convention, prototype, parameters)
             if !has_local_edits(mut lens, f, inputs) { f = move viewed }
         }
         if (wide_integers || f.float_result.is_some()) &&
-            pool_expression_view(mut lens, f, d.last_rules, d.processor.id.contains(":BE:"), wide_integers) is .Some(viewed) {
+            pool_expression_view(mut lens, f, d.last_rules, d.processor.id.contains(":BE:"), wide_integers,
+                fold_read_only_scalars) is .Some(viewed) {
             let inputs = find_parameters(f, d.convention, prototype, parameters)
             if !has_local_edits(mut lens, f, inputs) { f = move viewed }
         }
         if d.convention.word_size == 8 || d.processor.id == I386 ||
             d.processor.id == RV32 && is_rv32_ilp32(d.convention) || is_arm32_aapcs(d.convention) {
-            recover_byte_operations(d, mut lens, mut f, known, parameters)
+            recover_byte_operations(d.convention, d.last_rules, mut lens, mut f, known, parameters, options)
         }
     }
+    SourceInput { f: move f, saved: move saved, parameters: move parameters, prototype: move prototype, wide_integers }
+}
+
+priv fn Decompiler.render(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, stages: Stages,
+    watch: (str, gutted.ir.Function) -> (), span: Option<gutted.model.Extent> = .None,
+    layout: Option<gutted.types.Target> = .None,
+) -> Decompiled {
+    let troubles: Vec<Trouble> = []
+    let .Some(source) = d.source_input(mut lens, address, stages, watch, span, mut troubles) else {
+        return Decompiled { text: gutted.model.Text {}, tree: Tree {}, troubles: move troubles }
+    }
+    render_source(d, mut lens, move source, move troubles, layout)
+}
+
+priv fn render_source(
+    d: Decompiler, mut lens: gutted.model.Lens, move source: SourceInput, move troubles: Vec<Trouble>,
+    layout: Option<gutted.types.Target>, preserve_effects: bool = false,
+) -> Decompiled {
+    let SourceInput { f, saved, parameters, prototype, wide_integers } = move source
+    let address = f.address
     let (tree, origins) = make_tree(mut lens, d.convention, d.shows_texts, saved, move f, d.argument_names,
-        d.processor.id.contains(":BE:"), parameters, d.style.suggest_names, layout)
+        d.processor.id.contains(":BE:"), parameters, d.style.suggest_names, layout, d.optimizations, preserve_effects)
     tree.wide_integers = wide_integers
     if origins.float_result == .Some(10) && tree.result.is_float() && tree.result.size() is 4 | 8 &&
         origins.blocks.any({ block => block.end is .Return { value: .Some(_) } }) {
@@ -645,7 +727,13 @@ priv fn Decompiler.render(
             break
         }
     }
-    let text = write_project_c(mut lens, tree, origins, d.style)
+    let .Some(text) = bounded_project_c(mut lens, tree, origins, d.style, d.output_limit) else {
+        let limit = d.output_limit ?? 0
+        // Request handlers show the first problem when a function has no text.
+        let warnings: Vec<Trouble> = [Trouble { at: address, what: "decompiling to C exceeded the configured rendering budget of $limit bytes" }]
+        for problem in move troubles { warnings.push(move problem) }
+        return Decompiled { text: gutted.model.Text {}, tree: Tree {}, troubles: move warnings }
+    }
     let nodes = if d.include_syntax { tree.syntax_nodes(origins) } else { [] }
     let strings: Option<Vec<StringOccurrence>> = if d.include_strings { tree.string_occurrences(origins) } else { .None }
     let seen: Set<(u64, str)> = Set.new()

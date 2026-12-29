@@ -12,6 +12,8 @@ pub struct Typing {
     /// Keep each parameter's type before phi and variable classes merge.
     parameter_types: Map<gutted.ir.ValueId, CType> = Map.new()
     bit_accesses: Map<gutted.ir.ValueId, BitAccess> = Map.new()
+    collect_evidence: bool = false
+    evidence: Vec<IrTypeEvidence<gutted.ir.ValueId>> = []
 }
 
 priv struct Facts {
@@ -68,9 +70,16 @@ priv fn Typing.join(mut t: Typing, a: gutted.ir.ValueId, b: gutted.ir.ValueId) {
     t.leader[y] = x
 }
 
-priv fn Typing.declare(mut t: Typing, id: gutted.ir.ValueId, of: CType) {
+priv fn record_type_evidence(mut t: Typing, observation: IrTypeEvidence<gutted.ir.ValueId>) {
+    if t.collect_evidence { t.evidence.push(observation) }
+}
+
+priv fn Typing.declare(mut t: Typing, id: gutted.ir.ValueId, of: CType, observation: IrTypeEvidence<gutted.ir.ValueId>) {
     let class = t.find(id)
-    if of.is_any_pointer() { t.facts[class].is_pointer = true } else if t.facts[class].declared.is_none() { t.facts[class].declared = .Some(of) }
+    if of.is_any_pointer() { t.facts[class].is_pointer = true }
+    else if t.facts[class].declared.is_none() { t.facts[class].declared = .Some(of) }
+    else if t.facts[class].declared != .Some(of) { return }
+    record_type_evidence(mut t, IrTypeEvidence { proposed: .Some(of), ..observation })
 }
 
 /// Splits an address into parts. Without a pointer among the parts, the base is `None`. What has a name was
@@ -125,11 +134,15 @@ priv fn reach_of(plan: Plan, t: Typing, address: gutted.ir.ValueId, opened: Opti
 priv fn infer_types(
     mut lens: gutted.model.Lens, plan: Plan, variables: Variables, slots: [LocalSlots],
     parameters: [(gutted.ir.ValueId, CType)], known: Option<gutted.model.Prototype>, texts: Map<u64, str>, tree: Tree,
-    target: gutted.types.Target, trusted: bool, pointer_size: u8, i386_texts: Set<gutted.ir.ValueId>,
+    target: gutted.types.Target, prototype_origin: Option<(gutted.model.Address, gutted.model.Strength)>,
+    pointer_size: u8, i386_texts: Set<gutted.ir.ValueId>, collect_evidence: bool,
 ) -> Typing {
     let f = plan.f
     let count = f.values.len()
-    let t = Typing { leader: [at.to_u32() for at in 0..count], facts: [Facts {} for _ in 0..count], records: [], pointers: Map.new(), pointer_size }
+    let t = Typing {
+        leader: [at.to_u32() for at in 0..count], facts: [Facts {} for _ in 0..count],
+        records: [], pointers: Map.new(), pointer_size, collect_evidence,
+    }
     for values in variables.values { for value in values { if f.width(value) == f.width(values[0]) { t.join(values[0], value) } } }
     let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
     let records: Map<u32, gutted.model.TypeId> = Map.new()
@@ -140,41 +153,60 @@ priv fn infer_types(
         }
     }
     for at in 0..slots.len() {
-        let .Some(chosen) = chosen_type(mut lens, slots[at]) else { continue }
+        let .Some((local, chosen)) = chosen_type_source(mut lens, slots[at]) else { continue }
         let resolved = representation(mut lens, mut aliases, chosen) ?? chosen
         let id = variables.values[at][0]
-        if model_type(resolved, 0, pointer_size) is .Ok(of) && of.size() > 0 { t.declare(id, of) }
+        if model_type(resolved, 0, pointer_size) is .Ok(of) && of.size() > 0 {
+            t.declare(id, of, .{ kind: .LocalType, value: id, local: .Some(local) })
+        }
         if record_target(resolved) is .Some(tag) && (records.lookup(id.index) ?? tag) == tag {
             records.insert(id.index, tag)
         } else {
             let _ = records.remove(id.index)
         }
     }
-    for (id, of) in parameters {
+    for at in 0..parameters.len() {
+        let (id, of) = parameters[at]
         if id.index == gutted.ir.NOT_THERE || of.size() == 0 { continue }
         t.parameter_types.insert(id, of)
-        t.declare(id, of)
+        let observation = if known is .Some(signature) && at < signature.parameters.len() && prototype_origin is .Some((owner, strength)) {
+            IrTypeEvidence { kind: .EntryPrototype, value: id, prototype_owner: .Some(owner), prototype_strength: .Some(strength), parameter: .Some(at) }
+        } else {
+            IrTypeEvidence { kind: if known.is_some() { .UnspecifiedParameter } else { .InferredFloatParameter }, value: id, parameter: .Some(at) }
+        }
+        t.declare(id, of, observation)
     }
     let (values, live) = f.live_values(plan.order)
     for block in plan.order {
-        for phi in f.blocks[block.index].phis { for arg in f.args(phi) { if !(f.op(arg) is .Constant) { t.join(phi, arg) } else if is_below_zero(f, arg) { vote(mut t, phi, true) } } }
+        for phi in f.blocks[block.index].phis {
+            for arg in f.args(phi) {
+                if !(f.op(arg) is .Constant) { t.join(phi, arg) }
+                else if is_below_zero(f, arg) { vote(mut t, phi, .NegativeLiteral, .Some(arg)) }
+            }
+        }
     }
     for id in values { gather(mut lens, f, mut t, id) }
     let text = CType { base: .Character, stars: 1, pointer_size }
     // A choice between texts is a text, and what a function returns when it calls itself is its own result.
     let result: Option<gutted.ir.ValueId> = .None
     for id in values {
-        if f.op(id) is .Select && f.width(id) == pointer_size { for arg in f.args(id)[1..] { if f.op(arg) is .Constant && texts.contains(f.values[arg.index].number) { t.declare(id, text) } } }
+        if f.op(id) is .Select && f.width(id) == pointer_size { declare_string_choice(f, mut t, id, f.args(id)[1..], texts, text) }
         if f.op(id) is .Call && f.calls[f.values[id.index].number].target is .Some(target) && tree.formats.lookup(target) is .Some(position) {
-            declare_by_format(f, mut t, id, position, texts, tree.errno_formats.contains(target))
+            declare_by_format(f, mut t, id, target, position, texts, tree.errno_formats.contains(target))
         }
     }
     for block in plan.order {
-        for phi in f.blocks[block.index].phis { if f.width(phi) == pointer_size { for arg in f.args(phi) { if f.op(arg) is .Constant && texts.contains(f.values[arg.index].number) { t.declare(phi, text) } } } }
+        for phi in f.blocks[block.index].phis {
+            if f.width(phi) == pointer_size { declare_string_choice(f, mut t, phi, f.args(phi), texts, text) }
+        }
         if f.blocks[block.index].end is .Return { value: .Some(id) } && !(f.op(id) is .Constant) { if result is .Some(other) { t.join(other, id) } else { result = .Some(id) } }
     }
     if result is .Some(own) {
-        for block in plan.order { if f.blocks[block.index].end is .Return { value: .Some(id) } && is_below_zero(f, id) { vote(mut t, own, true) } }
+        for block in plan.order {
+            if f.blocks[block.index].end is .Return { value: .Some(id) } && is_below_zero(f, id) {
+                vote(mut t, own, .NegativeLiteral, .Some(id))
+            }
+        }
         for id in values { if f.op(id) is .Call && f.calls[f.values[id.index].number].target == .Some(f.address) && f.width(id) == f.width(own) { t.join(own, id) } }
     }
     // An address needs to know which of its parts is a pointer, so those that are clear come first.
@@ -191,10 +223,12 @@ priv fn infer_types(
             if f.width(value) == 1 {
                 let stored = t.find(value)
                 t.facts[stored].is_stored = true
+                record_type_evidence(mut t, .{ kind: .StoredByte, value, source: .Some(id) })
             }
             t.facts[class].accesses.push(MemoryUse {
                 offset: reach.offset, size: f.width(value), indexing: indexing_of(reach), is_load, value, effect: id
             })
+            record_type_evidence(mut t, .{ kind: .MemoryAccess, value: base, source: .Some(id), offset: .Some(reach.offset), width: .Some(f.width(value)) })
         }
     }
     // A pointer plus an index is a pointer of the same kind.
@@ -212,7 +246,11 @@ priv fn infer_types(
     for class in 0..count {
         let .Some(of) = t.facts[class].declared else { continue }
         if !of.is_pointer() { continue }
-        for access in t.facts[class].accesses.clone() { if access.size == of.target().size() && !(f.op(access.value) is .Constant) { t.declare(access.value, of.target()) } }
+        for access in t.facts[class].accesses.clone() {
+            if access.size == of.target().size() && !(f.op(access.value) is .Constant) {
+                t.declare(access.value, of.target(), .{ kind: .Pointee, value: access.value, source: .Some(access.effect) })
+            }
+        }
     }
     // What is read from the same place has the same type.
     for class in 0..count {
@@ -231,6 +269,7 @@ priv fn infer_types(
             }
         }
     }
+    let trusted = prototype_origin is .Some((_, strength)) && authoritative_declaration(strength)
     if !records.is_empty() { name_records(mut t, mut lens, mut aliases, plan, values, move records, target, trusted) }
     infer_floats(mut t, f, values, plan.order)
     declare_i386_text_values(mut t, live, i386_texts)
@@ -252,12 +291,24 @@ priv fn declare_i386_text_values(mut t: Typing, live: [bool], texts: Set<gutted.
     for index in 0..live.len().to_u32() {
         if !live[index] { continue }
         let id = gutted.ir.ValueId { index }
-        if texts.contains(id) && !other.contains(t.find(id)) { t.declare(id, I386_TEXT_POINTER) }
+        if texts.contains(id) && !other.contains(t.find(id)) {
+            t.declare(id, I386_TEXT_POINTER, .{ kind: .ForwardedString, value: id, source: .Some(id) })
+        }
+    }
+}
+
+priv fn declare_string_choice(
+    f: gutted.ir.Function, mut t: Typing, id: gutted.ir.ValueId, args: [gutted.ir.ValueId], texts: Map<u64, str>, of: CType,
+) {
+    for arg in args {
+        if f.constant(arg) is .Some(address) && texts.contains(address) {
+            t.declare(id, of, .{ kind: .StringChoice, value: id, source: .Some(arg), data: .Some(gutted.model.Address.new(address)) })
+        }
     }
 }
 
 /// Only a literal in the verified format slot can identify a forwarded string argument.
-priv fn declare_by_format(f: gutted.ir.Function, mut t: Typing, call: gutted.ir.ValueId, format: u64, texts: Map<u64, str>, syslog: bool) {
+priv fn declare_by_format(f: gutted.ir.Function, mut t: Typing, call: gutted.ir.ValueId, target: u64, format: u64, texts: Map<u64, str>, syslog: bool) {
     let args = f.args(call)
     if format >= args.len() { return }
     let .Some(address) = f.constant(args[format]) else { return }
@@ -266,8 +317,14 @@ priv fn declare_by_format(f: gutted.ir.Function, mut t: Typing, call: gutted.ir.
     if !parsed.understood || format + 1 + parsed.widths.len() != args.len() { return }
     if parsed.floating && f.calls[f.values[call.index].number].double_arguments == 0 { return }
     for position in parsed.strings {
-        let value = args[format + 1 + position]
-        if f.width(value) == t.pointer_size && !(f.op(value) is .Constant) { t.declare(value, CType { base: .Character, stars: 1, pointer_size: t.pointer_size }) }
+        let parameter = format + 1 + position
+        let value = args[parameter]
+        if f.width(value) == t.pointer_size && !(f.op(value) is .Constant) {
+            t.declare(value, CType { base: .Character, stars: 1, pointer_size: t.pointer_size }, .{
+                kind: .FormatArgument, value, source: .Some(call), parameter: .Some(parameter),
+                target: .Some(gutted.model.Address.new(target)), data: .Some(gutted.model.Address.new(address)),
+            })
+        }
     }
 }
 
@@ -292,9 +349,10 @@ priv fn is_below_zero(f: gutted.ir.Function, id: gutted.ir.ValueId) -> bool {
     f.width(id) == 4 && gutted.ir.signed(number, 4) >= -4096 && gutted.ir.signed(number, 4) < 0
 }
 
-priv fn vote(mut t: Typing, at: gutted.ir.ValueId, signed: bool) {
+priv fn vote(mut t: Typing, at: gutted.ir.ValueId, kind: IrTypeEvidenceKind, source: Option<gutted.ir.ValueId>) {
     let class = t.find(at)
-    if signed { t.facts[class].signed += 1 } else { t.facts[class].unsigned += 1 }
+    if kind is .UnsignedOperation | .UnsignedRecurrence { t.facts[class].unsigned += 1 } else { t.facts[class].signed += 1 }
+    record_type_evidence(mut t, .{ kind, value: at, source })
 }
 
 priv fn gather(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut t: Typing, id: gutted.ir.ValueId) {
@@ -302,35 +360,42 @@ priv fn gather(mut lens: gutted.model.Lens, f: gutted.ir.Function, mut t: Typing
     let args = f.args(id)
     match v.op {
         .SignedDiv | .SignedRem | .Sar => {
-            vote(mut t, id, true)
-            vote(mut t, args[0], true)
+            vote(mut t, id, .SignedOperation, .Some(id))
+            vote(mut t, args[0], .SignedOperation, .Some(id))
         },
-        .SignedLess | .SignedLessEqual | .SignedMulHigh | .SignedBorrow | .SignedCarry => for arg in args { vote(mut t, arg, true) },
-        .SignExtend => vote(mut t, args[0], true),
+        .SignedLess | .SignedLessEqual | .SignedMulHigh | .SignedBorrow | .SignedCarry => for arg in args { vote(mut t, arg, .SignedOperation, .Some(id)) },
+        .SignExtend => vote(mut t, args[0], .SignedOperation, .Some(id)),
         .Div | .Rem | .Shr => {
-            vote(mut t, id, false)
-            vote(mut t, args[0], false)
+            vote(mut t, id, .UnsignedOperation, .Some(id))
+            vote(mut t, args[0], .UnsignedOperation, .Some(id))
         },
-        .Less | .LessEqual | .MulHigh | .Carry => for arg in args { vote(mut t, arg, false) },
-        .ZeroExtend => if f.width(args[0]) < 4 && !f.is_bool(args[0]) { vote(mut t, args[0], false) },
+        .Less | .LessEqual | .MulHigh | .Carry => for arg in args { vote(mut t, arg, .UnsignedOperation, .Some(id)) },
+        .ZeroExtend => if f.width(args[0]) < 4 && !f.is_bool(args[0]) { vote(mut t, args[0], .UnsignedOperation, .Some(id)) },
         _ => {},
     }
     match v.op {
         .Eq | .Ne | .Less | .LessEqual | .SignedLess | .SignedLessEqual => {
             if !(f.op(args[0]) is .Constant) && !(f.op(args[1]) is .Constant) && f.width(args[0]) > 1 { t.join(args[0], args[1]) }
-            if v.op is .Eq | .Ne && is_below_zero(f, args[1]) { vote(mut t, args[0], true) }
+            if v.op is .Eq | .Ne && is_below_zero(f, args[1]) { vote(mut t, args[0], .NegativeLiteral, .Some(id)) }
         },
-        .Select => for arg in args[1..] { if !(f.op(arg) is .Constant) { t.join(id, arg) } else if is_below_zero(f, arg) { vote(mut t, id, true) } },
+        .Select => for arg in args[1..] { if !(f.op(arg) is .Constant) { t.join(id, arg) } else if is_below_zero(f, arg) { vote(mut t, id, .NegativeLiteral, .Some(id)) } },
         .Add | .Sub | .Mul | .And | .Or | .Xor | .Div | .Rem | .SignedDiv | .SignedRem if v.width < 8 && v.width != t.pointer_size && !f.is_bool(id) => {
             for arg in args { if !(f.op(arg) is .Constant) { t.join(id, arg) } }
         },
-        .Named if v.width == t.pointer_size && args.len() == 1 && f.names[v.number] == "__builtin_strlen" => t.declare(id, CType.integer(v.width, false)),
-        .Named if v.width == t.pointer_size && args.len() == 2 && f.names[v.number] == "gutted_strnlen" => t.declare(id, CType.integer(v.width, false)),
-        .Call => if f.calls[v.number].target is .Some(target) && prototype_at(mut lens, gutted.model.Address.new(target)) is .Some(prototype) {
-            if v.width > 0 { t.declare(id, from_model(prototype.result, t.pointer_size)) }
+        .Named if v.width == t.pointer_size && (args.len() == 1 && f.names[v.number] == "__builtin_strlen" || args.len() == 2 && f.names[v.number] == "gutted_strnlen") => {
+            t.declare(id, CType.integer(v.width, false), .{ kind: .Intrinsic, value: id, source: .Some(id) })
+        },
+        .Call => if f.calls[v.number].target is .Some(target) && prototype_source(mut lens, gutted.model.Address.new(target)) is .Some((owner, prototype, strength)) {
+            let observation = IrTypeEvidence {
+                kind: .CallResult, value: id, source: .Some(id), target: .Some(gutted.model.Address.new(target)),
+                prototype_owner: .Some(owner), prototype_strength: .Some(strength),
+            }
+            if v.width > 0 { t.declare(id, from_model(prototype.result, t.pointer_size), observation) }
             for at in 0..std.num.min(args.len(), prototype.parameters.len()) {
                 let of = from_model(prototype.parameters[at].of, t.pointer_size)
-                if !(f.op(args[at]) is .Constant) && f.width(args[at]) == of.size() { t.declare(args[at], of) }
+                if !(f.op(args[at]) is .Constant) && f.width(args[at]) == of.size() {
+                    t.declare(args[at], of, IrTypeEvidence { kind: .CallArgument, value: args[at], parameter: .Some(at), ..observation })
+                }
             }
         },
         _ => {},
@@ -344,18 +409,25 @@ priv fn Typing.is_array(t: Typing, f: gutted.ir.Function, class: u32, accesses: 
 
 /// The type of a value. `depth` counts pointers that lead to pointers.
 pub fn Typing.type_of(mut t: Typing, f: gutted.ir.Function, id: gutted.ir.ValueId, depth: u32) -> CType {
+    resolve_ir_type(mut t, f, id, depth).0
+}
+
+priv fn resolve_ir_type(mut t: Typing, f: gutted.ir.Function, id: gutted.ir.ValueId, depth: u32) -> (CType, IrTypeBasis) {
     let width = f.width(id)
-    if width == 1 && f.is_bool(id) && !(f.op(id) is .Constant) { return BOOL }
+    if width == 1 && f.is_bool(id) && !(f.op(id) is .Constant) { return (BOOL, .BooleanValue) }
     let class = t.find(id)
-    if t.facts[class].declared is .Some(of) && of.size() == width { return of }
+    if t.facts[class].declared is .Some(of) && of.size() == width { return (of, .DeclaredType) }
     if width == t.pointer_size && (t.facts[class].is_pointer || !t.facts[class].accesses.is_empty()) {
-        if t.pointers.lookup(class) is .Some(known) { return known }
+        if t.pointers.lookup(class) is .Some(known) { return (known, .Pointer) }
         let of = t.pointer_type(f, class, depth)
         if depth == 0 { t.pointers.insert(class, of) }
-        return of
+        return (of, .Pointer)
     }
-    if width == 1 && t.facts[class].is_stored { return CType { base: .Character } }
-    CType.integer(width, width <= 8 && (t.facts[class].signed > 0 || t.facts[class].unsigned == 0))
+    if width == 1 && t.facts[class].is_stored { return (CType { base: .Character }, .StoredByte) }
+    let signed = t.facts[class].signed
+    let unsigned = t.facts[class].unsigned
+    let basis: IrTypeBasis = if width <= 8 && (signed > 0 || unsigned > 0) { .SignednessVotes } else { .WidthDefault }
+    (CType.integer(width, width <= 8 && (signed > 0 || unsigned == 0)), basis)
 }
 
 priv fn Typing.pointer_type(mut t: Typing, f: gutted.ir.Function, class: u32, depth: u32) -> CType {

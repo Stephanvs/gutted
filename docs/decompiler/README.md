@@ -358,6 +358,43 @@ In `gcd`, block 4 takes inputs from blocks 1 and 3. Its branch at `0x1001f4e` te
 
 In JSON, `IrBlock.page` gives the predecessors, operations with their direct inputs and `live` flags, terminator, successors and warnings. In `days_in_month`, `terminator.Switch` at `0x1001d81` uses `v148` to select one of twelve cases. The default destination is block 19. The case list preserves every mapping, while `successors` lists each destination once. Inspection is limited to 10,000 items and 2 MiB per block.
 
+## Retain an IR listing in Blood
+
+Use [`Session.ir_snapshot`](../../core/requests/ir.blood) to inspect one stage repeatedly. The capture keeps the function, stage and recovery warnings together. Bind a value or block number through that capture's `listing()`. A second capture gets a different identity even if every instruction and value number matches. A handle from the first capture remains valid there and is rejected by the second.
+
+```blood
+let snapshot = session.ir_snapshot("main", .Lift)?
+let literal = snapshot.listing().select_value(.{ index: 467 }) ?? fail NotFound {}
+let call = snapshot.listing().operation(.{ index: 476 }) ?? fail NotFound {}
+let use = snapshot.follow_use(.Operand { user: call, slot: 1 })?
+assert use.definition == literal
+snapshot.set_comment(call, .Some(.Line("operand 1 is 84")))?
+let output = std.bytes.Bytes.new()
+snapshot.listing().write_listing(mut output, .Origins, { _ => {} })
+```
+
+These numbers use the x86-64 sample above. Operand slots start at zero. A phi reference also identifies the predecessor that supplies it. [`block_references`](../../core/requests/ir_snapshot_references.blood) lists each branch arm, case and default separately, including transfers to the same block. `uses`, `slice` and `block` work against the retained function.
+
+Line and block comments stay with their operation in memory. Pass `.None` to remove a comment. Literals printed inside other operations have no row of their own. The writer adjusts the constant offsets for comments and keeps control characters and comment delimiters from changing the listing.
+
+To see why a type was chosen, call [`Session.ir_types`](../../core/requests/ir_types.blood). The report keeps the exact IR used to prepare C, which can include a recognized string operation in place of a loop. Bind value numbers through `report.view.listing()` and use `typed_value` for the chosen type or `class_of` for the observations behind it. These can include an argument declaration, a call site and its prototype owner, memory accesses, a checked record field or a signedness vote. A width-based default means the decompiler lacked stronger evidence. The report covers one function.
+
+## Preview an assumption or edit
+
+[`Decompiler.capture_pseudocode`](../../core/decompile/assertion_render.blood) retains the final executable IR and borrows the engine and program used for the analysis. Use `capture_pseudocode_in` to keep the original byte extent as well. Choose the value and block through `capture.listing()`. Then call `capture.assert_value(value, block, after_effects, width, bits)`. The width is in bytes and the bit pattern is a `gutted.ir.Word`. A count of zero places the assumption just after the block's phi assignments. A count of one places it after the first scheduled effect.
+
+The assumption applies on every visit to that point. A preview can simplify later uses and discard an impossible branch while retaining earlier reads and reachable writes. An assertion on one path into a join changes only the corresponding phi operand. Each preview starts from the original capture and uses the remaining analysis budget. Release the capture before editing the program or its declarations.
+
+For a reversible edit, [`ListingSnapshot.delete_operation`](../../core/ir/listing_operation_edit.blood) takes a listed operation and the operand to keep. It accepts integer identities such as adding zero or multiplying by one. It refuses to delete calls, memory accesses, divisions and other operations with unproven replacements. `preview()` shows the result and `restore()` recovers the original graph and comments. Each needs fresh selections.
+
+## Control recovery and rendering
+
+Use `Decompiler.set_optimizations` to change `fold_branchless_idioms`, `substitute_byte_operations` or `fold_read_only_scalars` on one engine. The defaults enable all three. For example, disabling the last option leaves a load from a constant pool visible in C. The byte-operation option controls recovery of scans, fills, copies and buffer initializers.
+
+Set `Decompiler.output_limit` to `.Some(bytes)` to bound the UTF-8 output of one C render. Raw, aligned and wrapped text must each fit. The limit also bounds span counts, comment preparation and source scans. If rendering runs out of space, the result contains a diagnostic and no partial text, spans or syntax rows. The default `.None` leaves rendering uncapped. The limit does not bound the memory needed for the initial analysis or for serializing a result.
+
+[`Decompiler.unmodeled`](../../core/decompile/unmodeled.blood) reports each decoded instruction that produced a missing-semantics marker or a named placeholder during lifting. A single address can have several names. Check the recovery warnings for incomplete coverage. `bookmark_unmodeled` groups the findings into analysis bookmarks in a draft and leaves existing bookmarks alone. The program changes only when you apply the draft.
+
 ## Export optimized IR
 
 `gut export ir` writes a JSON document containing the final optimized graph in static single assignment (SSA) form, before the decompiler builds C expressions. Try these commands in the same project.
