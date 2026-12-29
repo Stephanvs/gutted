@@ -1,0 +1,164 @@
+namespace gutted.ir
+
+@derive(Copy)
+priv enum ScalarRepackCase { Exact, FullMask, PartialMask, SignedLow, NarrowHigh, WrongDistance, WrongPlacement }
+
+priv fn scalar_repack_lanes(mut f: Function, low_source: ValueId, high_source: ValueId,
+    extract: Op, place: Op, form: ScalarRepackCase) -> (ValueId, ValueId) {
+    let bottom = if form is .FullMask | .PartialMask {
+        let mask = f.push(.Constant, 8, [], if form is .FullMask { 0xffff_ffff } else { 0x7fff_ffff }, f.one_origin(0x11))
+        f.push(.And, 8, [low_source, mask], 0, f.one_origin(0x12))
+    } else {
+        let low = f.push(.Truncate, 4, [low_source], 0, f.one_origin(0x11))
+        let extend: Op = if form is .SignedLow { .SignExtend } else { .ZeroExtend }
+        f.push(extend, 8, [low], 0, f.one_origin(0x12))
+    }
+    let count = f.push(.Constant, 8, [], if form is .WrongDistance { 31 } else { 32 }, f.one_origin(0x13))
+    let shifted = f.push(extract, 8, [high_source, count], 0, f.one_origin(0x14))
+    let high = if form is .NarrowHigh {
+        let narrow = f.push(.Truncate, 2, [shifted], 0, NOWHERE)
+        f.push(.ZeroExtend, 8, [narrow], 0, NOWHERE)
+    } else { shifted }
+    let distance = if form is .WrongPlacement { 31u64 } else { 32u64 }
+    let factor = f.push(.Constant, 8, [], if place is .Mul { 1u64 << distance } else { distance }, f.one_origin(0x15))
+    let top = f.push(place, 8, [high, factor], 0, f.one_origin(0x16))
+    (bottom, top)
+}
+
+test "joining complete scalar halves with Add, Or or Xor recovers the source" {
+    let rules = Rules.new(true)?
+    for (extract, place, form) in [(Op.Shr, Op.Mul, ScalarRepackCase.Exact),
+        (.Sar, .Shl, .Exact), (.Shr, .Shl, .FullMask), (.Sar, .Mul, .FullMask)] {
+        for combine in [Op.Add, .Or, .Xor] {
+            for reverse in [false, true] {
+                let f = Function.new(0)
+                let source = f.input(.Parameter(0), 8)
+                f.values[source.index].origin = f.one_origin(0x10)
+                let (bottom, top) = scalar_repack_lanes(mut f, source, source, extract, place, form)
+                let packed = f.push(combine, 8, if reverse { [bottom, top] } else { [top, bottom] }, 0, f.one_origin(0x17))
+                f.blocks.push(.{ end: .Return { value: .Some(packed) } })
+
+                let reduced = f.clone().simplify(rules)
+                let result = result_of(reduced)?
+                assert f.faults() == [] && reduced.faults() == []
+                assert reduced.values.len() == 1 && reduced.op(result) == .Input && reduced.width(result) == 8
+                assert reduced.addresses(reduced.values[result.index].origin) == [at for at in 0x10u64..0x18]
+                let world = World.new()
+                for bits in [0u64, 0xffff_ffff, 0x1_0000_0000, 0x8000_0000_0000_0000, 0x7ff8_1234_5678_9abc,
+                    0xfedc_ba98_89ab_cdef, std.u64.MAX] {
+                    assert f.run([bits], mut world, 1) == .Returned(.Some(bits))
+                    assert reduced.run([bits], mut world, 1) == .Returned(.Some(bits))
+                }
+            }
+        }
+    }
+}
+
+test "joining complete sixteen-byte halves with Add or Xor recovers the source" {
+    let rules = Rules.new(true)?
+    let bits = Word { low: 0x0123_4567_89ab_cdef, high: 0xfedc_ba98_7654_3210 }
+    for combine in [Op.Add, .Xor] {
+        let f = Function.new(0)
+        let source = f.input(.Parameter(0), 16)
+        let packed = repack_register_halves(mut f, source, .Sar, .SignExtend, false)
+        f.values[packed.index].op = combine
+        f.blocks.push(.{ end: .Return { value: .Some(packed) } })
+
+        let reduced = f.clone().simplify(rules)
+        let result = result_of(reduced)?
+        assert f.faults() == [] && reduced.faults() == [] && reduced.values.len() == 1
+        assert reduced.op(result) == .Input && reduced.width(result) == 16
+        assert reduced.addresses(reduced.values[result.index].origin) == [at for at in 0x10u64..0x19]
+        let world = World.new()
+        assert f.run_wide([bits], mut world, 1) == .Returned(.Some(bits))
+        assert reduced.run_wide([bits], mut world, 1) == .Returned(.Some(bits))
+    }
+}
+
+test "joining scalar halves preserves mixed words, incomplete masks and misplaced bits" {
+    let rules = Rules.new(true)?
+    let source = 0x8123_4567_89ab_cdefu64
+    let other = 0xfedc_ba98_7654_3210u64
+    for (form, mixed) in [(ScalarRepackCase.Exact, true), (.PartialMask, false), (.SignedLow, false),
+        (.NarrowHigh, false), (.WrongDistance, false), (.WrongPlacement, false)] {
+        let f = Function.new(0)
+        let low = f.input(.Parameter(0), 8)
+        let different = f.input(.Parameter(1), 8)
+        let high = if mixed { different } else { low }
+        let (bottom, top) = scalar_repack_lanes(mut f, low, high, .Shr, .Mul, form)
+        let packed = f.push(.Add, 8, [top, bottom], 0, NOWHERE)
+        f.blocks.push(.{ end: .Return { value: .Some(packed) } })
+
+        let reduced = f.clone().simplify(rules)
+        assert f.faults() == [] && reduced.faults() == [] && reduced.op(result_of(reduced)?) != .Input
+        let world = World.new()
+        let expected = f.run([source, other], mut world, 1)
+        assert expected != .Returned(.Some(source))
+        assert reduced.run([source, other], mut world, 1) == expected
+    }
+}
+
+test "repacked scalar floating operands become direct inputs" {
+    let rules = Rules.new(true)?
+    for (op, bits) in [(Op.FloatSub, 0xbff0_0000_0000_0000u64), (.FloatMult, 0x4018_0000_0000_0000)] {
+        let f = Function.new(0)
+        let left = f.input(.Parameter(0), 8)
+        let right = f.input(.Parameter(1), 8)
+        let (left_low, left_high) = scalar_repack_lanes(mut f, left, left, .Shr, .Mul, .Exact)
+        let left_packed = f.push(.Add, 8, [left_high, left_low], 0, NOWHERE)
+        let (right_low, right_high) = scalar_repack_lanes(mut f, right, right, .Shr, .Mul, .Exact)
+        let right_packed = f.push(.Add, 8, [right_high, right_low], 0, NOWHERE)
+        let result = f.push(op, 8, [left_packed, right_packed], 0, NOWHERE)
+        f.blocks.push(.{ effects: [result], end: .Return { value: .Some(result) } })
+
+        let reduced = f.clone().simplify(rules)
+        let root = result_of(reduced)?
+        assert f.faults() == [] && reduced.faults() == [] && reduced.values.len() == 3
+        assert reduced.blocks[0].effects == [root] && reduced.op(root) == op
+        assert reduced.args(root).all({ id => reduced.op(id) == .Input && reduced.width(id) == 8 })
+        let world = World.new()
+        let inputs = [0x4000_0000_0000_0000u64, 0x4008_0000_0000_0000]
+        assert f.run(inputs, mut world, 1) == .Returned(.Some(bits))
+        assert reduced.run(inputs, mut world, 1) == .Returned(.Some(bits))
+    }
+}
+
+test "repacking preserves the identity and order of observed scalar loads" {
+    let rules = Rules.new(true)?
+    let old = 0x8123_4567_89ab_cdefu64
+    let new = 0xfedc_ba98_7654_3210u64
+    for mixed in [false, true] {
+        let f = Function.new(0)
+        let address = f.input(.Parameter(0), 8)
+        let first = f.push(.Load, 8, [address], 0, f.one_origin(0x20))
+        let literal = f.push(.Constant, 8, [], new, NOWHERE)
+        let store = f.push(.Store, 0, [address, literal], 0, f.one_origin(0x30))
+        let second = if mixed { f.push(.Load, 8, [address], 0, f.one_origin(0x40)) } else { first }
+        for effect in [first, store, second] { f.mark_volatile(effect) }
+        let (bottom, top) = scalar_repack_lanes(mut f, first, second, .Sar, .Mul, .Exact)
+        let packed = f.push(.Add, 8, [top, bottom], 0, f.one_origin(0x17))
+        let effects: Vec<ValueId> = if mixed { [first, store, second] } else { [first, store] }
+        f.blocks.push(.{ effects, end: .Return { value: .Some(packed) } })
+
+        let reduced = f.clone().simplify(rules)
+        let root = result_of(reduced)?
+        let effects = reduced.blocks[0].effects
+        assert f.faults() == [] && reduced.faults() == []
+        assert effects.len() == (if mixed { 3u64 } else { 2u64 })
+        if !mixed { assert root == effects[0] && reduced.op(root) == .Load }
+
+        let before = World.new()
+        let after = World.new()
+        before.store(16, 8, old)
+        after.store(16, 8, old)
+        before.trace_limit = 3
+        after.trace_limit = 3
+        let expected = if mixed { 0xfedc_ba98_89ab_cdef } else { old }
+        assert f.run([16], mut before, 1) == .Returned(.Some(expected))
+        assert reduced.run([16], mut after, 1) == .Returned(.Some(expected))
+        assert before.trace == after.trace && after.trace.len() == effects.len()
+        assert after.trace[0].instruction == .Some(0x20) && after.trace[1].instruction == .Some(0x30)
+        if mixed { assert after.trace[2].instruction == .Some(0x40) }
+        assert !after.trace_overflow && after.load(16, 8) == new
+    }
+}
