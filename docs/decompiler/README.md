@@ -34,6 +34,14 @@ The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the d
 
 Windows x86 and the bodies of variadic i386 functions remain unsupported.
 
+### Realigned x86 stack frames
+
+Clang can round the stack pointer down to a power of two before storing local variables. Gutted tracks those cells separately from the caller's stack arguments. It can replace a reload with its stored value when the same block initializes the whole cell and no other access can overlap it. An escaped address, a partial write or an unknown alias can keep the memory operations visible.
+
+On i386 the check considers every incoming stack alignment. On System V x86-64 ELF it uses the 16-byte alignment after the saved frame pointer is pushed. For example, a 64-byte alignment can move a cell by 0, 16, 32 or 48 bytes. The [realigned frame examples](../../tools/roundtrip/realigned_frames.c) exercise these cases with eight scalar arguments. Run `blood run gutted.tools.roundtrip.main -- realigned_frames` to compile the recovered C and compare its results with the originals.
+
+For System V x86-64 leaf functions, the machine checker can compare up to 16 declared integer and pointer arguments. After the first six register arguments it uses eight-byte stack slots. Pointer buffers are available for the first eight positions. The checker verifies the stack on return and the saved integer registers when testing these stack arguments.
+
 ### ARM32 in A32 mode
 
 Gutted recognizes little-endian ELF32 files with EABI version 5 and an explicit base or VFP calling convention. Both variants pass up to four integer or pointer words in `r0` through `r3`. Further arguments start at the incoming stack pointer. For instance, in [`i386_stack_args`](../../tools/roundtrip/i386.c) compiled for ARM, the signed halfword `e` occupies the word at `sp+0`, and the last argument `h` is at `sp+12`. `gut argument-storage NAME` shows these locations for a stored prototype.
