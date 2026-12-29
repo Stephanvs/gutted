@@ -147,7 +147,7 @@ The library cannot open files, use the network or start programs. Its package as
 | [`core/`](core), [`cli/`](cli) | The library and the command |
 | [`prototypes/workbench/`](prototypes/workbench) | Three native Blood layouts for the control flow sample |
 | [`docs/`](docs) | The feature index, with a folder for each area |
-| [`samples/`](samples) | Small programs, compiled for ten systems |
+| [`samples/`](samples) | Small programs, compiled for eleven systems |
 | [`tools/`](tools) | Programs that check the index, compile samples, draw graphs, decode names and compare the processor engine with Ghidra |
 | [`library/`](library) | Processor definitions, corrections and calling conventions |
 

@@ -14,7 +14,7 @@ These programs are small enough to read in a few minutes. Use them to try Gutted
 
 ## Compiled versions
 
-`bin/` holds the C programs compiled for ten systems. Each folder is named after the system and the processor, such as `linux-aarch64`. The end of the file name is the optimization level:
+`bin/` holds the C programs compiled for eleven systems. Each folder is named after the system and the processor, such as `linux-aarch64`, `macos-aarch64` and `windows-aarch64`. The end of the file name is the optimization level:
 
 - `O2` is optimized and has no symbols, which is what most released software looks like.
 - `O0` is not optimized. The Linux and macOS files also export the names of their functions, so you can compare the output with the source.
