@@ -36,6 +36,8 @@ A fixed declaration can name a `float`, `double` or ten-byte floating-point resu
 
 The same check applies to functions with several return paths. If each path widens an already rounded value of the declared type, the C view can show the original choices and stores. If even one path could return extra precision, the output keeps the ST0 conversions and a warning. The executable IR always retains the machine result.
 
+An x87 [`FILD` return](../../tools/decompile_i386_x87_forwarding_tests.blood) can appear as `return (float)value;` when the signed input is 16 bits. Every such integer is exactly representable. For a signed 32-bit input, `double` is exact, but `float` can lose precision. In that case the output keeps the extended value and warns about rounding.
+
 Run `gut decompile main` on the same sample to see calls such as `printf("classify: %d\n", 1)`. The compiler uses a call followed by a pop to obtain the instruction address. Gutted follows that address to the format string. For a known `printf` or `scanf` family declaration, a literal format can identify additional arguments on the stack. Each pointer, `long`, `size_t` or `ptrdiff_t` takes four bytes. A `long long` or promoted `double` takes eight bytes at four-byte alignment. A dynamic format leaves the argument list incomplete.
 
 The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the decompiler recovers lengths and end pointers from loops that read one byte at a time. Both the counter and the address use 32-bit arithmetic. A bounded scan checks its limit before reading the first byte.
@@ -471,6 +473,8 @@ A function's `float_result_bytes` gives the precision of the recovered register 
 Check each function's `warnings` and `refusal` before using its graph. A function that fails recovery has a refusal and empty block and operation lists. Other functions remain available.
 
 ### Distinguish x87 precision from storage
+
+The Blood API [`gutted.decompile.x87_stack_depths`](../../core/decompile/x87_stack_depth.blood) reports the depth before and after each instruction in one i386 block. Pass `.Some(0)` for a known empty stack. A nonzero entry depth assumes the occupied slots start at ST0 with no gaps. Omit the depth when the entry state is unknown. An unsupported state change, underflow or overflow leaves later depths unknown. The trace stops at a control transfer or an incomplete instruction. This API does not add a column to the disassembly listing.
 
 For an i386 call, `[ST0, declared 4 bytes]` means the callee declares a `float` result. In JSON, `value.x87_result_bytes` records the declared size of 4, 8 or 10 bytes and is `null` for other operations. The live result occupies a 16-byte IR slot. Only the low ten bytes come from ST0. An unused result can have width zero while the call still executes. The decompiler warns when ordinary C would round away possible extra precision in a live call result or a function return.
 

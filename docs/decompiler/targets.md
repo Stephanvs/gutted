@@ -8,7 +8,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared) | 13 | 0 |
+| [Shared analysis and rendering](#shared) | 13 | 1 |
 | [x86-64 instructions](#x86-64) | 3 | 0 |
 | [Linux x86-64](#linux-x86_64) | 10 | 1 |
 | [Windows x64](#windows-x86_64) | 6 | 1 |
@@ -17,7 +17,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Apple Silicon](#macos-arm64) | 7 | 0 |
 | [Linux ARM64](#linux-arm64) | 10 | 3 |
 | [Windows ARM64](#windows-arm64) | 5 | 3 |
-| [Linux i386](#linux-x86) | 6 | 0 |
+| [Linux i386](#linux-x86) | 7 | 1 |
 | [Windows x86 (32-bit)](#windows-x86) | 0 | 1 |
 | [Linux ARM32](#linux-arm32) | 7 | 0 |
 
@@ -40,6 +40,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [show-convention](features.tsv#L246) | [Prints a requested, named calling convention](../../core/decompile/convention_tests.blood#L72) | Requires a resolved compiler convention |
 | [value-ranges](features.tsv#L52) | [Checks bounded comparisons for every pair of bytes](../../core/ir/bounds_tests.blood#L3) | Signed and unsigned comparisons in both operand orders |
 | [volatile-memory](features.tsv#L60) | [Keeps a volatile wide read while simplifying selected bits](../../core/ir/word_slice_tests.blood#L57) | One volatile load |
+| [extended-floats](features.tsv#L199) | **Refused** [Keeps excess precision and later ordered effects when a C cast would change the return](../../core/decompile/x87_return_storage_tests.blood#L83) | Constructed IR with 32-bit and 64-bit inputs |
 
 <a id="x86-64"></a>
 
@@ -183,6 +184,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Binds cdecl stack float double and integer parameters and checks execution](../../tools/decompile_i386_fp_tests.blood#L114) | Uses an explicitly declared prototype and selected inputs |
 | [prologue-epilogue](features.tsv#L36) | [Distinguishes saved register restore reads from an unrelated load](../../core/i386_restore_tests.blood#L27) | Checks how the lifter classifies reads |
 | [return-recovery](features.tsv#L151) | [Shows narrow C returns on both branches while retaining ST0 in IR](../../tools/decompile_i386_x87_exits_tests.blood#L23) | Uses declared result and parameter types |
+| [return-recovery](features.tsv#L151) | [Prints exact signed integer conversions as C casts while retaining ST0 in executable IR](../../tools/decompile_i386_x87_forwarding_tests.blood#L73) | Signed 16-bit integers to float and signed 32-bit integers to double |
+| [x87-stack](features.tsv#L196) | [Tracks the occupied x87 slots before and after each decoded instruction](../../tools/decompile_i386_x87_depth_tests.blood#L3) | One block with a known packed entry state |
+| [x87-stack](features.tsv#L196) | **Refused** [Stops assigning depths after an unsupported state change or a stack fault](../../tools/decompile_i386_x87_depth_tests.blood#L29) | Includes MMX instructions, underflow and overflow |
 
 <a id="windows-x86"></a>
 
