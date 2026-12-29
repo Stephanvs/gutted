@@ -1,0 +1,129 @@
+namespace gutted.decompile
+
+priv fn split_expression_fixture(kind: str, op: gutted.ir.Op, reverse: bool = false)
+    -> (Tree, gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let width: u8 = if kind == "narrow" { 4 } else { 8 }
+    let input = f.input(.Register(0x38), width)
+    let scalar = gutted.model.Type.Integer { size: width, signed: kind == "signed" }
+    let indirect = kind == "load" || kind == "volatile"
+    let of = if indirect { gutted.model.Type.Pointer(scalar.clone()) } else { scalar.clone() }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "word", of: move of }]
+    let effects: Vec<gutted.ir.ValueId> = []
+    let value = if indirect {
+        let load = f.push(.Load, 8, [input], 0, f.one_origin(65))
+        if kind == "volatile" { f.mark_volatile(load) }
+        effects.push(load)
+        load
+    } else { input }
+    let literal = if kind == "two inputs" {
+        parameters.push(.{ name: "peer", of: move scalar })
+        f.input(.Register(0x30), width)
+    } else {
+        let number = if width == 8 { 0xF123_4567_89AB_CDEFu64 } else { 0x89AB_CDEFu64 }
+        f.literal(width, number, f.one_origin(66))
+    }
+    let args = if reverse { [literal, value] } else { [value, literal] }
+    let comparison = f.push(op, 1, args, 0, f.one_origin(67))
+    let seven = f.literal(width, 7, f.one_origin(68))
+    let sibling = f.push(.Eq, 1, [value, seven], 0, f.one_origin(69))
+    let result = f.push(.Or, 1, [comparison, sibling], 0, f.one_origin(70))
+    f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(result) } })
+    assert f.faults() == []
+
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    says(mut program, "debug", 1, [.Prototype { at: at(64), prototype: .{ result: .Bool, parameters: move parameters } }])
+    let lens = gutted.model.Lens.new(program)
+    let (tree, source) = make_tree(mut lens, combined_test_abi(), false, [], move f, false, false, InputLayout {}, false, .None, .{}, false, true)
+    (move tree, move source, comparison, literal)
+}
+
+priv fn split_expression_operator(text: gutted.model.Text, sign: str, origin: u64) -> Option<gutted.model.Span> {
+    let index = text.spans.find_index({ span => span.at == .Some(at(origin)) && span.ink == .Punctuation &&
+        text.text[span.from..span.to] == sign })?
+    .Some(text.spans[index])
+}
+
+test "source split expression preserves comparison semantics links and exact undo" {
+    for (op, sign, connect) in [(gutted.ir.Op.Eq, "==", "&&"), (.Ne, "!=", "||")] {
+        for reverse in [false, true] {
+            let (tree, source, comparison, literal) = split_expression_fixture("unsigned", op, reverse)
+            let values = source.values.clone()
+            let blocks = source.blocks.clone()
+            let render = source_fixture_view(move tree, move source, .{ hide_casts: true }) ?? fail NotFound {}
+            let original = render.text().to_owned()
+            let revision = render.id()
+            let lineage = render.capture_id()
+            let mark = split_expression_operator(original, sign, 67) ?? fail NotFound {}
+            let selected = render.select_split_expression(mark.from) ?? fail NotFound {}
+            let root = render.select(mark.from) ?? fail NotFound {}
+            let before = render.slice(root, false, 1)? ?? fail NotFound {}
+            assert render.set_expression_split(selected, false) == .Ok(false) && render.id() == revision
+            assert render.set_expression_split(selected, true) == .Ok(true) && render.id() != revision
+            assert render.capture_id() == lineage && render.set_expression_split(selected, false) == .Err(.OtherRender)
+            assert render.text().text.contains("((uint32_t)(word >> 32) $sign 0xf1234567u $connect (uint32_t)word $sign 0x89abcdefu) || word == 7")
+            let matches: Vec<SourceSplitExpressionSelection> = []
+            for span in render.text().spans {
+                let token = render.text().text[span.from..span.to]
+                if token == sign && span.at == .Some(at(67)) {
+                    matches.push(render.select_split_expression(span.from) ?? fail NotFound {})
+                    let part = render.select(span.from) ?? fail NotFound {}
+                    assert part.source() == SourceValue { value: comparison, role: .Operation }
+                    let after = render.slice(part, false, 1)? ?? fail NotFound {}
+                    assert before.graph.nodes == after.graph.nodes && before.graph.edges == after.graph.edges
+                }
+                if token is "0xf1234567u" | "0x89abcdefu" {
+                    let part = render.select(span.from) ?? fail NotFound {}
+                    assert span.at == .Some(at(66)) && part.source() == SourceValue { value: literal, role: .Read }
+                }
+            }
+            assert matches.len() == 2 && matches[0] == matches[1]
+            assert render.f.values == values && render.f.blocks == blocks
+            let world = gutted.ir.World.new()
+            for input in [0xF123_4567_89AB_CDEFu64, 0xF123_4567_89AB_CDEEu64, 0xF123_4566_89AB_CDEFu64, 0u64, 7, std.u64.MAX] {
+                let high = (input >> 32) == 0xF123_4567
+                let low = (input & 0xFFFF_FFFF) == 0x89AB_CDEF
+                let split = if op == .Eq { high && low } else { !high || !low }
+                let expected = if split || input == 7 { 1u64 } else { 0u64 }
+                assert render.f.run([input], mut world, 1) == .Returned(.Some(expected))
+            }
+            assert render.set_expression_split(matches[1], true) == .Ok(false)
+            assert render.set_expression_split(matches[1], false) == .Ok(true) && render.text() == original
+        }
+    }
+}
+
+test "source split expression declines nonconstant signed narrow ordered and loaded comparisons" {
+    for kind in ["two inputs", "signed", "narrow", "ordered", "load", "volatile"] {
+        let op: gutted.ir.Op = if kind == "ordered" { .Less } else { .Eq }
+        let (tree, source, _, _) = split_expression_fixture(kind, op)
+        let render = source_fixture_view(move tree, move source) ?? fail NotFound {}
+        let sign = if kind == "ordered" { "<" } else { "==" }
+        let mark = split_expression_operator(render.text(), sign, 67) ?? fail NotFound {}
+        assert render.select_split_expression(mark.from).is_none()
+        if kind == "load" { assert render.f.op(render.f.blocks[0].effects[0]) == .Load }
+        if kind == "volatile" { assert render.f.is_volatile(render.f.blocks[0].effects[0]) }
+    }
+}
+
+test "source split expression refuses shared syntax literal ordinals and failed reprints" {
+    for kind in ["shared", "ordinal", "limit"] {
+        let (tree, source, _, _) = split_expression_fixture("unsigned", .Eq)
+        if kind == "shared" {
+            let site = tree.body.find_index({ id => tree.statements[id.index] is .Return(.Some(_)) }) ?? fail NotFound {}
+            let other = tree.body[site]
+            tree.body.push(other)
+        }
+        let style = Style { literal: if kind == "ordinal" { .Some(.{ index: 1, mode: .Hex }) } else { .None } }
+        let limit: Option<u64> = if kind == "limit" { .Some(tree.write_c(source, style).text.len()) } else { .None }
+        let render = source_fixture_capture(move tree, move source, Map.new(), style, limit) ?? fail NotFound {}
+        let original = render.text().to_owned()
+        let revision = render.id()
+        let mark = split_expression_operator(original, "==", 67) ?? fail NotFound {}
+        let selected = render.select_split_expression(mark.from) ?? fail NotFound {}
+        let error: SourceSplitExpressionError = if kind == "shared" { .SharedExpression }
+            else if kind == "ordinal" { .LiteralSelection } else { .RenderLimit }
+        assert render.set_expression_split(selected, true) == .Err(error)
+        assert render.id() == revision && render.text() == original && render.presentation.tree.split_comparisons.is_empty()
+    }
+}

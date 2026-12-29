@@ -1,0 +1,194 @@
+namespace gutted.decompile
+
+priv const FIELD_NAME_ENTRY: u64 = 0x1000
+priv const FIELD_NAME_STORE: u64 = 0x1008
+priv const FIELD_NAME_LOCAL: u64 = 0x1004
+
+@derive(Copy, Eq)
+priv enum FieldNameExample { Parameter, Local, SelfRead, Disagree, UnknownWrite, VolatileWrite, Collision, Narrowed, Agree }
+
+priv fn field_name_example_prototype(name: str, wide: bool = false) -> gutted.model.Fact {
+    .Prototype { at: at(FIELD_NAME_ENTRY), prototype: .{ result: .Void, parameters: [
+        .{ name: "packet", of: .Pointer(.Named(gutted.model.TypeId.of("struct OpaquePacket"))) },
+        .{ name: name.clone(), of: .Integer { signed: true, size: if wide { 8 } else { 4 } } },
+        .{ name: "alternate_count", of: .Integer { signed: true, size: 4 } },
+    ] } }
+}
+
+priv fn field_name_fixture(example: FieldNameExample) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(FIELD_NAME_ENTRY)
+    let packet = f.input(.Register(0), 8)
+    let supplied = f.input(.Register(8), if example == .Narrowed { 8 } else { 4 })
+    let alternate = f.input(.Register(16), 4)
+    let place = address_in_frame(mut f, packet, 4)
+    let effects: Vec<gutted.ir.ValueId> = []
+    let local_origin = f.one_origin(FIELD_NAME_LOCAL)
+    let value = match example {
+        .Local => {
+            let sum = f.push(.Add, 4, [supplied, alternate], 0, local_origin)
+            f.push(.Mul, 4, [sum, alternate], 0, local_origin)
+        },
+        .SelfRead => {
+            let read = f.push(.Load, 4, [place], 0, local_origin)
+            effects.push(read)
+            read
+        },
+        .Narrowed => f.push(.Truncate, 4, [supplied], 0, local_origin),
+        _ => supplied,
+    }
+    let store = f.push(.Store, 0, [place, value], 0, f.one_origin(FIELD_NAME_STORE))
+    effects.push(store)
+    if example is .Disagree | .UnknownWrite | .VolatileWrite | .Collision | .Agree {
+        let other_place = if example == .Collision { address_in_frame(mut f, packet, 8) } else { place }
+        let other = match example {
+            .Disagree | .VolatileWrite => alternate,
+            .UnknownWrite => f.push(.Constant, 4, [], 0, gutted.ir.NOWHERE),
+            _ => value,
+        }
+        let second = f.push(.Store, 0, [other_place, other], 0, f.one_origin(FIELD_NAME_STORE + 4))
+        if example == .VolatileWrite { f.values[second.index].access = .Volatile }
+        effects.push(second)
+    }
+    let tag = f.push(.Constant, 1, [], 1, gutted.ir.NOWHERE)
+    let late = address_in_frame(mut f, packet, 12)
+    effects.push(f.push(.Store, 0, [late, tag], 0, f.one_origin(FIELD_NAME_STORE + 8)))
+    let returned: Option<gutted.ir.ValueId> = if example is .Local | .SelfRead { .Some(value) } else { .None }
+    f.blocks.push(.{ effects: move effects, end: .Return { value: returned } })
+    assert f.faults().is_empty()
+    (move f, supplied)
+}
+
+priv fn field_name_fixture_tree(
+    program: gutted.model.Program, move f: gutted.ir.Function, track: bool = true,
+) -> (Tree, gutted.ir.Function) {
+    let abi = return_abi()
+    abi.arguments = [0, 8, 16]
+    make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, .{}, false, .None, .{}, false, track)
+}
+
+test "inferred field names keep retained assignment evidence and original stores" {
+    let program = gutted.model.Program.new([], [("person", .Stated)])
+    says(mut program, "person", 0, [field_name_example_prototype("packet_count")])
+    for example in [FieldNameExample.Parameter, .Agree] {
+        let (f, input) = field_name_fixture(example)
+        let (plain_tree, plain) = field_name_fixture_tree(program, f.clone(), false)
+        let (tree, source) = field_name_fixture_tree(program, move f)
+        assert tree.records.len() == 1 && tree.records[0].declaration.is_none()
+        assert tree.records[0].field_name(4, CType.integer(4, true)) == .Some("packet_count")
+        assert plain_tree.write_c(plain).text.contains("packet->field_4 = packet_count;")
+        assert source.blocks[0].effects == plain.blocks[0].effects
+        let world = gutted.ir.World.new()
+        assert source.run([0x4000, 42, 0], mut world, 1) == .Returned(.None)
+        assert world.load(0x4004, 4) == 42 && world.load(0x400c, 1) == 1
+        let rendered = source_fixture_view(move tree, move source) ?? fail NotFound {}
+        let text = rendered.text()
+        assert text.text.contains("int packet_count;") && text.text.contains("packet->packet_count = packet_count;")
+        let fields = [span for span in text.spans if text.text[span.from..span.to] == "packet_count" && span.about.is_none()]
+        assert fields.len() == if example == .Agree { 3 } else { 2 }
+        assert fields[0].at.is_none() && fields[1].at == .Some(at(FIELD_NAME_STORE))
+        let rhs = source_find_token(text, "packet_count", .Name, 3) ?? fail NotFound {}
+        assert rhs.about is .Some(.LocalName(_))
+        let selected = rendered.select(rhs.from) ?? fail NotFound {}
+        assert selected.source() == SourceValue { value: input, role: .Read }
+    }
+}
+
+test "inferred field names use authored pure locals and refuse load back references" {
+    for example in [FieldNameExample.Local, .SelfRead] {
+        let program = gutted.model.Program.new([], [("person", .Stated)])
+        let fact = field_name_example_prototype("packet_count")
+        let .Prototype { at: entry, prototype } = move fact else { fail NotFound {} }
+        prototype.result = .Integer { size: 4, signed: true }
+        says(mut program, "person", 0, [.Prototype { at: entry, prototype: move prototype }])
+        let (f, _) = field_name_fixture(example)
+        let (plain, _) = field_name_fixture_tree(program, f.clone(), false)
+        let (_, local) = suggested_local(plain, FIELD_NAME_LOCAL) ?? fail NotFound {}
+        says(mut program, "person", 1, [.LocalName { local, name: "computed_count" }])
+        let (tree, source) = field_name_fixture_tree(program, move f)
+        let text = tree.write_c(source).text
+        if example == .Local {
+            assert text.contains("packet->computed_count = computed_count;")
+        } else {
+            assert text.contains("packet->field_4 = computed_count;")
+            assert !text.contains("packet->computed_count")
+        }
+    }
+}
+
+test "inferred field names refuse weak, ambiguous and mismatched assignment clues" {
+    for (example, name, author) in [
+        (FieldNameExample.Parameter, "", "person"),
+        (FieldNameExample.Parameter, "arg_2", "person"),
+        (FieldNameExample.Parameter, "tmp_1", "person"),
+        (FieldNameExample.Parameter, "field_12", "person"),
+        (FieldNameExample.Parameter, "packet_count", "weak"),
+        (FieldNameExample.Disagree, "packet_count", "person"),
+        (FieldNameExample.UnknownWrite, "packet_count", "person"),
+        (FieldNameExample.VolatileWrite, "packet_count", "person"),
+        (FieldNameExample.Collision, "packet_count", "person"),
+        (FieldNameExample.Narrowed, "packet_count", "person"),
+    ] {
+        let program = gutted.model.Program.new([], [("person", .Stated), ("weak", .Suggested)])
+        says(mut program, author, 0, [field_name_example_prototype(name, example == .Narrowed)])
+        let (f, _) = field_name_fixture(example)
+        let (tree, source) = field_name_fixture_tree(program, move f)
+        assert tree.records.len() == 1 && tree.records[0].names.is_empty()
+        assert tree.write_c(source).text.contains("packet->field_4")
+    }
+
+    let program = gutted.model.Program.new([], [("person", .Stated), ("weak", .Suggested)])
+    says(mut program, "person", 0, [field_name_example_prototype("packet_count")])
+    let (f, _) = field_name_fixture(.Parameter)
+    let (plain, _) = field_name_fixture_tree(program, f.clone(), false)
+    let .Some(.LocalName(local)) = plain.variables[plain.parameters[1].index].about else { fail NotFound {} }
+    says(mut program, "weak", 1, [.LocalName { local, name: "guess_count" }])
+    let (tree, source) = field_name_fixture_tree(program, move f)
+    assert tree.records[0].names.is_empty()
+    assert tree.write_c(source).text.contains("packet->field_4 = guess_count;")
+}
+
+test "inferred field names appear in a retained x64 source capture" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let spec = std.sys.Fs.read("library/Processors/x86/data/languages/x86-64-gcc.cspec")?
+        let machine = gutted.library.Machine { container: .Elf, bits: 64, number: 62 }
+        let convention = gutted.library.read_convention(spec, p, .Some(machine)) ?? fail NotFound {}
+        let d = Decompiler.for_convention(p, convention)?
+        let code: Vec<u8> = [0x89, 0x77, 0x04, 0xc6, 0x47, 0x0c, 1, 0xc3]
+        let size = code.len()
+        let program = gutted.model.Program.new(move code, [("person", .Stated), ("file", .Loaded)])
+        let entry = at(FIELD_NAME_ENTRY)
+        says(mut program, "file", 0, [
+            .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(entry),
+        ])
+        says(mut program, "person", 0, [field_name_example_prototype("packet_count")])
+        let .Ok((shown, _)) = d.source_render(mut gutted.model.Lens.new(program), FIELD_NAME_ENTRY) else { fail NotFound {} }
+        assert shown.text().text.contains("packet->packet_count = packet_count;")
+        let field = source_find_token(shown.text(), "packet_count", .Name, 2) ?? fail NotFound {}
+        assert field.at == .Some(entry) && field.about.is_none()
+    }
+}
+
+test "inferred field names leave declared record members intact" {
+    let program = gutted.model.Program.new([], [("person", .Stated)])
+    let integer = gutted.model.Type.Integer { size: 4, signed: true }
+    let label = "struct OpaquePacket"
+    let tag = gutted.model.TypeId.of(label)
+    says(mut program, "person", 0, [
+        field_name_example_prototype("packet_count"),
+        .Type(.{ name: label.clone(), shape: .Struct { size: 16, fields: [
+            .{ name: "header", offset: 0, of: integer.clone() },
+            .{ name: "stored_count", offset: 4, of: integer.clone() },
+            .{ name: "checksum", offset: 8, of: integer.clone() },
+            .{ name: "enabled", offset: 12, of: .Character(1) },
+        ] } }),
+    ])
+    let (f, _) = field_name_fixture(.Parameter)
+    let (tree, source) = field_name_fixture_tree(program, move f)
+    let text = tree.write_c(source)
+    assert text.text.contains("packet->stored_count = packet_count;")
+    assert !text.text.contains("packet->packet_count")
+    assert text.spans.any({ span => span.about == .Some(.Type(tag)) && span.at == .Some(at(FIELD_NAME_STORE))
+        && text.text[span.from..span.to] == "stored_count" })
+}

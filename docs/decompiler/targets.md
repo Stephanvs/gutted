@@ -8,8 +8,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 57 | 50 |
-| [x86-64 instructions](#x86-64-instructions) | 16 | 20 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 60 | 55 |
+| [x86-64 instructions](#x86-64-instructions) | 17 | 20 |
 | [Linux x86-64](#linux-x86-64) | 24 | 20 |
 | [Windows x64](#windows-x64) | 10 | 15 |
 | [Intel macOS](#intel-macos) | 9 | 3 |
@@ -160,6 +160,18 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [fast-structuring](features.tsv#L179) | [Retains edge copies and volatile effects when a work limit selects explicit transfers](../../core/decompile/shape/structuring_work_tests.blood#L11) | Bounded control-flow layout |
 | [fast-structuring](features.tsv#L179) | [Uses nested control flow for a small graph and explicit jumps when the budget runs out](../../core/decompile/shape/structuring_work_tests.blood#L72) | Configurable graph work |
 | [fast-structuring](features.tsv#L179) | **Refused** [Discards an unchecked layout when flow validation exhausts its budget](../../core/decompile/shape/structuring_work_tests.blood#L91) | Work limit during verification |
+| [field-names](features.tsv#L113) | [Names an inferred member from an assignment without replacing the underlying store](../../core/decompile/inferred_field_names_tests.blood#L69) | Retained source |
+| [field-names](features.tsv#L113) | [Uses an authored local name for a pure assigned value](../../core/decompile/inferred_field_names_tests.blood#L96) | One agreed source |
+| [field-names](features.tsv#L113) | **Refused** [Rejects conflicting assignments and weak type or name evidence](../../core/decompile/inferred_field_names_tests.blood#L118) | Inferred records |
+| [field-names](features.tsv#L113) | **Refused** [Leaves declared record members intact](../../core/decompile/inferred_field_names_tests.blood#L173) | Existing declarations |
+| [partial-variables](features.tsv#L105) | [Displays an unsigned scalar extraction with its byte offset and width](../../core/decompile/named_piece_tests.blood#L45) | Opt-in little-endian C view |
+| [partial-variables](features.tsv#L105) | [Extracts bits of a signed source without sign extension](../../core/decompile/named_piece_tests.blood#L64) | Unsigned field result |
+| [partial-variables](features.tsv#L105) | **Refused** [Declines ambiguous widths, shifts and big-endian layouts](../../core/decompile/named_piece_tests.blood#L73) | Named scalar pieces |
+| [partial-variables](features.tsv#L105) | [Retains extraction origins and the exact operation selection](../../core/decompile/named_piece_tests.blood#L84) | Linked source |
+| [partial-variables](features.tsv#L105) | [Uses the saved value of a volatile read once](../../core/decompile/named_piece_tests.blood#L99) | Named scalar source |
+| [split-expression](features.tsv#L81) | [Splits a 64-bit comparison into two linked halves and undoes the change](../../core/decompile/source_split_expression_tests.blood#L47) | Unsigned parameter compared with a literal |
+| [split-expression](features.tsv#L81) | **Refused** [Rejects ordered, signed and memory-backed comparisons](../../core/decompile/source_split_expression_tests.blood#L96) | One selected comparison |
+| [split-expression](features.tsv#L81) | **Refused** [Refuses ambiguous selections and rolls back an over-limit reprint](../../core/decompile/source_split_expression_tests.blood#L109) | Shared syntax and selected literals |
 
 ## x86-64 instructions
 
@@ -223,6 +235,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [fast-structuring](features.tsv#L179) | [Honors the work budget in decoded source](../../core/decompile/shape/structuring_work_tests.blood#L106) | Explicit transfers at zero budget |
 | [forbid-propagation](features.tsv#L48) | [Materializes a single-use integer expression with linked reads and definition](../../tools/decompile_forbid_propagation_tests.blood#L40) | Pseudocode capture preview |
 | [forbid-propagation](features.tsv#L48) | **Refused** [Rejects stale values, effects and multiple reads](../../tools/decompile_forbid_propagation_tests.blood#L96) | Single-use scalar preview |
+| [field-names](features.tsv#L113) | [Displays the inferred field name in decoded source](../../core/decompile/inferred_field_names_tests.blood#L150) | Checked parameter assignment |
 
 ## Linux x86-64
 

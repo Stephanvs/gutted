@@ -557,7 +557,11 @@ Set `forward` to `true` to follow users. Depth zero highlights occurrences of ju
 
 Offsets are UTF-8 bytes. The optional half-open window clips the returned marks without changing the graph. Use offsets and value IDs only with the render that produced them. Two values at one instruction can have different marks. A synthetic constant, a combined update such as `i++`, or a merged return can have no unique value to select.
 
+To inspect a 64-bit equality or inequality in two parts, use [`select_split_expression`](../../core/decompile/source_split_expression.blood) on the comparison operator and call `set_expression_split(selection, true)`. The operands must be a single unsigned parameter and a constant. Select the split comparison again and pass `false` to restore the wide comparison.
+
 To format one switch, call [`select_switch`](../../core/decompile/source_switch.blood) on its keyword or a case label, then `set_switch_label_format(selection, .Some(.Hex))`. Pass `.None` to inherit the style again. A successful change issues a new render ID, so select again from the new text. A rejected or unchanged setting preserves the original selections. These formatting changes stay in the capture.
+
+Set [`Style.named_pieces`](../../core/decompile/named_piece.blood) to display an unsigned extraction from a named integer as `GUTTED_BYTE_PIECE(x, 2, 2)`. The arguments after `x` give a byte offset and a byte count. This view requires a little-endian target, a constant byte boundary and a declared unsigned result or argument. Selecting the opening parenthesis follows the truncation in the IR.
 
 To annotate a unique local declaration, call [`select_local_comment`](../../core/decompile/source_local_comment.blood) on a linked name and pass the selection to `set_local_comment(selection, .Some(text))`. Comments stay in the current render and can contain up to 4,096 bytes. The writer escapes comment delimiters and line breaks. After an edit, select the name again and pass `.None` to remove the comment.
 
@@ -568,6 +572,8 @@ To change a local’s name and type together, enable `SourceOptions.editable_loc
 To change a global integer’s signedness, enable `SourceOptions.editable_globals`, select its linked name with `select_global` and pass the selection and a C type to [`Session.retype_global`](../../core/requests/source_render.blood). The name and width must stay the same. The change is undoable and affects every new render that uses this declaration.
 
 For a declared structure field or bit field, call [`select_field`](../../core/decompile/source_slice.blood) on a member reference and pass the result to `rename_field(selected, spelling)`. The change follows that member throughout this render, including linked addresses such as `&record.count`. Both rename operations keep the saved program unchanged and invalidate previous selections on success.
+
+In retained source, an [inferred field](../../core/decompile/inferred_field_names.blood) can take its name from an authoritative parameter or a named local stored there. All observed stores must agree. Declared fields and ambiguous assignments keep their original names.
 
 Use [`hover_field`](../../core/decompile/source_field_hover.blood) on a fresh selection to inspect the parent type, member type, byte offset and any bit range. A linked global member can also give its exact address. The result keeps the original declaration and the current spelling. Field comments are unavailable. The query requires a checked layout and at most 256 member tokens in the capture.
 
