@@ -1,0 +1,82 @@
+namespace gutted.decompile
+
+priv fn thumb_literal_veneer_encoding(bytes: [u8]) -> bool {
+    bytes.len() == 4 && thumb_wide_word(bytes) & 0xffff_f000 == 0xf8df_f000
+}
+
+/// Forward only the unchanged default PCS word lanes.
+priv fn thumb_veneer_same_signature(a: gutted.model.Prototype, b: gutted.model.Prototype) -> bool {
+    if a.variadic || b.variadic || !a.convention.is_empty() || !b.convention.is_empty() || a.result != b.result ||
+        !(a.result is .Void | .Integer { size: 4, .. }) || a.parameters.len() > 4 || a.parameters.len() != b.parameters.len() { return false }
+    for i in 0..a.parameters.len() {
+        if !(a.parameters[i].of is .Integer { size: 4, .. }) || a.parameters[i].of != b.parameters[i].of { return false }
+    }
+    true
+}
+
+priv fn thumb_veneer_pointer(mut lens: gutted.model.Lens, literal: u64) -> Option<(u64, gutted.model.Prototype)> {
+    let at = gutted.model.Address.new(literal)
+    let span = gutted.model.Extent.new(at, 4)?
+    let cover = lens.cover_at(at)?
+    if cover.extent != span || !authoritative_declaration(cover.strength) || !lens.fixups_in(span).is_empty() { return .None }
+    let .Data { size: 4, of: .Const(.Pointer(.Function(prototype))) } = cover.value else { return .None }
+    let mapping = lens.region_at(at)?
+    if !mapping.value.access.read || mapping.value.access.write || !mapping.extent.contains(span.last()) { return .None }
+    for i in 0u64..4 {
+        let byte = at.plus(i)?
+        let part = lens.region_at(byte)?
+        let typed = lens.cover_at(byte)?
+        if part.extent != mapping.extent || part.value != mapping.value || typed.extent != span || typed.value != cover.value ||
+            !lens.decode_kind_agrees(byte, .Data) || lens.file_address(byte).is_none() || lens.has_byte_patch(byte) ||
+            lens.import_at(byte).is_some() { return .None }
+    }
+    let bytes: [u8; 4] = [0; 4]
+    if lens.read(at, mut bytes) != 4 || lens.is_exhausted() { return .None }
+    .Some((arm_a32_word(bytes).to_u64(), prototype.clone()))
+}
+
+priv fn thumb_veneer_target_mode(mut lens: gutted.model.Lens, p: gutted.processors.Processor, target: u64, thumb: bool) -> bool {
+    let found = if thumb { thumb_leaf_context(mut lens, p, target, true) } else { arm_a32_context(mut lens, p, target, true) }
+    let context = found ?? return false
+    let bytes: [u8; 4] = [0; 4]
+    let count = lens.read(gutted.model.Address.new(target), mut bytes)
+    let width = if thumb { thumb_leaf_width(bytes[..count]) ?? return false } else { 4u64 }
+    if count < width || !immutable_leaf_code(mut lens, target, width, if thumb { 2 } else { 4 }) { return false }
+    if thumb && (!thumb_leaf_span(mut lens, target, width, context) || !thumb_it_outside(mut lens, target)) { return false }
+    let instruction = gutted.processors.Instruction.new()
+    (try p.decode(bytes[..width], target, context, mut instruction)).is_ok() && instruction.length().to_u64() == width
+}
+
+/// The entry veneer reads one declared constant, leaving LR, SP and the call arguments untouched.
+priv fn lower_thumb_literal_veneer(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, instruction: gutted.processors.Instruction,
+    at: u64, bytes: [u8], flow: gutted.processors.Flow, targets: [gutted.pcode.Address], mut code: gutted.pcode.Code, first: u32,
+) -> bool {
+    if instruction.length() != 4 || !instruction.changes().is_empty() || flow.kind != .ComputedJump ||
+        flow.next.is_some() || flow.delay_slot != .None || !targets.is_empty() ||
+        code.ops.len() != first.to_u64() + 6 || !immutable_leaf_code(mut lens, at, 4) { return false }
+    let literal = ((at + 4) & ~3u64) + (thumb_wide_word(bytes) & 0xfff).to_u64()
+    if literal < at + 4 || !arm_a32_address(literal) { return false }
+    let pc = p.register_named("pc") ?? return false
+    let space = p.code_space()
+    let address = gutted.pcode.Address { space, offset: at }
+    let load = code.ops[first]
+    let exchange = arm_exchange(p, code, first + 5) ?? return false
+    if load.address != address || code.ops[first + 5].address != address || code.ops[first + 5].opcode != .BranchIndirect ||
+        load.opcode != .Copy || load.output != .Some(pc) || exchange.first != first + 1 || exchange.source != pc ||
+        code.inputs(load) != [.{ space, offset: literal, size: 4 }] { return false }
+    let (raw, known) = thumb_veneer_pointer(mut lens, literal) ?? return false
+    let target = raw & ~1u64
+    let destination = gutted.model.Address.new(target)
+    let entry = gutted.model.Address.new(at)
+    if target == at || !lens.given_function_at(destination) || lens.import_at(destination).is_some() ||
+        !thumb_veneer_target_mode(mut lens, p, target, raw & 1 != 0) { return false }
+    if lens.thunk_at(entry) is .Some(other) && other != destination { return false }
+    let (caller, caller_strength) = lens.prototype_declaration_at(entry) ?? return false
+    let (callee, callee_strength) = lens.prototype_declaration_at(destination) ?? return false
+    if !authoritative_declaration(caller_strength) || !authoritative_declaration(callee_strength) ||
+        !thumb_veneer_same_signature(known, caller) || !thumb_veneer_same_signature(known, callee) || lens.is_exhausted() { return false }
+    code.truncate(first.to_u64())
+    code.push(.Branch, address, 0, .None, [.{ space, offset: target, size: 4 }])
+    true
+}

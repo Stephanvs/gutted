@@ -25,6 +25,7 @@ priv struct Listing {
     thumb_mode: bool = false
     thumb_calls: Map<u64, u64> = Map.new()
     arm_blx_calls: Map<u64, u64> = Map.new()
+    thumb_literal_tail: Option<u64> = .None
     thumb_contexts: Map<u64, gutted.processors.Context> = Map.new()
 }
 
@@ -176,6 +177,12 @@ priv fn list_code(
                     refuse_arm_a32(mut listing, at)
                     return listing
                 }
+            } else if at == address && mode is .Decompile(_) && thumb_literal_veneer_encoding(bytes[..available]) {
+                if !lower_thumb_literal_veneer(mut lens, p, instruction, at, bytes[..available], flow, targets, mut listing.code, first) {
+                    refuse_arm_a32(mut listing, at)
+                    return listing
+                }
+                listing.thumb_literal_tail = .Some(at)
             } else if !thumb_leaf_instruction(p, instruction, at, bytes[..available], flow, mut listing.code, first) {
                 refuse_arm_a32(mut listing, at)
                 return listing
@@ -242,6 +249,7 @@ priv fn list_code(
             lower_x86_vector_clear(mut listing.code, first.to_u64(), p.spaces())
             if p.id == "x86:LE:64:default" {
                 lower_x86_byte_mask(p, mut listing.code, first.to_u64(), bytes[..instruction.length().to_u64()])
+                lower_x86_legacy_average(p, mut listing.code, first.to_u64())
                 lower_x86_vector_half_move(p, mut listing.code, first.to_u64())
                 lower_x86_immediate_shuffle(p, mut listing.code, first.to_u64())
                 lower_x86_vex_packed_bytes(p, mut listing.code, first.to_u64())
@@ -468,6 +476,7 @@ priv fn lift(
     if requires_arm_call_proof && l.listing.troubles.is_empty() {
         // A path can finish without ever running the saved-link proof.
         if l.f.calls.find_index({ call => call.preserved_frame_from.is_none() &&
+            !(call.is_jump && l.listing.thumb_literal_tail == .Some(call.instruction)) &&
             (l.listing.thumb_mode || l.listing.arm_blx_calls.contains(call.instruction)) }) is .Some(index) {
             refuse_arm_a32(mut l.listing, l.f.calls[index].instruction)
         }
@@ -1564,6 +1573,36 @@ priv fn Lifter.lift_aarch64_rounded_narrow(
     true
 }
 
+priv fn Lifter.lift_aarch64_rounded_shift(
+    mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, signed: bool,
+    inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
+) -> bool {
+    if !(inputs.len() is 3 | 4) || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
+        output.space != l.convention.registers || !aarch64_vector_register(p, output) { return false }
+    let source = inputs[1]
+    let shift = inputs[2]
+    if source.space != output.space || source.size != output.size || !aarch64_vector_register(p, source) ||
+        shift.space != gutted.pcode.CONSTANT || shift.size != 1 || shift.offset == 0 { return false }
+
+    let size = 8u64
+    if inputs.len() == 4 {
+        let lane = inputs[3]
+        if lane.space != gutted.pcode.CONSTANT || lane.size != 1 || !(lane.offset is 1 | 2 | 4 | 8) ||
+            (output.size == 8 && lane.offset == 8) { return false }
+        size = lane.offset
+    } else if output.size != 8 { return false }
+    if shift.offset > 8 * size { return false }
+    let direction: gutted.ir.Op = if signed { .Sar } else { .Shr }
+    // Both halves of a Q register shift independently, even when source and destination alias.
+    for i in 0u64..output.size.to_u64() / 8 {
+        let offset = 8 * i
+        let word = l.read(block, .{ size: 8, offset: source.offset + offset, ..source }, origin)
+        let shifted = aarch64_rounded_shift_word(mut l.f, word, size.to_u8(), shift.offset, direction, origin)
+        l.write(block, .{ size: 8, offset: output.offset + offset, ..output }, shifted, origin)
+    }
+    true
+}
+
 priv fn Lifter.lift_aarch64_halving(
     mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, name: str,
     inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
@@ -1836,6 +1875,28 @@ priv fn Lifter.lift_x86_horizontal_lane(
     l.write(block, .{ offset: output.offset + 8, size: 8, ..output }, high, origin)
 }
 
+priv fn Lifter.lift_x86_vex_packed_sign(
+    mut l: Lifter, block: gutted.ir.BlockId, name: str, inputs: [gutted.pcode.Varnode],
+    output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
+) -> bool {
+    let (lane, sign) = x86_vex_packed_sign(name) ?? return false
+    let registers = l.convention.registers
+    let group = output.offset % 64
+    let count = if sign is .Absolute { 2u64 } else { 3u64 }
+    if inputs.len() != count || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
+        output.space != registers || output.size != 16 || !(group is 0 | 16) { return false }
+    let source = inputs[count - 1]
+    if source.size != 16 || source.space.index >= l.spaces.len() || !l.is_value(source) ||
+        source.space == registers && source.offset % 64 != group { return false }
+    if sign is .Apply && (inputs[1].size != 16 || inputs[1].space != registers || inputs[1].offset % 64 != group) { return false }
+
+    let control = l.read(block, source, origin)
+    let data = if sign is .Apply && inputs[1] != source { l.read(block, inputs[1], origin) } else { control }
+    let result = x86_packed_sign(mut l.f, data, control, lane, sign, origin)
+    l.write(block, output, result, origin)
+    true
+}
+
 /// A checked VEX pack narrows each original 128-bit source into its own output half.
 priv fn Lifter.lift_x86_vex_pack(
     mut l: Lifter, block: gutted.ir.BlockId, name: str, inputs: [gutted.pcode.Varnode],
@@ -1933,8 +1994,20 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
     let operation = if op.opcode is .CallOther { p.user_operation(inputs[0].offset) ?? "operation_${inputs[0].offset}" } else { "" }
     if op.opcode is .CallOther && p.id.starts_with("x86:LE:") && op.output is .Some(output) &&
         l.lift_x86_sign_mask(block, operation, inputs, output, origin) { return }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
+        l.lift_x86_vex_packed_sign(block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && operation == "psadbw" && op.output is .Some(output) &&
         l.lift_x86_packed_sad(p, block, inputs, output, origin) { return }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
+        x86_legacy_average_width(operation) is .Some(lane) &&
+        destructive_xmm_source(p, l.convention.registers, inputs, output) is .Some(right) {
+        if right == output { return }
+        let a = l.read(block, output, origin)
+        let b = l.read(block, right, origin)
+        let result = x86_packed_average(mut l.f, a, b, lane, origin)
+        l.write(block, output, result, origin)
+        return
+    }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
         x86_legacy_packed_sign(operation) is .Some((lane, sign)) &&
         destructive_xmm_source(p, l.convention.registers, inputs, output) is .Some(source) {
@@ -2028,6 +2101,9 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
     if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") &&
         (operation is "NEON_rshrn" | "NEON_rshrn2") && op.output is .Some(output) &&
         l.lift_aarch64_rounded_narrow(p, block, operation == "NEON_rshrn2", inputs, output, origin) { return }
+    if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") &&
+        (operation is "NEON_srshr" | "NEON_urshr") && op.output is .Some(output) &&
+        l.lift_aarch64_rounded_shift(p, block, operation == "NEON_srshr", inputs, output, origin) { return }
     if op.opcode is .CallOther && p.id.starts_with("AARCH64:LE:") &&
         (operation is "NEON_raddhn" | "NEON_rsubhn" | "NEON_rsubhn2") && op.output is .Some(output) &&
         l.lift_aarch64_rounded_high(p, block, operation, inputs, output, origin) { return }

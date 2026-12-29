@@ -1,0 +1,144 @@
+namespace gutted.tools.decompile
+
+priv const AARCH64_ROUNDED_SHIFT_AT: u64 = 0x1010
+
+priv fn aarch64_rounded_shift_fixture(opcode: [u8; 4], half: u64) -> gutted.model.Program {
+    let bytes: Vec<u8> = [
+        0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+        0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+        0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+        0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+    ]
+    for byte in opcode { bytes.push(byte) }
+    if half == 0 { bytes.append_copy([0x00, 0x00, 0x66, 0x9e]) } // fmov x0,d0
+    else { bytes.append_copy([0x00, 0x3c, 0x18, 0x4e]) } // mov x0,v0.d[1]
+    bytes.append_copy([0xc0, 0x03, 0x5f, 0xd6]) // ret
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0u64..4],
+    } }])
+}
+
+priv fn aarch64_rounded_shift_reference(word: u64, size: u8, shift: u64, signed: bool) -> u64 {
+    let bits = 8 * size.to_u64()
+    let mask = gutted.ir.mask_of(size)
+    let sign = gutted.ir.sign_of(size)
+    let packed = 0u64
+    for i in 0u64..64 / bits {
+        let start = i * bits
+        let lane = word >> start & mask
+        let rounded = if shift == bits {
+            if !signed && lane >= sign { 1u64 } else { 0u64 }
+        } else {
+            let divisor = 1u64 << shift
+            // Translate signed lanes by a multiple of the divisor to take an unsigned quotient and remainder.
+            let offset = if signed { sign } else { 0u64 }
+            let translated = lane ^ offset
+            let carry = if translated % divisor >= divisor / 2 { 1u64 } else { 0u64 }
+            (translated / divisor + carry).wrapping_sub(offset / divisor)
+        }
+        packed |= (rounded & mask) << start
+    }
+    packed
+}
+
+test "AArch64 NEON immediate rounding shifts preserve signed and unsigned lane results" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let forms: [(u8, u64, bool); 8] = [
+            (1, 1, false), (2, 1, false), (4, 1, false),
+            (1, 2, false), (2, 2, false), (4, 2, false), (8, 2, false),
+            (8, 1, true),
+        ]
+        let at = AARCH64_ROUNDED_SHIFT_AT
+        for signed in [true, false] {
+            let name = if signed { "NEON_srshr" } else { "NEON_urshr" }
+            for (size, words, scalar) in forms {
+                let bits = 8 * size.to_u64()
+                let sign = gutted.ir.sign_of(size)
+                let repeat = std.u64.MAX / gutted.ir.mask_of(size)
+                for (shift, source) in [(1u64, 0u64), (bits / 2, 1), (bits, 0)] {
+                    let width_bits: u8 = if scalar { 0x50 } else if words == 2 { 0x40 } else { 0 }
+                    let opcode: [u8; 4] = [
+                        (source << 5).to_u8(), 0x24, (2 * bits - shift).to_u8(),
+                        0x0f | width_bits | (if signed { 0 } else { 0x20 }),
+                    ]
+                    let instruction = gutted.processors.Instruction.new()
+                    assert (try p.decode(opcode, at, p.default_context(at), mut instruction)).is_ok()
+                    assert instruction.length() == 4
+                    let code = gutted.pcode.Code.new()
+                    p.write_pcode(mut instruction, mut code)
+                    let op = code.ops[0]
+                    let args = code.inputs(op)
+                    let register = if words == 1 { "d" } else { "q" }
+                    let output = p.register_named("${register}0") ?? fail NotFound {}
+                    assert op.opcode == .CallOther && op.output == .Some(output) && args.len() == (if scalar { 3u64 } else { 4u64 })
+                    assert p.user_operation(args[0].offset) == .Some(name.clone()) && p.register_named("$register$source") == .Some(args[1])
+                    assert args[2] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: shift }
+                    if !scalar {
+                        assert args[3] == gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 1, offset: size.to_u64() }
+                    }
+                    assert code.ops.len() == 5 - words
+                    for i in 1u64..code.ops.len() {
+                        let clear = code.ops[i]
+                        let target = gutted.pcode.Varnode { size: 8, offset: output.offset + 8 * (words + i - 1), ..output }
+                        let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
+                        assert clear.opcode == .Copy && clear.output == .Some(target) && code.inputs(clear) == [zero]
+                    }
+
+                    let tie = 1u64 << (shift - 1)
+                    let samples: [[u64; 4]; 4] = [
+                        [std.u64.MAX, repeat * sign, std.u64.MAX, repeat * (sign - 1)],
+                        [repeat * (sign - 1), std.u64.MAX, repeat * sign, repeat * tie],
+                        [repeat * tie, repeat * (tie - 1), repeat * (tie - 1), repeat * tie],
+                        [0x8000_ffff_8000_ff7f, 0xff80_0203_0405_7fff, 0x7fff_fffc_0000_0000, 0x0780_ffff_8123_0180],
+                    ]
+                    for half in 0u64..2 {
+                        let program = aarch64_rounded_shift_fixture(opcode, half)
+                        for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                            let troubles: Vec<gutted.decompile.Trouble> = []
+                            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                            assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                            assert gutted.decompile.unmodeled_locations(f).is_empty()
+                            for sample in samples {
+                                let inputs = [match input {
+                                    .Parameter(i) => sample[i],
+                                    .Register(offset) => if d.convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+                                    _ => 0u64,
+                                } for input in f.inputs]
+                                let expected = if half < words { aarch64_rounded_shift_reference(sample[2 * source + half], size, shift, signed) } else { 0u64 }
+                                let world = gutted.ir.World.new()
+                                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 NEON immediate rounding shifts keep reserved and saturating neighbors separate" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_ROUNDED_SHIFT_AT
+        let instruction = gutted.processors.Instruction.new()
+        let reserved: [[u8; 4]; 4] = [
+            [0x20, 0x24, 0x7f, 0x0f], [0x20, 0x24, 0x7f, 0x2f], // vector .1D is reserved
+            [0x20, 0x24, 0x3f, 0x5f], [0x20, 0x24, 0x3f, 0x7f], // scalar forms require D registers
+        ]
+        for opcode in reserved {
+            assert (try p.decode(opcode, at, p.default_context(at), mut instruction)).is_err()
+        }
+
+        let saturating: [u8; 4] = [0x20, 0x9c, 0x08, 0x0f] // sqrshrn v0.8b,v1.8h,#8
+        let program = aarch64_rounded_shift_fixture(saturating, 0)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let found = d.unmodeled(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+        assert found.contains(gutted.ir.UnmodeledLocation { at, kind: .Named("NEON_sqrshrn") })
+    }
+}
