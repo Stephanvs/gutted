@@ -8,7 +8,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 44 | 31 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 46 | 33 |
 | [x86-64 instructions](#x86-64-instructions) | 9 | 12 |
 | [Linux x86-64](#linux-x86-64) | 23 | 16 |
 | [Windows x64](#windows-x64) | 10 | 12 |
@@ -65,8 +65,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [for-loops](features.tsv#L176) | **Refused** [Keeps the original loop when the counter escapes or its step can be bypassed](../../core/decompile/branch_counter_loop_tests.blood#L129) | Two guarded cases |
 | [for-loops](features.tsv#L176) | **Refused** [Keeps a loop whose counter feeds a volatile store](../../core/decompile/branch_counter_loop_tests.blood#L141) | Volatile effect in the loop |
 | [switch-case-cleanup](features.tsv#L190) | [Keeps an edge-specific phi copy before a shared switch tail](../../core/decompile/switch_split_copy_tests.blood#L3) | Constructed split dispatch with distinct effects |
-| [array-access](features.tsv#L130) | [Uses the declared integer element width for combined array writes](../../core/decompile/combined_array_writes_tests.blood#L139) | Requires a checked declared layout |
-| [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves partial ranges, effects and uncertain declarations uncombined](../../core/decompile/combined_array_writes_tests.blood#L205) | Constructed source cases |
+| [array-access](features.tsv#L130) | [Uses the declared integer element width for combined array writes](../../core/decompile/combined_array_writes_tests.blood#L151) | Requires a checked declared layout |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Leaves partial ranges, effects and uncertain declarations uncombined](../../core/decompile/combined_array_writes_tests.blood#L217) | Constructed source cases |
 | [structure-fields](features.tsv#L129) | [Names adjacent scalar fields without splitting a wide read](../../core/decompile/combined_members_tests.blood#L80) | Checked layout and one 16-byte load |
 | [inline-memory-operations](features.tsv#L85) | [Keeps both symbolic addresses in one overlap-safe transfer](../../core/decompile/combined_members_tests.blood#L125) | Different pointer arguments can overlap at runtime |
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Retains separate wide operations for a known partial overlap](../../core/decompile/combined_members_tests.blood#L136) | Known overlapping ranges |
@@ -99,8 +99,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bitfields](features.tsv#L133) | **Refused** [Declines unrelated bits, aliases and observed effects](../../core/decompile/bitfield_toggle_tests.blood#L37) | Constructed bitfield toggle |
 | [switch-from-comparisons](features.tsv#L189) | [Groups short and separated labels with a shared default tail](../../core/decompile/comparison_switch_tests.blood#L159) | Constructed comparison dispatch |
 | [switch-from-comparisons](features.tsv#L189) | **Refused** [Keeps dispatches with unequal phi inputs or an ordered test](../../core/decompile/comparison_switch_tests.blood#L196) | Comparison switch recovery |
-| [inline-memory-operations](features.tsv#L85) | [Renders a uniform packed halfword-array fill over sixteen bytes](../../core/decompile/combined_array_writes_tests.blood#L148) | Checked writable typed array and supported packed constant |
-| [inline-memory-operations](features.tsv#L85) | **Refused** [Declines nonuniform bits or storage that is not exactly writable](../../core/decompile/combined_array_writes_tests.blood#L173) | Typed packed fill rule |
+| [inline-memory-operations](features.tsv#L85) | [Renders a uniform packed halfword-array fill over sixteen bytes](../../core/decompile/combined_array_writes_tests.blood#L160) | Checked writable typed array and supported packed constant |
+| [inline-memory-operations](features.tsv#L85) | **Refused** [Declines nonuniform bits or storage that is not exactly writable](../../core/decompile/combined_array_writes_tests.blood#L185) | Typed packed fill rule |
 | [variable-locations](features.tsv#L109) | [Selects the exact direct inline stack dereference](../../core/decompile/source_inline_stack_tests.blood#L31) | Ordinary direct loads up to eight bytes |
 | [variable-locations](features.tsv#L109) | **Refused** [Rejects stale or ambiguous inline stack evidence](../../core/decompile/source_inline_stack_tests.blood#L44) | Retained source render |
 | [divide-by-constant](features.tsv#L68) | [Recovers division by negative seven after a signed reciprocal product](../../core/ir/negative_constant_quotients_tests.blood#L147) | Signed arithmetic with a single negated quotient |
@@ -115,6 +115,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [string-casts](features.tsv#L148) | **Refused** [Declines weak typing, mismatched widths and unsafe storage](../../core/decompile/string_casts_tests.blood#L74) | Fixed argument string cast capture |
 | [variable-comments](features.tsv#L252) | [Escapes local declaration comments and preserves source spans](../../core/decompile/source_local_comment_tests.blood#L30) | Render-scoped edit for a unique live declaration |
 | [variable-comments](features.tsv#L252) | **Refused** [Rejects ambiguous, shared or overlong local comment edits](../../core/decompile/source_local_comment_tests.blood#L58) | Render-scoped edit without journal persistence |
+| [split-combined-fields](features.tsv#L134) | [Splits an opted-in constant scalar-field store using the target byte order](../../core/decompile/split_scalar_fields_tests.blood#L47) | Checked contiguous fields and opted-in C rendering |
+| [split-combined-fields](features.tsv#L134) | **Refused** [Declines unsafe or ambiguous wide scalar stores](../../core/decompile/split_scalar_fields_tests.blood#L90) | Checked layout and effect guards |
+| [split-combined-elements](features.tsv#L135) | [Splits opted-in array stores while retaining order and origins](../../core/decompile/split_array_store_tests.blood#L3) | Checked typed array range in the C view |
+| [split-combined-elements](features.tsv#L135) | **Refused** [Rejects padding, uncertain bounds and qualified effects](../../core/decompile/split_array_store_tests.blood#L70) | Array element split guards |
 
 ## x86-64 instructions
 

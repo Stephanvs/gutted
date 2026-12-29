@@ -1,0 +1,79 @@
+namespace gutted.decompile
+
+/// Only direct, unqualified unsigned integer fields have a known bit representation.
+priv fn split_scalar_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId, target: gutted.types.Target) -> bool {
+    if target.integer != 4 || !authoritative_declaration(lens.declaration_strength(tag) ?? return false) || lens.is_exhausted() { return false }
+    let declaration = lens.declaration_view(tag) ?? return false
+    let .Struct { fields, .. } = declaration.shape else { return false }
+    if fields.is_empty() || fields.len() > 256 { return false }
+    for field in fields {
+        if field.bits.is_some() { return false }
+        let .Integer { size, signed: false } = field.of else { return false }
+        if !(size is 1 | 2 | 4 | 8) || target.alignments[size.to_u64()] != size { return false }
+    }
+    true
+}
+
+/// The whole store must cover consecutive complete direct scalar members.
+priv fn split_scalar_span(
+    plan: Plan, t: Typing, index: u32, base: gutted.ir.ValueId, access: MemoryUse,
+) -> Option<(CombinedSpan, u64)> {
+    let f = plan.f
+    if access.is_load || access.indexing != .Direct || access.offset < 0 || !(access.size is 4 | 8) ||
+        f.op(base) != .Input || f.op(access.effect) != .Store || f.values[access.effect.index].access != .Ordinary ||
+        f.args(access.effect).len() != 2 || f.arg(access.effect, 1) != access.value || f.width(access.value) != access.size { return .None }
+    let number = f.constant(access.value)?
+    let address = f.arg(access.effect, 0)
+    if f.width(address) != t.pointer_size { return .None }
+    let reach = reach_of(plan, t, address, .None)
+    if reach.base != .Some(base) || !reach.indexes.is_empty() || reach.offset != access.offset { return .None }
+    let record = t.records[index]
+    if record.is_union() || !record.arrays.is_empty() || !record.bit_fields.is_empty() { return .None }
+    let start = access.offset.to_u64()
+    let end = start + access.size.to_u64()
+    if end > record.size { return .None }
+    let begin = record.fields.find_index({ field => field.0 == start })?
+    let cursor = start
+    let last = start
+    let count: u64 = 0
+    for at in begin..record.fields.len() {
+        if cursor == end { break }
+        let (offset, of) = record.fields[at]
+        if offset != cursor || !(of.base is .Integer { size: 1 | 2 | 4 | 8, signed: false }) || of.stars != 0 { return .None }
+        let width = of.size().to_u64()
+        if width > end - cursor || !record.names.contains(offset) { return .None }
+        cursor += width
+        last = offset
+        count += 1
+    }
+    if cursor != end || count < 2 { return .None }
+    .Some((CombinedSpan { record: index, base, offset: start, first: start, last }, number))
+}
+
+/// Keep the original pointer in a temporary; each field and literal keeps the store origin.
+priv fn split_scalar_store(mut e: Expresser, id: gutted.ir.ValueId) -> Option<Vec<StatementId>> {
+    let .SplitScalars(span, number, big) = e.typing.combined.lookup(id)? else { return .None }
+    let f = e.plan.f
+    let stored = f.arg(id, 1)
+    let size = f.width(stored).to_u64()
+    let origin = f.values[id.index].effect_origin
+    let literal_origin = f.values[stored.index].source_origin()
+    let fields = e.typing.records[span.record].fields.clone()
+    let base = combined_base(mut e, span, true)?
+    let pointer_type = e.tree.type_of(base)
+    let variable = VariableId { index: e.tree.variables.len().to_u32() }
+    e.tree.variables.push(Variable { name: WAITING.clone(), of: pointer_type })
+    let local = e.tree.express(.Variable(variable), pointer_type, origin)
+    let statements: Vec<StatementId> = [e.tree.state(.Assign { to: local, value: base })]
+    for (offset, of) in fields {
+        if offset < span.first || offset > span.last { continue }
+        let position = offset - span.offset
+        let width = of.size().to_u64()
+        let shift = 8 * (if big { size - position - width } else { position })
+        let value = (number >> shift) & gutted.ir.mask_of(of.size())
+        let field = e.tree.express(.Field { base: local, offset }, of, origin)
+        let literal = e.tree.express(.Number(value), of, literal_origin)
+        statements.push(e.tree.state(.Assign { to: field, value: literal }))
+    }
+    .Some(move statements)
+}

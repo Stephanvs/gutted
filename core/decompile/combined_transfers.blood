@@ -1,7 +1,7 @@
 namespace gutted.decompile
 
 @derive(Copy)
-priv enum CombinedAccess { Wide(CombinedSpan), ArrayFill(CombinedSpan, u8) }
+priv enum CombinedAccess { Wide(CombinedSpan), ArrayFill(CombinedSpan, u8), ArrayElements(SplitArrayElements), SplitScalars(CombinedSpan, u64, bool) }
 
 @derive(Copy)
 priv struct CombinedSpan {
@@ -14,7 +14,7 @@ priv struct CombinedSpan {
 }
 
 @derive(Copy)
-priv struct CombinedFormal { tag: gutted.model.TypeId, read_only: bool }
+priv struct CombinedFormal { tag: gutted.model.TypeId, read_only: bool, options: OptimizationSwitches }
 
 /// A 16-byte fill must repeat the same byte in both halves.
 priv fn combined_fill_byte(plan: Plan, value: gutted.ir.ValueId) -> Option<u8> {
@@ -56,9 +56,13 @@ priv fn paired_word_accesses(plan: Plan, formals: Map<u32, CombinedFormal>) -> S
     move found
 }
 
-priv fn combined_candidate(plan: Plan, access: MemoryUse, paired_words: Set<gutted.ir.ValueId>) -> bool {
+priv fn combined_candidate(
+    plan: Plan, access: MemoryUse, paired_words: Set<gutted.ir.ValueId>, byte_operations: bool, split_elements: bool,
+) -> bool {
     let f = plan.f
     if access.indexing != .Direct || access.offset < 0 || f.values[access.effect.index].access != .Ordinary { return false }
+    if split_elements && !access.is_load && split_array_bits(plan, access.value).is_some() { return true }
+    if !byte_operations { return false }
     if paired_words.contains(access.effect) { return true }
     if access.is_load { return access.size == 16 }
     combined_fill_byte(plan, access.value).is_some() || (access.size == 16 && f.op(access.value) == .Load)
@@ -67,7 +71,7 @@ priv fn combined_candidate(plan: Plan, access: MemoryUse, paired_words: Set<gutt
 /// The checked record provides the natural offsets. Restrict byte transfers
 /// to declarations whose complete object has direct, unqualified storage.
 priv fn combined_layout(mut lens: gutted.model.Lens, tag: gutted.model.TypeId, target: gutted.types.Target) -> Option<bool> {
-    if target.pointer != 8 || target.integer != 4 || target.big_endian ||
+    if target.pointer != 8 || target.integer != 4 ||
         !authoritative_declaration(lens.declaration_strength(tag)?) { return .None }
     let declaration = lens.declaration_view(tag)?
     let .Struct { fields, .. } = declaration.shape else { return .None }
@@ -93,12 +97,23 @@ priv fn combined_accesses(
 ) -> Map<gutted.ir.ValueId, CombinedAccess> {
     let found: Map<gutted.ir.ValueId, CombinedAccess> = Map.new()
     let f = plan.f
+    let byte_operations = formal.options.substitute_byte_operations && !target.big_endian
+    let split_elements = formal.options.split_combined_elements
     let accesses = t.facts[base.index].accesses.view_of()
-    if target.pointer != t.pointer_size || !accesses.any({ access => combined_candidate(plan, access, paired_words) }) { return found }
+    if target.pointer != t.pointer_size { return found }
+    if formal.options.split_combined_fields && !formal.read_only && split_scalar_layout(mut lens, formal.tag, target) {
+        for access in accesses {
+            if split_scalar_span(plan, t, index, base, access) is .Some((span, number)) {
+                found.insert(access.effect, .SplitScalars(span, number, target.big_endian))
+            }
+        }
+    }
+    if !accesses.any({ access => combined_candidate(plan, access, paired_words, byte_operations, split_elements) }) { return found }
     let all_words = combined_layout(mut lens, formal.tag, target) ?? return found
     let record = t.records[index]
     for access in accesses {
-        if !combined_candidate(plan, access, paired_words) || (!access.is_load && formal.read_only) { continue }
+        if found.contains(access.effect) || !combined_candidate(plan, access, paired_words, byte_operations, split_elements) ||
+            (!access.is_load && formal.read_only) { continue }
         let address = f.arg(access.effect, 0)
         if f.width(address) != t.pointer_size { continue }
         let reach = reach_of(plan, t, address, .None)
@@ -109,20 +124,25 @@ priv fn combined_accesses(
         let (field, element) = record.fields[after - 1]
         let distance = offset - field
         if record.arrays.lookup(field) is .Some(array) {
-            if !(element.base is .Integer { signed: false, .. }) || array.read_only { continue }
+            if element.stars != 0 || !(element.base is .Integer { .. }) || array.read_only { continue }
             let stride = element.size().to_u64()
             let length = access.size.to_u64()
-            if stride < 2 || distance % stride != 0 || length <= stride || length % stride != 0 { continue }
+            if !(stride is 1 | 2 | 4 | 8) || distance % stride != 0 || length <= stride || length % stride != 0 { continue }
             let first = distance / stride
             let count = length / stride
             if first >= array.count || count > array.count - first { continue }
             let span = CombinedSpan { record: index, base, offset, first: field, last: field, elements: .Some((first, first + count - 1)) }
-            if !access.is_load && combined_fill_byte(plan, access.value) is .Some(byte) {
-                found.insert(access.effect, .ArrayFill(span, byte))
-            } else if access.size == 16 || (access.size == 8 && stride == 4 && paired_words.contains(access.effect)) {
-                found.insert(access.effect, .Wide(span))
+            if split_elements && split_array_access(plan, access, span, element, target.big_endian) is .Some(split) {
+                found.insert(access.effect, .ArrayElements(split))
+            } else if byte_operations && stride >= 2 && !element.is_signed() {
+                if !access.is_load && combined_fill_byte(plan, access.value) is .Some(byte) {
+                    found.insert(access.effect, .ArrayFill(span, byte))
+                } else if (access.size == 16 && (access.is_load || f.op(access.value) == .Load)) ||
+                    (access.size == 8 && stride == 4 && paired_words.contains(access.effect)) {
+                    found.insert(access.effect, .Wide(span))
+                }
             }
-        } else if all_words && access.size == 16 && (access.is_load || f.op(access.value) == .Load) &&
+        } else if byte_operations && all_words && access.size == 16 && (access.is_load || f.op(access.value) == .Load) &&
             distance == 0 && after < record.fields.len() {
             let last = record.fields[after].0
             if last == field + 8 && !record.arrays.contains(last) {
@@ -137,7 +157,7 @@ priv fn combined_accesses(
 priv fn combined_formals(
     mut lens: gutted.model.Lens, abi: Convention, f: gutted.ir.Function,
     parameters: [(gutted.ir.ValueId, CType)], prototype: Option<gutted.model.Prototype>,
-    origin: Option<(gutted.model.Address, gutted.model.Strength)>,
+    origin: Option<(gutted.model.Address, gutted.model.Strength)>, options: OptimizationSwitches,
 ) -> Map<u32, CombinedFormal> {
     let found: Map<u32, CombinedFormal> = Map.new()
     if !is_sysv64(abi) { return found }
@@ -159,7 +179,7 @@ priv fn combined_formals(
         let (position, width) = bound.arguments[i]
         let input = f.inputs[f.values[id.index].number]
         if width == abi.word_size && f.width(id) == width && input is .Register(_) && input == position {
-            found.insert(id.index, .{ tag, read_only })
+            found.insert(id.index, .{ tag, read_only, options })
         }
     }
     move found
@@ -229,13 +249,19 @@ priv fn wide_frame_copy(mut e: Expresser, store: gutted.ir.ValueId) -> Option<St
     .Some(e.tree.state(.Do(call)))
 }
 
-priv fn combined_store(mut e: Expresser, id: gutted.ir.ValueId, adjacent_copy: bool) -> Option<StatementId> {
+priv fn combined_store(mut e: Expresser, id: gutted.ir.ValueId, adjacent_copy: bool, mut out: Vec<StatementId>) -> Option<()> {
     let access = e.typing.combined.lookup(id)?
     let f = e.plan.f
     let rhs = f.arg(id, 1)
     let width = f.width(rhs)
     let origin = f.values[id.index].effect_origin
     let (name, destination, value) = match access {
+        .SplitScalars(_, _, _) => {
+            let stores = split_scalar_store(mut e, id)?
+            out.append_copy(stores)
+            return .Some(())
+        },
+        .ArrayElements(split) => return split_array_store(mut e, id, split, mut out),
         .ArrayFill(span, byte) => {
             let base = combined_base(mut e, span, true)?
             let destination = combined_address(mut e, base, span, origin)
@@ -258,5 +284,6 @@ priv fn combined_store(mut e: Expresser, id: gutted.ir.ValueId, adjacent_copy: b
     let count = e.number(width.to_u64(), CType.integer(4, true))
     let call = e.tree.express(.Call { name, at: .None, arguments: [destination, value, count] },
         CType.any_pointer(e.typing.pointer_size), origin)
-    .Some(e.tree.state(.Do(call)))
+    out.push(e.tree.state(.Do(call)))
+    .Some(())
 }
