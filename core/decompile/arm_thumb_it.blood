@@ -1,0 +1,171 @@
+namespace gutted.decompile
+
+priv struct ThumbIt {
+    next: u64
+    last: u64
+    state: u32
+    context: gutted.processors.Context
+}
+
+priv fn thumb_it_encoding(bytes: [u8]) -> u32 {
+    if bytes.len() < 2 || bytes[1] != 0xbf || bytes[0] & 15 == 0 { return 0 }
+    bytes[0].to_u32()
+}
+
+priv fn thumb_it_advance(state: u32) -> u32 {
+    if state & 7 == 0 { 0 } else { state & 0xe0 | state << 1 & 0x1f }
+}
+
+/// Independent entries cannot inherit a nearby IT instruction's predicate.
+/// At most three wide slots can precede the last slot of a four-slot packet.
+priv fn thumb_it_outside(mut lens: gutted.model.Lens, at: u64) -> bool {
+    if !thumb_leaf_address(at) { return false }
+    let place = gutted.model.Address.new(at)
+    let mapped = lens.region_at(place) ?? return false
+    let bytes: [u8; 4] = [0; 4]
+    for distance in 1u64..9 {
+        if at < distance * 2 || at - distance * 2 < mapped.extent.start.offset() { break }
+        let start = at - distance * 2
+        let header = gutted.model.Address.new(start)
+        if lens.read(header, mut bytes[..2]) != 2 { continue }
+        let state = thumb_it_encoding(bytes[..2])
+        if state == 0 || !lens.mode_agrees(header, "TMode", 1) || !lens.decode_kind_agrees(header, .Thumb) { continue }
+        let next = start + 2
+        for _ in 0u64..4 {
+            if state == 0 || next > at { break }
+            let count = lens.read(gutted.model.Address.new(next), mut bytes)
+            let width = thumb_leaf_width(bytes[..count]) ?? break
+            if at < next + width { return false }
+            next += width
+            state = thumb_it_advance(state)
+        }
+    }
+    !lens.is_exhausted()
+}
+
+priv fn thumb_it_state_variable(p: gutted.processors.Processor) -> Option<gutted.processors.ContextVariable> {
+    let variables = p.context_variables()
+    let index = variables.find_index({ v => v.name == "condit" && v.first_bit == 5 && v.last_bit == 13 && !v.follows_flow }) ?? return .None
+    .Some(variables[index].clone())
+}
+
+/// Mirror the emulator's context transition and check it against the encoded IT mask.
+/// The first slot sees the header byte. Later slots receive the preceding
+/// ITSTATE with bit 8 set and shift that mask during the decode itself.
+priv fn thumb_it_context_after(
+    p: gutted.processors.Processor, context: gutted.processors.Context, instruction: gutted.processors.Instruction,
+    next: u64, wanted: u32,
+) -> Option<gutted.processors.Context> {
+    let it = thumb_it_state_variable(p)?
+    let changes = instruction.changes()
+    let expected_count = if wanted == 0 { 0u64 } else { 1u64 }
+    if changes.len() != expected_count { return .None }
+    let expected = context.clone()
+    p.follow_flow(mut expected, next)
+    if expected.get(it) != 0 { return .None }
+    expected.set(it, wanted.to_u64())
+    let actual = context.clone()
+    p.follow_flow(mut actual, next)
+    for change in changes {
+        if change.address != next || change.follows_flow { return .None }
+        actual.apply(change)
+    }
+    if actual != expected { return .None }
+    .Some(move actual)
+}
+
+priv fn thumb_it_pure(op: gutted.pcode.Opcode) -> bool {
+    op is .Copy | .SubPiece | .Piece | .IntZeroExtend | .IntSignExtend |
+        .IntEqual | .IntNotEqual | .IntSignedLess | .IntSignedLessEqual | .IntLess | .IntLessEqual |
+        .IntAdd | .IntSub | .IntCarry | .IntSignedCarry | .IntSignedBorrow | .IntNegate | .IntNot |
+        .IntXor | .IntAnd | .IntOr | .IntLeft | .IntRight | .IntSignedRight | .IntMult |
+        .BoolNot | .BoolXor | .BoolAnd | .BoolOr | .PopCount | .LeadingZeroCount
+}
+
+/// Keep the decoder's skip-to-next branch and its condition in the p-code.
+/// The unguarded prefix can prepare temporaries and the decoder's shift scratch.
+priv fn thumb_it_guard(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u32, at: u64, next: u64,
+) -> Option<u32> {
+    let scratch = p.register_named("shift_carry")?
+    for i in first..code.ops.len().to_u32() {
+        let op = code.ops[i]
+        if op.address.space != p.code_space() || op.address.offset != at { return .None }
+        if op.opcode == .BranchIf {
+            let args = code.inputs(op)
+            if i == first || op.output.is_some() || args.len() != 2 || args[0].space != p.code_space() ||
+                args[0].offset != next || args[0].size != 4 || args[1].size != 1 { return .None }
+            let predicate = code.ops[i - 1]
+            if predicate.opcode != .BoolNot || predicate.output != .Some(args[1]) ||
+                !(p.spaces()[args[1].space.index].kind is .Unique) { return .None }
+            return .Some(i)
+        }
+        let out = op.output ?? return .None
+        if !thumb_it_pure(op.opcode) || out != scratch && !(p.spaces()[out.space.index].kind is .Unique) { return .None }
+    }
+    .None
+}
+
+priv fn thumb_it_slot(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u32, at: u64, bytes: [u8],
+    flow: gutted.processors.Flow, last: bool,
+) -> bool {
+    let stopped = code.ops.len().to_u32()
+    let guard = thumb_it_guard(p, code, first, at, at + bytes.len()) ?? return false
+    if flow.kind is .ConditionalEnd {
+        // The fallthrough skips the complete exchange. Its other arm still
+        // goes through the lifter's existing incoming-link proof.
+        if !last || bytes != [0x70u8, 0x47] || code.ops[stopped - 1].opcode != .Return { return false }
+        let exchange = arm_exchange(p, code, stopped - 1) ?? return false
+        return exchange.first == guard + 1 && p.register_named("lr") == .Some(exchange.source)
+    }
+    if flow.kind != .Next { return false }
+    let r0 = p.register_named("r0") ?? return false
+    let pc = p.register_named("pc") ?? return false
+    let flags = p.register_named("NG") ?? return false
+    let temporary_flags = p.register_named("tmpNG") ?? return false
+    let shift = p.register_named("shift_carry") ?? return false
+    for i in guard + 1..stopped {
+        let op = code.ops[i]
+        if op.address.space != p.code_space() || op.address.offset != at ||
+            !thumb_it_pure(op.opcode) && !(op.opcode is .Load | .Store) { return false }
+        if op.output is .Some(out) && !(p.spaces()[out.space.index].kind is .Unique) {
+            let end = out.offset.saturating_add(out.size.to_u64())
+            if out.space != r0.space || !(out.offset >= r0.offset && end <= pc.offset ||
+                out.offset >= temporary_flags.offset && end <= shift.offset + shift.size.to_u64() ||
+                last && out.offset >= flags.offset && end <= temporary_flags.offset) { return false }
+        }
+    }
+    true
+}
+
+/// Validates the next sequential instruction of an IT bundle and its decoder context commit.
+priv fn thumb_it_step(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, instruction: gutted.processors.Instruction,
+    at: u64, bytes: [u8], context: gutted.processors.Context, flow: gutted.processors.Flow,
+    targets: [gutted.pcode.Address], code: gutted.pcode.Code, first: u32, active: Option<ThumbIt>,
+) -> Option<Option<ThumbIt>> {
+    let next = at + bytes.len()
+    if next > 0xffff_fffe || instruction.length().to_u64() != bytes.len() || flow.delay_slot != .None ||
+        flow.next != .Some(next) || targets.any({ target => target.space != p.code_space() || target.offset != next }) { return .None }
+    let header = thumb_it_encoding(bytes)
+    let it = thumb_it_state_variable(p)?
+    let (state, last, expected) = if active is .Some(bundle) {
+        let encoded = context.get(it)
+        let current = if encoded & 0x100 != 0 { thumb_it_advance(encoded & 0xff) } else { encoded }
+        if header != 0 || next - 1 > bundle.last || current != bundle.state { return .None }
+        let state = thumb_it_advance(bundle.state)
+        if !thumb_it_slot(p, code, first, at, bytes, flow, state == 0) { return .None }
+        (state, bundle.last, if state == 0 { 0u32 } else { bundle.state | 0x100 })
+    } else {
+        if header == 0 || header >> 4 >= 14 || context.get(it) != 0 || flow.kind != .Next { return .None }
+        for op in code.ops.view_of()[first.to_u64()..] {
+            let out = op.output ?? return .None
+            if !thumb_it_pure(op.opcode) || !(p.spaces()[out.space.index].kind is .Unique) { return .None }
+        }
+        let mapped = lens.region_at(gutted.model.Address.new(at))?
+        (header, mapped.extent.last().offset(), header)
+    }
+    let following = thumb_it_context_after(p, context, instruction, next, expected)?
+    if state == 0 { .Some(.None) } else { .Some(.Some(ThumbIt { next, last, state, context: move following })) }
+}

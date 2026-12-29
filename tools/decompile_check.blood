@@ -426,6 +426,73 @@ priv fn arm32_volatile_signature(
     true
 }
 
+/// Resolve the declared class, width and signedness independently of the tree.
+priv fn arm32_declared_type(mut lens: gutted.model.Lens, of: gutted.model.Type, pointee: bool = false,
+    depth: u32 = 0,
+) -> Option<gutted.decompile.CType> {
+    if depth >= 64 || lens.is_exhausted() { return .None }
+    match of {
+        .Bool => .Some(gutted.decompile.BOOL),
+        .Character(1) => .Some(gutted.decompile.CType { base: .Character }),
+        .Character(size) if size is 2 | 4 => .Some(gutted.decompile.CType.integer(size, false)),
+        .Integer { size, signed } if size is 1 | 2 | 4 | 8 => .Some(gutted.decompile.CType.integer(size, signed)),
+        .Float(size) if !pointee && (size is 4 | 8) => .Some(gutted.decompile.CType.floating(size)),
+        .Pointer(inner) if !pointee => {
+            let target = arm32_declared_type(mut lens, inner, true, depth + 1)?
+            let pointer = gutted.decompile.CType { stars: 1, pointer_size: 4, ..target }
+            if arm32_pointer(pointer) { .Some(pointer) } else { .None }
+        },
+        .Const(inner) | .Volatile(inner) => {
+            let resolved = arm32_declared_type(mut lens, inner, pointee, depth + 1)?
+            if pointee {
+                if of is .Const(_) { resolved.points_to_const = true }
+                else { resolved.points_to_volatile = true }
+            }
+            .Some(resolved)
+        },
+        .Named(id) => {
+            if !(lens.declaration_strength(id) is .Some(.Stated | .Debug | .Loaded)) { return .None }
+            let inner = {
+                let declaration = lens.declaration_view(id)?
+                match declaration.shape {
+                    .Alias(underlying) => underlying.clone(),
+                    .Enum { size, signed, .. } if size is 1 | 2 | 4 | 8 => return .Some(gutted.decompile.CType.integer(size, signed)),
+                    _ => return .None,
+                }
+            }
+            arm32_declared_type(mut lens, inner, pointee, depth + 1)
+        },
+        _ => .None,
+    }
+}
+
+priv fn arm32_type_matches(mut lens: gutted.model.Lens, raw: gutted.model.Type, recovered: gutted.decompile.CType) -> bool {
+    let declared = arm32_declared_type(mut lens, raw) ?? return false
+    declared.base == recovered.base && declared.stars == recovered.stars &&
+        (!declared.is_pointer() || declared.pointer_size == recovered.pointer_size &&
+            declared.points_to_const == recovered.points_to_const && declared.points_to_volatile == recovered.points_to_volatile)
+}
+
+priv fn arm32_signature_issue(mut lens: gutted.model.Lens, known: gutted.model.Prototype, convention: str,
+    parameters: [gutted.decompile.CType], result: gutted.decompile.CType,
+) -> Option<str> {
+    if !known.convention.trim().is_empty() && known.convention != convention {
+        return .Some("the A32 checker requires the declared calling convention to match the image")
+    }
+    if known.parameters.len() != parameters.len() {
+        return .Some("the A32 checker recovered ${parameters.len()} parameters for a prototype with ${known.parameters.len()}")
+    }
+    if !arm32_type_matches(mut lens, known.result, result) {
+        return .Some("the A32 checker could not match the recovered result type to the authoritative prototype")
+    }
+    for i in 0..parameters.len() {
+        if !arm32_type_matches(mut lens, known.parameters[i].of, parameters[i]) {
+            return .Some("the A32 checker could not match recovered parameter ${i + 1} to the authoritative prototype")
+        }
+    }
+    .None
+}
+
 priv fn arm32_pointer(of: gutted.decompile.CType) -> bool {
     of.stars == 1 && of.pointer_size == 4 && arm32_integer(of.target()) && of.target().size() <= 4 &&
         (!of.points_to_volatile || of.base is .Integer { .. })
@@ -1442,42 +1509,39 @@ priv fn thumb_transport_contexts(
     e: gutted.emulate.Emulator, p: gutted.processors.Processor, c: gutted.decompile.Convention,
     program: gutted.model.Program, entry: u64, addresses: [u64], fp_moves: bool,
 ) -> Option<Map<u64, gutted.processors.Context>> {
-    let starts: Set<u64> = Set.new()
-    for address in addresses {
-        if address == RETURN_TO || !starts.insert(address) { return .None }
-    }
-    if !starts.contains(entry) { return .None }
+    let lens = gutted.model.Lens.new(program)
+    let contexts = gutted.decompile.thumb_leaf_contexts(mut lens, p, entry, addresses)?
+    if contexts.contains(RETURN_TO) || !contexts.contains(entry) { return .None }
     let fpscr = p.register_named("fpscr")?
     let register_space = p.spaces()[c.registers.index].code
 
-    let lens = gutted.model.Lens.new(program)
     let instruction = gutted.processors.Instruction.new()
     let code = gutted.pcode.Code.new()
     let targets: Vec<gutted.pcode.Address> = []
     let bytes: [u8; 4] = [0; 4]
-    let contexts: Map<u64, gutted.processors.Context> = Map.new()
     let found_return = false
     for address in addresses {
+        let context = contexts.get_view(address)?
         let count = lens.read(gutted.model.Address.new(address), mut bytes)
-        let (context, flow) = gutted.decompile.decode_thumb_leaf_instruction(
-            mut lens, p, address, address == entry, bytes[..count], mut instruction, mut targets, mut code,
-        ) ?? return .None
+        if !(try p.decode(bytes[..count], address, context, mut instruction)).is_ok() { return .None }
         let width = instruction.length().to_u64()
-        if width == 4 && starts.contains(address + 2) { return .None }
+        if width > count || !(width is 2 | 4) || width == 4 && contexts.contains(address + 2) { return .None }
+        let flow = p.flow(mut instruction, mut targets)
+        code.clear()
+        p.write_pcode(mut instruction, mut code)
         // Machine setup and permitted writes can change these regions.
         if address < BUFFERS + BUFFER_COUNT * BUFFER && address + width > BUFFERS ||
             address < STACK + A32_MAX_ARGUMENTS * 8 && address + width > STACK - 0x10000 { return .None }
         for i in 0..width {
             if e.state.get(in_memory(p, address + i, 1)) != .Some(bytes[i].to_u64()) { return .None }
         }
-        if targets.any({ target => target.space != p.code_space() || !starts.contains(target.offset) }) ||
-            (flow.next is .Some(next) && !starts.contains(next)) { return .None }
-        if flow.kind is .End | .ComputedJump { found_return = true }
+        if targets.any({ target => target.space != p.code_space() || !contexts.contains(target.offset) }) ||
+            (flow.next is .Some(next) && !contexts.contains(next)) { return .None }
+        if flow.kind is .End | .ConditionalEnd | .ComputedJump { found_return = true }
         for op in code.ops {
             if gutted.ir.Op.from_float_opcode(op.opcode).is_some() ||
                 !arm32_transport_operation(c, code, op, fp_moves, register_space, fpscr) { return .None }
         }
-        contexts.insert(address, move context)
     }
     if !found_return || lens.is_exhausted() { return .None }
     .Some(move contexts)
@@ -1586,6 +1650,11 @@ pub fn check_function(
         // signature. Report the failing address before inspecting that tree.
         if !result.troubles.is_empty() {
             checked.troubles = move result.troubles
+            return checked
+        }
+        if declaration is .Some((known, _)) &&
+            arm32_signature_issue(mut lens, known, decompiler.convention.name, subject.parameters, result.tree.result) is .Some(what) {
+            checked.troubles.push(.{ at: address, what: move what })
             return checked
         }
         if arm_fp && !validated_arm32_fp(p, decompiler.convention) {
