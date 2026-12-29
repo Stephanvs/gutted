@@ -8,14 +8,14 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared) | 18 | 4 |
+| [Shared analysis and rendering](#shared) | 20 | 5 |
 | [x86-64 instructions](#x86-64) | 5 | 4 |
-| [Linux x86-64](#linux-x86_64) | 11 | 0 |
+| [Linux x86-64](#linux-x86_64) | 14 | 1 |
 | [Windows x64](#windows-x86_64) | 6 | 3 |
 | [Intel macOS](#macos-x86_64) | 4 | 0 |
 | [ARM64 instructions](#arm64) | 5 | 2 |
 | [Apple Silicon](#macos-arm64) | 7 | 0 |
-| [Linux ARM64](#linux-arm64) | 10 | 2 |
+| [Linux ARM64](#linux-arm64) | 11 | 2 |
 | [Windows ARM64](#windows-arm64) | 5 | 3 |
 | [Linux i386](#linux-x86) | 8 | 2 |
 | [Windows x86 (32-bit)](#windows-x86) | 2 | 3 |
@@ -49,6 +49,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [union-fields](features.tsv#L131) | [Resolves nested union member offsets with the selected scalar alignment](../../core/decompile/union_member_tests.blood#L190) | System V i386 and Win32 |
 | [override-call-type](features.tsv#L160) | [Accepts a single store covering two packed stack values](../../core/decompile/outgoing_stack_call_proof_tests.blood#L76) | Raw IR with two four-byte arguments |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects a store that only reaches the call from one branch](../../core/decompile/outgoing_stack_call_proof_tests.blood#L45) | Requires the same store on every incoming path |
+| [loops](features.tsv#L175) | [Renders a jump from a switch to the bottom test as continue](../../core/decompile/loop_foot_continue_tests.blood#L49) | The target immediately precedes the do-while condition |
+| [loops](features.tsv#L175) | **Refused** [Keeps a jump that must run a final store before the loop test](../../core/decompile/loop_foot_continue_tests.blood#L65) | Volatile store in the loop |
+| [parameter-recovery](features.tsv#L150) | [Tracks a live incoming value through a phi without a printed entry read](../../core/decompile/source_parameters_tests.blood#L33) | Retained source and IR |
 
 <a id="x86-64"></a>
 
@@ -97,6 +100,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [vector-lanes](features.tsv#L106) | [Computes independent sums of absolute byte differences and clears the unused words](../../tools/decompile_vpsadbw_x86_tests.blood#L3) | VEX XMM and AVX2 YMM register sources |
 | [override-call-type](features.tsv#L160) | [Reads mixed stack values after the return address at two frame depths](../../core/decompile/call_type_sysv64_stack_bias_tests.blood#L149) | Four stack arguments with distinct padding bytes |
 | [override-call-type](features.tsv#L160) | [Stops at a proved nonreturning call while retaining a later edit](../../core/decompile/call_type_sysv64_noreturn_stack_tests.blood#L102) | Emulated seventh integer argument and two IR stages |
+| [rename-label](features.tsv#L116) | [Renames a goto and its target together and restores the generated label](../../tools/source_label_tests.blood#L8) | One retained render of the countdown sample |
+| [choose-union-field](features.tsv#L132) | [Changes one union read while retaining the selected literal and its instruction](../../tools/decompile_source_union_tests.blood#L102) | Store changes remain unavailable with a numbered literal |
+| [unused-arguments](features.tsv#L156) | [Distinguishes unused integer arguments from live reads without removing positions](../../tools/decompile_source_parameter_use_tests.blood#L41) | Small declared leaf with register operands |
+| [unused-arguments](features.tsv#L156) | **Refused** [Leaves unproved arguments unknown when the saved instruction context disagrees](../../tools/decompile_source_parameter_use_tests.blood#L163) | Stored x86 decode context |
 
 <a id="windows-x86_64"></a>
 
@@ -190,6 +197,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Ignores overrides on indirect calls and tail branches](../../core/decompile/call_type_aarch64_linux_tests.blood#L195) | Includes a resolved BLR destination |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects an unwritten ninth float and variadic edits](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L78) | Also checks the original fall-through |
 | [override-call-type](features.tsv#L160) | [Reads spilled scalars in signature order and keeps later register arguments](../../core/decompile/call_type_aarch64_linux_stack_tests.blood#L123) | Direct BL on little-endian LP64 ELF |
+| [parameter-recovery](features.tsv#L150) | [Distinguishes reads of an incoming argument from reads of padding](../../tools/decompile_source_parameter_use_tests.blood#L192) | The ninth integer occupies four bytes |
 
 <a id="windows-arm64"></a>
 

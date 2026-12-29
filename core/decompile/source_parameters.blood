@@ -1,0 +1,205 @@
+namespace gutted.decompile
+
+/// Evidence for the incoming value of one rendered parameter.
+@derive(Copy, Eq, Show)
+pub enum SourceParameterUse {
+    /// The entry input contributes to a live value, effect, or terminator.
+    Read
+    /// The decoded body has no read of this declared incoming value.
+    Unused
+    /// The capture has insufficient evidence about this position.
+    Unknown
+}
+
+/// Return one entry per rendered parameter in signature order. The fixed
+/// declaration's positions come first when the render used a prototype.
+/// This examines final IR dependencies, including the recovered operands of
+/// calls. Use the paired decompiler query for machine-level evidence of nonuse.
+pub fn SourceRender.parameter_uses(render: SourceRender) -> Vec<SourceParameterUse> {
+    let tree = render.presentation.tree
+    let uses: Vec<SourceParameterUse> = []
+    for i in 0..tree.parameters.len() {
+        let use: SourceParameterUse = if parameter_source(tree, tree.parameters[i]) is .Some(source) &&
+            render.live.get_cloned(source.value.index.to_u64()) == .Some(true) && render.f.op(source.value) is .Input &&
+            matches_source_parameter_place(render, i, source.value) {
+            SourceParameterUse.Read
+        } else { .Unknown }
+        uses.push(use)
+    }
+    move uses
+}
+
+/// A declared parameter needs the exact bound input. The source naming fallback
+/// can associate an interior stack byte offset with its containing word slot.
+priv fn source_declared_parameter_places(abi: Convention, prototype: Option<gutted.model.Prototype>) -> Option<Vec<(gutted.ir.Input, u8)>> {
+    let known = prototype ?? return .None
+    let windows_alias = abi.arm64 == .Some(.Windows) && known.convention == "__stdcall"
+    if !known.convention.trim().is_empty() && known.convention != abi.name && !windows_alias { return .Some([]) }
+    let bound = bind_signature(abi, known).ok() ?? return .Some([])
+    let places = bound_input_places(bound)
+    .Some([(places[i], bound.arguments[i].1) for i in 0..places.len()])
+}
+
+priv fn matches_source_parameter_place(render: SourceRender, position: u64, id: gutted.ir.ValueId) -> bool {
+    let .Some(places) = render.presentation.declared_parameter_places else { return true }
+    let (place, width) = places.get_cloned(position) ?? return false
+    let input = render.f.values[id.index]
+    input.width == width && render.f.inputs.get_cloned(input.number) == .Some(place)
+}
+
+/// Capture the ordinary source and check its unknown parameter positions against
+/// the same program and declaration. Unused describes the exact entry's body.
+/// Call-site evaluation and the ABI still apply to every argument position.
+pub fn Decompiler.source_render_with_parameter_uses(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, layout: Option<gutted.types.Target> = .None,
+) -> Result<(SourceRender, Vec<Trouble>, Vec<SourceParameterUse>), Vec<Trouble>> {
+    let (render, warnings) = match move d.source_render(mut lens, address, layout) {
+        .Ok(result) => move result,
+        .Err(refused) => return .Err(move refused),
+    }
+    let uses = render.parameter_uses()
+    if warnings.is_empty() && render.f.unmodeled.is_empty() && render.f.calls.is_empty() &&
+        uses.contains(.Unknown) && !lens.was_limited() &&
+        is_sysv64(d.convention) && supports_call_types(d.processor, d.convention) &&
+        lens.begin_best_effort(16_384, 1) {
+        let proof = sysv_unused_parameters(d, mut lens, address, render.f.instructions, uses.len())
+        if lens.end_best_effort() && proof is .Some(unused) {
+            // A disagreement with the positive evidence leaves every unproved
+            // position unknown, even when the shape and counts matched.
+            let compatible = for i in 0..uses.len() {
+                if unused[i] && uses[i] == .Read { break false }
+            } else { true }
+            if compatible {
+                for i in 0..uses.len() { if unused[i] { uses[i] = .Unused } }
+            }
+        }
+    }
+    .Ok((move render, move warnings, move uses))
+}
+
+priv const MOST_UNUSED_LEAF_INSTRUCTIONS: u64 = 128
+
+priv fn sysv_unused_integer(of: gutted.model.Type) -> bool { of is .Integer { size: 4 | 8, .. } }
+
+priv fn sysv_unused_parameters(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, rendered: [u64], count: u64,
+) -> Option<Vec<bool>> {
+    if count == 0 || count > 6 || rendered.is_empty() || rendered.len() > MOST_UNUSED_LEAF_INSTRUCTIONS { return .None }
+    let abi = d.convention
+    let start = gutted.model.Address.new(address)
+    let (known, strength) = lens.prototype_declaration_at(start)?
+    if !authoritative_declaration(strength) || !lens.function_at(start) || lens.thunk_at(start).is_some() ||
+        lens.import_at(start).is_some() || known.variadic || known.parameters.len() != count ||
+        !sysv_unused_integer(known.result) || known.parameters.any({ p => !sysv_unused_integer(p.of) }) ||
+        !known.convention.trim().is_empty() && known.convention != abi.name { return .None }
+    let bound = bind_signature(abi, known).ok()?
+    if bound.arguments.len() != count || bound.variadic || bound.has_float_parameters || bound.floating_result ||
+        has_wide_parameters(bound) || bound.result_high.is_some() || bound.result != abi.result ||
+        !bound.extensions.is_empty() || bound.result_extension.is_some() { return .None }
+    for i in 0..count {
+        if bound.arguments[i].0 != .Register(abi.arguments[i]) || !(bound.arguments[i].1 is 4 | 8) { return .None }
+    }
+
+    let listing = list_code(mut lens, d.processor, address, Map.new(), Map.new(), .Discover(MOST_UNUSED_LEAF_INSTRUCTIONS))
+    if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.len() != rendered.len() { return .None }
+    let next = address
+    let unused = Vec.filled(count, true)
+    let spaces = d.processor.spaces()
+    for i in 0..listing.instructions.len() {
+        let ins = listing.instructions[i]
+        let at = gutted.model.Address.new(ins.address)
+        let terminal = i + 1 == listing.instructions.len()
+        if !lens.step() || !ins.decoded || ins.address != next || ins.address != rendered[i] ||
+            ins.first >= ins.end || ins.fusion.is_some() || ins.length == 0 || ins.length > 5 ||
+            ins.address > std.u64.MAX - ins.length.to_u64() || !lens.mode_agrees(at, "longMode", 1) { return .None }
+        next = ins.address + ins.length.to_u64()
+        let bytes: [u8; 5] = [0; 5]
+        if lens.read(at, mut bytes[..ins.length]) != ins.length.to_u64() { return .None }
+        if terminal {
+            if ins.length != 1 || bytes[0] != 0xc3 || ins.next.is_some() ||
+                listing.code.ops[ins.end - 1].opcode != .Return { return .None }
+        } else {
+            if ins.next != .Some(next) || !sysv_unused_instruction(bytes[..ins.length], mut unused) { return .None }
+        }
+        for op_index in ins.first..ins.end {
+            let op = listing.code.ops[op_index]
+            if !sysv_unused_opcode(op.opcode) && !(terminal && op.opcode is .Load | .Return) { return .None }
+            if op.output is .Some(output) {
+                if !sysv_unused_varnode(spaces, abi, output) { return .None }
+                if !terminal && output.space == abi.registers && abi.kept.any({ saved => sysv_parameter_overlap(output, saved) }) { return .None }
+            } else if !terminal { return .None }
+            for input in listing.code.inputs(op) {
+                if !sysv_unused_varnode(spaces, abi, input) { return .None }
+                if input.space != abi.registers { continue }
+                if !terminal && sysv_parameter_overlap(input, abi.stack_pointer) { return .None }
+                for p in 0..count { if sysv_parameter_overlap(input, abi.arguments[p]) { unused[p] = false } }
+            }
+        }
+    }
+    if !sysv_unused_executable(mut lens, d.processor, start, next - address) { return .None }
+
+    let issues: Vec<Trouble> = []
+    let (leaf, _, order, exits) = lift_registers(mut lens, d.processor, abi, address, move listing, Map.new(), .Some(bound), mut issues)?
+    if lens.was_limited() || !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() ||
+        !exits.is_empty() || order.len() != 2 || !(leaf.f.blocks[order[1].index].end is .Return { .. }) ||
+        !leaf.f.faults().is_empty() { return .None }
+    .Some(move unused)
+}
+
+/// A leaf proof requires one executable mapping and the decoder's current context.
+priv fn sysv_unused_executable(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, start: gutted.model.Address, length: u64,
+) -> bool {
+    let span = gutted.model.Extent.new(start, length) ?? return false
+    let mapping = lens.region_at(start) ?? return false
+    if !mapping.value.access.execute || mapping.value.access.write || !mapping.extent.contains(span.last()) ||
+        !lens.fixups_in(span).is_empty() || lens.functions_in(span).any({ entry => entry != start }) { return false }
+    if length > 1 && lens.function_from(gutted.model.Address.new(start.offset() + 1)) is .Some(entry) && span.contains(entry) { return false }
+    for i in 0u64..length {
+        let at = gutted.model.Address.new(start.offset() + i)
+        let mapped = lens.region_at(at) ?? return false
+        if mapped.extent != mapping.extent || mapped.value != mapping.value { return false }
+        if lens.cover_at(at) is .Some(cover) {
+            let .Code { context, .. } = cover.value else { return false }
+            // Listing uses the default context for x86. A run can carry a
+            // different context independently of per-address mode facts.
+            if !context.is_empty() && context.view_of() != p.default_context(at.offset()).words() { return false }
+        }
+    }
+    !lens.was_limited()
+}
+
+/// Register-only MOV, XOR, ADD and SUB with at most one REX prefix, or MOV EAX, imm32.
+priv fn sysv_unused_instruction(bytes: [u8], mut unused: Vec<bool>) -> bool {
+    if bytes.len() == 5 { return bytes[0] == 0xb8 }
+    if !(bytes.len() is 2 | 3) { return false }
+    let at = bytes.len() - 2
+    let rex = if at == 1 { bytes[0] } else { 0u8 }
+    if at == 1 && (rex < 0x40 || rex > 0x4f) { return false }
+    let modrm = bytes[at + 1]
+    if !(bytes[at] is 0x89 | 0x8b | 0x31 | 0x33 | 0x01 | 0x03 | 0x29 | 0x2b) || modrm & 0xc0 != 0xc0 { return false }
+    let reg = (modrm >> 3 & 7) + if rex & 4 != 0 { 8 } else { 0 }
+    let rm = (modrm & 7) + if rex & 1 != 0 { 8 } else { 0 }
+    if reg == 4 || rm == 4 { return false }
+    let registers = [7u8, 6, 2, 1, 8, 9]
+    // Include a write-only destination as a conservative possible read.
+    for i in 0..unused.len() { if registers[i] == reg || registers[i] == rm { unused[i] = false } }
+    true
+}
+
+priv fn sysv_unused_opcode(op: gutted.pcode.Opcode) -> bool {
+    op is .Copy | .IntZeroExtend | .IntSignExtend | .IntXor | .IntAnd | .IntOr |
+        .IntAdd | .IntSub | .IntEqual | .IntNotEqual | .IntLess | .IntSignedLess |
+        .IntLessEqual | .IntSignedLessEqual | .IntCarry | .IntSignedCarry | .IntSignedBorrow |
+        .IntLeft | .IntRight | .IntSignedRight | .SubPiece | .Piece | .BoolNot
+}
+
+priv fn sysv_unused_varnode(spaces: [gutted.pcode.Space], abi: Convention, v: gutted.pcode.Varnode) -> bool {
+    if v.space.index >= spaces.len() || v.size == 0 || v.size > 8 || v.offset > std.u64.MAX - v.size.to_u64() { return false }
+    let space = spaces[v.space.index]
+    space.kind is .Constant | .Unique || space.kind is .Register && v.space == abi.registers
+}
+
+priv fn sysv_parameter_overlap(v: gutted.pcode.Varnode, offset: u64) -> bool {
+    v.offset < offset + 8 && offset < v.offset + v.size.to_u64()
+}
