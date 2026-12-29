@@ -1,0 +1,152 @@
+namespace gutted.tools.decompile
+
+priv const COMPLEMENT_CALLER: u64 = 0x1000
+priv const COMPLEMENT_HELPER: u64 = 0x1040
+priv const COMPLEMENT_PRODUCER: u64 = 0x1060
+
+@derive(Copy)
+priv enum ComplementCase { Register, WrongWidth, Flags, Signed, Weak, Memory, EffectfulArgument }
+
+priv fn complement_fixture(width: u8, which: ComplementCase) -> (gutted.model.Program, u64, Vec<u8>) fails { NotFound } {
+    let caller = gutted.model.Address.new(COMPLEMENT_CALLER)
+    let helper = gutted.model.Address.new(COMPLEMENT_HELPER)
+    let producer = gutted.model.Address.new(COMPLEMENT_PRODUCER)
+    let leaf: Vec<u8> = if which is .Memory {
+        [0x8b, 0x07, 0xf7, 0xd0, 0xc3] // mov eax,[rdi]; not eax; ret
+    } else if which is .Flags {
+        [0x89, 0xf8, 0x83, 0xf0, 0xff, 0xc3] // mov eax,edi; xor eax,-1; ret
+    } else if width == 8 && !(which is .WrongWidth) {
+        [0x48, 0x8b, 0xc7, 0x48, 0xf7, 0xd0, 0xc3] // mov rax,rdi; not rax; ret
+    } else {
+        [0x89, 0xf8, 0xf7, 0xd0, 0xc3] // mov eax,edi; not eax; ret
+    }
+    let bytes: Vec<u8> = [0x48, 0x83, 0xec, 8] // sub rsp,8
+    if which is .EffectfulArgument {
+        bytes.append_copy([
+            0xe8, 0x57, 0, 0, 0 // call producer
+            0x89, 0xc7          // mov edi,eax
+        ])
+    }
+    let instruction = COMPLEMENT_CALLER + bytes.len()
+    let displacement = (COMPLEMENT_HELPER - (instruction + 5)).to_u8()
+    bytes.append_copy([0xe8, displacement, 0, 0, 0, 0x48, 0x83, 0xc4, 8, 0xc3])
+    while bytes.len() < COMPLEMENT_HELPER - COMPLEMENT_CALLER { bytes.push(0x90) }
+    bytes.append_copy(leaf)
+    while bytes.len() < COMPLEMENT_PRODUCER - COMPLEMENT_CALLER { bytes.push(0x90) }
+    bytes.append_copy([0xb8, 11, 0, 0, 0, 0xc3]) // mov eax,11; ret
+    let size = bytes.len()
+    let word = gutted.model.Type.Integer { size: width, signed: which is .Signed }
+    let signature = gutted.model.Prototype { result: word.clone(), parameters: [.{ name: "input", of: word.clone() }] }
+    let program = gutted.model.Program.new(move bytes, [("fixture", .Stated), ("guess", .Suggested)])
+    let fixture = program.layer_of("fixture") ?? fail NotFound {}
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(caller))
+    facts.say(.Function(helper))
+    facts.say(.Function(producer))
+    facts.say(.Name { at: helper, name: .{ text: "invert_word", role: .Function } })
+    facts.say(.Name { at: producer, name: .{ text: "produce", role: .Function } })
+    facts.say(.Prototype { at: caller, prototype: signature.clone() })
+    facts.say(.Prototype { at: producer, prototype: .{ result: word.clone(), parameters: [] } })
+    facts.say(.Region { at: caller, mapped: .{ name: ".text", size, file_offset: 0, file_size: size, access: .{ execute: true } } })
+    if which is .Weak {
+        let guess = program.layer_of("guess") ?? fail NotFound {}
+        let draft = gutted.model.Draft.new()
+        draft.say(.Prototype { at: helper, prototype: move signature })
+        let _ = program.absorb(guess, .Whole, move draft)
+    } else { facts.say(.Prototype { at: helper, prototype: move signature }) }
+    let _ = program.absorb(fixture, .Whole, move facts)
+    (move program, instruction, move leaf)
+}
+
+/// Exercise the decoded instructions, including both 32-bit zero extension and the flags.
+priv fn complement_machine(
+    p: gutted.processors.Processor, bytes: [u8], input: u64, flag_bits: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let code = p.code_space()
+    e.state.write(.{ space: code, size: 0, offset: COMPLEMENT_HELPER }, bytes)?
+    let rdi = p.register_named("RDI") ?? fail NotFound {}
+    let rax = p.register_named("RAX") ?? fail NotFound {}
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let stack = 0x8000u64
+    let finish = 0x2000u64
+    e.state.set(rdi, input)?
+    e.state.set(rax, 0x6a00_1234_5678_ffff)?
+    e.state.set(rsp, stack)?
+    e.state.set(.{ space: code, size: 8, offset: stack }, finish)?
+    let flags: Vec<gutted.pcode.Varnode> = []
+    for name in ["CF", "PF", "AF", "ZF", "SF", "OF"] {
+        let flag = p.register_named(name) ?? fail NotFound {}
+        e.state.set(flag, flag_bits >> flags.len() & 1)?
+        flags.push(flag)
+    }
+    e.finish_at(finish)
+    e.jump(p, COMPLEMENT_HELPER)
+    assert e.run(p, 20) == .Finished
+    for i in 0..flags.len() { assert e.state.get(flags[i]) == .Some(flag_bits >> i & 1) }
+    assert e.state.get(rdi) == .Some(input)
+    e.state.get(rax) ?? fail NotFound {}
+}
+
+test "native inline complement preserves word widths flags and the original call" {
+    provide { std.sys.Host } {
+        let (p, spec) = register_call_machine(false)?
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        for width in [4u8, 8] {
+            let (program, instruction, bytes) = complement_fixture(width, .Register)?
+            d.inline_function = .None
+            let (ordinary, notes) = d.source_render(mut gutted.model.Lens.new(program), COMPLEMENT_CALLER).ok() ?? fail NotFound {}
+            assert notes.is_empty() && ordinary.text().text.contains("invert_word(input)")
+            let at = gutted.model.Address.new(instruction)
+            let original = ordinary.select_call(at) ?? fail NotFound {}
+            let graph = ordinary.slice(original, false, 2)? ?? fail NotFound {}
+            d.inline_function = .Some(COMPLEMENT_HELPER)
+            let (inlined, warnings) = d.source_render(mut gutted.model.Lens.new(program), COMPLEMENT_CALLER).ok() ?? fail NotFound {}
+            assert warnings == notes && inlined.text().text.contains("~input") && !inlined.text().text.contains("invert_word(")
+            let span = inlined.text().spans.find_index({ token => token.at == .Some(at) && token.ink == .Punctuation &&
+                inlined.text().text[token.from..token.to] == "~" }) ?? fail NotFound {}
+            let selected = inlined.select(inlined.text().spans[span].from) ?? fail NotFound {}
+            let actual_graph = inlined.slice(selected, false, 2)? ?? fail NotFound {}
+            assert selected.source().role == .Operation && actual_graph.graph == graph.graph
+
+            let lifted_notes: Vec<gutted.decompile.Trouble> = []
+            let caller = d.at_stage(mut gutted.model.Lens.new(program), COMPLEMENT_CALLER, mut lifted_notes, .Calls) ?? fail NotFound {}
+            let leaf = d.at_stage(mut gutted.model.Lens.new(program), COMPLEMENT_HELPER, mut lifted_notes, .Calls) ?? fail NotFound {}
+            assert lifted_notes.is_empty() && caller.faults().is_empty() && leaf.faults().is_empty()
+            let call = register_call_instruction(caller, instruction) ?? fail NotFound {}
+            assert caller.args(call).len() == 1 && caller.width(call) == width && caller.width(caller.arg(call, 0)) == width
+            let register = d.convention.arguments[0]
+            for input in [0u64, 1, 0x8000_0000, 0xa5a5_1234_ffff_ffff, std.u64.MAX] {
+                let mask = gutted.ir.mask_of(width)
+                let expected = ~input & mask
+                for flag_bits in [0u64, 0x15, 0x3f] { assert complement_machine(p, bytes, input, flag_bits)? == expected }
+                let leaf_inputs = [if place == .Register(register) { input } else { 0x8000u64 } for place in leaf.inputs]
+                let caller_inputs = [if place == .Register(register) { input } else { 0x8000u64 } for place in caller.inputs]
+                assert leaf.run(leaf_inputs, mut gutted.ir.World.new(), 24) == .Returned(.Some(expected))
+                let world = gutted.ir.World.new()
+                world.counted.insert(COMPLEMENT_HELPER, [width])
+                let result = caller.run(caller_inputs, mut world, 32)
+                assert world.calls.len() == 1 && world.calls[0].target == COMPLEMENT_HELPER && world.calls[0].arguments == [input & mask]
+                assert result == .Returned(.Some(world.calls[0].answer & mask))
+            }
+        }
+    }
+}
+
+test "native inline complement requires flag-transparent code and a pure actual" {
+    provide { std.sys.Host } {
+        let (p, spec) = register_call_machine(false)?
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        for which in [ComplementCase.WrongWidth, .Flags, .Signed, .Weak, .Memory, .EffectfulArgument] {
+            let width = if which is .WrongWidth { 8u8 } else { 4u8 }
+            let (program, _, _) = complement_fixture(width, which)?
+            d.inline_function = .None
+            let ordinary = d.pseudocode(mut gutted.model.Lens.new(program), COMPLEMENT_CALLER)
+            d.inline_function = .Some(COMPLEMENT_HELPER)
+            let attempted = d.pseudocode(mut gutted.model.Lens.new(program), COMPLEMENT_CALLER)
+            assert ordinary.troubles.is_empty() && attempted.troubles == ordinary.troubles && attempted.text == ordinary.text
+            assert attempted.text.text.contains("invert_word(")
+            if which is .EffectfulArgument { assert attempted.text.text.count("produce(") == 1 }
+        }
+    }
+}

@@ -24,7 +24,9 @@ priv struct Writer {
     branch_marks: Option<Vec<SourceStatementToken>> = .None
     union_marks: Option<Vec<SourceUnionToken>> = .None
     field_marks: Option<Vec<SourceFieldToken>> = .None
+    field_marks_incomplete: bool = false
     memory_marks: Option<Vec<SourceStatementToken>> = .None
+    blank_line_sites: Option<Vec<SourceStatementToken>> = .None
     source_suppressed: bool = false
     source: u64
     exceeded: bool = false
@@ -138,6 +140,16 @@ priv fn is_confusing(outer: Operator, inner: Operator) -> bool {
     outer != inner && outer is .BitAnd | .BitOr | .BitXor | .ShiftLeft | .ShiftRight || (outer is .Or && inner is .And) || (outer.strength() is 9 | 10 && inner.strength() is 9 | 10)
 }
 
+/// Only substitute exact unsigned signatures. The style opts into the Microsoft ABI,
+/// where unsigned long is 32 bits and the intrinsic declarations are in <stdlib.h>.
+priv fn microsoft_swap_name(name: str, result: CType, argument: CType) -> Option<str> {
+    if result != argument { return .None }
+    if name == "__builtin_bswap16" && result == CType.integer(2, false) { return .Some("_byteswap_ushort") }
+    if name == "__builtin_bswap32" && result == CType.integer(4, false) { return .Some("_byteswap_ulong") }
+    if name == "__builtin_bswap64" && result == CType.integer(8, false) { return .Some("_byteswap_uint64") }
+    .None
+}
+
 pub fn Tree.write_c(tree: Tree, f: gutted.ir.Function, style: Style = Style {}) -> gutted.model.Text {
     bounded_print_c(tree, f, Map.new(), style, .None) ?? gutted.model.Text {}
 }
@@ -156,7 +168,9 @@ priv struct PrintedSource {
     branches: Option<Vec<SourceStatementToken>>
     union_fields: Option<Vec<SourceUnionToken>> = .None
     field_tokens: Option<Vec<SourceFieldToken>> = .None
+    field_marks_incomplete: bool = false
     memory_accesses: Option<Vec<SourceStatementToken>> = .None
+    blank_line_sites: Option<Vec<SourceStatementToken>> = .None
 }
 
 priv fn bounded_print_output(
@@ -177,6 +191,7 @@ priv fn bounded_print_with_edits(
     let union_marks: Option<Vec<SourceUnionToken>> = if track_source && !tree.union_places.is_empty() { .Some([]) } else { .None }
     let field_marks: Option<Vec<SourceFieldToken>> = if track_source { .Some([]) } else { .None }
     let memory_marks: Option<Vec<SourceStatementToken>> = if track_source && !tree.memory_split_sites.is_empty() { .Some([]) } else { .None }
+    let blank_line_sites: Option<Vec<SourceStatementToken>> = if track_source { .Some([]) } else { .None }
     let piece_view = style.named_pieces && !style.hide_casts && style.literal.is_none() &&
         !tree.named_pieces.is_empty() && named_piece_name_available(tree)
     let w = Writer {
@@ -184,6 +199,7 @@ priv fn bounded_print_with_edits(
         indent: " ".repeat(std.num.min(style.indent, 16)), maximum, maximum_spans,
         source: maximum.saturating_mul(2), source_marks: move source_marks, switch_marks: move switch_marks, branch_marks: move branch_marks,
         union_marks: move union_marks, field_marks: move field_marks, memory_marks: move memory_marks,
+        blank_line_sites: move blank_line_sites,
     }
     for record in tree.records {
         if w.exceeded { return .None }
@@ -231,10 +247,10 @@ priv fn bounded_print_with_edits(
     if w.exceeded { return .None }
     if style.align_assignments && !align_columns(mut w.text, w.columns, maximum) { return .None }
     if style.width != 0 && !bounded_wrap_c(mut w.text, style, prototype_start, maximum) { return .None }
-    let Writer { text, source_marks, switch_marks, branch_marks, union_marks, field_marks, memory_marks, .. } = move w
+    let Writer { text, source_marks, switch_marks, branch_marks, union_marks, field_marks, field_marks_incomplete, memory_marks, blank_line_sites, .. } = move w
     .Some(PrintedSource {
         text: move text, marks: move source_marks, switches: move switch_marks, branches: move branch_marks, union_fields: move union_marks, field_tokens: move field_marks,
-        memory_accesses: move memory_marks,
+        memory_accesses: move memory_marks, field_marks_incomplete, blank_line_sites: move blank_line_sites,
     })
 }
 
@@ -427,9 +443,14 @@ priv fn Writer.record(mut w: Writer, record: Record) {
         let union_member = record.union_members.get_view(i)
         let read_only = if union_member is .Some(member) { member.read_only }
             else { array is .Some(items) && items.read_only }
-        if read_only { w.word("const"); w.plain(" ") }
+        let qualifiers = record.field_qualifiers.lookup(field.0) ?? FieldQualifiers {}
+        let pointer = field.1.is_pointer()
+        if read_only || !pointer && qualifiers.read_only { w.word("const"); w.plain(" ") }
+        if !pointer && qualifiers.is_volatile { w.word("volatile"); w.plain(" ") }
         w.type_name(field.1)
-        if !field.1.is_pointer() { w.plain(" ") }
+        if pointer && qualifiers.read_only { w.plain(" "); w.word("const") }
+        if pointer && qualifiers.is_volatile { w.plain(" "); w.word("volatile") }
+        if !pointer || qualifiers.read_only || qualifiers.is_volatile { w.plain(" ") }
         if record.declaration.is_some() && union_member is .Some(member) { w.member_name(member.name, record.declaration, .None) }
         else { w.field(record, field.0, field.1, .None) }
         let count: Option<u64> = if union_member is .Some(member) { member.array_count }
@@ -513,11 +534,19 @@ priv fn write_union_store(mut w: Writer, to: ExpressionId, value: ExpressionId, 
 
 /// Keep exact member-token to expression links only for retained renders.
 priv fn mark_field_token(mut w: Writer, id: ExpressionId, before: u64) {
-    if w.field_marks.is_none() || w.exceeded || w.source_suppressed || w.text.spans.len() != before + 1 ||
+    if w.field_marks.is_none() { return }
+    if w.exceeded || w.source_suppressed || w.text.spans.len() != before + 1 ||
         w.text.spans[before].at.is_none() ||
-        (source_field_key(w.tree, id).is_none() && source_global_field(w.tree, id).is_none()) { return }
+        (source_field_key(w.tree, id).is_none() && source_global_field(w.tree, id).is_none()) {
+        w.field_marks_incomplete = true
+        return
+    }
     let .Some(marks) = std.mem.replace(mut w.field_marks, .None) else { return }
-    if marks.len() == MOST_SOURCE_MARKS { return }
+    if marks.len() == MOST_SOURCE_MARKS {
+        w.field_marks_incomplete = true
+        w.field_marks = .Some(move marks)
+        return
+    }
     marks.push(.{ span: before, expression: id })
     w.field_marks = .Some(move marks)
 }
@@ -675,9 +704,24 @@ priv fn Writer.statement(mut w: Writer, id: StatementId) {
     if w.exceeded { return }
     let suppressed = w.source_suppressed
     if w.source_marks.is_some() && hidden_source(w.tree, id) { w.source_suppressed = true }
+    let first = w.text.spans.len()
     if !write_memory_access(mut w, id) { w.write_statement(id, w.tree.statements[id.index]) }
+    w.mark_blank_line_statement(id, first)
     w.source_suppressed = suppressed
     w.comments(id.index, .After)
+    if w.tree.blank_lines_after.contains(id.index) { w.plain("\n") }
+}
+
+priv fn Writer.mark_blank_line_statement(mut w: Writer, id: StatementId, first: u64) {
+    let end = w.text.spans.len()
+    if w.blank_line_sites.is_none() || w.source_suppressed || first >= end ||
+        w.tree.statements[id.index] is .Label(_) || hidden_source(w.tree, id) { return }
+    let .Some(sites) = std.mem.replace(mut w.blank_line_sites, .None) else { return }
+    if sites.len() >= MOST_SOURCE_MARKS { return }
+    // A compound's keyword is selectable. Its body owns separate sites.
+    let last = if w.tree.statements[id.index].compound() { first } else { end - 1 }
+    sites.push(.{ first, last, trailing: 0, statement: id })
+    w.blank_line_sites = .Some(move sites)
 }
 
 priv fn write_memory_access(mut w: Writer, statement: StatementId) -> bool {
@@ -686,7 +730,7 @@ priv fn write_memory_access(mut w: Writer, statement: StatementId) -> bool {
     if !memory_split_effect(w.f, site) { return false }
     let first = w.text.spans.len()
     if w.tree.split_memory_accesses.contains(statement.index) {
-        write_split_memory_fill(mut w, statement, site)
+        write_split_memory_store(mut w, statement, site)
     } else {
         w.write_statement(statement, w.tree.statements[statement.index])
     }
@@ -695,34 +739,56 @@ priv fn write_memory_access(mut w: Writer, statement: StatementId) -> bool {
 }
 
 /// A compound statement also preserves the scope of an unbraced arm or loop.
-priv fn write_split_memory_fill(mut w: Writer, statement: StatementId, site: MemorySplitSite) {
-    let (first, last) = site.span.elements ?? return
-    let store = w.f.values[site.effect.index]
-    let at = w.at(store.effect_origin)
-    let stored = w.f.arg(site.effect, 1)
-    let value_at = w.at(w.f.values[stored.index].source_origin())
+priv fn write_split_memory_store(mut w: Writer, statement: StatementId, site: MemorySplitSite) {
     w.line()
     w.plain("{")
     w.comments(statement.index, .Beside)
     w.plain("\n")
     w.level += 1
-    for index in first..(last + 1) {
-        let start = w.text.text.len()
-        w.line()
-        let _ = w.member_receiver(site.base, at)
-        w.field(w.tree.records[site.span.record], site.span.first, site.element, at)
-        w.plain("[")
-        w.number(index, CType.integer(if index <= 0x7FFF_FFFF { 4 } else { 8 }, true), at, w.style.numbers)
-        w.plain("]")
-        let before = w.columns.len()
-        w.assignment(.Some(start), "=", .None)
-        w.number(site.number, site.element, value_at, w.style.numbers)
-        w.plain(";\n")
-        if w.columns.len() > before { w.previous_end = w.text.text.len() }
+    match site.content {
+        .Array(element, number) => {
+            if site.span.elements is .Some((first, last)) {
+                for index in first..(last + 1) { write_split_memory_member(mut w, site, site.span.first, element, .Some(index), number) }
+            }
+        },
+        .Fields(number, big) => {
+            let size = w.f.width(w.f.arg(site.effect, 1))
+            let fields = w.tree.records[site.span.record].fields.clone()
+            for (offset, of) in fields {
+                if offset < site.span.first || offset > site.span.last { continue }
+                let bits = scalar_field_bits(number, offset - site.span.offset, of.size(), size, big)
+                write_split_memory_member(mut w, site, offset, of, .None, bits)
+            }
+        },
     }
     w.level -= 1
     w.line()
     w.plain("}\n")
+}
+
+priv fn write_split_memory_member(mut w: Writer, site: MemorySplitSite, offset: u64, of: CType, index: Option<u64>, number: u64) {
+    let at = w.at(w.f.values[site.effect.index].effect_origin)
+    let stored = w.f.arg(site.effect, 1)
+    let value_at = w.at(w.f.values[stored.index].source_origin())
+    let start = w.text.text.len()
+    w.line()
+    let _ = w.member_receiver(site.base, at)
+    w.field(w.tree.records[site.span.record], offset, of, at)
+    if index is .Some(element_index) {
+        w.plain("[")
+        w.number(element_index, CType.integer(if element_index <= 0x7FFF_FFFF { 4 } else { 8 }, true), at, w.style.numbers)
+        w.plain("]")
+    }
+    let fields = site.content is .Fields(_, _)
+    let before = w.columns.len()
+    let operator = w.text.spans.len()
+    w.assignment(.Some(start), "=", if fields { at } else { .None })
+    if fields { mark_source_token(mut w, .{ value: site.effect, role: .Operation }, operator) }
+    let literal = w.text.spans.len()
+    w.number(number, of, value_at, w.style.numbers)
+    if fields { mark_source_token(mut w, .{ value: stored, role: .Read }, literal) }
+    w.plain(";\n")
+    if w.columns.len() > before { w.previous_end = w.text.text.len() }
 }
 
 priv fn Writer.write_statement(mut w: Writer, id: StatementId, statement: Statement) {
@@ -899,7 +965,12 @@ priv fn Writer.branch(mut w: Writer, id: StatementId, condition: ExpressionId, y
 }
 
 priv fn Writer.chained_branch(mut w: Writer, id: StatementId, statement: Statement) {
-    if statement is .If { condition, yes, no } { w.branch(id, condition, yes, no, true) }
+    if statement is .If { condition, yes, no } {
+        let first = w.text.spans.len()
+        w.branch(id, condition, yes, no, true)
+        w.mark_blank_line_statement(id, first)
+        if w.tree.blank_lines_after.contains(id.index) { w.plain("\n") }
+    }
 }
 
 priv fn of_pointer(tree: Tree, id: ExpressionId) -> bool { tree.type_of(id).is_pointer() }
@@ -1203,7 +1274,7 @@ priv fn Writer.write_expression(mut w: Writer, id: ExpressionId, least: u8, form
                 let origin = w.at(w.tree.expressions[inner.index].origin)
                 w.number_token(number_text(bits, of, .Natural, true), origin)
             } else {
-                w.prefixed("~", inner, at)
+                w.prefixed("~", inner, at, if own_source { .Some(id) } else { .None })
             }
         },
         .Follow(inner) => {
@@ -1320,14 +1391,20 @@ priv fn Writer.write_expression(mut w: Writer, id: ExpressionId, least: u8, form
                 if typed.parameters.is_empty() { w.plain("void") }
                 w.plain("))&")
             }
+            let display = if w.style.builtin_names is .Microsoft && target.is_none() && override.is_none() &&
+                w.tree.builtin_swaps.contains(id.index) && arguments.len() == 1 {
+                microsoft_swap_name(name, of, w.tree.type_of(arguments[0])) ?? name
+            } else { name }
             let before = w.text.spans.len()
-            w.write(name, .Name, site, about)
-            if own_source { mark_source(mut w, id, before) }
+            w.write(display, .Name, site, about)
+            let swap = own_source && w.tree.builtin_swaps.contains(id.index)
+            if own_source && !swap { mark_source(mut w, id, before) }
             if cast { w.plain(")") }
             if override.is_some() {
                 w.arguments(arguments, false, .None, site, override)
             } else {
-                w.arguments(arguments, target.is_none() && name is "memmove" | "__builtin_memmove", target, site)
+                w.arguments(arguments, target.is_none() && name is "memmove" | "__builtin_memmove", target, site,
+                    .None, if swap { .Some(id) } else { .None })
             }
         },
         .CallPointer { pointer, arguments } => {
@@ -1372,8 +1449,13 @@ priv fn Writer.operand(mut w: Writer, outer: Operator, shown: ExpressionId, leas
     w.expression(id, needs)
 }
 
-priv fn Writer.prefixed(mut w: Writer, sign: str, original: ExpressionId, at: Option<gutted.model.Address> = .None) {
+priv fn Writer.prefixed(
+    mut w: Writer, sign: str, original: ExpressionId, at: Option<gutted.model.Address> = .None,
+    source: Option<ExpressionId> = .None,
+) {
+    let before = w.text.spans.len()
     w.write(sign, .Punctuation, at, .None)
+    if source is .Some(id) { mark_source(mut w, id, before) }
     let inner = w.visible(original)
     if w.exceeded { return }
     // Avoid turning adjacent operators into -- or &&.
@@ -1442,9 +1524,13 @@ priv fn Writer.argument_name(mut w: Writer, name: str, owner: gutted.model.Slot,
 
 priv fn Writer.arguments(
     mut w: Writer, arguments: [ExpressionId], is_copy: bool, target: Option<u64> = .None, site: Option<gutted.model.Address> = .None,
-    override: Option<CallDisplay> = .None,
+    override: Option<CallDisplay> = .None, operation: Option<ExpressionId> = .None,
 ) {
-    w.plain("(")
+    if operation is .Some(id) {
+        let before = w.text.spans.len()
+        w.write("(", .Punctuation, w.at(w.tree.expressions[id.index].origin), .None)
+        mark_source(mut w, id, before)
+    } else { w.plain("(") }
     if w.exceeded { return }
     let tree = w.tree
     let position: Option<u64> = if target is .Some(to) { tree.formats.lookup(to) } else { .None }
