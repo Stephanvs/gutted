@@ -1,0 +1,94 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_WIDE_PAIR_JOIN: u64 = 0x1054
+
+@derive(Copy)
+priv enum ThumbWidePairJoinCase { Complete, MiddleOfWide, NestedIt, ModeConflict }
+
+priv fn thumb_wide_pair_join_fixture(example: ThumbWidePairJoinCase) -> (gutted.model.Program, Vec<u8>) {
+    let code = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0xbf00, 0xbf00, 0xbf00, // nop
+        0xf000, 0xf81b, // bl 0x1042
+        0x4048, // eors r0,r1
+        0xbd10, // pop {r4,pc}
+    ])
+    while code.len() < THUMB_NARROW_RESULT_TARGET - ARM_CALL_BOUND_ENTRY { code.push(0) }
+    code.append_copy(arm_call_bound_thumb_bytes([
+        0x2800, 0xd003, // cmp r0,#0; beq 0x104e
+        0xbf48, // it mi
+        if example is .NestedIt { 0xbf18 } else { 0x43c9 }, // nested it or mvnmi r1,r1
+        0xf000, if example is .MiddleOfWide { 0xb801 } else { 0xb803 }, // b.w 0x1050 or 0x1054
+        0xf241, 0x2034, // movw r0,#0x1234
+        0x4619, // mov r1,r3
+        0x4770, // bx lr
+    ]))
+    let callee = arm_call_bound_prototype(4)
+    callee.result = .Integer { size: 8, signed: false }
+    let target = gutted.model.Address.new(THUMB_NARROW_RESULT_TARGET)
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1), a32_mode_fact(THUMB_NARROW_RESULT_TARGET, 1),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, code.len(), .Thumb),
+        .Name { at: target, name: .{ text: "select_wide_pair", role: .Function } },
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: arm_call_bound_prototype(4) },
+        .Prototype { at: target, prototype: move callee },
+    ]
+    if example is .ModeConflict { facts.push(a32_mode_fact(THUMB_WIDE_PAIR_JOIN, 0)) }
+    let program = a32_mode_program(code.clone(), move facts)
+    (move program, move code)
+}
+
+test "Thumb BL recovers both words after a forward B.W and an IT update" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let (program, code) = thumb_wide_pair_join_fixture(.Complete)
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY)
+        assert source.troubles.is_empty() && source.text.text.contains("select_wide_pair(")
+        for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let caller = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+            let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_NARROW_RESULT_TARGET, mut troubles, stage) ?? fail NotFound {}
+            assert troubles.is_empty() && caller.faults().is_empty() && leaf.faults().is_empty()
+            let call = register_call_instruction(caller, THUMB_NARROW_RESULT_CALL) ?? fail NotFound {}
+            assert caller.width(call) == 8 && arm_call_bound_site(caller, THUMB_NARROW_RESULT_CALL, THUMB_NARROW_RESULT_TARGET, 4, -8)
+            assert leaf.blocks.any({ block => block.end is .Return { .. } && leaf.first_address(block.end_origin) == .Some(THUMB_WIDE_PAIR_JOIN) })
+            for (low, high) in [(0u64, 0xface_0987u64), (1, 0xface_0987), (0x8000_0081, 0xf0f0_aaaa), (0x8000_0081, 0xffff_ffff)] {
+                let words = [low, high, 0x8765_4321u64, 0xdead_1234u64]
+                let expected = if low == 0 { 0xdead_1234_0000_1234u64 }
+                    else { low | (if low >> 31 == 0 { high } else { high ^ 0xffff_ffff }) << 32 }
+                let leaf_world = gutted.ir.World.new()
+                let leaf_inputs = thumb_capture_inputs(d, leaf, words, ARM_CALL_BOUND_STACK - 8,
+                    lr.offset, THUMB_NARROW_RESULT_NEXT | 1, mut leaf_world)
+                assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(expected))
+                let world = gutted.ir.World.new()
+                world.counted.insert(THUMB_NARROW_RESULT_TARGET, [4u8, 4, 4, 4])
+                let inputs = thumb_capture_inputs(d, caller, words, ARM_CALL_BOUND_STACK, lr.offset, ARM_CALL_BOUND_LINK, mut world)
+                let outcome = caller.run(inputs, mut world, 32)
+                assert world.calls.len() == 1 && world.calls[0].arguments == words
+                let synthetic = world.calls[0].answer
+                assert outcome == .Returned(.Some((synthetic & 0xffff_ffff) ^ (synthetic >> 32)))
+                if stage is .Lift { thumb_pair_exit_machine(p, code, words, expected)? }
+            }
+        }
+    } }
+}
+
+test "Thumb BL refuses wide pair joins with split targets nested IT or conflicting mode" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for (example, refused_at) in [
+            (ThumbWidePairJoinCase.MiddleOfWide, 0x1050u64), (.NestedIt, 0x1048u64), (.ModeConflict, THUMB_WIDE_PAIR_JOIN),
+        ] {
+            let (program, _) = thumb_wide_pair_join_fixture(example)
+            assert_a32_mode_refused(d, program, THUMB_NARROW_RESULT_TARGET, refused_at)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_NARROW_RESULT_EXIT, what: "the ARM transfer does not have a proved return destination",
+            }]
+        }
+    } }
+}

@@ -1,0 +1,108 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum SysVFixedBases { Private, Alias, Escape, Observed }
+
+priv fn sysv_fixed_bases_bytes(case: SysVFixedBases) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0x55, 0x53,                  // push rbp; push rbx
+        0x48, 0x8d, 0x6c, 0x24, 8,  // lea rbp, [rsp+8]
+        0x48, 0x83, 0xec, 48,        // sub rsp, 48
+        0x48, 0x83, 0xe4, 0xf0,      // and rsp, -16
+        0x4c, 0x8b, 0x5d, 16,        // mov r11, [rbp+16] (seventh argument)
+        0x4c, 0x89, 0x5c, 0x24, 24,  // 0x1013: mov [rsp+24], r11
+    ]
+    if case is .Alias { code.append_copy([0x48, 0x89, 0x32]) } // 0x1018: mov [rdx], rsi
+    else if case is .Escape { code.append_copy([0x48, 0x89, 0x22]) } // mov [rdx], rsp
+    else { code.append_copy([0x90, 0x90, 0x90]) }
+    code.append_copy([
+        0x48, 0x8b, 0x45, 0xd8, // 0x101b: mov rax, [rbp-40]
+        0x48, 0x33, 0x45, 24,   // xor rax, [rbp+24] (eighth argument)
+        0x48, 0x8d, 0x65, 0xf8, // lea rsp, [rbp-8]
+        0x5b, 0x5d, 0xc3,       // pop rbx; pop rbp; ret
+    ])
+    move code
+}
+
+priv fn sysv_fixed_bases_run(
+    f: gutted.ir.Function, case: SysVFixedBases, sp: u64, arguments: [u64], expected: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Stack(8) => arguments[6],
+        .Stack(16) => arguments[7],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.store(sp + 8, 8, arguments[6])
+    world.store(sp + 16, 8, arguments[7])
+    world.trace_limit = 16
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && !world.trace_overflow
+    assert world.load(sp, 8) == 0x2000
+    let events: Vec<(gutted.ir.Op, u64, u64, u64)> = []
+    if !promoted {
+        events.push((.Store, sp - 48, arguments[6], 0x1013u64))
+        if case is .Alias { events.push((.Store, arguments[2], arguments[1], 0x1018u64)) }
+        if case is .Escape { events.push((.Store, arguments[2], sp - 72, 0x1018u64)) }
+        events.push((.Load, sp - 48, expected ^ arguments[7], 0x101bu64))
+    }
+    let sites: Vec<u64> = [0x1013, 0x1018, 0x101b]
+    assert [(event.op, event.address, event.value.low, event.instruction ?? 0) for event in world.trace
+        if sites.contains(event.instruction ?? 0)] == events
+    if case is .Observed {
+        assert world.trace.any({ event => event.instruction == .Some(0x101b) && event.access == .PreserveRead })
+    }
+}
+
+priv fn sysv_fixed_bases_check(cases: [SysVFixedBases]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word: gutted.model.Type = .Integer { signed: false, size: 8 }
+    for case in cases {
+        d.keep_unused_reads = case is .Observed
+        let code = sysv_fixed_bases_bytes(case)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "unused", of: word.clone() }, .{ name: "replacement", of: word.clone() },
+                .{ name: "destination", of: .Pointer(word.clone()) }, .{ name: "fourth", of: word.clone() },
+                .{ name: "fifth", of: word.clone() }, .{ name: "sixth", of: word.clone() },
+                .{ name: "payload", of: word.clone() }, .{ name: "tail", of: word.clone() },
+            ] } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        if case is .Private {
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            let text = source.text.text
+            assert source.troubles.is_empty() && !text.contains("frame_address(")
+            assert text.contains("return payload ^ tail;") || text.contains("return tail ^ payload;")
+        }
+        for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+            for pointer in [sp - 48, 0x8000u64] {
+                let arguments = [0u64, 0x1122_3344_5566_7788, pointer, 0, 0, 0, 0x1234_5678_aabb_ccdd, 0x8877_6655_4433_2211]
+                let value = if case is .Alias && pointer == sp - 48 { arguments[1] }
+                    else if case is .Escape && pointer == sp - 48 { sp - 72 }
+                    else { arguments[6] }
+                let expected = value ^ arguments[7]
+                assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+                sysv_fixed_bases_run(before, case, sp, arguments, expected, false)
+                sysv_fixed_bases_run(after, case, sp, arguments, expected, case is .Private)
+            }
+        }
+    }
+}
+
+test "System V x64 recovers a stack argument spilled through aligned RSP and reloaded through RBP" {
+    provide { std.sys.Host } { sysv_fixed_bases_check([.Private])? }
+}
+
+test "System V x64 retains aliasing, escapes and observed reloads when alignment joins frame bases" {
+    provide { std.sys.Host } { sysv_fixed_bases_check([.Alias, .Escape, .Observed])? }
+}

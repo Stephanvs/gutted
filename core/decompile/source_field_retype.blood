@@ -49,14 +49,119 @@ priv fn retypable_field_pointer(of: gutted.model.Type) -> Option<RetypableIntege
     .Some(RetypableIntegerPointer { width: size, read_only, points_to_const })
 }
 
-/// Prepare an ordinary scalar or integer-pointer member edit, preserving the complete natural
+priv fn field_retype_incompatibility(old: gutted.model.Type, of: gutted.model.Type) -> Option<SourceFieldRetypeError> {
+    if retypable_field_pointer(old) is .Some(before) {
+        let after = retypable_field_pointer(of) ?? return .Some(.UnsupportedType)
+        if before.width != after.width { return .Some(.WidthMismatch) }
+        if before != after { return .Some(.UnsupportedType) }
+    } else {
+        let old_size = retypable_field_width(old) ?? return .Some(.UnsupportedType)
+        let size = retypable_field_width(of) ?? return .Some(.UnsupportedType)
+        if size != old_size { return .Some(.WidthMismatch) }
+        // The recovered C model treats plain char as signed.
+        if (of is .Character(1) && old is .Integer { signed: false, .. }) ||
+            (old is .Character(1) && of is .Integer { signed: false, .. }) { return .Some(.UnsupportedType) }
+    }
+    if of == old { return .Some(.Unchanged) }
+    .None
+}
+
+priv fn nested_union_retype_leaf(
+    render: SourceRender, selected: SourceFieldSelection,
+) -> Option<(UnionPlace, UnionNestedField, CType)> {
+    if selected.render != render.id() || render.type_edit_capture.is_none() { return .None }
+    let tokens = render.output.union_fields
+    let hit = tokens.view_of().partition_point { token => token.span + 1 < selected.span }
+    let token = tokens.get_view(hit)?
+    if token.span + 1 != selected.span || token.expression != selected.expression || !token.editable { return .None }
+    let tree = render.presentation.tree
+    let place = union_place(tree, render.f, token.expression)?
+    let member = tree.union_field_choices.lookup(token.expression.index) ?? place.member
+    let scalar = chosen_union_scalar(tree.records, place, member)?
+    .Some((place, scalar.nested?, scalar.of))
+}
+
+/// Select an ordinary field or the exact scalar name reached through a union arm.
+pub fn SourceRender.select_field_for_retype(render: SourceRender, offset: u64) -> Option<SourceFieldSelection> {
+    if render.select_field(offset) is .Some(field) { return .Some(field) }
+    let tokens = render.output.union_fields
+    let spans = render.output.text.spans
+    let next = tokens.view_of().partition_point { token => spans[token.span].to <= offset }
+    if next == 0 { return .None }
+    let arm = tokens[next - 1]
+    let span = spans.get_view(arm.span + 1)?
+    if offset < span.from || offset >= span.to { return .None }
+    let field = SourceFieldSelection { render: render.id(), span: arm.span + 1, expression: arm.expression }
+    nested_union_retype_leaf(render, field)?
+    .Some(field)
+}
+
+/// Resolve the stored identity of a retype request before checking journal replay.
+pub fn SourceRender.field_retype_site(
+    render: SourceRender, selected: SourceFieldSelection,
+) -> Result<(gutted.model.TypeId, u64, Option<gutted.model.Bits>, str), SourceFieldRetypeError> {
+    if selected.render != render.id() { return .Err(.OtherRender) }
+    let hover = render.hover_field(selected)
+    if hover is .Ok(field) {
+        if field.global_address.is_some() || field.name != field.declared_name { return .Err(.UnavailableEvidence) }
+        return .Ok((field.parent, field.offset, field.bits, field.declared_name.clone()))
+    }
+    let (_, leaf, _) = nested_union_retype_leaf(render, selected) ?? return .Err(.UnavailableEvidence)
+    let record = render.presentation.tree.records[leaf.record]
+    let owner = record.declaration ?? return .Err(.UnavailableEvidence)
+    let name = record.names.get_view(leaf.offset) ?? return .Err(.UnavailableEvidence)
+    .Ok((owner, leaf.offset, .None, name.to_owned()))
+}
+
+priv fn retype_nested_union_field(
+    render: SourceRender, program: gutted.model.Program, selected: SourceFieldSelection, of: gutted.model.Type,
+) -> Result<SourceFieldRetype, SourceFieldRetypeError> {
+    let (place, leaf, scalar) = nested_union_retype_leaf(render, selected) ?? return .Err(.UnavailableField)
+    let arm = SourceUnionSelection { render: selected.render, span: selected.span - 1, expression: selected.expression }
+    if selected_union_place(render, arm).is_err() { return .Err(.UnavailableEvidence) }
+    let capture = render.type_edit_capture ?? return .Err(.UnavailableEvidence)
+    if program.file.len() > MOST_TYPE_EDIT_FILE || !current_type_program(capture, program) { return .Err(.StaleProgram) }
+
+    let tree = render.presentation.tree
+    let lens = gutted.model.Lens.new(program)
+    let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
+    if checked_union_declaration(mut lens, mut aliases, tree.records, tree.records[place.record]).is_none() {
+        return .Err(.UnavailableEvidence)
+    }
+    let record = tree.records[leaf.record]
+    let owner = record.declaration ?? return .Err(.UnavailableEvidence)
+    let known = program.declaration(owner) ?? return .Err(.UnavailableEvidence)
+    let .Struct { size, fields } = known.value.shape else { return .Err(.UnavailableEvidence) }
+    if gutted.model.TypeId.of(known.value.name) != owner || size != record.size || fields.len() != record.fields.len() {
+        return .Err(.UnavailableEvidence)
+    }
+    let member = fields.view_of().partition_point { field => field.offset < leaf.offset }
+    if member >= fields.len() { return .Err(.UnavailableEvidence) }
+    let old = fields[member]
+    let name = record.names.get_view(leaf.offset) ?? return .Err(.UnavailableEvidence)
+    // The verified union mark links this exact scalar to the child declaration.
+    if old.offset != leaf.offset || old.name != name || old.bits.is_some() || model_type(old.of, 0).ok() != .Some(scalar) {
+        return .Err(.UnavailableEvidence)
+    }
+    if retypable_field_width(old.of).is_none() { return .Err(.UnsupportedType) }
+    if field_retype_incompatibility(old.of, of) is .Some(reason) { return .Err(reason) }
+    // The accepted scalar types use the same width-based alignment on every target.
+    // Leaving every other field in place preserves the child layout and union stride.
+    let updated = fields[..].to_vec()
+    updated[member].of = of.clone()
+    let declaration = gutted.model.Declaration { name: known.value.name.clone(), shape: .Struct { size, fields: move updated } }
+    let edits: Vec<gutted.model.Edit> = [.Say(.Type(move declaration))]
+    .Ok(SourceFieldRetype { version: program.version(), capture: .Some(capture.clone()), action: .Did(move edits) })
+}
+
+/// Prepare a scalar or integer-pointer member edit, preserving the complete natural
 /// layout and all other declaration fields. The retained render is unchanged.
 pub fn SourceRender.field_retype_action(
     render: SourceRender, program: gutted.model.Program, selected: SourceFieldSelection, of: gutted.model.Type,
 ) -> Result<SourceFieldRetype, SourceFieldRetypeError> {
     if selected.render != render.identity { return .Err(.OtherRender) }
     if !render.output.field_tokens.any({ token => token.span == selected.span && token.expression == selected.expression }) {
-        return .Err(.UnavailableField)
+        return retype_nested_union_field(render, program, selected, of)
     }
     let evidence = render.field_evidence.get_view(selected.expression.index) ?? return .Err(.UnavailableEvidence)
     // Global source origins require separate freshness checks.
@@ -67,19 +172,7 @@ pub fn SourceRender.field_retype_action(
         !source_field_record_matches(tree, key, evidence.declaration, evidence.target) { return .Err(.UnavailableEvidence) }
     if evidence.field.bits.is_some() { return .Err(.UnsupportedType) }
     let old = evidence.field.of
-    if retypable_field_pointer(old) is .Some(before) {
-        let after = retypable_field_pointer(of) ?? return .Err(.UnsupportedType)
-        if before.width != after.width { return .Err(.WidthMismatch) }
-        if before != after { return .Err(.UnsupportedType) }
-    } else {
-        let old_size = retypable_field_width(old) ?? return .Err(.UnsupportedType)
-        let size = retypable_field_width(of) ?? return .Err(.UnsupportedType)
-        if size != old_size { return .Err(.WidthMismatch) }
-        // The recovered C model treats plain char as signed.
-        if (of is .Character(1) && old is .Integer { signed: false, .. }) ||
-            (old is .Character(1) && of is .Integer { signed: false, .. }) { return .Err(.UnsupportedType) }
-    }
-    if of == old { return .Err(.Unchanged) }
+    if field_retype_incompatibility(old, of) is .Some(reason) { return .Err(reason) }
 
     let version = program.version()
     if version != evidence.version { return .Err(.StaleProgram) }

@@ -4,6 +4,7 @@ priv const WINDOWS_PRINTF_ENTRY: u64 = 0x1000
 priv const WINDOWS_PRINTF_CALL: u64 = 0x1014
 priv const WINDOWS_PRINTF_TARGET: u64 = 0x1040
 priv const WINDOWS_PRINTF_TEXT: u64 = 0x1080
+priv const WINDOWS_PRINTF_ARGUMENT_TEXT: u64 = 0x10c0
 priv const WINDOWS_PRINTF_SP: u64 = 0x8000
 priv const WINDOWS_PRINTF_NOP: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5]
 priv const WINDOWS_PRINTF_FORWARD_W0: [u8; 4] = [0xe2, 0x03, 0x00, 0x2a] // mov w2, w0
@@ -27,6 +28,7 @@ priv struct WindowsPrintfOptions {
     double_payload: Option<[u8; 4]> = .None
     after_double: [u8; 4] = [0x00, 0x10, 0x60, 0x1e] // fmov d0, #2.0
     writable: bool = false
+    argument_text: Option<(str, bool)> = .None
     hybrid: bool = false
 }
 
@@ -52,6 +54,13 @@ priv fn windows_printf_program(text: str, options: WindowsPrintfOptions = .{}) -
     let data = bytes.len()
     bytes.push_bytes(text)
     bytes.push(0)
+    let format_end = bytes.len()
+    let argument_offset = WINDOWS_PRINTF_ARGUMENT_TEXT - WINDOWS_PRINTF_ENTRY
+    if options.argument_text is .Some((contents, _)) {
+        bytes.resize_u8(argument_offset, 0)
+        bytes.push_bytes(contents)
+        bytes.push(0)
+    }
     let size = bytes.len()
     let entry = gutted.model.Address.new(WINDOWS_PRINTF_ENTRY)
     let target = gutted.model.Address.new(WINDOWS_PRINTF_TARGET)
@@ -60,8 +69,15 @@ priv fn windows_printf_program(text: str, options: WindowsPrintfOptions = .{}) -
     let file = gutted.model.Draft.new()
     file.say(.Region { at: entry, mapped: .{ name: ".text", access: .{ execute: true, read: true }, size: data, file_offset: 0, file_size: data } })
     file.say(.Region { at: gutted.model.Address.new(WINDOWS_PRINTF_TEXT), mapped: .{
-        name: ".rdata", access: .{ read: true, write: options.writable }, size: size - data, file_offset: data, file_size: size - data
+        name: ".rdata", access: .{ read: true, write: options.writable },
+        size: format_end - data, file_offset: data, file_size: format_end - data
     } })
+    if options.argument_text is .Some((_, writable)) {
+        file.say(.Region { at: gutted.model.Address.new(WINDOWS_PRINTF_ARGUMENT_TEXT), mapped: .{
+            name: ".string", access: .{ read: true, write: writable },
+            size: size - argument_offset, file_offset: argument_offset, file_size: size - argument_offset
+        } })
+    }
     file.say(.Function(entry))
     file.say(.Function(target))
     file.say(.Name { at: target, name: .{ text: "printf", role: .Function } })
@@ -728,6 +744,103 @@ test "Windows ARM64 printf refuses dynamic fields with unresolved or incompatibl
         let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
         for (format, signed_field, witnessed) in [("%+*.*f", false, true), ("%+*.*f", true, false), ("%3$$*1$$.*2$$f", true, true)] {
             let program = windows_printf_field_program(format, false, signed_field, witnessed)?
+            let stages: Vec<str> = []
+            let source = d.decompile(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY, { name, _ => stages.push(name.clone()) })
+            assert source.text.text.is_empty() && stages.is_empty()
+            assert source.troubles.any({ issue => issue.at == WINDOWS_PRINTF_FIELDS_CALL &&
+                issue.what.contains("immutable supported format and witnessed register arguments") })
+        }
+    }
+}
+
+priv const WINDOWS_PRINTF_LITERAL_STRING: [u8; 4] = [0x02, 0x18, 0x82, 0xd2] // movz x2, #0x10c0
+priv const WINDOWS_PRINTF_STRING_FORMAT: str = "%.*s %.2f"
+
+priv fn windows_printf_string_program(
+    format: str, of: gutted.model.Type, string_setup: [u8; 4], data: Option<(str, bool)> = .None,
+) -> gutted.model.Program fails { NotFound } {
+    windows_printf_program(format, .{
+        prefix_parameters: [
+            .{ name: "message", of: of.clone() },
+            .{ name: "limit", of: .Integer { signed: true, size: 4 } },
+        ],
+        entry_type: .Some(.Float(4)),
+        argument_text: data.clone(),
+        before_payload: .Some(string_setup),
+        payload: .Some(WINDOWS_PRINTF_NOP),
+        double_payload: .Some(WINDOWS_PRINTF_PROMOTE_SINGLE),
+        after_double: [0x03, 0x00, 0x66, 0x9e], // fmov x3, d0
+    })?
+}
+
+test "Windows ARM64 printf recovers narrow string pointers beside a promoted float" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/data_types-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let message = 0x1_0000_1170u64
+        let limit = 0x1234_5678_0000_0004u64
+        let single = 0xface_feed_bfc0_0000u64
+        let promoted = 0xbff8_0000_0000_0000u64
+        let link = d.convention.link_register ?? fail NotFound {}
+        let forms: Vec<(gutted.model.Type, bool)> = [
+            (.Pointer(.Character(1)), false), (.Pointer(.Const(.Character(1))), false),
+            (.Integer { size: 8, signed: false }, true),
+        ]
+        for (of, literal) in forms {
+            let string_setup = if literal { WINDOWS_PRINTF_LITERAL_STRING } else { WINDOWS_PRINTF_FORWARD_X0 }
+            let data: Option<(str, bool)> = if literal { .Some(("header", false)) } else { .None }
+            let program = windows_printf_string_program(WINDOWS_PRINTF_STRING_FORMAT, of, string_setup, data)?
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY)
+            assert source.troubles.is_empty() && source.text.text.contains("printf(\"%.*s %.2f\", ")
+            if literal { assert source.text.text.contains("\"header\"") }
+            let (machine, result) = windows_printf_machine_registers(p, program,
+                [("x0", message), ("x1", limit), ("d0", single)], ["x0", "w1", "x2", "x3"], .None, true)?
+            let pointer = if literal { WINDOWS_PRINTF_ARGUMENT_TEXT } else { message }
+            assert machine == [WINDOWS_PRINTF_TEXT, 4u64, pointer, promoted] && result == WINDOWS_PRINTF_TEXT
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let issues: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY, mut issues, stage) ?? fail NotFound {}
+                let call = register_call_instruction(f, WINDOWS_PRINTF_FIELDS_CALL) ?? fail NotFound {}
+                let site = f.calls[f.values[call.index].number]
+                assert issues.is_empty() && f.faults().is_empty() && site.target == .Some(WINDOWS_PRINTF_TARGET)
+                assert [f.width(arg) for arg in f.args(call)] == [8u8, 4, 8, 8] && site.double_arguments == 8
+                assert f.addresses(f.values[call.index].source_origin()) == [WINDOWS_PRINTF_FIELDS_CALL]
+                let inputs = [match input {
+                    .StackPointer => WINDOWS_PRINTF_SP,
+                    .Register(offset) if offset == d.convention.arguments[0] => message,
+                    .Register(offset) if offset == d.convention.arguments[1] => limit,
+                    .Register(offset) if offset == d.convention.float_arguments[0] => single,
+                    .Register(offset) if offset == link => 0x2000u64,
+                    .Parameter(0) => message,
+                    .Parameter(1) => limit,
+                    .Parameter(2) => single,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.counted.insert(WINDOWS_PRINTF_TARGET, [8u8, 4, 8, 8])
+                let returned = f.run(inputs, mut world, 128)
+                assert world.calls.len() == 1 && world.calls[0].target == WINDOWS_PRINTF_TARGET
+                assert world.calls[0].arguments == machine
+                assert returned == .Returned(.Some(world.calls[0].answer.to_u32().to_u64()))
+            }
+        }
+    }
+}
+
+test "Windows ARM64 printf refuses narrow strings without pointer provenance or immutable bytes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/data_types-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let cases: Vec<(str, gutted.model.Type, [u8; 4], Option<(str, bool)>)> = [
+            (WINDOWS_PRINTF_STRING_FORMAT, .Integer { size: 8, signed: false }, WINDOWS_PRINTF_FORWARD_X0, .None),
+            (WINDOWS_PRINTF_STRING_FORMAT, .Pointer(.Character(1)), WINDOWS_PRINTF_FORWARD_W0, .None),
+            (WINDOWS_PRINTF_STRING_FORMAT, .Pointer(.Character(1)), WINDOWS_PRINTF_LITERAL_STRING, .Some(("header", true))),
+            (WINDOWS_PRINTF_STRING_FORMAT, .Pointer(.Character(1)), WINDOWS_PRINTF_LITERAL_STRING, .None),
+            ("%.*ls %.2f", .Pointer(.Character(2)), WINDOWS_PRINTF_FORWARD_X0, .None),
+        ]
+        for (format, of, string_setup, data) in cases {
+            let program = windows_printf_string_program(format, of, string_setup, data)?
             let stages: Vec<str> = []
             let source = d.decompile(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY, { name, _ => stages.push(name.clone()) })
             assert source.text.text.is_empty() && stages.is_empty()

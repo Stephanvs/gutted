@@ -54,7 +54,7 @@ priv fn forward_i386_joined_call_words(
                 if width is 1 | 2 | 4 {
                     let (before, slot) = i386_outgoing_argument_read(f, offsets, effects, at, arg, width, uses) ?? continue
                     let stores = i386_call_edge_stores(f, offsets, block, before, slot, mut budget, width) ?? continue
-                    if stores[0] == stores[1] { continue }
+                    if stores.len() != 2 || stores[0] == stores[1] { continue }
                     arguments[i] = i386_joined_scalar_value(mut f, block, arg, stores, width)
                     changed = true
                     let _ = removed.insert(arg)
@@ -71,24 +71,8 @@ priv fn forward_i386_joined_call_words(
                     offsets[f.arg(high, 0).index] != .At(slot + 4) { continue }
                 let lower = i386_call_edge_stores(f, offsets, block, before, slot, mut budget) ?? continue
                 let upper = i386_call_edge_stores(f, offsets, block, before + 1, slot + 4, mut budget) ?? continue
-                if lower[0] == lower[1] && upper[0] == upper[1] { continue }
 
-                let origin = f.values[arg.index].origin
-                let joined = origin
-                let pairs: Vec<gutted.ir.ValueId> = []
-                for edge in 0..2u64 {
-                    let provenance = f.join_origins(f.values[lower[edge].index].source_origin(), f.values[upper[edge].index].source_origin())
-                    let provenance = f.join_origins(origin, provenance)
-                    joined = f.join_origins(joined, provenance)
-                    let lo = resized(mut f, f.arg(lower[edge], 1), 8, provenance)
-                    let hi = resized(mut f, f.arg(upper[edge], 1), 8, provenance)
-                    let shift = f.literal(8, 32, gutted.ir.NOWHERE)
-                    let upper_bits = f.push(.Shl, 8, [hi, shift], 0, provenance)
-                    pairs.push(f.push(.Or, 8, [lo, upper_bits], 0, provenance))
-                }
-                let phi = f.push(.Phi, 8, pairs, 0, joined)
-                f.blocks[block.index].phis.push(phi)
-                arguments[i] = phi
+                arguments[i] = i386_joined_call_pair(mut f, block, arg, low, high, lower, upper)
                 changed = true
                 let _ = removed.insert(low)
                 let _ = removed.insert(high)
@@ -99,6 +83,44 @@ priv fn forward_i386_joined_call_words(
     if removed.is_empty() { return false }
     for block in f.order() { f.blocks[block.index].effects.retain({ id => !removed.contains(id) }) }
     true
+}
+
+priv fn i386_joined_call_pair(
+    mut f: gutted.ir.Function, block: gutted.ir.BlockId, pair: gutted.ir.ValueId,
+    low: gutted.ir.ValueId, high: gutted.ir.ValueId, lower: [gutted.ir.ValueId], upper: [gutted.ir.ValueId],
+) -> gutted.ir.ValueId {
+    let origin = f.values[pair.index].origin
+    let joined = origin
+    if lower.len() == 2 && upper.len() == 2 {
+        let pairs: Vec<gutted.ir.ValueId> = []
+        for edge in 0..2u64 {
+            let stores = f.join_origins(f.values[lower[edge].index].source_origin(), f.values[upper[edge].index].source_origin())
+            let provenance = f.join_origins(origin, stores)
+            joined = f.join_origins(joined, provenance)
+            pairs.push(i386_pack_call_words(mut f, f.arg(lower[edge], 1), f.arg(upper[edge], 1), provenance))
+        }
+        let phi = f.push(.Phi, 8, pairs, 0, joined)
+        f.blocks[block.index].phis.push(phi)
+        return phi
+    }
+
+    // A common store can consume a value defined in the join block.
+    // Combine its word after selecting any edge-specific word.
+    let lo = if lower.len() == 1 { f.arg(lower[0], 1) } else { i386_joined_scalar_value(mut f, block, low, lower, 4) }
+    let hi = if upper.len() == 1 { f.arg(upper[0], 1) } else { i386_joined_scalar_value(mut f, block, high, upper, 4) }
+    for store in lower { joined = f.join_origins(joined, f.values[store.index].source_origin()) }
+    for store in upper { joined = f.join_origins(joined, f.values[store.index].source_origin()) }
+    i386_pack_call_words(mut f, lo, hi, joined)
+}
+
+priv fn i386_pack_call_words(
+    mut f: gutted.ir.Function, low: gutted.ir.ValueId, high: gutted.ir.ValueId, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let lo = resized(mut f, low, 8, origin)
+    let hi = resized(mut f, high, 8, origin)
+    let shift = f.literal(8, 32, gutted.ir.NOWHERE)
+    let top = f.push(.Shl, 8, [hi, shift], 0, origin)
+    f.push(.Or, 8, [lo, top], 0, origin)
 }
 
 priv fn i386_joined_scalar_value(
@@ -118,21 +140,29 @@ priv fn i386_joined_scalar_value(
     phi
 }
 
-/// Check the block prefix and one definition on each incoming edge. A narrow
-/// read can use the low bytes of a store at the same address. Keep dwords
-/// independent so wide arguments still respect 32-bit address wrapping.
+/// A single store can reach the read on every path, including a store in the
+/// read's own block. Otherwise return one validated store per incoming edge.
+/// Keep dwords independent so wide arguments respect 32-bit address wrapping.
 priv fn i386_call_edge_stores(
     f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64,
     slot: i64, mut budget: u64, width: u8 = 4,
 ) -> Option<Vec<gutted.ir.ValueId>> {
     let containing = width < 4
     let stores = reaching_stack_stores(f, offsets, block, before, slot, width, mut budget, Set.new(), containing)?
+    if stores.len() == 1 {
+        if !i386_call_slot_store(f, offsets, stores[0], slot) { return .None }
+        return .Some(move stores)
+    }
     let edges: Vec<gutted.ir.ValueId> = []
     for edge in f.blocks[block.index].before {
         let write = reaching_stack_store(f, offsets, edge, f.blocks[edge.index].effects.len(), slot, width, mut budget, Set.new(), containing)?
-        if !stores.contains(write) || retains_memory_access(f, write) ||
-            offsets[f.arg(write, 0).index] != .At(slot) || !(f.width(f.arg(write, 1)) is 1 | 2 | 4) { return .None }
+        if !stores.contains(write) || !i386_call_slot_store(f, offsets, write, slot) { return .None }
         edges.push(write)
     }
     .Some(move edges)
+}
+
+priv fn i386_call_slot_store(f: gutted.ir.Function, offsets: [StackAddress], write: gutted.ir.ValueId, slot: i64) -> bool {
+    !retains_memory_access(f, write) && offsets[f.arg(write, 0).index] == .At(slot) &&
+        (f.width(f.arg(write, 1)) is 1 | 2 | 4)
 }

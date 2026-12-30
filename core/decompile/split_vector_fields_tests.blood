@@ -1,0 +1,117 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum VectorFieldCase { Constant, Padding, Volatile, OverlappingRead }
+
+priv fn split_vector_field_fixture(
+    example: VectorFieldCase, enabled: bool, big: bool,
+) -> (Tree, gutted.ir.Function, gutted.ir.ValueId) {
+    let half = gutted.model.Type.Integer { size: 2, signed: false }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let wide = gutted.model.Type.Integer { size: 8, signed: false }
+    let fields: Vec<gutted.model.Field> = [
+        .{ name: "marker", offset: 0, of: half.clone() },
+        .{ name: "mode", offset: 2, of: half.clone() },
+    ]
+    if example != .Padding { fields.push(.{ name: "count", offset: 4, of: move word }) }
+    fields.push(.{ name: "stamp", offset: 8, of: wide.clone() })
+    fields.push(.{ name: "tail", offset: 16, of: move half })
+    let tag = gutted.model.TypeId.of("WidePacket")
+    let f = gutted.ir.Function.new(64)
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    says(mut program, "debug", 0, [
+        .Type(.{ name: "WidePacket", shape: .Struct { size: 24, fields: move fields } }),
+        .Prototype { at: at(f.address), prototype: .{ result: move wide, parameters: [
+            .{ name: "packet", of: .Pointer(.Named(tag)) },
+        ] } },
+    ])
+
+    let base = f.input(.Register(0x38), 8)
+    let address = address_in_frame(mut f, base, 2)
+    let effects: Vec<gutted.ir.ValueId> = []
+    let origin = f.one_origin(f.address + 4)
+    let value = if example == .OverlappingRead {
+        let read = f.push(.Load, 16, [base], 0, origin)
+        effects.push(read)
+        read
+    } else {
+        let high = f.literal(16, 0x0102_0304_0506_0708, origin)
+        let low = f.literal(16, 0x1112_1314_1516_1718, origin)
+        let amount = f.literal(16, 64, gutted.ir.NOWHERE)
+        let shifted = f.push(.Shl, 16, [high, amount], 0, origin)
+        f.push(.Or, 16, [shifted, low], 0, origin)
+    }
+    let store = f.push(.Store, 0, [address, value], 0, f.one_origin(f.address + 8))
+    if example == .Volatile { f.mark_volatile(store) }
+    effects.push(store)
+    let stamp = address_in_frame(mut f, base, 8)
+    let loaded = f.push(.Load, 8, [stamp], 0, f.one_origin(f.address + 12))
+    effects.push(loaded)
+    f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(loaded) } })
+    assert f.faults().is_empty()
+    let options = OptimizationSwitches { split_combined_fields: enabled, substitute_byte_operations: false }
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), combined_test_abi(), false, [], move f, false, big,
+        InputLayout {}, false, .None, options)
+    (move tree, move source, store)
+}
+
+test "packed vector stores split complete scalar fields across both limbs and byte orders" {
+    let expected = [
+        (2u64, 2u8, 0x1718u64, 0x0102u64),
+        (4, 4, 0x1314_1516, 0x0304_0506),
+        (8, 8, 0x0304_0506_0708_1112, 0x0708_1112_1314_1516),
+        (16, 2, 0x0102, 0x1718),
+    ]
+    for big in [false, true] {
+        let (tree, source, effect) = split_vector_field_fixture(.Constant, true, big)
+        let text = tree.write_c(source)
+        let base: Option<VariableId> = .None
+        let actual: Vec<(u64, u8, u64)> = []
+        for statement in tree.statements {
+            let .Assign { to, value } = statement else { continue }
+            let .Field { base: pointer, offset } = tree.expressions[to.index].form else { continue }
+            let .Variable(shared) = tree.expressions[pointer.index].form else { fail NotFound {} }
+            let .Number(bits) = tree.expressions[value.index].form else { fail NotFound {} }
+            if base.is_none() { base = .Some(shared) }
+            assert base == .Some(shared) && tree.variables[shared.index].about.is_none()
+            assert source.first_address(tree.expressions[value.index].origin) == .Some(source.address + 4)
+            actual.push((offset, tree.type_of(to).size(), bits))
+        }
+        assert actual == [(offset, width, if big { be } else { le }) for (offset, width, le, be) in expected]
+        let link: Option<gutted.model.Slot> = .Some(.Type(gutted.model.TypeId.of("WidePacket")))
+        assert record_array_links(text, source.address + 8) == [("mode", link), ("count", link), ("stamp", link), ("tail", link)]
+
+        let world = gutted.ir.World.new()
+        world.big_endian = big
+        world.trace_limit = 3
+        world.store(0x2000, 2, 0xabcd)
+        world.store(0x2012, 2, 0xfedc)
+        let stamp = if big { 0x0708_1112_1314_1516u64 } else { 0x0304_0506_0708_1112u64 }
+        assert source.run([0x2000], mut world, 4) == .Returned(.Some(stamp))
+        assert source.op(effect) == .Store && world.trace.len() == 2 && world.trace[0].op == .Store &&
+            world.trace[0].address == 0x2002 && world.trace[0].width == 16 && world.trace[1].op == .Load
+        for (offset, width, le, be) in expected { assert world.load(0x2000 + offset, width) == if big { be } else { le } }
+        assert world.load(0x2000, 2) == 0xabcd && world.load(0x2012, 2) == 0xfedc
+
+        let (disabled, ordinary, _) = split_vector_field_fixture(.Constant, false, big)
+        assert !disabled.write_c(ordinary).text.contains("->mode =")
+    }
+}
+
+test "wide scalar splits refuse padding volatile stores and overlapping memory producers" {
+    for example in [VectorFieldCase.Padding, .Volatile, .OverlappingRead] {
+        let (tree, source, effect) = split_vector_field_fixture(example, true, false)
+        let (disabled, ordinary, _) = split_vector_field_fixture(example, false, false)
+        assert tree.write_c(source).text == disabled.write_c(ordinary).text
+        assert source.op(effect) == .Store && source.width(source.arg(effect, 1)) == 16
+        assert source.is_volatile(effect) == (example == .Volatile)
+        if example == .OverlappingRead {
+            let world = gutted.ir.World.new()
+            world.trace_limit = 4
+            for offset in 0u64..24 { world.write(0x2000 + offset, (offset + 1).to_u8()) }
+            assert source.run([0x2000], mut world, 4) == .Returned(.Some(0x0e0d_0c0b_0a09_0807))
+            assert world.trace.len() == 3 && world.trace[0].op == .Load && world.trace[0].width == 16 &&
+                world.trace[1].op == .Store && world.trace[1].address == 0x2002 && world.trace[1].width == 16
+        }
+    }
+}

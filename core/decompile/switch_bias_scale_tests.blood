@@ -1,0 +1,106 @@
+namespace gutted.decompile
+
+priv fn biased_scale_fixture(shift: bool, aliased: bool) -> (Tree, gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(0x20)
+    let input = f.input(.Register(0), 8)
+    let output = f.input(.Register(8), 8)
+    let read = f.push(.Load, 4, [input], 0, f.one_origin(0x24))
+    f.mark_volatile(read)
+    let mask = f.literal(4, if aliased { 0x8000_0007 } else { 7 }, gutted.ir.NOWHERE)
+    let source = f.push(.And, 4, [read, mask], 0, f.one_origin(0x28))
+    let amount = f.literal(4, if shift { 1 } else { 2 }, gutted.ir.NOWHERE)
+    let scaled = f.push(if shift { .Shl } else { .Mul }, 4, [source, amount], 0, f.one_origin(0x2c))
+    let offset = f.literal(4, 0xffff_fffe, gutted.ir.NOWHERE)
+    let key = f.push(.Add, 4, [scaled, offset], 0, f.one_origin(0x30))
+    let group = gutted.ir.BlockId { index: 1 }
+    let tail = gutted.ir.BlockId { index: 2 }
+    let other = gutted.ir.BlockId { index: 3 }
+    f.tables.push(.{ values: [0, 4, 8], targets: [group, group, tail] })
+    f.blocks.push(.{ effects: [read], end: .Switch { index: key, table: 0, other } })
+
+    let first = f.literal(4, 11, f.one_origin(0x34))
+    let second = f.literal(4, 22, f.one_origin(0x38))
+    let last = f.literal(4, 33, f.one_origin(0x3c))
+    let write_first = f.push(.Store, 0, [output, first], 0, f.one_origin(0x34))
+    let write_second = f.push(.Store, 0, [output, second], 0, f.one_origin(0x38))
+    let write_default = f.push(.Store, 0, [output, last], 0, f.one_origin(0x3c))
+    for store in [write_first, write_second, write_default] { f.mark_volatile(store) }
+    let found = f.literal(4, 17, f.one_origin(0x40))
+    let missed = f.literal(4, 29, f.one_origin(0x44))
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [write_first], end: .Jump(tail) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, group], effects: [write_second], end: .Return { value: .Some(found) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [write_default], end: .Return { value: .Some(missed) } })
+    assert f.faults() == []
+    let values = f.values.clone()
+    let blocks = f.blocks.clone()
+    let table = f.tables[0].values.clone()
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    says(mut program, "debug", 0, [
+        .Prototype { at: at(0x20), prototype: .{ result: .Integer { size: 4, signed: true }, parameters: [
+            .{ name: "selector", of: .Pointer(.Volatile(word.clone())) },
+            .{ name: "output", of: .Pointer(.Volatile(move word)) },
+        ] } },
+    ])
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+    let (tree, origins) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f,
+        false, false, InputLayout {}, false, .None, .{}, true, true)
+    assert origins.values == values && origins.blocks == blocks && origins.tables[0].values == table
+    (move tree, move origins, source)
+}
+
+priv fn check_biased_scale_path(f: gutted.ir.Function, bits: u64, result: u64, writes: [u64]) {
+    let world = gutted.ir.World.new()
+    world.store(0x4000, 4, bits)
+    world.trace_limit = 4
+    assert f.run([0x4000, 0x5000], mut world, 5) == .Returned(.Some(result))
+    assert world.trace.len() == writes.len() + 1
+    let read = world.trace[0]
+    assert read.op == .Load && read.address == 0x4000 && read.instruction == .Some(0x24) && read.value.low == bits
+    assert [event.value.low for event in world.trace[1..]] == writes.to_vec()
+    assert world.trace[1..].all({ event => event.op == .Store && event.address == 0x5000 })
+    assert world.trace.all({ event => event.width == 4 && event.access == .Volatile })
+}
+
+test "offset scaled switch keys recover masked case values and ordered fallthrough stores" {
+    for shift in [false, true] {
+        let (tree, source, masked) = biased_scale_fixture(shift, false)
+        let site = tree.body.find_index({ id => tree.statements[id.index] is .Switch { .. } }) ?? fail NotFound {}
+        let .Switch { on, cases } = tree.statements[tree.body[site].index] else { fail NotFound {} }
+        assert tree.expressions[on.index].form is .Binary { operator: .BitAnd, .. } && tree.type_of(on).size() == 4
+        assert cases.len() == 3 && cases[0].values == [1, 3] && cases[1].values == [5] && cases[2].values.is_empty()
+
+        let render = source_fixture_view(move tree, move source) ?? fail NotFound {}
+        let text = render.text()
+        let grouped = text.text.find("case 1: case 3:") ?? fail NotFound {}
+        let tail = text.text.find("case 5:") ?? fail NotFound {}
+        let fallback = text.text.find("default:") ?? fail NotFound {}
+        let first = source_find_token(text, "11", .Number) ?? fail NotFound {}
+        let second = source_find_token(text, "22", .Number) ?? fail NotFound {}
+        assert grouped < first.from && first.to < tail && tail < second.from && second.to < fallback
+        assert first.at == .Some(at(0x34)) && second.at == .Some(at(0x38)) && !text.text[grouped..tail].contains("break;")
+        let reads = [span for span in text.spans if span.at == .Some(at(0x24)) && text.text[span.from..span.to] == "*"]
+        assert reads.len() == 1 && reads[0].to < grouped
+        let mask_mark = source_find_token(text, "&", .Punctuation) ?? fail NotFound {}
+        let selected = render.select(mask_mark.from) ?? fail NotFound {}
+        assert mask_mark.at == .Some(at(0x28)) && selected.source() == SourceValue { value: masked, role: .Operation }
+        check_biased_scale_path(render.f, 1, 17, [11, 22])
+        check_biased_scale_path(render.f, 0x8000_0003, 17, [11, 22])
+        check_biased_scale_path(render.f, 5, 17, [22])
+        check_biased_scale_path(render.f, 0, 29, [33])
+        check_biased_scale_path(render.f, 2, 29, [33])
+    }
+}
+
+test "offset switch keys keep their scale when the selector mask admits a second preimage" {
+    let (tree, source, _) = biased_scale_fixture(false, true)
+    let site = tree.body.find_index({ id => tree.statements[id.index] is .Switch { .. } }) ?? fail NotFound {}
+    let .Switch { on, cases } = tree.statements[tree.body[site].index] else { fail NotFound {} }
+    assert tree.expressions[on.index].form is .Binary { operator: .Multiply, .. }
+    assert cases.len() == 3 && cases[0].values == [2, 6] && cases[1].values == [10] && cases[2].values.is_empty()
+    let text = tree.write_c(source)
+    assert text.text.contains("case 2: case 6:") && text.text.contains("case 10:") && text.text.contains("default:")
+    check_biased_scale_path(source, 1, 17, [11, 22])
+    check_biased_scale_path(source, 0x8000_0001, 17, [11, 22])
+    check_biased_scale_path(source, 0x8000_0002, 29, [33])
+}
