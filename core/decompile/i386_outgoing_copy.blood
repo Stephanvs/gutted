@@ -1,0 +1,76 @@
+namespace gutted.decompile
+
+/// Follow a copied entry-stack scalar back through a fresh outgoing store.
+/// The store and the original load still run at their decoded instructions.
+priv fn forward_i386_outgoing_copies(mut l: Lifter, entry: BoundSignature) {
+    if l.callees.is_empty() || l.f.blocks.len() != 2 || l.f.float_result.is_some() ||
+        !entry.arguments.any({ item => item.0 is .Stack(_) && item.1 == 4 }) ||
+        !l.listing.troubles.is_empty() || !l.f.unmodeled.is_empty() ||
+        l.f.calls.any({ site => site.preserved_frame_from.is_some() }) ||
+        !i386_outgoing_acyclic(l.f, l.f.calls.len()) { return }
+    let body = gutted.ir.BlockId { index: 1 }
+    let effects = l.f.blocks[body.index].effects.clone()
+    if effects.is_empty() || !(l.f.blocks[body.index].end is .Return { .. }) { return }
+    let offsets = lift_stack_addresses(l.f, 4)
+    if !i386_copy_balanced_return(l, body, effects[effects.len() - 1], offsets) || !private_link_slot(l.f, offsets, []) { return }
+    for id in effects {
+        if l.f.op(id) != .Store { continue }
+        let .At(start) = offsets[l.f.arg(id, 0).index] else { return }
+        let width = l.f.width(l.f.arg(id, 1)).to_i64()
+        if start < -MOST_SPILL_DISTANCE || start > -width { return }
+    }
+    let uses = count_uses(l.f)
+    let removed: Set<gutted.ir.ValueId> = Set.new()
+    let budget = MOST_INSTRUCTIONS
+    for at in 0..effects.len() {
+        let call = effects[at]
+        if l.f.op(call) != .Call || budget == 0 { continue }
+        let site = l.f.calls[l.f.values[call.index].number]
+        let target = site.target ?? continue
+        if site.is_jump || site.overridden || l.listing.calls.contains(site.instruction) { continue }
+        let bound = l.callees.get_view(target) ?? continue
+        if bound.variadic || bound.has_float_parameters || bound.floating_result || bound.arguments.len() > 4 ||
+            l.f.args(call).len() != bound.arguments.len() { continue }
+        let args = l.f.args(call).to_vec()
+        let changed = false
+        for i in 0..args.len() {
+            let (.Stack(_), width) = bound.arguments[i] else { continue }
+            let read = args[i]
+            if !(width is 1 | 2 | 4) || l.f.op(read) != .Load || l.f.width(read) != width || uses[read.index] != 1 ||
+                retains_memory_access(l.f, read) || l.f.addresses(l.f.values[read.index].source_origin()) != [site.instruction] { continue }
+            let before = effects[..at].find_index({ id => id == read }) ?? continue
+            if effects[before + 1..at].any({ id => l.f.op(id) != .Load }) { continue }
+            let .At(slot) = offsets[l.f.arg(read, 0).index] else { continue }
+            if slot < -MOST_SPILL_DISTANCE || slot > -4 || slot % 4 != 0 { continue }
+            let store = reaching_stack_store(l.f, offsets, body, before, slot, width, mut budget, Set.new(), width < 4) ?? continue
+            let source = l.f.arg(store, 1)
+            if retains_memory_access(l.f, store) || offsets[l.f.arg(store, 0).index] != .At(slot) ||
+                l.f.op(source) != .Load || l.f.width(source) != 4 { continue }
+            let .At(incoming) = offsets[l.f.arg(source, 0).index] else { continue }
+            if incoming < 4 || incoming % 4 != 0 || !entry.arguments.any({ item => item == (.Stack(incoming), 4) }) { continue }
+            let origin = l.f.join_origins(l.f.values[read.index].source_origin(), l.f.values[store.index].source_origin())
+            args[i] = resized(mut l.f, source, width, origin)
+            changed = true
+            let _ = removed.insert(read)
+        }
+        if changed { l.f.set_args(call, args) }
+    }
+    if !removed.is_empty() { l.f.blocks[body.index].effects.retain({ id => !removed.contains(id) }) }
+}
+
+/// A near RET must fetch the original return address after caller cleanup.
+priv fn i386_copy_balanced_return(
+    l: Lifter, body: gutted.ir.BlockId, read: gutted.ir.ValueId, offsets: [StackAddress],
+) -> bool {
+    if l.f.op(read) != .Load || l.f.width(read) != 4 || offsets[l.f.arg(read, 0).index] != .At(0) { return false }
+    let address = l.f.first_address(l.f.blocks[body.index].end_origin) ?? return false
+    if l.f.addresses(l.f.values[read.index].source_origin()) != [address] { return false }
+    let at = l.listing.by_address.lookup(address) ?? return false
+    let decoded = l.listing.instructions[at]
+    if !decoded.decoded || decoded.length != 1 || decoded.first >= decoded.end { return false }
+    let last = l.listing.code.ops[decoded.end - 1]
+    if last.opcode != .Return { return false }
+    let args = l.listing.code.inputs(last)
+    if args.len() != 1 { return false }
+    l.listing.code.ops[decoded.first.to_u64()..decoded.end.to_u64() - 1].any({ op => op.opcode == .Load && op.output == .Some(args[0]) })
+}

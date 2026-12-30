@@ -1,0 +1,93 @@
+namespace gutted
+
+/// A candidate derived from the supplied callers and visible incoming references only.
+/// It does not distinguish stdcall, fastcall, or thiscall and is never a prototype.
+@derive(Copy, Eq)
+pub struct WindowsI386CleanupCandidate {
+    pub callee: gutted.model.Address
+    pub stack_bytes: u16
+    pub callers: u64
+}
+
+/// Check a small, file-backed, executable and non-writable span against the current program bytes.
+priv fn cleanup_candidate_read(session: Session, at: gutted.model.Address, mut bytes: [u8]) -> bool {
+    if at.space != gutted.model.Space.main() || bytes.is_empty() { return false }
+    let span = gutted.model.Extent.new(at, bytes.len()) ?? return false
+    if span.last().offset() > std.u32.MAX.to_u64() { return false }
+    let lens = gutted.model.Lens.new(session.program, 4096)
+    let mapping = lens.region_at(at) ?? return false
+    if !mapping.value.access.execute || mapping.value.access.write || !mapping.extent.contains(span.last()) ||
+        !lens.fixups_in(span).is_empty() { return false }
+    for i in 0..bytes.len() {
+        let address = at.plus(i) ?? return false
+        let visible = lens.region_at(address) ?? return false
+        if visible.extent != mapping.extent || !visible.value.access.execute || visible.value.access.write ||
+            lens.file_address(address).is_none() { return false }
+    }
+    let read = lens.read(at, mut bytes)
+    !lens.is_exhausted() && read == bytes.len()
+}
+
+/// Check a deliberately narrow pair of instruction shapes: a leaf that reads its
+/// first stack word and ends in RET n, and caller entries containing 1..4 immediate
+/// pushes, a direct call, then a bare RET. Any unverified visible reference refuses.
+/// This is evidence from the named callers, not a census of unrecorded calls.
+pub fn Session.windows_i386_cleanup_candidate(
+    session: Session, callee: gutted.model.Address, callers: [gutted.model.Address],
+) -> Option<WindowsI386CleanupCandidate> {
+    if !windows_i386_machine(session.machine) || callers.is_empty() || callers.len() > 16 ||
+        session.program.function_at(callee).is_none() || session.program.import_at(callee).is_some() ||
+        session.program.thunk_at(callee).is_some() { return .None }
+    if session.program.prototype_at(callee) is .Some(known) && !known.value.convention.is_empty() { return .None }
+    if session.machine is .Some(cpu) && cpu.bits != 32 { return .None }
+    let p = session.knowledge.processor ?? return .None
+    if p.id != "x86:LE:32:default" { return .None }
+    let leaf: [u8; 7] = [0; 7]
+    if !cleanup_candidate_read(session, callee, mut leaf) || leaf[..4] != b"\x8b\x44\x24\x04" || leaf[4] != 0xc2 || leaf[6] != 0 ||
+        leaf[5] == 0 || leaf[5] > 16 || leaf[5] % 4 != 0 { return .None }
+    let stack_bytes = leaf[5].to_u64()
+    let sites: Vec<gutted.model.Address> = []
+    let seen: Set<gutted.model.Address> = Set.new()
+    for caller in callers {
+        if caller == callee || !seen.insert(caller) || session.program.function_at(caller).is_none() ||
+            session.program.import_at(caller).is_some() || session.program.thunk_at(caller).is_some() { return .None }
+        let cursor = caller
+        for _ in 0..stack_bytes / 4 {
+            let push: [u8; 2] = [0; 2]
+            if !cleanup_candidate_read(session, cursor, mut push) || push[0] != 0x6a { return .None }
+            cursor = cursor.plus(2) ?? return .None
+        }
+        let call: [u8; 5] = [0; 5]
+        if !cleanup_candidate_read(session, cursor, mut call) || call[0] != 0xe8 { return .None }
+        let ins = gutted.processors.Instruction.new()
+        if !(try p.decode(call, cursor.offset(), p.default_context(cursor.offset()), mut ins)).is_ok() || ins.length() != 5 ||
+            !ins.changes().is_empty() { return .None }
+        let targets: Vec<gutted.pcode.Address> = []
+        let flow = p.flow(mut ins, mut targets)
+        let after = cursor.plus(5) ?? return .None
+        if flow.kind != .Call || flow.delay_slot != .None || flow.next != .Some(after.offset()) || targets.len() != 1 ||
+            targets[0].space != p.code_space() || targets[0].offset != callee.offset() { return .None }
+        let ret: [u8; 1] = [0; 1]
+        if !cleanup_candidate_read(session, after, mut ret) || ret[0] != 0xc3 { return .None }
+        let caller_span = gutted.model.Extent.new(caller, after.offset() - caller.offset() + 1) ?? return .None
+        let callee_span = gutted.model.Extent.new(callee, 7) ?? return .None
+        if caller_span.contains(callee) || callee_span.contains(caller) { return .None }
+        let caller_inner = caller.plus(1) ?? return .None
+        let callee_inner = callee.plus(1) ?? return .None
+        let owner_lens = gutted.model.Lens.new(session.program, 4096)
+        if owner_lens.function_from(caller_inner) is .Some(other) && caller_span.contains(other) { return .None }
+        if owner_lens.function_from(callee_inner) is .Some(other) && callee_span.contains(other) { return .None }
+        for owner in owner_lens.functions_in(caller_span) { if owner != caller { return .None } }
+        for owner in owner_lens.functions_in(callee_span) { if owner != callee { return .None } }
+        if owner_lens.is_exhausted() { return .None }
+        sites.push(cursor)
+    }
+    // Incoming links are incomplete in general, but any that are visible must agree.
+    let index = (try reference_index(session, true, .Some(callee), 4096)).ok() ?? return .None
+    let lens = gutted.model.Lens.new(session.program, 4096)
+    let incoming = (try links_in(index, mut lens, callee)).ok() ?? return .None
+    for (link, kind) in incoming {
+        if kind != .Call || link.to != callee || !sites.view_of().any({ site => site == link.from }) { return .None }
+    }
+    .Some(WindowsI386CleanupCandidate { callee, stack_bytes: stack_bytes.to_u16(), callers: callers.len() })
+}
