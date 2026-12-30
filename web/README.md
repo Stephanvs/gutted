@@ -30,10 +30,8 @@ Use `npm run preview` to serve the production build locally. To use an existing 
 
 Matching pull requests build and test without deployment credentials. On main, changes to website inputs, Markdown and feature tables under `docs/`, the root README, `.gitattributes`, or the website workflow publish `web/dist` directly through Wrangler. Running the workflow manually on main also publishes the site. No Git integration or deploy hook is needed.
 
-## Illustrations
+## Homepage assets
 
-The red plates are cropped and recolored public-domain illustrations from the 1918 US edition of Gray's Anatomy via Wikimedia Commons.
-[Heart](https://commons.wikimedia.org/wiki/File:Gray492.png) · [Lungs](https://commons.wikimedia.org/wiki/File:Gray490.png) · [Cutaway](https://commons.wikimedia.org/wiki/File:Gray493.png).
 Font licenses are copied into the output alongside the self-hosted fonts.
 
 The homepage shows the [workbench Split view](../docs/design/workbench.md#reproduce-the-comparison). To refresh the full image and the mobile crop, run these commands from the repository root on Windows or macOS with Blood and ImageMagick installed.

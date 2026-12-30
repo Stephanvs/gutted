@@ -67,25 +67,26 @@ try {
       dimensions,
     );
   }
-  await page.getByLabel("Next plate").click();
-  assert.equal(
-    await page.locator(".plate img").getAttribute("src"),
-    "/lungs.webp",
-  );
-  await page.getByLabel("Previous plate").click();
-  assert.equal(
-    await page.locator(".plate img").getAttribute("src"),
-    "/heart.webp",
-  );
-  const trace = page.locator(".trace");
-  assert.equal(await trace.evaluate((el) => el.getAnimations().length), 0);
+  assert.equal(await page.locator(".anatomy").count(), 0);
+  await page.setViewportSize({ width: 1280, height: 850 });
+  const screen = page.locator(".screen");
+  const transform = () =>
+    screen.locator("picture").evaluate((el) => getComputedStyle(el).transform);
+  await screen.hover({ position: { x: 40, y: 40 } });
+  assert.equal(await transform(), "none");
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  await page.locator(".plate.loaded.visible").waitFor();
-  assert.equal(
-    await trace.evaluate((el) => el.getAnimations()[0].playState),
-    "running",
+  await screen.hover({ position: { x: 80, y: 80 } });
+  await page.waitForFunction(() =>
+    getComputedStyle(
+      document.querySelector(".screen picture"),
+    ).transform.startsWith("matrix3d"),
   );
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+  await page.mouse.move(0, 0);
+  await page.waitForFunction(
+    () =>
+      getComputedStyle(document.querySelector(".screen picture")).transform ===
+      "none",
+  );
 
   await page.getByRole("link", { name: "Roadmap" }).click();
   const roadmap = page.getByRole("region", { name: "Feature progress" });
