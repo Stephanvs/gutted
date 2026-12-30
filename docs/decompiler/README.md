@@ -68,13 +68,31 @@ Call `follow(session, at)` with an instruction start to get all the C lines asso
 
 Use [`SourceRender.slice_lines`](../../core/decompile/source_slice_lines.blood) to follow operands backward or users forward. Each row includes a complete C line and marks the tokens that belong to the slice. Call `line_text` for its linked text and `select` to continue from a marked token. Use [`path_to`](../../core/decompile/source_slice_line_path.blood) to inspect a shortest dependency path, including the operand positions. From the assembly side, [`instruction_matches`](../../core/decompile/source_slice_instruction_matches.blood) lists every matching occurrence in reading order. An instruction can contribute more than one token on a line.
 
-If the marked token reads a private stack slot, [`stack_writer`](../../core/decompile/source_slice_stack_writer.blood) can take the slice across a memory transfer. Start a new slice from the returned `stored` selection to see where the written value came from. This requires a single full-width write on a straight path. An intervening call, volatile access or possible overlap can prevent the link. Ordinary operand links remain available.
+If the marked token reads a private stack slot, [`stack_writer`](../../core/decompile/source_slice_stack_writer.blood) can take the slice across a memory transfer. Start a new slice from the returned `stored` selection to see where the written value came from. If several branches reach the read, use `stack_writers` to see each distinct write. Every incoming path must have an exact full-width writer. The singular query succeeds when all paths share one writer. Two different stores of the same value still count as two writers. An intervening call, volatile access or possible overlap can prevent the link. Ordinary operand links remain available.
 
-To display several constants in the same base in both views, use [`Session.shared_number_group`](../../core/requests/shared_number_group_session.blood) with up to four pairs of source offsets and instruction addresses. Pass the group to `set_shared_number_group_format`. Passing `.None` restores the original presentation. A stale selection leaves both views untouched. For a single immediate, [`Session.set_shared_number_enum`](../../core/requests/shared_number_enum_session.blood) shows a declared enum member in both views. The spelling must be unique and already in scope.
+To display several constants in the same base in both views, use [`Session.shared_number_group`](../../core/requests/shared_number_group_session.blood) with up to four pairs of source offsets and instruction addresses. Pass the group to `set_shared_number_group_format`. Passing `.None` restores the original presentation. A stale selection leaves both views untouched. For a single immediate, [`Session.set_shared_number_enum`](../../core/requests/shared_number_enum_session.blood) shows a declared enum member in both views. An exact member takes precedence. Otherwise a combination such as `ReadBit | ModeBit` can name the operand when every bit has one distinct flag and all names are in scope.
 
-For a listing with C lines above their instructions, use [`Session.pseudocode_listing`](../../core/requests/pseudocode_function_listing.blood) with `enabled: true`. Inspect the report's `pseudocode` field before displaying it. If source recovery fails, the original disassembly and debug source markers are still available. Add `saved_locals: true` to get [links to saved stack names](../../core/requests/source_listing_saved_locals.blood). Each mark identifies the instruction and byte ranges in both views. A shared spelling or ambiguous stack access prevents a mark.
+For a listing with C lines above their instructions, use [`Session.pseudocode_listing`](../../core/requests/pseudocode_function_listing.blood) with `enabled: true`. Inspect the report's `pseudocode` field before displaying it. If source recovery fails, the original disassembly and debug source markers are still available. Add `saved_locals: true` to get [links to saved stack names](../../core/requests/source_listing_saved_locals.blood). Each mark identifies the instruction and byte ranges in both views. The listing includes [intermediate reads](../../core/requests/source_listing_intermediate_locals_tests.blood) as well as the write and last read. A shared spelling or ambiguous stack access prevents a mark.
 
 On i386, [`x87_instruction_listing`](../../core/requests/x87_instruction_listing.blood) adds the depth before and after each instruction. Pass `entry_depth: .Some(0)` only if you know the floating-point stack starts empty. A question mark indicates an unknown depth, for example when two paths arrive with different numbers of values.
+
+### Set limits for one function
+
+```sh
+gut decompile gcd --timeout-ms 2000 --max-instructions 5000
+gut decompile gcd --size 64 --max-output-bytes 4096
+gut --json export c gcd main --jobs 2 --timeout-ms 5000 --max-output-bytes 65536
+```
+
+These [limits](../../core/requests/recovery_limits.blood) apply separately to each function. A failed `decompile` returns the reason without partial C. In an export, look for `Refused` in the affected function's `body`. The other functions can still finish.
+
+| Option | What it bounds |
+| --- | --- |
+| `--timeout-ms N` | Milliseconds from the start of recovery in the worker. Zero expires immediately. The engine checks between steps, so a step in progress can finish after the deadline. |
+| `--max-instructions N` | 1 to 200,000 distinct reachable instruction starts per lifting pass. Retrying a pass uses the same ceiling. |
+| `--max-output-bytes N` | 1 to 8,388,608 bytes of UTF-8 C. Intermediate formatting stages and the final text after a literal edit must each fit. |
+
+Omit a flag to use the usual engine and page limits. The output budget excludes JSON encoding and the analysis work needed to recover the function. Cancellation takes priority over an expired deadline.
 
 ### Review functions in batches
 
@@ -85,7 +103,7 @@ let settings = DecompilerSettings { style: .{ indent: 2, numbers: .Hex } }
 let rows = session.pseudocode_batch(["gcd", "main", "gcd"], settings, .{ jobs: 3 })?
 ```
 
-Provide `std.tasks.Tasks` and `gutted.analysis.Monitor` in the caller. The [engine](../../core/decompile/pseudocode_batch.blood) accepts 1 to 16 jobs and defaults to four. It checks for cancellation between groups. Cancellation or an overrun of the overall retention budget discards the entire response. A stricter per-function output limit still applies.
+Provide `std.tasks.Tasks` and `gutted.analysis.Monitor` in the caller. The [engine](../../core/decompile/pseudocode_batch.blood) accepts 1 to 16 jobs and defaults to four. It checks for cancellation between groups. Cancellation or an overrun of the overall retention budget discards the entire response. A stricter per-function output limit still applies. Set `CBatchLimits.timeout_ms` and `max_instructions` for independent worker limits. A row with `TimedOut` can be retried on its own.
 
 To share analysis and layout choices, save [`DecompilerSettings.export_json`](../../core/requests/decompiler_settings.blood) and use `read_decompiler_settings` in another project. Call `settings.source_options()` for an interactive capture. A saved profile excludes edit permissions and selections tied to a particular function.
 
@@ -100,6 +118,8 @@ To record selected suggestions, call [`Session.review_prototype_suggestions`](..
 For a blocked proposal, [`explain_prototype_dependencies`](../../core/requests/prototype_dependency_explanation.blood) shows the recorded call paths to the callees that still need review. A recursive group normally stays blocked. If a member already has a fixed, nonvariadic declaration from the loader, debug information or a person, pass its address in `recursive_boundaries`. That declaration must break the cycle. Only the other selected entries receive suggestions.
 
 To review selected functions one at a time across a recursive call graph, use [`begin_anchored_prototype_suggestion_pass`](../../core/requests/prototype_anchored_pass.blood). Supply the roots, the entries to review and the fixed declarations that break the cycles. Call `apply` or `decline` on the pass, then `review` to recover the next step from current facts. The pass refuses to guess its way through a remaining cycle.
+
+To include the rest of a program of up to 100 functions, pass empty roots and selections, keep the fixed declarations and set `whole_program` to `true`. Inspect `program_entries()` to see which signatures were already present and which functions still need a decision. A remaining cycle can block part of the graph while unrelated callees stay available for review.
 
 For a program with up to 100 functions, [`begin_program_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_program.blood) explains which entries are ready and what blocks the others. Review the first step, then call `apply_prototype_suggestion_step` or `decline_prototype_suggestion_step`. Accepting a callee makes its declaration available when `review_prototype_suggestion_step` recovers the next caller. Declining skips callers that depend on the missing declaration. Each acceptance has its own undo entry. For a smaller selection, use [`begin_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_pass.blood).
 
@@ -120,6 +140,12 @@ Call [`Session.stored_pseudocode`](../../core/requests/stored_pseudocode.blood) 
 For repeated requests, construct a [`CRenderCache`](../../core/decompile/render_cache.blood) with one decompiler and target layout. Call `render` with a program and function address. A complete result reports whether it came from the cache and whether the cache retained it. The default limits are 32 functions and 4 MiB, including a copy of the input bytes. A full cache still returns fresh results without retaining them. A project revision or a change to the input bytes invalidates cached output. Call `clear` to release all entries. Incomplete results and refusals stay out of the cache.
 
 Use [`preload`](../../core/decompile/cache_preload.blood) to fill the cache without exporting source. It visits 20 visible function starts by default and accepts a page size from 1 to 128. Pass `more` as `after` for the next page. Check each row to see which entries fit. If a page is cancelled, retry it to reuse completed entries. Use `cached` to read a retained result without running the decompiler on a miss.
+
+### Read recovered branches and addresses
+
+A [nested conditional](../../core/decompile/observable_diamond_tests.blood) can lose a jump to the shared continuation when both paths reach it. If one path returns early, its separate route past cleanup remains visible. A [signed countdown](../../core/decompile/shape/rotated_signed_countdown_tests.blood) can become a `for` loop when the first test matches the later ones and the final decrement preserves the exit condition.
+
+A [scaled address](../../core/decompile/biased_index_pointer_tests.blood) can retain its declared pointer type through a fixed offset of whole elements. An offset into the middle of an element needs more evidence. To [retype a pointer field](../../core/requests/source_pointer_field_retype_tests.blood), keep the record layout, integer width and qualifiers of the pointer and its target unchanged.
 
 ### ARM64 on Windows, Linux and Apple Silicon
 
@@ -497,6 +523,14 @@ A BSD or Darwin prototype for `printf_l`, `fprintf_l`, `sprintf_l` or `snprintf_
 With a numbered format such as `%3$*1$s %2$d`, the first argument supplies the width, the second the number and the third the string. Repeated positions refer to the same argument. For a [trusted glibc `scanf` import](../../tools/decompile_scanf_tests.blood), a complete numbered list such as `%2$d %1$d` also identifies the destination pointers in argument order. Mixed numbering, gaps, conflicting types, `long double` conversions such as `%Lf`, missing register values and runtime formats can leave the call incomplete.
 
 The decompiler refuses known signatures with unsupported values, including extended floating-point arguments, extended results outside the supported i386 ST0 case, fixed floating-point parameters in variadic signatures outside the supported RV64, Linux ARM64, Apple Silicon and System V x86-64 call layouts, and structures passed by value. Pointers to unsupported types can appear as `void *`. Missing declarations, unusual stack layouts and many vector operations can give incomplete results. A function without warnings can still contain mistakes. Use `gut disassemble NAME` to check a result.
+
+## Check argument and vector recovery
+
+For a call after a branch, Gutted checks where each argument came from on both paths. On [Thumb](../../tools/decompile_thumb_mixed_joined_arguments_tests.blood) a narrow register argument can accompany a stack word. On [A32](../../tools/decompile_arm32_narrow_stack_join_tests.blood) the paths can extend the value separately before a single stack store. A partial store cannot establish the word. On [Apple Silicon](../../core/decompile/arm64_apple_joined_spill_tests.blood) one path can use a packed store where the other uses separate stores.
+
+On [Linux i386](../../tools/decompile_i386_private_pair_call_tests.blood) two private spills can preserve the halves of a wide argument. A [Windows stdcall wrapper](../../core/requests/windows_i386_stdcall_multi_save_tests.blood) can save several registers before forwarding an argument, provided it restores them in reverse order and cleans up the expected stack bytes. On [Windows x64](../../tools/decompile_win64_realigned_home_source_tests.blood), a write-only home slot can become a local if it stays separate from every aligned access.
+
+The linked instruction views distinguish [SSE2 signed saturation](../../core/decompile/x86_sse2_signed_pack_source_tests.blood) from truncation and [NEON horizontal minimum and maximum](../../tools/decompile_arm64_neon_horizontal_extrema_tests.blood) from addition. For a [YMM half permutation](../../tools/decompile_x86_vex_half_permute_tests.blood), both input halves are read before any destination write. The register form also honors explicit zero halves.
 
 ## Read floating-point arithmetic
 
