@@ -1,0 +1,100 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_IT_JOIN_BRANCH: u64 = 0x1048
+
+@derive(Copy)
+priv enum ThumbItJoinCase { Complete, NonfinalBranch, OtherItSlot, TargetMode }
+
+priv fn thumb_it_join_fixture(wide: bool, example: ThumbItJoinCase) -> (gutted.model.Program, Vec<u8>) {
+    let code = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0xbf00, 0xbf00, 0xbf00, // nop
+        0xf000, 0xf81b, // bl 0x1042
+        0x3007, // adds r0,#7
+        0xbd10, // pop {r4,pc}
+    ])
+    while code.len() < THUMB_NARROW_RESULT_TARGET - ARM_CALL_BOUND_ENTRY { code.push(0) }
+    code.append_copy(arm_call_bound_thumb_bytes([
+        0x2a00, // cmp r2,#0
+        if example is .NonfinalBranch { 0xbf02 } else { 0xbf04 }, // ittt eq or itt eq
+        0x4608, // moveq r0,r1
+    ]))
+    if wide {
+        code.append_copy(arm_call_bound_thumb_bytes([0xf000, if example is .OtherItSlot { 0xb803 } else { 0xb802 }]))
+    } else {
+        code.append_copy(arm_call_bound_thumb_bytes([if example is .OtherItSlot { 0xe002 } else { 0xe001 }]))
+    }
+    code.append_copy(arm_call_bound_thumb_bytes([0xf241, 0x2034])) // movw r0,#0x1234 when the branch is skipped
+    if example is .OtherItSlot { code.append_copy(arm_call_bound_thumb_bytes([0xbf08])) } // it eq before the branch target
+    code.append_copy(arm_call_bound_thumb_bytes([0xb280, 0x4770])) // uxth r0,r0; bx lr
+    let callee = arm_call_bound_prototype(3)
+    callee.result = .Integer { size: 2, signed: false }
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1), a32_mode_fact(THUMB_NARROW_RESULT_TARGET, 1),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, code.len(), .Thumb),
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: arm_call_bound_prototype(3) },
+        .Prototype { at: gutted.model.Address.new(THUMB_NARROW_RESULT_TARGET), prototype: move callee },
+    ]
+    if example is .TargetMode { facts.push(a32_mode_fact(if wide { 0x1050u64 } else { 0x104eu64 }, 0)) }
+    let program = a32_mode_program(code.clone(), move facts)
+    (move program, move code)
+}
+
+test "Thumb BL recovers a halfword through a branch in the final IT slot" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let variables = p.context_variables()
+        let it = variables.find_index({ variable => variable.name == "condit" }) ?? fail NotFound {}
+        for wide in [false, true] {
+            let (program, code) = thumb_it_join_fixture(wide, .Complete)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_NARROW_RESULT_TARGET, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty()
+                let call = register_call_instruction(f, THUMB_NARROW_RESULT_CALL) ?? fail NotFound {}
+                assert f.width(call) == 2 && arm_call_bound_site(f, THUMB_NARROW_RESULT_CALL, THUMB_NARROW_RESULT_TARGET, 3, -8)
+                if stage is .Lift {
+                    let contexts = gutted.decompile.thumb_leaf_contexts(mut gutted.model.Lens.new(program), p,
+                        THUMB_NARROW_RESULT_TARGET, leaf.instructions) ?? fail NotFound {}
+                    let branch = contexts.get_view(THUMB_IT_JOIN_BRANCH) ?? fail NotFound {}
+                    let join = contexts.get_view(if wide { 0x1050u64 } else { 0x104eu64 }) ?? fail NotFound {}
+                    assert branch.get(variables[it]) == 0x104 && join.get(variables[it]) == 0
+                }
+                for (selector, link) in [(0u64, ARM_CALL_BOUND_LINK), (0x8000_0000u64, ARM_CALL_BOUND_LINK & 0xffff_fffe)] {
+                    let words = [0x1234_5678u64, 0xdead_8081u64, selector]
+                    let expected = if selector == 0 { 0x8081u64 } else { 0x1234u64 }
+                    let leaf_world = gutted.ir.World.new()
+                    let leaf_inputs = thumb_capture_inputs(d, leaf, words, ARM_CALL_BOUND_STACK - 8,
+                        lr.offset, THUMB_NARROW_RESULT_NEXT | 1, mut leaf_world)
+                    assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(expected))
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(THUMB_NARROW_RESULT_TARGET, [4u8, 4, 4])
+                    let inputs = thumb_capture_inputs(d, f, words, ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    let outcome = f.run(inputs, mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == words
+                    assert outcome == .Returned(.Some((world.calls[0].answer & 0xffff) + 7))
+                    if stage is .Lift { thumb_signed_exit_machine(p, code, words, expected, link)? }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb IT branch rejects a nonfinal slot an IT target or contradictory mode" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbItJoinCase.NonfinalBranch, .OtherItSlot, .TargetMode] {
+            let (program, _) = thumb_it_join_fixture(true, example)
+            assert_a32_mode_refused(d, program, THUMB_NARROW_RESULT_TARGET, THUMB_IT_JOIN_BRANCH)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_NARROW_RESULT_EXIT, what: "the ARM transfer does not have a proved return destination",
+            }]
+        }
+    } }
+}

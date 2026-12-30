@@ -1,0 +1,108 @@
+namespace gutted.tools.decompile
+
+priv fn aarch64_pairwise_long_expected(word: u64, previous: u64, size: u8, signed: bool, accumulate: bool) -> u64 {
+    let bits = 8 * size.to_u64()
+    let mask = (1u64 << bits) - 1
+    let sign = if signed { 1u64 << (bits - 1) } else { 0u64 }
+    let wide_mask = gutted.ir.mask_of(2 * size)
+    let result = 0u64
+    for lane in 0u64..32 / bits {
+        let shift = 2 * lane * bits
+        let even = ((word >> shift & mask) ^ sign).to_i64() - sign.to_i64()
+        let odd = ((word >> (shift + bits) & mask) ^ sign).to_i64() - sign.to_i64()
+        let pair = (even + odd).to_u64()
+        let old = if accumulate { previous >> shift & wide_mask } else { 0u64 }
+        result |= (old.wrapping_add(pair) & wide_mask) << shift
+    }
+    result
+}
+
+test "AArch64 pairwise widening preserves adjacent lanes and original aliased accumulators" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len()
+        let sample: [u64; 8] = [
+            0xfffe_ffff_8080_7f7f, 0xffff_ffff_8000_0000, 0xff00_ffff_ffff_0001, 0x8000_0000_7fff_ffff, 0, 0, 0, 0,
+        ]
+        for (opcode, size, source, signed, accumulate) in [
+            ([0x00u8, 0x28, 0x20, 0x4e], 1u8, 0u64, true, false), // saddlp v0.8h,v0.16b
+            ([0x20u8, 0x28, 0x60, 0x6e], 2u8, 1u64, false, false), // uaddlp v0.4s,v1.8h
+            ([0x00u8, 0x68, 0xa0, 0x4e], 4u8, 0u64, true, true), // sadalp v0.2d,v0.4s
+            ([0x20u8, 0x68, 0x20, 0x6e], 1u8, 1u64, false, true), // uadalp v0.8h,v1.16b
+        ] {
+            for half in 0u64..2 {
+                let program = aarch64_widening_sum_fixture(opcode, half)
+                let image = gutted.tools.decompile_check.image_of(program)?
+                let machine = gutted.tools.decompile_check.Machine.new(p, d.convention.clone(), image)?
+                let expected = aarch64_pairwise_long_expected(sample[2 * source + half], sample[half], size, signed, accumulate)
+                let actual = machine.run(p, AARCH64_WIDENING_SUM_ENTRY, sample, mut gutted.ir.World.new(), [], 8)?
+                assert actual == .Some(expected)
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty()
+                    if stage == .Lift {
+                        let (live, _) = f.live_values(f.order())
+                        for id in live {
+                            if f.addresses(f.values[id.index].origin).any({ source => source == at }) { assert f.op(id) != .And }
+                        }
+                    }
+                    let inputs = aarch64_widening_sum_inputs(f, d.convention, sample)
+                    let world = gutted.ir.World.new()
+                    assert f.run(inputs, mut world, 32) == .Returned(actual)
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 UADDLP links pairwise sums to one instruction and reports one vector source" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let address = AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len()
+        let at = gutted.model.Address.new(address)
+        let opcode: [u8; 4] = [0x20, 0x28, 0xa0, 0x6e] // uaddlp v0.2d,v1.4s
+        let shape = gutted.decompile.aarch64_vector_lanes(p, opcode, address) ?? fail NotFound {}
+        assert shape.sources.len() == 1 && p.register_named("q1") == .Some(shape.sources[0].storage)
+        assert shape.sources[0].lanes == 4 && shape.sources[0].lane == gutted.decompile.CType.integer(4, false)
+        assert shape.output.lanes == 2 && shape.output.lane == gutted.decompile.CType.integer(8, false)
+        for half in 0u64..2 {
+            let program = aarch64_widening_sum_fixture(opcode, half)
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY)
+            let source = result.text.text
+            assert result.troubles.is_empty() && source.contains("return ")
+            assert result.text.spans.any({ span => span.at == .Some(at) && source[span.from..span.to] == "+" })
+        }
+    }
+}
+
+test "AArch64 pairwise widening refuses reserved lanes and keeps D accumulator clearing" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len()
+        let invalid = gutted.processors.Instruction.new()
+        for opcode in [[0x20u8, 0x28, 0xe0, 0x4e], [0x20u8, 0x68, 0xe0, 0x6e]] {
+            assert (try p.decode(opcode, at, p.default_context(at), mut invalid)).is_err()
+        }
+        let opcode: [u8; 4] = [0x20, 0x68, 0x20, 0x0e] // sadalp v0.4h,v1.8b
+        assert gutted.decompile.aarch64_vector_lanes(p, opcode, at).is_none()
+        let sample: [u64; 6] = [0xffff_0001_0000_ffff, 0xaaaa_aaaa_aaaa_aaaa, 0x0201_807f_ff01_7f01, 0, 0, 0]
+        for (half, expected) in [(0u64, 0x0002_0000_0000_007fu64), (1u64, 0u64)] {
+            let program = aarch64_widening_sum_fixture(opcode, half)
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty()
+                let inputs = aarch64_widening_sum_inputs(f, d.convention, sample)
+                let world = gutted.ir.World.new()
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+            }
+        }
+    }
+}

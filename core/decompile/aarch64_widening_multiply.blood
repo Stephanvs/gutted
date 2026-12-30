@@ -8,18 +8,22 @@ priv fn aarch64_widening_binary_word(
 ) -> gutted.ir.ValueId {
     let wide = 2 * size
     let bytes = size.to_u64()
-    // The ADDW and SUBW families supply a full vector of already-wide left lanes.
-    let mixed = f.width(left) == 16
-    let left_word = if mixed { aarch64_lane_slice(mut f, left, 2 * start, 8, origin) } else { left }
+    // Pairwise widening consumes adjacent lanes in the same source word.
+    let full_left = f.width(left) == 16
+    let pairwise = full_left && f.width(right) == 16
+    let mixed = full_left && !pairwise
+    let left_word = if full_left { aarch64_lane_slice(mut f, left, 2 * start, 8, origin) } else { left }
     let packed = f.push(.Constant, 8, [], 0, origin)
     for i in 0u64..4 / bytes {
-        let byte = start + i * bytes
         let position = i * wide.to_u64()
+        let byte = if pairwise { position } else { start + i * bytes }
         let a = if mixed { aarch64_lane_slice(mut f, left_word, position, wide, origin) } else {
             aarch64_lane_slice(mut f, left_word, byte, size, origin)
         }
         // An indexed operand already contains the selected lane.
-        let b = if f.width(right) == size { right } else { aarch64_lane_slice(mut f, right, byte, size, origin) }
+        let b = if pairwise { aarch64_lane_slice(mut f, left_word, position + bytes, size, origin) }
+            else if f.width(right) == size { right }
+            else { aarch64_lane_slice(mut f, right, byte, size, origin) }
         let x = if mixed { a } else { f.push(extend, wide, [a], 0, origin) }
         let y = f.push(extend, wide, [b], 0, origin)
         let value = f.push(arithmetic, wide, [x, y], 0, origin)
@@ -74,12 +78,81 @@ priv fn aarch64_widening_element(
     .Some(widened)
 }
 
+priv fn aarch64_widening_binary_clears(
+    code: gutted.pcode.Code, first: u64, end: u64, output: gutted.pcode.Varnode,
+) -> bool {
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
+    for i in 0u64..2 {
+        let clear = gutted.pcode.Varnode { size: 8, offset: output.offset + 16 + 8 * i, ..output }
+        if !matches_aarch64_lane_op(code, first, end + i, .Copy, clear, [zero]) { return false }
+    }
+    true
+}
+
+/// Check full-vector ADDLP and ADALP, including the original source or accumulator.
+priv fn aarch64_pairwise_widening(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, word: u32,
+) -> Option<Aarch64WideningBinary> {
+    let size = 1u32 << (word >> 22 & 3)
+    if size > 4 { return .None }
+    let rd = word & 31
+    let rn = word >> 5 & 31
+    let destination = p.register_named("q$rd")?
+    let source = p.register_named("q$rn")?
+    let scratch = p.register_named("TMPQ1")?
+    if destination.size != 16 || source.size != 16 || scratch.size != 16 ||
+        source.space != destination.space || scratch.space != destination.space { return .None }
+    let accumulate = word & 0x4000 != 0
+    let signed = word & 0x2000_0000 == 0
+    let extension: gutted.pcode.Opcode = if signed { .IntSignExtend } else { .IntZeroExtend }
+    let wide = 2 * size
+    let lanes = 16 / wide.to_u64()
+    let updates = 1 + 5 * lanes
+    let end = updates + if accumulate { lanes } else { 0u64 }
+    if code.ops.len() - first != end + 2 { return .None }
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 16, offset: 0 }
+    let saved = if accumulate { zero } else { source }
+    if !matches_aarch64_lane_op(code, first, 0, .Copy, scratch, [saved]) { return .None }
+    let from = if accumulate { source } else { scratch }
+    let sums = if accumulate { scratch } else { destination }
+    for lane in 0u64..lanes {
+        let byte = lane * wide.to_u64()
+        let index = 1 + 5 * lane
+        let even = gutted.pcode.Varnode { size, offset: from.offset + byte, ..from }
+        let odd = gutted.pcode.Varnode { offset: even.offset + size.to_u64(), ..even }
+        let a = aarch64_widening_element(p, code, first, index, true, even, extension)?
+        let b = aarch64_widening_element(p, code, first, index + 2, true, odd, extension)?
+        let second_copy = code.ops[first + index + 2].output?
+        // The odd lane's preparation must keep the extended even lane alive.
+        for written in [second_copy, b] {
+            if written.space == a.space && written.offset.saturating_sub(a.offset) < a.size.to_u64() &&
+                a.offset.saturating_sub(written.offset) < written.size.to_u64() { return .None }
+        }
+        let result = gutted.pcode.Varnode { size: wide, offset: sums.offset + byte, ..sums }
+        if !matches_aarch64_lane_op(code, first, index + 4, .IntAdd, result, [a, b]) { return .None }
+        if accumulate {
+            let previous = gutted.pcode.Varnode { size: wide, offset: destination.offset + byte, ..destination }
+            if !matches_aarch64_lane_op(code, first, updates + lane, .IntAdd, previous, [previous, result]) { return .None }
+        }
+    }
+    if !aarch64_widening_binary_clears(code, first, end, destination) { return .None }
+    let extend: gutted.ir.Op = if signed { .SignExtend } else { .ZeroExtend }
+    let accumulation: Option<gutted.ir.Op> = if accumulate { .Some(.Add) } else { .None }
+    .Some(Aarch64WideningBinary {
+        left: source, right: source, output: destination, size: size.to_u8(), extend,
+        arithmetic: .Add, accumulation, end: (first + end).to_u32(),
+    })
+}
+
 /// Check the two widened operands, per-lane arithmetic and trailing register clears.
 priv fn aarch64_widening_binary(
     p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
 ) -> Option<Aarch64WideningBinary> {
     if bytes.len() < 4 || first >= code.ops.len() { return .None }
     let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    if (word & 0xdf3f_fc00) is 0x4e20_2800 | 0x4e20_6800 {
+        return aarch64_pairwise_widening(p, code, first, word)
+    }
     let upper = word & 0x4000_0000 != 0
     let element_opcode = word & 0x9f00_f400
     let indexed = element_opcode is 0x0f00_2000 | 0x0f00_6000 | 0x0f00_a000
@@ -190,11 +263,7 @@ priv fn aarch64_widening_binary(
             if !matches_aarch64_lane_op(code, first, updates + i, opcode, result, [result, calculated]) { return .None }
         }
     }
-    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
-    for i in 0u64..2 {
-        let clear = gutted.pcode.Varnode { size: 8, offset: output.offset + 16 + 8 * i, ..output }
-        if !matches_aarch64_lane_op(code, first, end + i, .Copy, clear, [zero]) { return .None }
-    }
+    if !aarch64_widening_binary_clears(code, first, end, output) { return .None }
     let extend: gutted.ir.Op = if signed { .SignExtend } else { .ZeroExtend }
     .Some(Aarch64WideningBinary { left, right, output, size: size.to_u8(), extend, arithmetic, accumulation, end: (first + end).to_u32() })
 }

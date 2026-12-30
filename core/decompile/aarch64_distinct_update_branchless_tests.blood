@@ -1,0 +1,104 @@
+namespace gutted.decompile
+
+test "AArch64 distinct conditional updates preserve W X values and flags" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x1 = p.register_named("x1") ?? fail NotFound {}
+        let x2 = p.register_named("x2") ?? fail NotFound {}
+        let flags: Vec<gutted.pcode.Varnode> = []
+        for name in ["NG", "ZR", "CY", "OV"] { flags.push(p.register_named(name) ?? fail NotFound {}) }
+        for (hex, width, operation) in [
+            // csinc/csinv/csneg w0,w1,w2,ne, then the X forms.
+            ("2014821a", 4u8, 0u8), ("2010825a", 4, 1), ("2014825a", 4, 2),
+            ("2014829a", 8, 0), ("201082da", 8, 1), ("201482da", 8, 2),
+        ] {
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, 0x1000, p.default_context(0x1000), mut instruction)?
+            let raw = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut raw)
+            assert raw.ops.any({ op => op.opcode == .BranchIf })
+            let lowered = raw.clone()
+            lower_aarch64_cond_update(mut lowered, 0, p.spaces(), bytes)
+            assert !lowered.ops.any({ op => op.opcode == .BranchIf })
+            for i in 0..lowered.ops.len() { assert lowered.ops[i].address.offset == 0x1000 && lowered.ops[i].index.to_u64() == i }
+            let bodies = [move raw, move lowered]
+            let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+            let mask = gutted.ir.mask_of(width)
+            for incoming in 0u64..16 {
+                for (left, right) in [(0u64, 0u64), (0x1234_5678_aabb_ccdd, std.u64.MAX),
+                    (0x8000_0000_0000_0000, 0x8000_0000), (1, 0x8000_0000_0000_0000)] {
+                    let changed = if operation == 0 { right.wrapping_add(1) }
+                        else if operation == 1 { right ^ mask } else { 0u64.wrapping_sub(right) }
+                    let expected = (if incoming & 4 == 0 { left } else { changed }) & mask
+                    for body in bodies {
+                        e.state.set(x0, 0x5555_5555_5555_5555)?
+                        e.state.set(x1, left)?
+                        e.state.set(x2, right)?
+                        for i in 0u64..4 { e.state.set(flags[i], (incoming >> (3 - i).to_u32()) & 1)? }
+                        e.jump(p, 0x1000)
+                        assert e.run_code(p, body, 1).is_none() && e.state.get(x0) == .Some(expected)
+                        assert e.state.get(x1) == .Some(left) && e.state.get(x2) == .Some(right)
+                        for i in 0u64..4 { assert e.state.get(flags[i]) == .Some((incoming >> (3 - i).to_u32()) & 1) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 distinct conditional increment remains a linked C choice" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let offsets = aarch64_cond_compare_args(p)?
+        for (hex, width) in [
+            // cmp w3,#0; csinc w0,w1,w2,ne; ret, then the X form.
+            ("7f0000712014821ac0035fd6", 4u8), ("7f0000f12014829ac0035fd6", 8),
+        ] {
+            let raw = aarch64_cond_compare_fixture(p, hex)?
+            let f = choose_values(raw.clone(), gutted.ir.Rules.new(true)?)
+            assert !f.blocks.any({ block => block.end is .Branch { .. } })
+            let (tree, source) = aarch64_projected_extreme_tree(p, f.clone())?
+            let choice = false
+            let increment = false
+            for expression in tree.expressions {
+                if expression.form is .Choice { condition, .. } && source.addresses(expression.origin).contains(0x1004) &&
+                    source.addresses(tree.expressions[condition.index].origin).contains(0x1000) { choice = true }
+                if expression.form is .Binary { operator: .Add, left, .. } && expression.of == CType.integer(width, false) &&
+                    tree.type_of(left) == CType.integer(width, false) && source.addresses(expression.origin).contains(0x1004) { increment = true }
+            }
+            assert choice && increment
+            let mask = gutted.ir.mask_of(width)
+            for (left, right, gate) in [(0u64, std.u64.MAX, 0u64), (0x8000_0000, 1, 1),
+                (0x1_0000_0000, 0x7fff_ffff, 0x1_0000_0000)] {
+                let expected = (if gate & mask != 0 { left } else { right.wrapping_add(1) }) & mask
+                aarch64_cond_negate_display_machine(p, hex, [0, left, right, gate], expected)?
+                aarch64_cond_compare_run(raw, offsets, [0, left, right, gate], expected)
+                aarch64_cond_compare_run(f, offsets, [0, left, right, gate], expected)
+            }
+        }
+    }
+}
+
+test "AArch64 distinct conditional updates refuse aliases zero registers and damaged skips" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        for hex in ["2114829a", "2214829a", "e017829a", "20149f9a", "20e4829a", "20f4829a", "2014829a"] {
+            // Destination aliases either input; zero input; AL/NV; then a modified NE branch.
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, 0x1000, p.default_context(0x1000), mut instruction)?
+            let code = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut code)
+            if hex == "2014829a" {
+                let branch = code.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+                code.redirect(branch, 1)
+            }
+            let before = code.clone()
+            lower_aarch64_cond_update(mut code, 0, p.spaces(), bytes)
+            assert code.ops == before.ops
+            for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+        }
+    }
+}

@@ -1,0 +1,154 @@
+namespace gutted.decompile
+
+priv const CONTAINED_STACK_ENTRY: u64 = 0x1000
+priv const CONTAINED_STACK_BITS: u64 = 0x1122_3344_aabb_ccdd
+
+priv fn contained_stack_program(halfword: Option<u8>) -> (gutted.model.Program, u64) {
+    let code: Vec<u8> = [
+        0xff, 0x43, 0x00, 0xd1, // sub sp, sp, #16
+        0xe0, 0x03, 0x00, 0xf9, // str x0, [sp]
+    ]
+    if halfword is .Some(offset) {
+        code.append_copy([0xe1u8, if offset == 2 { 0x07 } else { 0x0f }, 0x00, 0x79]) // strh w1, [sp, #2 or #6]
+    }
+    let reload = CONTAINED_STACK_ENTRY + code.len()
+    code.append_copy([
+        0xe8, 0x07, 0x40, 0xb9, // ldr w8, [sp, #4]
+        0x00, 0x05, 0x08, 0x4a, // eor w0, w8, w8, lsl #1
+        0xff, 0x43, 0x00, 0x91, // add sp, sp, #16
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ])
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("elf", .Loaded)])
+    let entry = at(CONTAINED_STACK_ENTRY)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "whole", of: .Integer { size: 8, signed: false } }]
+    if halfword.is_some() { parameters.push(.{ name: "half", of: word.clone() }) }
+    says(mut program, "elf", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry), .Prototype { at: entry, prototype: .{ result: move word, parameters: move parameters } },
+    ])
+    (move program, reload)
+}
+
+priv fn contained_stack_effect(
+    f: gutted.ir.Function, op: gutted.ir.Op, instruction: u64,
+) -> Option<gutted.ir.ValueId> {
+    for block in f.blocks {
+        for effect in block.effects {
+            let item = f.values[effect.index]
+            if item.op == op && f.first_address(item.effect_origin) == .Some(instruction) { return .Some(effect) }
+        }
+    }
+    .None
+}
+
+priv fn check_contained_stack_machine(d: Decompiler, halfword: Option<u8>) fails { NotFound, SourceSelectionError } {
+    let (program, reload_at) = contained_stack_program(halfword)
+    let lens = gutted.model.Lens.new(program)
+    let spill_at = CONTAINED_STACK_ENTRY + 4
+    let overlap = halfword == .Some(6)
+    let expected = if overlap { 0x63f7_55ccu64 } else { 0x3366_55ccu64 }
+    let loaded_bits = if overlap { 0xdead_3344u64 } else { 0x1122_3344u64 }
+    for stage in [IrStage.Lift, .Optimized] {
+        let warnings: Vec<Trouble> = []
+        let f = d.at_stage(mut lens, CONTAINED_STACK_ENTRY, mut warnings, stage) ?? fail NotFound {}
+        assert warnings.is_empty() && f.faults().is_empty()
+        let first = d.convention.arguments[0]
+        let second = d.convention.arguments[1]
+        let inputs = [match input {
+            .StackPointer => 0x8000u64,
+            .Register(reg) if reg == first => CONTAINED_STACK_BITS,
+            .Register(reg) if reg == second => 0xdeadu64,
+            .Parameter(0) => CONTAINED_STACK_BITS,
+            .Parameter(1) => 0xdeadu64,
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 8
+        assert f.run(inputs, mut world, 4) == .Returned(.Some(expected))
+        assert world.trace.any({ event => event.op == .Store && event.width == 8 && event.address == 0x7ff0 &&
+            event.instruction == .Some(spill_at) && event.value.low == CONTAINED_STACK_BITS })
+        assert world.trace.any({ event => event.op == .Load && event.width == 4 && event.address == 0x7ff4 &&
+            event.instruction == .Some(reload_at) && event.value.low == loaded_bits })
+    }
+
+    let (render, warnings) = d.source_render(mut lens, CONTAINED_STACK_ENTRY).ok() ?? fail NotFound {}
+    assert warnings.is_empty()
+    let store = contained_stack_effect(render.f, .Store, spill_at) ?? fail NotFound {}
+    let value = render.f.arg(store, 1)
+    let reload = contained_stack_effect(render.f, .Load, reload_at) ?? fail NotFound {}
+    let (reverse, at) = stack_writer_load_slice(render, reload)?
+    let loaded = reverse.select(render, 0, at)? ?? fail NotFound {}
+    assert loaded.source() == SourceValue { value: reload, role: .Definition }
+    let line = reverse.line_text(render, 0)? ?? fail NotFound {}
+    let instruction = gutted.model.Address.new(reload_at)
+    assert line.spans.any({ span => span.from > at && span.at == .Some(instruction) })
+    let read = SourceStackRead { instruction: reload_at, offset: -12, width: 4 }
+    assert render.stack_read(loaded)? == .Some(read) && render.f.width(value) == 8
+    let (forward, byte) = stack_reader_value_slice(render, value)?
+    let readers = forward.stack_readers(render, 0, byte)? ?? fail NotFound {}
+    if overlap {
+        assert reverse.stack_writers(render, 0, at)?.is_none() && readers.is_empty()
+    } else {
+        let writer = reverse.stack_writer(render, 0, at)? ?? fail NotFound {}
+        assert writer.read == read && writer.instruction == spill_at && writer.stored.source().value == value
+        assert readers == [SourceStackReader { read, loaded, writers: [spill_at] }]
+    }
+}
+
+test "AArch64 source slices reach a wider spill across a disjoint halfword write" {
+    provide { std.sys.SystemFs } {
+        let processor = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(processor, linux_aarch64_call_convention(processor)?)?
+        d.keep_unused_reads = true
+        check_contained_stack_machine(d, .Some(2))?
+    }
+}
+
+test "AArch64 source slices refuse a reload pieced together after a halfword overwrite" {
+    provide { std.sys.SystemFs } {
+        let processor = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(processor, linux_aarch64_call_convention(processor)?)?
+        d.keep_unused_reads = true
+        check_contained_stack_machine(d, .Some(6))?
+    }
+}
+
+test "forward stack slices require the same bytes from wider stores on both branches" {
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, 8)
+    let flag = f.input(.Register(80), 1)
+    let whole = f.literal(8, CONTAINED_STACK_BITS, f.one_origin(0x20))
+    let start = address_in_frame(mut f, sp, -16)
+    let part = address_in_frame(mut f, sp, -12)
+    let left = f.push(.Store, 0, [start, whole], 0, f.one_origin(0x24))
+    let right = f.push(.Store, 0, [part, whole], 0, f.one_origin(0x28))
+    let read = f.push(.Load, 4, [part], 0, f.one_origin(0x30))
+    f.values[read.index].access = .PreserveRead
+    let twice = f.push(.Add, 4, [read, read], 0, f.one_origin(0x34))
+    let yes = gutted.ir.BlockId { index: 1 }
+    let no = gutted.ir.BlockId { index: 2 }
+    let tail = gutted.ir.BlockId { index: 3 }
+    f.blocks.push(.{ end: .Branch { condition: flag, yes, no } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [left], end: .Jump(tail) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [right], end: .Jump(tail) })
+    f.blocks.push(.{ before: [yes, no], effects: [read], end: .Return { value: .Some(twice) } })
+    assert f.faults().is_empty()
+    let abi = Convention { registers: .{ index: 0 }, arguments: [80], result: 0,
+        stack_pointer: 32, kept: [], popped: 8, stack_arguments: 8 }
+    let program = gutted.model.Program.new([], [])
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [0], move f, false, false, .{}, false, .None, .{}, false, true)
+    let render = source_fixture_view(move tree, move source) ?? fail NotFound {}
+    let (reverse, at) = stack_writer_load_slice(render, read)?
+    let writers = reverse.stack_writers(render, 0, at)? ?? fail NotFound {}
+    assert [writer.instruction for writer in writers] == [0x24u64, 0x28]
+    assert writers.all({ writer => writer.stored.source().value == whole && writer.read.width == 4 })
+    let (forward, byte) = stack_reader_value_slice(render, whole)?
+    let readers = forward.stack_readers(render, 0, byte)? ?? fail NotFound {}
+    assert readers.is_empty() && reverse.stack_writer(render, 0, at)?.is_none()
+    for (flag, expected) in [(0u64, 0x5577_99bau64), (1, 0x2244_6688)] {
+        let world = gutted.ir.World.new()
+        assert render.f.run([0x8000, flag], mut world, 4) == .Returned(.Some(expected))
+    }
+}

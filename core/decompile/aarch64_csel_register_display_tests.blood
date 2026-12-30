@@ -1,0 +1,106 @@
+namespace gutted.decompile
+
+test "AArch64 register CSEL lowers without a local branch and preserves aliases" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x1 = p.register_named("x1") ?? fail NotFound {}
+        let x2 = p.register_named("x2") ?? fail NotFound {}
+        let flags: Vec<gutted.pcode.Varnode> = []
+        for name in ["NG", "ZR", "CY", "OV"] { flags.push(p.register_named(name) ?? fail NotFound {}) }
+        for (hex, width, dest, less) in [
+            // csel w0,w1,w2,lt; csel x0,x1,x2,lt.
+            ("20b0821a", 4u8, x0, true), ("20b0829a", 8, x0, true),
+            // csel x1,x1,x2,eq; csel x2,x1,x2,eq.
+            ("2100829a", 8, x1, false), ("2200829a", 8, x2, false),
+        ] {
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, 0x1000, p.default_context(0x1000), mut instruction)?
+            let raw = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut raw)
+            assert raw.ops.any({ op => op.opcode == .BranchIf })
+            let lowered = raw.clone()
+            lower_aarch64_cond_update(mut lowered, 0, p.spaces(), bytes)
+            assert !lowered.ops.any({ op => op.opcode == .BranchIf })
+            for i in 0..lowered.ops.len() {
+                assert lowered.ops[i].address.offset == 0x1000 && lowered.ops[i].index.to_u64() == i
+            }
+            let bodies = [move raw, move lowered]
+            let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+            for incoming in 0u64..16 {
+                let selected = if less { (incoming & 8 != 0) != (incoming & 1 != 0) } else { incoming & 4 != 0 }
+                for (a, b) in [(0u64, std.u64.MAX), (0x1_8000_0000, 0x7fff_ffff),
+                    (0x8000_0000_0000_0000, 0x1234_5678_aabb_ccdd)] {
+                    let expected = (if selected { a } else { b }) & gutted.ir.mask_of(width)
+                    for body in bodies {
+                        e.state.set(x0, 0x5555_5555_5555_5555)?
+                        e.state.set(x1, a)?
+                        e.state.set(x2, b)?
+                        for i in 0u64..4 { e.state.set(flags[i], (incoming >> (3 - i).to_u32()) & 1)? }
+                        e.jump(p, 0x1000)
+                        assert e.run_code(p, body, 1).is_none() && e.state.get(dest) == .Some(expected)
+                        if dest != x0 { assert e.state.get(x0) == .Some(0x5555_5555_5555_5555u64) }
+                        if dest != x1 { assert e.state.get(x1) == .Some(a) }
+                        if dest != x2 { assert e.state.get(x2) == .Some(b) }
+                        for i in 0u64..4 { assert e.state.get(flags[i]) == .Some((incoming >> (3 - i).to_u32()) & 1) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 register CSEL produces a linked conditional expression" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let offsets = aarch64_cond_compare_args(p)?
+        for (hex, width) in [
+            // cmp w2,#0; csel w0,w0,w1,ne; ret.
+            ("5f0000710010811ac0035fd6", 4u8),
+            // cmp x2,#0; csel x0,x0,x1,ne; ret.
+            ("5f0000f10010819ac0035fd6", 8),
+        ] {
+            let raw = aarch64_cond_compare_fixture(p, hex)?
+            let f = choose_values(raw.clone(), gutted.ir.Rules.new(true)?)
+            assert !f.blocks.any({ block => block.end is .Branch { .. } })
+            let (tree, source) = aarch64_cond_negate_display_tree(p, f.clone(), width)?
+            let linked = false
+            for expression in tree.expressions {
+                if expression.form is .Choice { condition, .. } && source.addresses(expression.origin).contains(0x1004) &&
+                    source.addresses(tree.expressions[condition.index].origin).contains(0x1000) { linked = true }
+            }
+            assert linked && tree.write_c(source).text.contains(" ? ")
+            let mask = gutted.ir.mask_of(width)
+            for (a, b, gate) in [(0u64, std.u64.MAX, 0u64), (0x8000_0000, 7, 1),
+                (0x1_0000_0000, 0x7fff_ffff, 0x1_0000_0000), (std.u64.MAX, 3, 0)] {
+                let expected = (if gate & mask != 0 { a } else { b }) & mask
+                aarch64_cond_negate_display_machine(p, hex, [a, b, gate], expected)?
+                aarch64_cond_compare_run(raw, offsets, [a, b, gate, 0], expected)
+                aarch64_cond_compare_run(f, offsets, [a, b, gate, 0], expected)
+            }
+        }
+    }
+}
+
+test "AArch64 register CSEL refuses zero registers always conditions and damaged skips" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        for hex in ["e003811a", "1f00819a", "00e0819a", "00f0819a", "0010819a"] {
+            // Zero source; discarded destination; AL; NV; then a modified NE branch.
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, 0x1000, p.default_context(0x1000), mut instruction)?
+            let code = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut code)
+            if hex == "0010819a" {
+                let branch = code.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+                code.redirect(branch, 1)
+            }
+            let before = code.clone()
+            lower_aarch64_cond_update(mut code, 0, p.spaces(), bytes)
+            assert code.ops == before.ops
+            for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+        }
+    }
+}

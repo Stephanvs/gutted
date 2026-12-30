@@ -140,7 +140,56 @@ priv fn x87_exact_integer_arithmetic(operation: gutted.ir.Op, left: X87IntegerOp
     }
 }
 
-/// Keep floating arithmetic on integer operands whose exact result fits even the 24-bit x87 precision setting.
+@derive(Copy)
+priv enum X87ArithmeticOperand {
+    Integer(gutted.ir.ValueId)
+    Scale(u64)
+}
+
+/// A normal power of two only moves the exponent. The factor and every
+/// nonzero result must stay normal at the projected width.
+priv fn x87_exact_real_scale(
+    f: gutted.ir.Function, conversion: gutted.ir.ValueId, operation: gutted.ir.Op,
+    integer: X87IntegerOperand, size: u8,
+) -> Option<u64> {
+    if f.extended_float(conversion) != .Some(.FloatFromFloat) { return .None }
+    let widths = f.float_widths.get_view(f.values[conversion.index].number)?
+    let bytes = widths.inputs[0]
+    if widths.output != 10 || !(bytes is 4 | 8) { return .None }
+    let input = f.settled(f.arg(conversion, 0))
+    if f.width(input).to_u32() != bytes { return .None }
+    let bits = f.constant(input)?
+    let (fraction, mask) = if bytes == 4 { (23u64, 0xFFu64) } else { (52u64, 0x7FFu64) }
+    let encoded = bits >> fraction & mask
+    if encoded == 0 || encoded == mask || bits & ((1u64 << fraction) - 1) != 0 { return .None }
+    let factor = encoded.to_i64() - (mask / 2).to_i64()
+    let shift = if operation == .FloatDiv { -factor } else { factor }
+    let magnitude = std.num.max(integer.least.unsigned_abs(), integer.greatest.unsigned_abs())
+    let top = (63 - (magnitude | 1).leading_zeros()).to_i64()
+    let bias: i64 = if size == 4 { 127 } else { 1023 }
+    if factor < 1 - bias || factor > bias || shift < 1 - bias || shift + top > bias { return .None }
+    gutted.emulate.scalar_float(.FloatFromFloat, size, [bytes.to_u8()], [bits])
+}
+
+priv fn x87_arithmetic_operands(
+    f: gutted.ir.Function, conversions: [gutted.ir.ValueId; 2], left: u64,
+    operation: gutted.ir.Op, size: u8,
+) -> Option<[X87ArithmeticOperand; 2]> {
+    let integers = [x87_integer_operand(f, conversions[0]), x87_integer_operand(f, conversions[1])]
+    if integers[0] is .Some(first) && integers[1] is .Some(second) {
+        if !x87_exact_integer_arithmetic(operation, integers[left]?, integers[1 - left]?) { return .None }
+        return .Some([.Integer(first.input), .Integer(second.input)])
+    }
+    let signed = if integers[0].is_some() { 0u64 } else { 1u64 }
+    if !(operation is .FloatMult | .FloatDiv) || operation == .FloatDiv && signed != left { return .None }
+    let integer = integers[signed]?
+    let scale = x87_exact_real_scale(f, conversions[1 - signed], operation, integer, size)?
+    let operands: [X87ArithmeticOperand; 2] = if signed == 0 { [.Integer(integer.input), .Scale(scale)] }
+        else { [.Scale(scale), .Integer(integer.input)] }
+    .Some(operands)
+}
+
+/// Keep floating arithmetic whose exact result fits even the 24-bit x87 precision setting.
 priv fn nominal_x87_arithmetic(
     f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, index: u64,
     operation: gutted.ir.Op, size: u8, origin: gutted.ir.OriginId,
@@ -154,17 +203,25 @@ priv fn nominal_x87_arithmetic(
     let left = if x87_exact_storage(f, lhs, conversions[0]) { 0u64 }
         else if x87_exact_storage(f, lhs, conversions[1]) { 1u64 } else { return .None }
     if !x87_exact_storage(f, f.arg(wide, 1), conversions[1 - left]) { return .None }
-    let operands = [x87_integer_operand(f, conversions[0])?, x87_integer_operand(f, conversions[1])?]
-    if !x87_exact_integer_arithmetic(operation, operands[left], operands[1 - left]) { return .None }
+    let operands = x87_arithmetic_operands(f, conversions, left, operation, size)?
     view.blocks[at.index].effects.truncate(index - 2)
     let values: Vec<gutted.ir.ValueId> = []
     let origin = origin
     for i in 0..2u64 {
         let part = f.values[conversions[i].index].origin
         origin = view.join_origins(origin, part)
-        values.push(ordered_effect(mut view, at, .FloatFromInt, size, [operands[i].input], 0, part))
+        let value = match operands[i] {
+            .Integer(input) => {
+                let cast = ordered_effect(mut view, at, .FloatFromInt, size, [input], 0, part)
+                view.values[cast.index].effect_origin = f.values[conversions[i].index].effect_origin
+                cast
+            },
+            .Scale(bits) => view.push(.Constant, size, [], bits, part),
+        }
+        values.push(value)
     }
     let value = ordered_effect(mut view, at, operation, size, [values[left], values[1 - left]], 0, origin)
+    view.values[value.index].effect_origin = f.values[wide.index].effect_origin
     .Some((value, origin))
 }
 
@@ -245,7 +302,7 @@ priv fn x87_last_value_effect(f: gutted.ir.Function, effects: [gutted.ir.ValueId
     .None
 }
 
-/// Keep the exact computation and optional sign operation in their order.
+/// Keep the exact computation and up to two sign operations in order.
 /// Intervening and trailing memory effects stay scheduled. Availability
 /// validation checks their inputs against the projected representations.
 priv fn nominal_x87_edge(
@@ -256,17 +313,18 @@ priv fn nominal_x87_edge(
     let tail = x87_last_value_effect(f, block.effects)?
     let last = block.effects[tail]
     if !x87_exact_storage(f, returned, last, edge) { return .None }
-    let operation = f.extended_float(last)?
-    let trailing = block.effects[(tail + 1)..].to_vec()
     let origin = view.join_origins(f.values[returned.index].origin, f.values[last.index].origin)
-    let sign = operation is .FloatNegate | .FloatAbs
-    let wide_at = if sign {
-        let previous = x87_last_value_effect(f, block.effects[..tail])?
-        if x87_sign_operation(f, last).is_none() ||
-            !x87_exact_storage(f, f.arg(last, 0), block.effects[previous]) { return .None }
-        previous
-    } else { tail }
-    let between: Vec<gutted.ir.ValueId> = if sign { block.effects[(wide_at + 1)..tail].to_vec() } else { [] }
+    let wide_at = tail
+    let signs: Vec<gutted.ir.Op> = []
+    for _ in 0..2u64 {
+        let current = block.effects[wide_at]
+        let .Some(operation) = x87_sign_operation(f, current) else { break }
+        let previous = x87_last_value_effect(f, block.effects[..wide_at])?
+        if !x87_exact_storage(f, f.arg(current, 0), block.effects[previous]) { return .None }
+        signs.push(operation)
+        origin = view.join_origins(origin, f.values[current.index].origin)
+        wide_at = previous
+    }
     let wide = block.effects[wide_at]
     let wide_origin = f.values[wide.index].origin
     origin = view.join_origins(origin, wide_origin)
@@ -280,28 +338,30 @@ priv fn nominal_x87_edge(
         let (input, from_integer) = x87_nominal_input(f, wide, size)?
         view.blocks[at.index].effects.truncate(wide_at)
         if from_integer && f.constant(input) is .Some(bits) {
-            let exact = gutted.emulate.scalar_float(.FloatFromInt, size, [f.width(input)], [bits])?
+            let literal = gutted.emulate.scalar_float(.FloatFromInt, size, [f.width(input)], [bits])?
             let sign_bit = gutted.ir.sign_of(size)
-            let literal = match operation {
-                .FloatNegate => exact ^ sign_bit,
-                .FloatAbs => exact & ~sign_bit,
-                _ => exact,
+            for i in 0..signs.len() {
+                literal = if signs[signs.len() - 1 - i] == .FloatNegate { literal ^ sign_bit } else { literal & ~sign_bit }
             }
-            view.blocks[at.index].effects.append_copy(between)
-            view.blocks[at.index].effects.append_copy(trailing)
+            for effect in block.effects[(wide_at + 1)..] {
+                if f.op(effect) is .Load | .Store { view.blocks[at.index].effects.push(effect) }
+            }
             return .Some((view.push(.Constant, size, [], literal, origin), origin))
         }
         if from_integer {
-            ordered_effect(mut view, at, .FloatFromInt, size, [input], 0, if sign { wide_origin } else { origin })
+            ordered_effect(mut view, at, .FloatFromInt, size, [input], 0, if signs.is_empty() { origin } else { wide_origin })
         } else { input }
     }
-    view.blocks[at.index].effects.append_copy(between)
-    let value = if sign {
-        let signed = ordered_effect(mut view, at, operation, size, [nominal], 0, origin)
-        view.values[signed.index].effect_origin = f.values[last.index].effect_origin
-        signed
-    } else { nominal }
-    view.blocks[at.index].effects.append_copy(trailing)
+    let value = nominal
+    for effect in block.effects[(wide_at + 1)..] {
+        if f.op(effect) is .Load | .Store {
+            view.blocks[at.index].effects.push(effect)
+        } else {
+            let operation = x87_sign_operation(f, effect)?
+            value = ordered_effect(mut view, at, operation, size, [value], 0, origin)
+            view.values[value.index].effect_origin = f.values[effect.index].effect_origin
+        }
+    }
     .Some((value, origin))
 }
 

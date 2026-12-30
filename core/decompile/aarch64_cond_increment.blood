@@ -10,6 +10,10 @@ priv fn lower_aarch64_cond_update(
 ) {
     if bytes.len() < 4 { return }
     let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    if word & 0x7fe0_0c00 == 0x1a80_0000 {
+        lower_aarch64_cond_select(mut code, first, spaces, word)
+        return
+    }
     let update: Aarch64ConditionalUpdate = match word & 0x7fe0_0c00 {
         0x1a80_0400 => .Increment,
         0x5a80_0000 => .Invert,
@@ -17,8 +21,15 @@ priv fn lower_aarch64_cond_update(
         _ => return,
     }
     let source_field = (word >> 5) & 31
-    if source_field == 31 || source_field != ((word >> 16) & 31) ||
-        ((word >> 12) & 15) >= 14 || (word & 31) == 31 { return }
+    let other_field = (word >> 16) & 31
+    let dest_field = word & 31
+    if source_field != other_field && source_field != 31 && other_field != 31 && dest_field != 31 &&
+        dest_field != source_field && dest_field != other_field && ((word >> 12) & 15) < 14 {
+        lower_aarch64_cond_select(mut code, first, spaces, word)
+        return
+    }
+    if source_field == 31 || source_field != other_field ||
+        ((word >> 12) & 15) >= 14 || dest_field == 31 { return }
 
     // CNEG writes the negation first and skips the plain copy when the condition holds.
     // CINC and CINV write the plain value first and skip the update on the opposite edge.
@@ -88,4 +99,90 @@ priv fn lower_aarch64_cond_update(
     code.push(.IntXor, address, index + 3, .Some(result), [input, scratch])
     if negate { code.push(.IntSub, address, index + 4, .Some(result), [result, scratch]) }
     if width == 4 { code.push(store, address, (code.ops.len() - first).to_u32(), .Some(dest), [result]) }
+}
+
+
+/// Lower a register select to a full-width Boolean mask without writing either source early.
+priv fn lower_aarch64_cond_select(mut code: gutted.pcode.Code, first: u64, spaces: [gutted.pcode.Space], word: u32) {
+    if ((word >> 5) & 31) == 31 || ((word >> 16) & 31) == 31 ||
+        (word & 31) == 31 || ((word >> 12) & 15) >= 14 { return }
+    let end = code.ops.len()
+    if first >= end || end - first < 4 || end - first > std.u32.MAX.to_u64() - 8 { return }
+    let start = end - 4
+    let address = code.ops[start].address
+    for i in first..end {
+        let op = code.ops[i]
+        if op.address != address || op.index.to_u64() != i - first { return }
+        if i < start {
+            let out = op.output ?? return
+            if !(op.opcode is .BoolNot | .BoolAnd | .BoolOr | .IntEqual | .IntNotEqual) ||
+                out.space.index >= spaces.len() || spaces[out.space.index].kind != .Unique { return }
+        }
+    }
+    let plain = code.ops[start]
+    let branch = code.ops[start + 1]
+    let alternate = code.ops[start + 2]
+    let write = code.ops[start + 3]
+    let scratch = plain.output ?? return
+    let dest = write.output ?? return
+    let yes = code.inputs(plain)
+    let no = code.inputs(alternate)
+    let jump = code.inputs(branch)
+    let width: u32 = if word & 0x8000_0000 == 0 { 4 } else { 8 }
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 1 }
+    let one = gutted.pcode.Varnode { offset: 1, size: width, ..zero }
+    let distance = gutted.pcode.Varnode { offset: 2, size: 4, ..zero }
+    let store: gutted.pcode.Opcode = if width == 4 { .IntZeroExtend } else { .Copy }
+    let operation: gutted.pcode.Opcode = match word & 0x7fe0_0c00 {
+        0x1a80_0000 => .Copy, 0x1a80_0400 => .IntAdd,
+        0x5a80_0000 => .IntNot, 0x5a80_0400 => .IntNegate, _ => return,
+    }
+    let count = if operation is .IntAdd { 2u64 } else { 1u64 }
+    if plain.opcode != .Copy || yes.len() != 1 || no.len() != count || yes[0].size != width || no[0].size != width ||
+        yes[0].space.index >= spaces.len() || spaces[yes[0].space.index].kind != .Register || no[0].space != yes[0].space ||
+        scratch.size != width || scratch.space.index >= spaces.len() || spaces[scratch.space.index].kind != .Unique ||
+        branch.opcode != .BranchIf || branch.output.is_some() || jump.len() != 2 || jump[0] != distance || jump[1].size != 1 ||
+        alternate.opcode != operation || alternate.output != .Some(scratch) || write.opcode != store || dest.size != 8 ||
+        dest.space != yes[0].space || code.inputs(write) != [scratch] { return }
+    if operation is .IntAdd && no[1] != one { return }
+    let condition = jump[1]
+    if condition.space == scratch.space && condition.offset >= scratch.offset &&
+        condition.offset - scratch.offset < width.to_u64() { return }
+    let left = yes[0]
+    let right = no[0]
+    // Sleigh unique locations are instruction-local. Reserve a disjoint temporary for the mask.
+    let next = 0u64
+    for i in first..end {
+        let op = code.ops[i]
+        if op.output is .Some(value) && value.space == scratch.space {
+            if value.offset > std.u64.MAX - value.size.to_u64() { return }
+            next = std.num.max(next, value.offset + value.size.to_u64())
+        }
+        for value in code.inputs(op) {
+            if value.space == scratch.space {
+                if value.offset > std.u64.MAX - value.size.to_u64() { return }
+                next = std.num.max(next, value.offset + value.size.to_u64())
+            }
+        }
+    }
+    let needed = if operation is .Copy { width.to_u64() } else { 2 * width.to_u64() }
+    if next > std.u64.MAX - needed { return }
+    let mask = gutted.pcode.Varnode { offset: next, ..scratch }
+    let changed = gutted.pcode.Varnode { offset: next + width.to_u64(), ..scratch }
+    let flag = gutted.pcode.Varnode { size: 1, ..mask }
+    let index = (start - first).to_u32()
+    code.truncate(start)
+    code.push(.IntNotEqual, address, index, .Some(flag), [condition, zero])
+    code.push(.IntZeroExtend, address, index + 1, .Some(mask), [flag])
+    code.push(.IntNegate, address, index + 2, .Some(mask), [mask])
+    let selected = if operation is .Copy { right } else { changed }
+    if operation is .IntAdd {
+        code.push(operation, address, (code.ops.len() - first).to_u32(), .Some(changed), [right, one])
+    } else if operation is .IntNot | .IntNegate {
+        code.push(operation, address, (code.ops.len() - first).to_u32(), .Some(changed), [right])
+    }
+    code.push(.IntXor, address, (code.ops.len() - first).to_u32(), .Some(scratch), [left, selected])
+    code.push(.IntAnd, address, (code.ops.len() - first).to_u32(), .Some(scratch), [scratch, mask])
+    code.push(.IntXor, address, (code.ops.len() - first).to_u32(), .Some(scratch), [selected, scratch])
+    code.push(store, address, (code.ops.len() - first).to_u32(), .Some(dest), [scratch])
 }

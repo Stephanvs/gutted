@@ -16,7 +16,7 @@ priv fn windows_arm64_printf_at(mut lens: gutted.model.Lens, abi: Convention, at
 }
 
 /// Validate the supported CRT subset and record types for exact scalar forwarding.
-priv fn windows_arm64_printf_forwarded_types(text: str) -> Option<Vec<Option<gutted.model.Type>>> {
+priv fn windows_arm64_printf_forwarded_types(text: str, word_size: u8) -> Option<Vec<Option<gutted.model.Type>>> {
     let types: Vec<Option<gutted.model.Type>> = []
     let at = 0u64
     while at < text.len() {
@@ -42,7 +42,8 @@ priv fn windows_arm64_printf_forwarded_types(text: str) -> Option<Vec<Option<gut
             }
         }
         let length = format_length(text, mut at)
-        if at == text.len() || !(length is .Plain | .Char | .Short | .Long | .LongLong) { return .None }
+        if at == text.len() ||
+            !(length is .Plain | .Char | .Short | .Long | .LongLong | .Size | .PointerDifference | .Maximum) { return .None }
         let kind = text.byte(at)
         let integer = kind is 'd' | 'i' | 'u' | 'o' | 'x' | 'X'
         if !integer && (length != .Plain || !(kind is 's' | 'p' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G')) { return .None }
@@ -51,7 +52,8 @@ priv fn windows_arm64_printf_forwarded_types(text: str) -> Option<Vec<Option<gut
             .Char => 1,
             .Short => 2,
             .Plain => 4,
-            .LongLong => 8,
+            .LongLong | .Maximum => 8,
+            .Size | .PointerDifference => word_size,
             _ => 0,
         }
         let stated: Option<gutted.model.Type> = if kind == 'p' { .Some(.Pointer(.Void)) }
@@ -78,16 +80,40 @@ priv fn windows_arm64_printf_payload_bits(
     .None
 }
 
-/// Register copies can disappear in the lift. Require the bits consumed by
-/// the call to reach a declared fixed input through lossless casts.
+/// Collect the declared input places supplying each arm of a conditional payload.
+priv fn windows_arm64_printf_forwarded_places(
+    f: gutted.ir.Function, input: gutted.ir.ValueId, width: u8,
+) -> Option<Vec<gutted.ir.Input>> {
+    let pending: Vec<gutted.ir.ValueId> = [input]
+    let places: Vec<gutted.ir.Input> = []
+    let remaining = 16u64
+    while pending.try_pop() is .Some(item) {
+        if remaining == 0 { return .None }
+        remaining -= 1
+        let value = windows_arm64_printf_payload_bits(f, item, width)?
+        let op = f.op(value)
+        if op is .Phi | .Select {
+            let args = f.args(value)
+            let first = if op == .Select { 1u64 } else { 0u64 }
+            if args.len() <= first || pending.len() + args.len() - first > remaining { return .None }
+            if op == .Select && (args.len() != 3 || f.width(args[0]) != 1) { return .None }
+            for arg in args[first..] { pending.push(arg) }
+            continue
+        }
+        if op != .Input { return .None }
+        let place = f.inputs[f.values[value.index].number]
+        if !(place is .Register(_) | .Stack(_)) { return .None }
+        if !places.contains(place) { places.push(place) }
+    }
+    .Some(move places)
+}
+
+/// Require each source of the consumed bits to have the same declared fixed type.
 priv fn windows_arm64_printf_forwarded_type(
     mut lens: gutted.model.Lens, abi: Convention, f: gutted.ir.Function, input: gutted.ir.ValueId, width: u8,
     require_void_pointer: bool = false,
 ) -> Option<gutted.model.Type> {
-    let value = windows_arm64_printf_payload_bits(f, input, width)?
-    if f.op(value) != .Input { return .None }
-    let place = f.inputs[f.values[value.index].number]
-    if !(place is .Register(_) | .Stack(_)) { return .None }
+    let places = windows_arm64_printf_forwarded_places(f, input, width)?
     let entry = gutted.model.Address.new(f.address)
     let (known, strength) = lens.prototype_declaration_at(entry) ?? return .None
     if !authoritative_declaration(strength) || known.variadic || known.parameters.len() > MOST_PARAMETERS { return .None }
@@ -97,15 +123,21 @@ priv fn windows_arm64_printf_forwarded_type(
     } else { [] }
     let known = resolve_prototype(mut lens, move known, true)
     let .Ok(bound) = bind_signature(abi, known) else { return .None }
-    let at = bound.arguments.find_index({ item => item == (place, width) })?
-    if require_void_pointer && !void_pointers[at] { return .None }
-    if place is .Stack(offset) {
-        // Stack promotion supplies an input only when the load can leave memory.
-        // Match the exact, nonvolatile entry payload rather than slot padding.
-        let payloads = declared_stack_payloads(mut lens, abi, known, bound)
-        if !payloads.any({ part => part.offset == offset && part.width == width && !part.volatile }) { return .None }
+    let payloads = if places.any({ place => place is .Stack(_) }) {
+        declared_stack_payloads(mut lens, abi, known, bound)
+    } else { [] }
+    let first: Option<u64> = .None
+    for place in places {
+        let at = bound.arguments.find_index({ item => item == (place, width) })?
+        if require_void_pointer && !void_pointers[at] { return .None }
+        // Promoted stack inputs must match a whole, nonvolatile entry payload.
+        if place is .Stack(offset) &&
+            !payloads.any({ part => part.offset == offset && part.width == width && !part.volatile }) { return .None }
+        if first is .Some(reference) {
+            if known.parameters[at].of != known.parameters[reference].of { return .None }
+        } else { first = .Some(at) }
     }
-    .Some(known.parameters[at].of.clone())
+    .Some(known.parameters[first?].of.clone())
 }
 
 /// Identify the declared byte or short whose executed extension supplies a C int.
@@ -156,8 +188,8 @@ priv fn windows_arm64_printf_layout(
     if args.is_empty() { return .None }
     let address = f.constant(args[0])?
     let text = text_at(mut lens, address)?
-    let forwarded_types = windows_arm64_printf_forwarded_types(text)?
-    let format = conversions(text, abi.long_size)
+    let forwarded_types = windows_arm64_printf_forwarded_types(text, abi.word_size)?
+    let format = conversions(text, abi.long_size, false, abi.word_size)
     if !format.understood || format.widths.len() != forwarded_types.len() ||
         format.widths.len() >= abi.arguments.len() || args.len() <= format.widths.len() { return .None }
     let layout = VariadicLayout {}

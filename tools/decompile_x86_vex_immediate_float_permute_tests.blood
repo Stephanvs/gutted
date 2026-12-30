@@ -1,0 +1,101 @@
+namespace gutted.tools.decompile
+
+test "x86 immediate VEX floating permutes preserve lane bits and an overlapping m128 read" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        d.keep_unused_reads = true
+        let e = gutted.emulate.Emulator.new(p, .{})
+        let ymm0 = p.register_named("YMM0") ?? fail NotFound {}
+        let ymm1 = p.register_named("YMM1") ?? fail NotFound {}
+        let rsi = p.register_named("RSI") ?? fail NotFound {}
+        let ram = p.code_space()
+        let (entry, source) = (0x1000u64, 0x3008u64)
+        let data = [0x8000_0000_7fc0_1234u64, 0x7ff8_beef_0000_0000, 0xfff8_0000_0123_4567, 0x0000_0001_89ab_cdef]
+        let cases: [([u8], u64, bool, [u64; 4]); 6] = [
+            (b"\xc4\xe3\x79\x05\xc0\xfd", ymm0.offset, false, [data[1], data[0], 0u64, 0u64]),
+            (b"\xc4\xe3\x7d\x05\xc0\x06", ymm0.offset, false, [data[0], data[1], data[3], data[2]]),
+            (b"\xc4\xe3\x79\x04\xc1\x1b", ymm1.offset, false, [0x0000_0000_7ff8_beefu64, 0x7fc0_1234_8000_0000u64, 0u64, 0u64]),
+            (b"\xc4\xe3\x7d\x04\xc0\x1b", ymm0.offset, false, [0x0000_0000_7ff8_beefu64, 0x7fc0_1234_8000_0000u64,
+                0x89ab_cdef_0000_0001u64, 0x0123_4567_fff8_0000u64]),
+            (b"\xc4\xe3\xfd\x01\xc0\x1b", ymm0.offset, false, [data[3], data[2], data[1], data[0]]),
+            (b"\xc4\xe3\x79\x05\x46\x08\x01", ymm0.offset, true, [data[1], data[0], 0u64, 0u64]),
+        ]
+        e.state.set(rsi, source - 8)?
+        for (instruction, input, memory, expected) in cases {
+            let registers: Vec<(u64, u64)> = []
+            for i in 0u64..8 { e.state.set(.{ offset: ymm0.offset + 8 * i, size: 8, ..ymm0 }, std.u64.MAX)? }
+            if memory {
+                for i in 0u64..2 { e.state.set(.{ space: ram, offset: source + 8 * i, size: 8 }, data[i])? }
+            } else {
+                for i in 0u64..4 {
+                    let offset = input + 8 * i
+                    registers.push((offset, data[i]))
+                    e.state.set(.{ offset, size: 8, ..ymm0 }, data[i])?
+                }
+            }
+            e.state.write(.{ space: ram, offset: entry, size: instruction.len().to_u32() }, instruction)?
+            e.jump(p, entry)
+            assert e.run(p, 1) == .Limit
+            for i in 0u64..8 {
+                let word = if i < 4 { expected[i] } else { 0u64 }
+                assert e.state.get(.{ offset: ymm0.offset + 8 * i, size: 8, ..ymm0 }) == .Some(word)
+            }
+
+            let bytes = instruction.to_vec()
+            bytes.append_copy([
+                0xf3, 0x0f, 0x7f, 0x07,                    // movdqu [rdi],xmm0
+                0xc4, 0xe3, 0x7d, 0x19, 0x47, 0x10, 0x01,  // vextractf128 [rdi+16],ymm0,1
+                0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,        // movq rax,xmm0 and ret
+            ])
+            let byte = gutted.model.Type.Integer { signed: false, size: 1 }
+            let program = wide_x86_fragment(move bytes, .{
+                result: .Integer { signed: false, size: 8 },
+                parameters: [.{ name: "out", of: .Pointer(byte.clone()) }, .{ name: "source", of: .Pointer(.Volatile(move byte)) }],
+            })
+            let out = if memory { source + 8 } else { 0x4000u64 }
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), entry, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                let world = gutted.ir.World.new()
+                world.trace_limit = 8
+                for i in 0u64..4 { world.store(out + 8 * i, 8, std.u64.MAX) }
+                if memory {
+                    for i in 0u64..2 { world.store(source + 8 * i, 8, data[i]) }
+                }
+                let inputs = x86_vector_fixture_inputs(f, d.convention, [out, source - 8], registers)
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                for i in 0u64..4 { assert world.load(out + 8 * i, 8) == expected[i] }
+                let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(entry)]
+                assert !world.trace_overflow
+                if memory {
+                    assert reads.len() == 1 && reads[0].address == source && reads[0].width == 16 && reads[0].access == .Volatile
+                    assert reads[0].value == gutted.ir.Word { low: data[0], high: data[1] }
+                    assert world.trace.len() > 1 && world.trace[0] == reads[0] && world.trace[1].op == .Store
+                } else { assert reads.is_empty() }
+            }
+        }
+    }
+}
+
+test "x86 VPERMILPD renders the scalar selected from the aliased upper lane" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let word = gutted.model.Type.Integer { signed: false, size: 8 }
+        let program = wide_x86_fragment([
+            0x66, 0x48, 0x0f, 0x6e, 0xc7,        // movq xmm0,rdi
+            0x66, 0x48, 0x0f, 0x6e, 0xce,        // movq xmm1,rsi
+            0x66, 0x0f, 0x6c, 0xc1,              // punpcklqdq xmm0,xmm1
+            0xc4, 0xe3, 0x79, 0x05, 0xc0, 0x01,  // vpermilpd xmm0,xmm0,1
+            0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,  // movq rax,xmm0 and ret
+        ], .{
+            result: word.clone(),
+            parameters: [.{ name: "first", of: word.clone() }, .{ name: "second", of: move word }],
+        })
+        let got = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert got.troubles.is_empty() && got.text.text.contains("return second;")
+    }
+}

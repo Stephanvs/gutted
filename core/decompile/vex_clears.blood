@@ -107,10 +107,49 @@ priv fn x86_vector_register(p: gutted.processors.Processor, value: gutted.pcode.
     name.starts_with(prefix) && p.register_named(name) == .Some(value)
 }
 
+/// Lower a register byte shift whose decoder writes directly to XMM or YMM.
+priv fn lower_x86_vex_byte_shift(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64) {
+    let shift = code.ops[first]
+    if shift.opcode != .CallOther || shift.index != 0 { return }
+    let args = code.inputs(shift)
+    if args.len() != 3 || args[0].space != gutted.pcode.CONSTANT || args[0].size != 4 { return }
+    let name = p.user_operation(args[0].offset) ?? return
+    let (operation, width, prefix): (gutted.pcode.Opcode, u32, str) = match name {
+        "vpslldq_avx" => (.IntLeft, 16, "XMM"),
+        "vpsrldq_avx" => (.IntRight, 16, "XMM"),
+        "vpslldq_avx2" => (.IntLeft, 32, "YMM"),
+        "vpsrldq_avx2" => (.IntRight, 32, "YMM"),
+        _ => return,
+    }
+    let input = args[1]
+    let control = args[2]
+    let dest = shift.output ?? return
+    let out = gutted.pcode.Varnode { size: 64, ..dest }
+    if control.space != gutted.pcode.CONSTANT || control.size != 1 || control.offset > 0xff ||
+        input.size != width || input.space != dest.space || !x86_vector_register(p, input, prefix) ||
+        dest.size != width || !x86_vector_register(p, dest, prefix) || !x86_vector_register(p, out, "ZMM") { return }
+
+    code.truncate(first)
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 16, offset: 0 }
+    let groups = width.to_u64() / 16
+    for i in 0u64..groups {
+        // Each 128-bit half is read before that half is overwritten.
+        let from = gutted.pcode.Varnode { offset: input.offset + 16 * i, size: 16, ..input }
+        let to = gutted.pcode.Varnode { offset: out.offset + 16 * i, size: 16, ..out }
+        if control.offset >= 16 { code.push(.Copy, shift.address, i.to_u32(), .Some(to), [zero]) }
+        else { code.push(operation, shift.address, i.to_u32(), .Some(to), [from, .{ offset: 8 * control.offset, ..control }]) }
+    }
+    clear_x86_vector_words(mut code, out, shift.address, width.to_u64() / 8, groups.to_u32())
+}
+
 /// Lower immediate VEX vector selections and byte alignment from complete decoded operands.
 priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64) {
     let end = code.ops.len()
-    if first >= end || end - first < 2 { return }
+    if first >= end { return }
+    if end - first == 1 {
+        lower_x86_vex_byte_shift(p, mut code, first)
+        return
+    }
     let at = end - 2
     let shuffle = code.ops[at]
     let extension = code.ops[at + 1]
@@ -121,6 +160,7 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
     let blend = name is "vpblendw_avx" | "vpblendw_avx2" | "vpblendd_avx2"
     let half_permute = name is "vperm2i128_avx2" | "vperm2f128_avx"
     let align = name is "vpalignr_avx" | "vpalignr_avx2"
+    let per_half_qwords = name == "vpermilpd_avx"
     let binary = blend || half_permute || align
     if args.len() != (if binary { 4u64 } else { 3u64 }) { return }
     let (width, element, base): (u32, u64, u64) = match name {
@@ -130,7 +170,9 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
         "vpshufd_avx2" => (32, 4, 0),
         "vpshuflw_avx2" => (32, 2, 0),
         "vpshufhw_avx2" => (32, 2, 8),
-        "vpermq_avx2" => (32, 8, 0),
+        "vpermq_avx2" | "vpermpd_avx2" => (32, 8, 0),
+        "vpermilps_avx" if args[1].size is 16 | 32 => (args[1].size, 4, 0),
+        "vpermilpd_avx" if args[1].size is 16 | 32 => (args[1].size, 8, 0),
         "vperm2i128_avx2" | "vperm2f128_avx" => (32, 16, 0),
         "vpblendw_avx" => (16, 2, 0),
         "vpblendw_avx2" => (32, 2, 0),
@@ -189,7 +231,7 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
         return
     }
     let snapshot = kind == .Memory || !blend && !align && source.space == out.space && source.offset == out.offset
-    let group_width = if element == 8 { 32u64 } else { 16u64 }
+    let group_width = if element == 8 && !per_half_qwords { 32u64 } else { 16u64 }
     for group in 0u64..width.to_u64() / group_width {
         let offset = group_width * group
         let from_lane = gutted.pcode.Varnode { offset: source.offset + offset, size: group_width.to_u32(), ..source }
@@ -230,8 +272,11 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
             }
             continue
         }
-        for i in 0u64..4 {
-            let selected = x86_immediate_shuffle_lane(control.offset, i)
+        let lanes = if per_half_qwords { 2u64 } else { 4u64 }
+        for i in 0u64..lanes {
+            // VPERMILPD uses one selector bit per destination and indexes within each half.
+            let selected = if per_half_qwords { control.offset >> (group * lanes + i) & 1 }
+                else { x86_immediate_shuffle_lane(control.offset, i) }
             let from = gutted.pcode.Varnode { offset: input.offset + base + element * selected, size: element.to_u32(), ..input }
             let to = gutted.pcode.Varnode { offset: dest + base + element * i, size: element.to_u32(), ..out }
             code.push(.Copy, shuffle.address, index, .Some(to), [from])

@@ -1,0 +1,97 @@
+namespace gutted.decompile
+
+test "legacy SSSE3 sign source links lane shapes and destructive operands" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let address = X86_RIGHT_ENTRY
+        let cases: [([u8], str, u8); 3] = [
+            (b"\x66\x0f\x38\x08\xc2", "XMM0 = _mm_sign_epi8(XMM0, XMM2);", 1u8),
+            (b"\x66\x0f\x38\x09\xc0", "XMM0 = _mm_sign_epi16(XMM0, XMM0);", 2u8),
+            (b"\x66\x0f\x38\x0a\x06", "XMM0 = _mm_sign_epi32(XMM0, _mm_load_si128((const __m128i *)RSI));", 4u8),
+        ]
+        for (opcode, expected, lane) in cases {
+            let view = x86_sse2_saturating_intrinsic(p, opcode, address) ?? fail NotFound {}
+            assert view.text.text == expected && view.at.offset == address
+            assert view.destination.register == view.left.register
+            assert view.left.lane == CType.integer(lane, true) && view.left.lanes == 16 / lane
+            assert view.destination.lane == CType.integer(lane, true)
+            let origin = gutted.model.Address.new(address)
+            let spans = view.text.spans_for(origin)
+            assert spans[1].ink == .Name && spans[1].at == .Some(origin)
+            let dest = view.text.span_at(view.destination.bytes.from) ?? fail NotFound {}
+            assert dest.at == .Some(origin) && dest.to == view.destination.bytes.to
+            match view.right {
+                .Register(source) => {
+                    assert source.lane == CType.integer(lane, true) && source.lanes == 16 / lane
+                    if lane == 2 { assert source.register == view.left.register }
+                    let span = view.text.span_at(source.bytes.from) ?? fail NotFound {}
+                    assert span.at == .Some(origin) && span.to == source.bytes.to
+                },
+                .Memory(source) => {
+                    assert lane == 4 && source.width == 16 && source.lane == CType.integer(4, true)
+                    assert source.base == (p.register_named("RSI") ?? fail NotFound {})
+                    let span = view.text.span_at(source.bytes.from) ?? fail NotFound {}
+                    assert span.at == .Some(origin) && span.to == source.bytes.to
+                },
+            }
+        }
+    }
+}
+
+test "legacy SSSE3 sign source refuses unary and unsupported forms" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let rejected: [[u8]; 6] = [
+            b"\x66\x0f\x38\x1c\xc2", // PABSB uses only its explicit source
+            b"\x0f\x38\x08\xc2", // MMX
+            b"\xc4\xe2\x79\x08\xc2", // VEX
+            b"\x66\x0f\x38\x08\x46\x10", // displaced memory
+            b"\x66\x0f\x38\x08", // incomplete
+            b"\x66\x0f\x38\x08\xc2\x90", // trailing byte
+        ]
+        for opcode in rejected { assert x86_sse2_saturating_intrinsic(p, opcode, X86_RIGHT_ENTRY).is_none() }
+    }
+}
+
+test "legacy SSSE3 sign preserves zero negative minimum and aliases" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let pointer = 0x8000u64
+        let output = 0xa003u64
+        let cases: [([u8], u64, u64, u64, u64, u64, u64, bool); 2] = [
+            (b"\x66\x0f\x38\x0a\x06", 0x8000_0000_0000_0005u64, 0x7fff_ffff_ffff_fffeu64, 0xffff_ffff_0000_0000u64, 0x0000_0001_8000_0000u64, 0x8000_0000_0000_0000u64, 0x7fff_ffff_0000_0002u64, true),
+            (b"\x66\x0f\x38\x09\xc0", 0x8000_ffff_0000_0002u64, 0x0000_8001_ffff_7fffu64, 0u64, 0u64, 0x8000_0001_0000_0002u64, 0x0000_7fff_0001_7fffu64, false),
+        ]
+        for (opcode, low, high, mem_low, mem_high, expected_low, expected_high, memory) in cases {
+            let address = X86_RIGHT_ENTRY + X86_UNSIGNED_PACK_PREFIX.len()
+            assert x86_sse2_saturating_intrinsic(p, opcode, address).is_some()
+            let program = x86_unsigned_pack_fixture(opcode, opcode)
+            for stage in [IrStage.Lift, .Optimized] {
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, stage) ?? fail NotFound {}
+                assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => low, .Parameter(1) => pointer, .Parameter(2) => output, .Parameter(3) => high,
+                    .Register(offset) if offset == d.convention.arguments[0] => low,
+                    .Register(offset) if offset == d.convention.arguments[1] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[2] => output,
+                    .Register(offset) if offset == d.convention.arguments[3] => high,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(pointer, 8, mem_low)
+                world.store(pointer + 8, 8, mem_high)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected_low))
+                assert world.load(output, 8) == expected_low && world.load(output + 8, 8) == expected_high
+                assert !world.trace_overflow
+                let reads = [event for event in world.trace if event.op is .Load && event.address == pointer]
+                assert reads.len() == if memory { 1 } else { 0 }
+                if memory { assert reads[0].width == 16 }
+                let writes = [event for event in world.trace if event.op is .Store && event.address == output]
+                assert writes.len() == 1 && writes[0].width == 16
+            }
+        }
+    }
+}

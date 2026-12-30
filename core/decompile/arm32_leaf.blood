@@ -100,6 +100,7 @@ priv fn arm32_call_arguments_proved(
             for i in 0..bound.arguments.len() {
                 let (place, width) = bound.arguments[i]
                 let extension = bound.extensions.lookup(i)
+                if place is .Register(_) && width == 8 && f.width(args[i]) != width { return false }
                 if place is .Register(_) && extension is .Some(kind) {
                     // The raw call reads the low payload from the full ABI lane.
                     let payload = f.settled(args[i])
@@ -392,10 +393,11 @@ priv fn arm32_private_leaf(
     let separate_a32_returns = guarded && guarded_a32_scalar && bound.result_extension.is_some()
     if guarded && !(prototype is .Integer || thumb && bound.result_extension.is_some() ||
         guarded_a32_scalar || guarded_pair || pointer_choice) { return .None }
-    let frame: Option<(u32, Map<u64, (u32, gutted.pcode.Varnode)>)> = if a32_forward_jumps {
+    let frame: Option<ArmA32LeafFrame> = if a32_forward_jumps {
         arm_a32_leaf_saved_frame(mut lens, p, listing, target, final_instruction.address)
     } else { .None }
-    let (saved, frame_returns) = frame ?? (0u32, Map.new())
+    let frame = frame ?? ArmA32LeafFrame {}
+    let saved = frame.saved
     let literals: Map<u64, (u64, u8)> = Map.new()
     if !thumb && !guarded && prototype is .Integer {
         for item in listing.instructions {
@@ -408,7 +410,7 @@ priv fn arm32_private_leaf(
         }
     }
     let early_end = 0u32
-    let a32_exit_count = std.num.max(1u64, frame_returns.len())
+    let a32_exit_count = std.num.max(1u64, frame.returns.len())
     for i in 0..listing.code.ops.len().to_u32() {
         if i < early_end { continue }
         let op = listing.code.ops[i]
@@ -424,11 +426,13 @@ priv fn arm32_private_leaf(
             continue
         }
         let frame_save = saved != 0 && op.address.offset == target
-        let frame_return = frame_returns.lookup(op.address.offset)
+        let frame_return = frame.returns.lookup(op.address.offset)
+        let split_restore = frame.split_restore == .Some(op.address.offset)
+        let frame_restore = frame_return.is_some() || split_restore
         let terminal = if frame_return is .Some((last, _)) { last } else { end }
         // Every admitted guarded load reads the frame built by the entry push.
         if op.opcode == .Store && (pointer || guarded && !frame_save) ||
-            op.opcode == .Load && guarded && frame_return.is_none() { return .None }
+            op.opcode == .Load && guarded && !frame_restore { return .None }
         if op.opcode == .BranchIf {
             // A decoded IT slot already proved its single skip-to-next branch.
             let valid = if thumb {
@@ -447,10 +451,11 @@ priv fn arm32_private_leaf(
         if !arm32_leaf_opcode(op.opcode, i == terminal - 2, i == terminal) { return .None }
         if op.output is .Some(output) {
             if !arm32_leaf_varnode(p, output) { return .None }
-            let raw_return = op.opcode == .Load && frame_return is .Some((_, source)) && output == source
+            let raw_return = op.opcode == .Load && (frame_return is .Some((_, source)) && output == source ||
+                split_restore && output.space == abi.registers && output.size == 4 && abi.link_register == .Some(output.offset))
             if guarded && !raw_return && i != terminal - 1 && output.space == abi.registers &&
                 !arm32_predicated_leaf_register(output) &&
-                !arm_a32_leaf_frame_register(abi, output, saved, frame_save, frame_return.is_some()) { return .None }
+                !arm_a32_leaf_frame_register(abi, output, saved, frame_save, frame_restore) { return .None }
         }
         for input in listing.code.inputs(op) {
             // The decoder can copy or zero-extend an absolute memory operand.
@@ -461,7 +466,7 @@ priv fn arm32_private_leaf(
             }
             if guarded && (i < terminal - 4 || i > terminal) && input.space == abi.registers &&
                 !arm32_predicated_leaf_register(input) &&
-                !arm_a32_leaf_frame_register(abi, input, saved, frame_save, frame_return.is_some()) { return .None }
+                !arm_a32_leaf_frame_register(abi, input, saved, frame_save, frame_restore) { return .None }
         }
     }
     let issues: Vec<Trouble> = []
@@ -511,9 +516,10 @@ priv fn arm32_private_leaf(
 
 priv fn arm_a32_leaf_tail_signature(bound: BoundSignature) -> bool {
     let prototype = bound.arm32_direct_prototype ?? return false
-    (prototype is .Integer | .NarrowInteger) &&
-        (bound.width is 1 | 2 | 4) && bound.result_high.is_none() &&
-        bound.arguments.all({ arg => arg.0 is .Register(_) && (arg.1 is 1 | 2 | 4) })
+    // The signature marker already establishes even argument pairs and r0:r1 results.
+    (prototype is .Integer | .NarrowInteger | .WideInteger) &&
+        (bound.width is 1 | 2 | 4 | 8) &&
+        bound.arguments.all({ arg => arg.0 is .Register(_) && (arg.1 is 1 | 2 | 4 | 8) })
 }
 
 /// Check an A32 wrapper whose only transfer out is an unconditional B to a
@@ -560,7 +566,7 @@ priv fn arm_a32_leaf_tail_worker(
     if !site.is_jump || site.target != .Some(target) { return .None }
     let worker_bound = wrapper.callees.get_view(target)?
     if !arm_a32_leaf_tail_signature(worker_bound) || worker_bound.width != bound.width ||
-        worker_bound.result != bound.result ||
+        worker_bound.result != bound.result || worker_bound.result_high != bound.result_high ||
         (worker_bound.result_extension is .Some(.Sign)) != (bound.result_extension is .Some(.Sign)) ||
         !arm32_call_arguments_proved(wrapper.f, [], abi, worker_bound, 0, 0, true) { return .None }
     let returns = 0u64
@@ -573,6 +579,7 @@ priv fn arm_a32_leaf_tail_worker(
     }
     if returns != 1 { return .None }
     let inputs = bound_input_places(bound)
+    // The typed call operands keep both words of a pair live through every incoming path.
     let (live, _) = wrapper.f.live_values(order)
     for id in live {
         let value = wrapper.f.values[id.index]
@@ -726,11 +733,17 @@ priv fn arm_a32_leaf_early_link_end(
     .Some(item.end)
 }
 
+priv struct ArmA32LeafFrame {
+    saved: u32 = 0
+    returns: Map<u64, (u32, gutted.pcode.Varnode)> = Map.new()
+    split_restore: Option<u64> = .None
+}
+
 /// The entry push dominates every matching pop. With all other stores
 /// excluded, the existing ordered stack scan sees the same saves on each path.
 priv fn arm_a32_leaf_saved_frame(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, entry: u64, final_at: u64,
-) -> Option<(u32, Map<u64, (u32, gutted.pcode.Varnode)>)> {
+) -> Option<ArmA32LeafFrame> {
     let bytes: [u8; 4] = [0; 4]
     if lens.read(gutted.model.Address.new(entry), mut bytes) != 4 { return .None }
     let push = arm_a32_word(bytes)
@@ -744,18 +757,24 @@ priv fn arm_a32_leaf_saved_frame(
         if listing.code.ops[i].opcode is .Branch | .BranchIf { return .None }
     }
     let returns: Map<u64, (u32, gutted.pcode.Varnode)> = Map.new()
+    let split_restore: Option<u64> = .None
     for item in listing.instructions {
         if item.first >= item.end { continue }
         let last = item.end - 1
         if !(listing.code.ops[last].opcode is .Return | .BranchIndirect) { continue }
         if lens.read(gutted.model.Address.new(item.address), mut bytes) != 4 { return .None }
         let pop = arm_a32_word(bytes)
+        let exchange = arm_exchange(p, listing.code, last)?
+        if exchange.first < item.first { return .None }
+        if item.address == final_at && pop == 0xe12f_ff1e {
+            split_restore = .Some(arm_a32_leaf_split_restore(mut lens, p, listing, entry, item, exchange, saved)?)
+            returns.insert(item.address, (last, exchange.source))
+            continue
+        }
         let condition = pop >> 28
         // LDMIA sp!, restoring the same words with PC in the saved LR slot.
         if condition == 15 || item.address == final_at && condition != 14 ||
             pop & 0x0fff_ffff != (0x08bd_8000 | saved) { return .None }
-        let exchange = arm_exchange(p, listing.code, last)?
-        if exchange.first < item.first { return .None }
         let skip = false
         for i in item.first..exchange.first {
             let op = listing.code.ops[i]
@@ -769,7 +788,30 @@ priv fn arm_a32_leaf_saved_frame(
         returns.insert(item.address, (last, exchange.source))
     }
     if !returns.contains(final_at) || lens.was_limited() { return .None }
-    .Some((saved, move returns))
+    .Some(ArmA32LeafFrame { saved, returns: move returns, split_restore })
+}
+
+/// The final BX LR can only be reached by falling through its matching POP.
+priv fn arm_a32_leaf_split_restore(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, entry: u64,
+    exit: Decoded, exchange: ArmExchange, saved: u32,
+) -> Option<u64> {
+    if exit.address <= entry + 4 || exit.next.is_some() || exchange.first != exit.first ||
+        p.register_named("lr") != .Some(exchange.source) { return .None }
+    let address = exit.address - 4
+    let restore = listing.instructions[listing.by_address.lookup(address)?]
+    let bytes: [u8; 4] = [0; 4]
+    if restore.next != .Some(exit.address) || lens.read(gutted.model.Address.new(address), mut bytes) != 4 ||
+        arm_a32_word(bytes) != (0xe8bd_4000 | saved) { return .None }
+    let code = p.code_space()
+    for i in 0..listing.code.ops.len().to_u32() {
+        let op = listing.code.ops[i]
+        if !(op.opcode is .Branch | .BranchIf) { continue }
+        if restore.first <= i && i < restore.end { return .None }
+        let inputs = listing.code.inputs(op)
+        if inputs.is_empty() || inputs[0].space == code && inputs[0].offset == exit.address { return .None }
+    }
+    .Some(address)
 }
 
 priv fn arm_a32_leaf_frame_register(

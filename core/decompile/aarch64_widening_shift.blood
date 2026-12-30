@@ -16,14 +16,17 @@ priv fn aarch64_widening_shift(
 ) -> Option<Aarch64WideningShift> {
     if bytes.len() < 4 || first >= code.ops.len() { return .None }
     let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
-    if word & 0x9f80_fc00 != 0x0f00_a400 { return .None }
+    let full_width = word & 0xbf3f_fc00 == 0x2e21_3800
     let immediate = (word >> 16 & 127).to_u64()
-    if immediate < 8 || immediate >= 64 { return .None }
-    let size: u32 = if immediate < 16 { 1 } else if immediate < 32 { 2 } else { 4 }
-    let shift = immediate - 8 * size.to_u64()
-    let signed = word & 0x2000_0000 == 0
+    if !full_width && (word & 0x9f80_fc00 != 0x0f00_a400 || immediate < 8 || immediate >= 64) { return .None }
+    let size: u32 = if full_width { 1u32 << (word >> 22 & 3) } else if immediate < 16 { 1 } else if immediate < 32 { 2 } else { 4 }
+    if size > 4 { return .None }
+    let bits = 8 * size.to_u64()
+    let shift = if full_width { bits } else { immediate - bits }
+    let signed = !full_width && word & 0x2000_0000 == 0
     let upper = word & 0x4000_0000 != 0
-    let extension: gutted.pcode.Opcode = if signed { .IntSignExtend } else { .IntZeroExtend }
+    // SHLL discards the sign fill when the source moves into the upper half of the result lane.
+    let extension: gutted.pcode.Opcode = if signed || full_width { .IntSignExtend } else { .IntZeroExtend }
     let extend: gutted.ir.Op = if signed { .SignExtend } else { .ZeroExtend }
     let dest = word & 31
     let rn = word >> 5 & 31
@@ -36,31 +39,42 @@ priv fn aarch64_widening_shift(
     let lanes = 8 / size.to_u64()
     let copies = if upper || shift == 0 { 1u64 } else { 0u64 }
     let shifted = copies + lanes
-    let end = shifted + if shift == 0 { 0u64 } else { 1 + lanes }
-    if code.ops.len() - first != end + 2 { return .None }
+    let count = code.ops.len() - first
+    let shifts = if shift == 0 { 0u64 } else { lanes }
+    let count_ops = if shift == 0 || (full_width && count == shifted + shifts + 2) { 0u64 } else { 1u64 }
+    let end = shifted + count_ops + shifts
+    if count != end + 2 { return .None }
     let input = if copies == 1 {
-        let scratch = gutted.pcode.Varnode { offset: 0x4800, ..source }
-        if !matches_aarch64_lane_op(code, first, 0, .Copy, scratch, [source]) { return .None }
+        let scratch = p.register_named("TMPD1")?
+        if scratch.size != 8 || scratch.space != source.space ||
+            !matches_aarch64_lane_op(code, first, 0, .Copy, scratch, [source]) { return .None }
         scratch
     } else { source }
     let wide = 2 * size
-    let scratch_base = if upper { 0x4820u64 } else { 0x4800u64 }
-    let widened_base = if shift == 0 { output.offset } else { scratch_base }
+    let widened = if shift == 0 { output } else { p.register_named(if upper { "TMPQ2" } else { "TMPQ1" })? }
+    if widened.size != 16 || widened.space != output.space { return .None }
     for i in 0u64..lanes {
         let lane = gutted.pcode.Varnode { size, offset: input.offset + i * size.to_u64(), ..input }
-        let widened = gutted.pcode.Varnode { size: wide, offset: widened_base + i * wide.to_u64(), ..output }
-        if !matches_aarch64_lane_op(code, first, copies + i, extension, widened, [lane]) { return .None }
+        let target = gutted.pcode.Varnode { size: wide, offset: widened.offset + i * wide.to_u64(), ..widened }
+        if !matches_aarch64_lane_op(code, first, copies + i, extension, target, [lane]) { return .None }
     }
     if shift != 0 {
-        let count = code.ops[first + shifted].output?
         let constant = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: wide, offset: shift }
-        if count.size != wide || count.space.index >= p.spaces().len() || p.spaces()[count.space.index].kind != .Unique ||
-            !matches_aarch64_lane_op(code, first, shifted, .Copy, count, [constant]) { return .None }
+        let operand = if count_ops == 0 { constant } else {
+            let temporary = code.ops[first + shifted].output?
+            let spaces = p.spaces()
+            if temporary.size != wide || temporary.space.index >= spaces.len() || spaces[temporary.space.index].kind != .Unique { return .None }
+            if !matches_aarch64_lane_op(code, first, shifted, .Copy, temporary, [constant]) &&
+                !(full_width && wide == 8 && matches_aarch64_lane_op(code, first, shifted, .IntZeroExtend, temporary, [.{ size: 4, ..constant }])) {
+                return .None
+            }
+            temporary
+        }
         for i in 0u64..lanes {
             let byte = i * wide.to_u64()
-            let widened = gutted.pcode.Varnode { size: wide, offset: scratch_base + byte, ..output }
-            let result = gutted.pcode.Varnode { offset: output.offset + byte, ..widened }
-            if !matches_aarch64_lane_op(code, first, shifted + 1 + i, .IntLeft, result, [widened, count]) { return .None }
+            let lane = gutted.pcode.Varnode { size: wide, offset: widened.offset + byte, ..widened }
+            let result = gutted.pcode.Varnode { offset: output.offset + byte, ..lane }
+            if !matches_aarch64_lane_op(code, first, shifted + count_ops + i, .IntLeft, result, [lane, operand]) { return .None }
         }
     }
     let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
