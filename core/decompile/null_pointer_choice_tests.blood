@@ -1,0 +1,147 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum NullChoiceArm { Zero, Nonzero, Narrowed, Clobbered, Unspecified }
+
+@derive(Copy, Eq)
+priv enum NullChoiceShape { Select, Phi, ThreeArms }
+
+priv fn null_pointer_choice_fixture(
+    width: u8, shape: NullChoiceShape, arm: NullChoiceArm, reversed: bool, strength: gutted.model.Strength,
+) -> (gutted.model.Program, gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let word = gutted.model.Type.Integer { size: 2, signed: false }
+    let pointer = gutted.model.Type.Pointer(.Const(.Volatile(move word)))
+    let program = gutted.model.Program.new([], [("origin", strength), ("person", .Stated)])
+    says(mut program, "origin", 0, [.Prototype { at: at(f.address), prototype: .{ result: pointer.clone(), parameters: [
+        .{ name: "value", of: move pointer }, .{ name: "choose", of: .Bool }, .{ name: "second", of: .Bool },
+    ] } }])
+
+    let from = f.input(.Register(0), width)
+    let condition = f.input(.Register(1), 1)
+    let zero = f.literal(width, 0, f.one_origin(68))
+    let other = match arm {
+        .Zero => zero,
+        .Nonzero => f.push(.Constant, width, [], 5, f.one_origin(72)),
+        .Narrowed => {
+            let narrow = f.push(.Truncate, width / 2, [from], 0, f.one_origin(72))
+            f.push(.ZeroExtend, width, [narrow], 0, f.one_origin(76))
+        },
+        .Clobbered => {
+            let unknown = f.push(.Unknown, width / 2, [], gutted.ir.UNKNOWN_CALL_CLOBBER, f.one_origin(72))
+            f.push(.ZeroExtend, width, [unknown], 0, f.one_origin(76))
+        },
+        .Unspecified => f.input(.Register(3), width),
+    }
+    let (yes, no) = if reversed { (other, from) } else { (from, other) }
+    let origin = f.one_origin(80)
+    let result = if shape == .Select {
+        let value = f.push(.Select, width, [condition, yes, no], 0, origin)
+        f.blocks.push(.{ end: .Return { value: .Some(value) } })
+        value
+    } else {
+        let side = gutted.ir.BlockId { index: 1 }
+        let extra = gutted.ir.BlockId { index: 2 }
+        let join = gutted.ir.BlockId { index: if shape == .ThreeArms { 3 } else { 2 } }
+        let value = if shape == .ThreeArms { f.push(.Phi, width, [yes, zero, no], 0, origin) }
+            else { f.push(.Phi, width, [yes, no], 0, origin) }
+        f.blocks.push(.{ end: .Branch { condition, yes: join, no: side } })
+        if shape == .ThreeArms {
+            let second = f.input(.Register(2), 1)
+            f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: second, yes: join, no: extra } })
+            f.blocks.push(.{ before: [side], end: .Jump(join) })
+            f.blocks.push(.{ before: [gutted.ir.ENTRY, side, extra], phis: [value], end: .Return { value: .Some(value) } })
+        } else {
+            f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+            f.blocks.push(.{ before: [gutted.ir.ENTRY, side], phis: [value], end: .Return { value: .Some(value) } })
+        }
+        value
+    }
+    (move program, move f, result, zero)
+}
+
+priv fn null_choice_abi(width: u8) -> Convention {
+    let abi = return_abi()
+    abi.word_size = width
+    abi.arguments = [0, 1, 2, 3]
+    abi.stack_pointer = 4
+    abi
+}
+
+priv fn null_choice_report(
+    program: gutted.model.Program, move f: gutted.ir.Function, width: u8, retained: Option<gutted.ir.ValueId> = .None,
+) -> IrTypeView fails { NotFound } {
+    let prepared = prepare_typing(mut gutted.model.Lens.new(program), null_choice_abi(width), false, move f,
+        false, false, InputLayout {}, .None, true, false, .{}, retained)
+    let TypedPlan { plan, typing, .. } = move prepared
+    typed_ir_view(move typing, move plan) ?? fail NotFound {}
+}
+
+test "trusted nullable pointer choices preserve width qualifiers and literal evidence" {
+    for width in [4u8, 8] {
+        let address = if width == 4 { 0x8123_abcdu64 } else { 0x8fed_dcba_8123_abcdu64 }
+        for shape in [NullChoiceShape.Select, .Phi, .ThreeArms] {
+            for reversed in [false, true] {
+                let (program, f, result, zero) = null_pointer_choice_fixture(width, shape, .Zero, reversed, .Debug)
+                assert f.faults().is_empty()
+                let operands = f.args(result).to_vec()
+                let view = null_choice_report(program, move f, width)?
+                let listing = view.listing()
+                assert listing.function().args(result).to_vec() == operands
+                let selected = listing.select_value(result) ?? fail NotFound {}
+                let literal = listing.select_value(zero) ?? fail NotFound {}
+                let choice = class_of(view, result)?
+                let null_class = class_of(view, zero)?
+                let of = CType { points_to_const: true, points_to_volatile: true, ..CType.integer(2, false).pointer_with_size(width) }
+                assert choice.values[0].of == of && choice.values[0].basis == .DeclaredType
+                assert null_class.values[0].basis == .WidthDefault && null_class.leader != choice.leader
+                assert choice.evidence.any({ fact => fact.kind == .FormalPointerChoice && fact.value == selected &&
+                    fact.parameter == .Some(0) && fact.prototype_strength == .Some(.Debug) && fact.at == .Some(at(80)) })
+                assert choice.evidence.any({ fact => fact.kind == .NullPointerChoice && fact.value == selected &&
+                    fact.source == .Some(literal) && fact.op == .Some(.Constant) && fact.at == .Some(at(68)) &&
+                    fact.width == .Some(width) && fact.proposed == .Some(of) })
+                for condition in [0u64, 1] {
+                    let wanted = if (condition == 0) == reversed { address } else { 0u64 }
+                    let world = gutted.ir.World.new()
+                    assert listing.function().run([address, condition, 0], mut world, 4) == .Returned(.Some(wanted))
+                }
+                if shape == .ThreeArms {
+                    let world = gutted.ir.World.new()
+                    assert listing.function().run([address, 0, 1], mut world, 4) == .Returned(.Some(0))
+                }
+            }
+        }
+    }
+}
+
+test "nullable pointer choices require all arms and an authoritative declaration" {
+    for shape in [NullChoiceShape.Select, .Phi, .ThreeArms] {
+        for (arm, strength) in [(NullChoiceArm.Nonzero, gutted.model.Strength.Debug), (.Narrowed, .Debug),
+            (.Clobbered, .Debug), (.Unspecified, .Debug), (.Zero, .Suggested)] {
+            let (program, f, result, _) = null_pointer_choice_fixture(8, shape, arm, false, strength)
+            assert f.faults().is_empty()
+            let view = null_choice_report(program, move f, 8)?
+            let choice = class_of(view, result)?
+            assert !choice.values[0].of.is_pointer()
+            assert !choice.evidence.any({ fact => fact.kind is .FormalPointerChoice | .NullPointerChoice })
+        }
+    }
+}
+
+test "nullable pointer choices preserve a conflicting explicit local type" {
+    let (program, f, result, _) = null_pointer_choice_fixture(8, .Select, .Zero, false, .Debug)
+    let abi = null_choice_abi(8)
+    let known = raw_prototype_source(mut gutted.model.Lens.new(program), at(f.address)) ?? fail NotFound {}
+    let declared: Option<gutted.model.Prototype> = .Some(known.1.clone())
+    let parameters = find_parameters(f, abi, declared, InputLayout {})
+    let (_, variables, slots) = source_plan(mut gutted.model.Lens.new(program), f.clone(), parameters, false, .Some(result))
+    let variable = variables.of[result.index] ?? fail NotFound {}
+    let local = slots[variable.index].current
+    says(mut program, "person", 0, [.LocalType { local, of: .Integer { signed: false, size: 8 } }])
+
+    let view = null_choice_report(program, move f, 8, .Some(result))?
+    let choice = class_of(view, result)?
+    assert choice.values[0].of == CType.integer(8, false) && choice.values[0].basis == .DeclaredType
+    assert choice.evidence.any({ fact => fact.kind == .LocalType && fact.local == .Some(local) })
+    assert !choice.evidence.any({ fact => fact.kind is .FormalPointerChoice | .NullPointerChoice })
+}
