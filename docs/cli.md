@@ -278,7 +278,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `--string-limit N` | [Limit displayed strings](decompiler/README.md#format-pseudocode) to 1–4,096 Unicode characters in `decompile` and `export html`. The syntax tree retains the full text. |
 | `--keep-unused-reads` | [Keep discarded data reads](decompiler/README.md#keep-memory-reads-visible) in decompiled C, IR inspection and C, HTML or IR exports. |
 | `--keep-unused-divisions` | [Keep discarded x86 divisions that could divide by zero](decompiler/README.md#keep-divisions-that-could-fault) in the same source and IR views. |
-| `source-refs FUNCTION (--statement KIND | --label NAME | --field NAME [--owner TYPE])` | [Find statements, jumps and field uses](decompiler/README.md#find-statements-jumps-and-field-uses) with exact source ranges. |
+| `source-refs FUNCTION (--instruction ADDRESS | --statement KIND | --label NAME | --field NAME [--owner TYPE])` | [Find statements, jumps and field uses](decompiler/README.md#find-statements-jumps-and-field-uses) with exact source ranges and instruction links. |
 | `local-refs FUNCTION VARIABLE [--limit N]` | [List reads, writes and addresses](decompiler/README.md#follow-a-local-through-a-function) of one local with line numbers, source ranges and instruction links. |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
 | `ir FUNCTION --detail --value-numbers` | Inspect widths, origins, inputs, users and shared values in the [IR listing](decompiler/README.md#choose-an-ir-stage). |

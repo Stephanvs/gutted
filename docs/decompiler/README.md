@@ -807,6 +807,8 @@ The sample's `gcd` tests its second argument at run time. It shows the same C as
 
 For a function with a constant branch, read the `kept` and `discarded` block numbers beside that branch. For example, the [store fixture](../../core/requests/ir_unreachable_tests.blood) always returns 7. Its unreachable block writes 99 through a volatile pointer and returns 42. The store appears in the report with its instruction address, while the recovered C contains only the reachable return. A constant switch reports the selected key, whether it matched a case or used the default, and each discarded destination once. A destination still reachable from another path stays out of the list.
 
+An earlier comparison can also rule out a later branch. Look for `guarded by b` in the text or the `guard` block in a JSON branch cause. The [guarded store example](../../core/requests/source_instruction_tests.blood) compares two arguments twice. On the path where the first is smaller, the second comparison cannot take the opposite branch. Its store of 99 appears only in the report. An unchecked path into the second comparison would invalidate that proof.
+
 In JSON, `IrUnreachable.page` contains `reachable`, `warnings`, `causes`, `blocks` and an optional `listing`. Resolve its block and value numbers in that listing. Later stages may reuse those numbers for different operations. Inspection leaves the project unchanged. The reply is limited to 2 MiB. Omit `--listing` if the complete listing would exceed the limit.
 
 ## Follow a local through a function
@@ -825,16 +827,19 @@ Each row in `LocalRefs.page.occurrences` includes the source line, a one-based l
 
 ## Find statements, jumps and field uses
 
-Use `source-refs` to search the current C for one kind of statement, one label or one declared field. For example, open the Linux x86-64 `control_flow-O0` sample and try the following commands.
+Use `source-refs` to search the current C by instruction, statement kind, label or declared field. Open the Linux x86-64 `control_flow-O0` sample and try the following commands.
 
 ```sh
 gut source-refs gcd --statement return
 gut --json source-refs gcd --statement assignment --limit 2
+gut source-refs gcd --instruction gcd+0x15
 gut decompile gcd --work-limit 0
 gut source-refs gcd --label label_1 --work-limit 0
 ```
 
 The first query finds `return a` on line 7. The explicit layout defines `label_1` on line 5 and jumps to it on lines 4 and 17. Pass the same `--work-limit` to both commands so the label names and byte ranges refer to the same layout.
+
+The division at `0x1001f55` contributes to the loop header, the remainder calculation and the update of `b`. The instruction query finds all three statements. Look up any address in a row's `instructions` array to follow another contribution to the same statement. Use the start of a decoded instruction in this function. For example, `gcd+0x16` falls inside the division and the query rejects it.
 
 Choose one of `return`, `assignment`, `call`, `branch`, `jump` or `loop`. Assignments include initialized declarations. A call may stand alone or supply a whole return value, initializer or assignment. A jump can be a `goto`, `break` or `continue`.
 
