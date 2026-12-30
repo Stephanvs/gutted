@@ -1,0 +1,144 @@
+namespace gutted.decompile
+
+priv struct AlignedForFixture {
+    width: u8 = 1
+    mask: u64 = 0xfc
+    stride: u64 = 4
+    initial: u64 = 0
+    descending: bool = false
+    reversed: bool = false
+    reloads_bound: bool = false
+}
+
+priv fn aligned_for_fixture(example: AlignedForFixture) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x20)
+    let port = f.input(.Parameter(0), 8)
+    let requested = f.input(.Parameter(1), example.width)
+    let stop = f.input(.Parameter(2), example.width)
+    let bound_port = f.input(.Parameter(3), 8)
+    let zero = f.literal(example.width, 0, f.one_origin(0x24))
+    let start = f.literal(example.width, example.initial, f.one_origin(0x24))
+    let mask = f.literal(example.width, example.mask, f.one_origin(0x28))
+    let amount = f.literal(example.width, example.stride, f.one_origin(0x2c))
+    let header_effects: Vec<gutted.ir.ValueId> = []
+    let latch_effects: Vec<gutted.ir.ValueId> = []
+    let size = if example.reloads_bound {
+        let read = f.push(.Load, example.width, [bound_port], 0, f.one_origin(0x30))
+        let clear = f.push(.Store, 0, [bound_port, zero], 0, f.one_origin(0x34))
+        f.mark_volatile(read)
+        f.mark_volatile(clear)
+        header_effects.push(read)
+        latch_effects.push(clear)
+        read
+    } else { requested }
+    let aligned = f.push(.And, example.width, [size, mask], 0, f.one_origin(0x38))
+    let (initial, end) = if example.descending { (aligned, zero) } else { (start, aligned) }
+    let counter = f.push(.Phi, example.width, [], 0, gutted.ir.NOWHERE)
+    let next = f.push(if example.descending { .Sub } else { .Add }, example.width, [counter, amount], 0, f.one_origin(0x3c))
+    let compared = if example.reversed { [end, counter] } else { [counter, end] }
+    let condition = f.push(if example.reversed { .Eq } else { .Ne }, 1, compared, 0, f.one_origin(0x40))
+    let observe = f.push(.Store, 0, [port, counter], 0, f.one_origin(0x44))
+    let early = f.push(.Eq, 1, [counter, stop], 0, f.one_origin(0x48))
+    f.mark_volatile(observe)
+
+    let head = gutted.ir.BlockId { index: 1 }
+    let body = gutted.ir.BlockId { index: 2 }
+    let latch = gutted.ir.BlockId { index: 3 }
+    let done = gutted.ir.BlockId { index: 4 }
+    f.set_args(counter, if example.reversed { [next, initial] } else { [initial, next] })
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: if example.reversed { [latch, gutted.ir.ENTRY] } else { [gutted.ir.ENTRY, latch] },
+        phis: [counter], effects: move header_effects, end: if example.reversed { .Branch { condition, yes: done, no: body } }
+        else { .Branch { condition, yes: body, no: done } }, end_origin: f.one_origin(0x4c) })
+    f.blocks.push(.{ before: [head], effects: [observe], end: .Branch { condition: early, yes: done, no: latch } })
+    f.blocks.push(.{ before: [body], effects: move latch_effects, end: .Jump(head) })
+    f.blocks.push(.{ before: [head, body], end: .Return { value: .Some(counter) } })
+    f
+}
+
+test "aligned runtime loop limits give ordered header tests without changing visits" {
+    let rules = gutted.ir.Rules.none()
+    let cases: Vec<(AlignedForFixture, u64, u64, Vec<u64>)> = [
+        (.{ width: 4, mask: 0xffff_fff0, stride: 16 }, 55, 48, [0, 16, 32]),
+        (.{ width: 4, mask: 0xc000_0000, stride: 0x4000_0000, descending: true, reversed: true },
+            0xffff_ffff, 0, [0xc000_0000, 0x8000_0000, 0x4000_0000]),
+    ]
+    for (example, raw, final_value, visits) in cases {
+        let original = aligned_for_fixture(example)
+        let b = gutted.ir.Builder.adopt(original.clone(), rules)
+        count_with_ints(mut b)
+        assert original.faults() == [] && b.f.faults() == []
+        let .Branch { condition, yes, no } = b.f.blocks[1].end else { fail NotFound {} }
+        let .Branch { condition: before, .. } = original.blocks[1].end else { fail NotFound {} }
+        let phi = original.blocks[1].phis[0]
+        let end = original.arg(before, if example.reversed { 0 } else { 1 })
+        if example.descending {
+            assert b.f.op(condition) == .LessEqual && b.f.arg(condition, 1) == phi
+            let minimum = b.f.arg(condition, 0)
+            assert b.f.constant(minimum) == .Some(example.stride) && b.f.width(minimum) == example.width
+        } else {
+            assert b.f.op(condition) == .Less && b.f.args(condition) == [phi, end]
+        }
+        assert yes.index == 2 && no.index == 4
+        assert b.f.width(phi) == example.width && b.f.first_address(b.f.values[condition.index].origin) == .Some(0x40)
+        assert b.f.blocks[1].end_origin == original.blocks[1].end_origin
+
+        let runs: Vec<(u64, u64, u64, Vec<u64>)> = [
+            (3, std.u64.MAX, 0, []),
+            (raw, visits[1], visits[1], [visits[0], visits[1]]),
+            (raw, std.u64.MAX, final_value, visits.clone()),
+        ]
+        for (request, stop, returned, trace) in runs {
+            let before = gutted.ir.World.new()
+            let after = gutted.ir.World.new()
+            before.trace_limit = 8
+            after.trace_limit = 8
+            assert original.run([0x4000, request, stop, 0x4010], mut before, 16) == .Returned(.Some(returned))
+            assert b.f.run([0x4000, request, stop, 0x4010], mut after, 16) == .Returned(.Some(returned))
+            assert before.trace == after.trace && [event.value.low for event in after.trace] == trace
+            assert after.trace.all({ event => event.op == .Store && event.access == .Volatile &&
+                event.address == 0x4000 && event.width == example.width })
+        }
+    }
+}
+
+test "aligned runtime loop limits retain equality for skipped bounds and wrapping starts" {
+    let rules = gutted.ir.Rules.none()
+    let cases: Vec<(AlignedForFixture, u64, Vec<u64>)> = [
+        (.{ mask: 0xfe }, 6, [0, 4, 8]),
+        (.{ stride: 3 }, 8, [0, 3, 6]),
+        (.{ initial: 4 }, 3, [4, 8, 12]),
+    ]
+    for (example, bound, prefix) in cases {
+        let original = aligned_for_fixture(example)
+        let b = gutted.ir.Builder.adopt(original.clone(), rules)
+        count_with_ints(mut b)
+        assert original.faults() == [] && b.f.faults() == [] && original.blocks == b.f.blocks
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        before.trace_limit = 8
+        after.trace_limit = 8
+        assert original.run([0x4000, bound, 255, 0x4010], mut before, 14) == .TooLong
+        assert b.f.run([0x4000, bound, 255, 0x4010], mut after, 14) == .TooLong
+        assert before.trace == after.trace && after.trace.len() >= 3
+        assert [event.value.low for event in after.trace.slice(0, 3)] == prefix
+    }
+}
+
+test "aligned runtime loop limits retain a volatile bound that changes in the loop" {
+    let original = aligned_for_fixture(.{ reloads_bound: true })
+    let rules = gutted.ir.Rules.none()
+    let b = gutted.ir.Builder.adopt(original.clone(), rules)
+    count_with_ints(mut b)
+    assert original.faults() == [] && b.f.faults() == [] && original.blocks == b.f.blocks
+    let before = gutted.ir.World.new()
+    before.store(0x4010, 1, 12)
+    before.trace_limit = 16
+    let after = before.clone()
+    assert original.run([0x4000, 0, 255, 0x4010], mut before, 13) == .TooLong
+    assert b.f.run([0x4000, 0, 255, 0x4010], mut after, 13) == .TooLong
+    assert before.trace == after.trace && after.trace.len() >= 5
+    assert [(event.op, event.address, event.value.low) for event in after.trace.slice(0, 5)] == [
+        (.Load, 0x4010u64, 12u64), (.Store, 0x4000, 0), (.Store, 0x4010, 0), (.Load, 0x4010, 0), (.Store, 0x4000, 4),
+    ]
+}

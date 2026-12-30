@@ -1,0 +1,133 @@
+namespace gutted.decompile
+
+priv fn shared_guard_chain(compound: bool) -> (Tree, gutted.ir.Function, [gutted.ir.ValueId; 3]) {
+    let f = gutted.ir.Function.new(0x20)
+    let enabled = f.input(.Register(0), 1)
+    let gate = f.input(.Register(8), 8)
+    let backup = f.input(.Register(16), 8)
+    let zero = f.push(.Constant, 4, [], 0, gutted.ir.NOWHERE)
+    let load = f.push(.Load, 4, [gate], 0, f.one_origin(0x24))
+    let ready = f.push(.Ne, 1, [load, zero], 0, f.one_origin(0x28))
+    f.calls.push(.{ target: .Some(0x80), instruction: 0x2c })
+    let poll = f.push(.Call, 1, [], 0, f.one_origin(0x2c))
+    let retry = f.push(.Load, 4, [backup], 0, f.one_origin(0x34))
+    let compare = f.push(if compound { .Eq } else { .Ne }, 1, [retry, zero], 0, f.one_origin(0x38))
+    let last = if compound {
+        let mode = f.input(.Register(24), 4)
+        let check_mode = f.push(.Ne, 1, [mode, zero], 0, f.one_origin(0x3c))
+        f.push(.And, 1, [compare, check_mode], 0, f.one_origin(0x40))
+    } else { compare }
+    let pass = f.literal(4, 1, f.one_origin(0x44))
+    let follow = f.literal(4, 2, f.one_origin(0x48))
+    f.preserve_reads()
+
+    let read = gutted.ir.BlockId { index: 1 }
+    let call = gutted.ir.BlockId { index: 2 }
+    let read_backup = gutted.ir.BlockId { index: 3 }
+    let early = gutted.ir.BlockId { index: 4 }
+    let next = gutted.ir.BlockId { index: 5 }
+    f.blocks.push(.{ end: .Branch { condition: enabled, yes: read, no: next } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [load], end: .Branch { condition: ready, yes: early, no: call } })
+    f.blocks.push(.{ before: [read], effects: [poll], end: .Branch { condition: poll, yes: early, no: read_backup } })
+    f.blocks.push(.{ before: [call], effects: [retry], end: .Branch {
+        condition: last, yes: if compound { next } else { early }, no: if compound { early } else { next },
+    } })
+    f.blocks.push(.{ before: [read, call, read_backup], end: .Return { value: .Some(pass) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, read_backup], end: .Return { value: .Some(follow) } })
+    assert f.faults() == []
+    let blocks = f.blocks.clone()
+    let values = f.values.clone()
+
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    let word = gutted.model.Type.Integer { size: 4, signed: true }
+    let parameters: Vec<gutted.model.Parameter> = [
+        .{ name: "enabled", of: .Bool }, .{ name: "gate", of: .Pointer(word.clone()) },
+        .{ name: "backup", of: .Pointer(word.clone()) },
+    ]
+    if compound { parameters.push(.{ name: "mode", of: word.clone() }) }
+    says(mut program, "debug", 0, [
+        .Prototype { at: at(0x20), prototype: .{ result: move word, parameters: move parameters } },
+        .Name { at: at(0x80), name: .{ text: "poll_gate", role: .Function } },
+        .Prototype { at: at(0x80), prototype: .{ result: .Bool, parameters: [] } },
+    ])
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8, 16, 24], result: 32, stack_pointer: 40, kept: [], popped: 0, stack_arguments: 0 }
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f,
+        false, false, InputLayout {}, false, .None, .{}, true, true)
+    assert source.blocks == blocks && source.values == values
+    (move tree, move source, [ready, poll, last])
+}
+
+priv struct GuardChainCase {
+    enabled: u64 = 1
+    gate: u64 = 0
+    backup: u64 = 0
+    mode: Option<u64> = .None
+    call_result: Option<u64> = .None
+    reads_backup: bool = false
+    result: u64
+}
+
+priv fn check_guard_chain(f: gutted.ir.Function, example: GuardChainCase) {
+    let world = gutted.ir.World.new()
+    world.store(0x4000, 4, example.gate)
+    world.store(0x5000, 4, example.backup)
+    world.trace_limit = 3
+    let expected_calls: Vec<gutted.ir.Called> = if example.call_result is .Some(answer) {
+        world.seed = answer.wrapping_sub(0x80)
+        [.{ target: 0x80, arguments: [], answer }]
+    } else { [] }
+    let inputs: Vec<u64> = [example.enabled, 0x4000, 0x5000]
+    if example.mode is .Some(mode) { inputs.push(mode) }
+    assert f.run(inputs, mut world, 6) == .Returned(.Some(example.result))
+    assert world.calls == expected_calls && !world.trace_overflow
+
+    let trace: Vec<(u64, u64, Option<u64>)> = []
+    if example.enabled != 0 { trace.push((0x4000, example.gate, .Some(0x24))) }
+    if example.reads_backup { trace.push((0x5000, example.backup, .Some(0x34))) }
+    assert [(event.address, event.value.low, event.instruction) for event in world.trace] == trace
+    assert world.trace.all({ event => event.op == .Load && event.width == 4 && event.access == .PreserveRead })
+}
+
+test "three shared return checks stay short circuited under their enabling guard" {
+    let (tree, source, values) = shared_guard_chain(false)
+    let render = source_fixture_view(move tree, move source, .{ always_brace: true }) ?? fail NotFound {}
+    let text = render.text()
+    assert text.text.contains("if (enabled && (*gate != 0 || poll_gate() || *backup != 0)) {\n        return 1;\n    }\n    return 2;")
+    assert text.text.count("*gate !=") == 1 && text.text.count("poll_gate()") == 1 && text.text.count("*backup !=") == 1
+    assert !text.text.contains("goto ")
+    let first_load = source_find_token(text, "*", .Punctuation) ?? fail NotFound {}
+    let second_load = source_find_token(text, "*", .Punctuation, 1) ?? fail NotFound {}
+    assert first_load.at == .Some(at(0x24)) && second_load.at == .Some(at(0x34))
+    for (token, ink, occurrence, instruction, value, role) in [
+        ("!=", gutted.model.Ink.Punctuation, 0u64, 0x28u64, values[0], SourceRole.Operation),
+        ("poll_gate", .Name, 0, 0x2c, values[1], .Call), ("!=", .Punctuation, 1, 0x38, values[2], .Operation),
+    ] {
+        let mark = source_find_token(text, token, ink, occurrence) ?? fail NotFound {}
+        let picked = render.select(mark.from) ?? fail NotFound {}
+        assert mark.at == .Some(at(instruction)) && picked.source() == SourceValue { value, role }
+    }
+    let cases: Vec<GuardChainCase> = [
+        .{ enabled: 0, gate: 5, backup: 7, result: 2 }, .{ gate: 5, backup: 7, result: 1 },
+        .{ backup: 7, call_result: .Some(1), result: 1 },
+        .{ backup: 7, call_result: .Some(0), reads_backup: true, result: 1 },
+        .{ call_result: .Some(0), reads_backup: true, result: 2 },
+    ]
+    for example in cases { check_guard_chain(render.f, example) }
+}
+
+test "shared return checks preserve an original compound branch test and its source link" {
+    let (tree, source, values) = shared_guard_chain(true)
+    let render = source_fixture_view(move tree, move source, .{ always_brace: true }) ?? fail NotFound {}
+    let text = render.text()
+    assert text.text.contains("if (enabled && (*gate != 0 || poll_gate() || !(*backup == 0 && mode != 0))) {\n        return 1;\n    }\n    return 2;")
+    let compound_mark = source_find_token(text, "&&", .Punctuation, 1) ?? fail NotFound {}
+    let picked = render.select(compound_mark.from) ?? fail NotFound {}
+    assert compound_mark.at == .Some(at(0x40)) && picked.source() == SourceValue { value: values[2], role: .Operation }
+    let cases: Vec<GuardChainCase> = [
+        .{ mode: .Some(1), call_result: .Some(1), result: 1 },
+        .{ mode: .Some(1), call_result: .Some(0), reads_backup: true, result: 2 },
+        .{ mode: .Some(0), call_result: .Some(0), reads_backup: true, result: 1 },
+        .{ backup: 7, mode: .Some(1), call_result: .Some(0), reads_backup: true, result: 1 },
+    ]
+    for example in cases { check_guard_chain(render.f, example) }
+}
