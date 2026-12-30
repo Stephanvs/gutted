@@ -1,0 +1,116 @@
+namespace gutted
+
+priv fn split_entry_program() -> Session needs { gutted.model.Library } fails { Refusal } {
+    let file = tiny()
+    // 0x1000 has its own function. The backward jump at 0x100e goes to 0x1008.
+    file.push_bytes(b"\xb8\x11\x00\x00\x00\xc3\x90\x90\xb8\x2a\x00\x00\x00\xc3\xeb\xf8")
+    // 0x1010 returns 40 + 2. A decoy return of 11 lies between the two pieces.
+    file.push_bytes(b"\xb8\x28\x00\x00\x00\xeb\x09\xb8\x0b\x00\x00\x00\xc3\x90\x90\x90")
+    // 0x1024 cannot take the branch to 0x1030. 0x102e jumps to another function.
+    file.push_bytes(b"\x83\xc0\x02\xc3\x31\xc0\x75\x08\xb8\x19\x00\x00\x00\xc3\xeb\xd0")
+    file.push_bytes(b"\xc3\xc3")
+    let session = Session.open(move file, Saved {})?
+    let draft = gutted.model.Draft.new()
+    draft.say(.Region { at: at(0x1000), mapped: .{ name: ".text", size: 48, access: .{ execute: true }, file_offset: 64, file_size: 48 } })
+    draft.say(.Region { at: at(0x1030), mapped: .{ name: ".data", size: 1, access: .{ read: true }, file_offset: 112, file_size: 1 } })
+    draft.say(.Region { at: at(0x1040), mapped: .{ name: ".last", size: 16, access: .{ execute: true }, file_offset: 113, file_size: 1 } })
+    draft.say(.Function(at(0x1000)))
+    draft.say(.Name { at: at(0x1000), name: .{ text: "separate", role: .Function } })
+    draft.say(.Name { at: at(0x1020), name: .{ text: "cold", role: .Label } })
+    tell(mut session, PERSON, move draft)
+    session
+}
+
+test "split entry follows named and backward fragments without visiting unused code or creating a function" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = split_entry_program()?
+        let revision = session.program.revision()
+        let old = session.saved.clone()
+        let plain = Request.Decompile { place: "0x1010", size: .Some(7) }
+        assert !std.json.encode(plain).contains("\"range\"")
+        let cmd = cli.parse<Request>("decompile 0x1010 --size 7 --range cold:4 --range memory:0x1017:6".split(" "))?
+        let wire = std.json.encode(cmd)
+        assert wire.contains(r#""range":["cold:4","memory:0x1017:6"]"#)
+        let request = std.json.decode<Request>(wire)?
+        let reply = session.ask(request, asker("split"))?
+        let .Pseudocode { at: start, text, warnings } = reply.answer else { fail NotFound {} }
+        assert start == at(0x1010) && warnings.is_empty()
+        assert text.text.contains("return 42;") && !text.text.contains("return 11;")
+        // The folded constant uses its first contributing instruction. Every
+        // text range must match the same function decoded in one piece.
+        let whole = session.ask(.Decompile { place: "0x1010", size: .Some(20) }, asker("whole"))?
+        assert reply.answer == whole.answer && text.spans.any({ mark => mark.at == .Some(at(0x1010)) })
+        assert !text.spans.any({ mark => mark.at == .Some(at(0x1017)) })
+        assert session.stored_pseudocode(request) == .Some(reply.answer.clone())
+        assert session.stored_pseudocode(plain).is_none()
+        let back = Request.Decompile { place: "0x100e", size: .Some(2), range: ["0x1008:6"] }
+        let .Pseudocode { at: origin, text: other, warnings: notes } = session.ask(back, asker("back"))?.answer else { fail NotFound {} }
+        assert origin == at(0x100e) && notes.is_empty() && other.text.contains("return 42;")
+        assert other.span_at(other.text.find("42")?) is .Some(number) && number.at == .Some(at(0x1008))
+        assert session.program.function_at(start).is_none() && session.program.function_at(origin).is_none()
+        assert session.program.revision() == revision && reply.additions == Saved {} && session.saved == old
+    } }
+}
+
+test "split entry warns on a gap or a later cut and never joins adjacent pieces of an instruction" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = split_entry_program()?
+        let cut = Request.Decompile { place: "0x1010", size: .Some(4), range: ["0x1014:3", "cold:4"] }
+        let why = (try session.ask(cut, asker("first"))).err() ?? fail NotFound {}
+        assert why.reason == .CannotDecompile && why.message.contains("0x1010")
+        for extra in ["--range 0x1017:6", "--range 0x1020:2 --range 0x1022:2"] {
+            let request = cli.parse<Request>("decompile 0x1010 --size 7 $extra".split(" "))?
+            let .Pseudocode { text, warnings, .. } = session.ask(request, asker("gap"))?.answer else { fail NotFound {} }
+            assert warnings.any({ warning => warning.at == 0x1020 })
+            assert !text.text.contains("return 42;") && !text.text.contains("return 11;")
+            assert session.stored_pseudocode(request).is_none()
+        }
+        let impossible = Request.Decompile { place: "0x1024", size: .Some(10), range: ["0x1017:6"] }
+        let .Pseudocode { text, warnings, .. } = session.ask(impossible, asker("impossible"))?.answer else { fail NotFound {} }
+        assert warnings.is_empty() && text.text.contains("return 25;")
+        let tail = Request.Decompile { place: "0x102e", size: .Some(2), range: ["0x1000:6"] }
+        let .Pseudocode { text: routed, .. } = session.ask(tail, asker("tail"))?.answer else { fail NotFound {} }
+        assert routed.text.contains("separate(") && !routed.text.contains("return 17;")
+    } }
+}
+
+test "split entry requires a bounded nonoverlapping selection of executable file bytes" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = split_entry_program()?
+        let edit = session.program.revision()
+        for option in [
+            "0x1010", ":2", "0x1008:", "cold:0", "cold:-1", "cold:18446744073709551616",
+            "cold:65537", "0x1016:2", "0x100f:10", "0x1010:7", "0x102f:2", "0x1040:2",
+        ] {
+            let ask = Request.Decompile { place: "0x1010", size: .Some(7), range: [option.clone()] }
+            assert (try session.ask(ask, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        for option in ["no_such_code:2", "0x1030:1", "0x1041:1", "file:0x40:1"] {
+            let ask = Request.Decompile { place: "0x1010", size: .Some(7), range: [option.clone()] }
+            assert (try session.ask(ask, asker("absent"))).err() is .Some(why) && why.reason == .NotFound
+        }
+        for request in [
+            Request.Decompile { place: "0x1010", entry: true, range: ["cold:4"] },
+            .Decompile { place: "0x1010", size: .Some(7), range: ["cold:4", "0x1021:1"] },
+            .Decompile { place: "0x1010", size: .Some(7), range: Vec.filled(32, "cold:4") },
+        ] {
+            assert (try session.ask(request, asker("bound"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        assert session.program.revision() == edit && session.journal.entries().is_empty()
+    } }
+}
+
+test "split entry shares instruction and time limits across pieces and honors a literal selection" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = split_entry_program()?
+        let base = "decompile 0x1010 --size 7 --range cold:4"
+        for (limit, detail) in [("--max-instructions 3", "configured limit of 3"), ("--timeout-ms 0", "timed out")] {
+            let cmd = cli.parse<Request>("$base $limit".split(" "))?
+            let why = (try session.ask(cmd, asker("limited"))).err() ?? fail NotFound {}
+            assert why.reason == .CannotDecompile && why.message.contains(detail)
+        }
+        let ok = cli.parse<Request>("$base --max-instructions 4 --literal 1=hex".split(" "))?
+        let reply = session.ask(ok, asker("retry"))?
+        assert reply.answer.to_text().contains("return 0x2a;") && reply.additions == Saved {}
+    } }
+}

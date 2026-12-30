@@ -1,0 +1,94 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum ThumbStackPhiCase { Complete, WrongSign, PartialWord }
+
+priv fn thumb_stack_phi_fixture(size: u8, signed: bool, example: ThumbStackPhiCase) -> (gutted.model.Program, Vec<u8>) {
+    let extension = match (size, signed) {
+        (1, true) => 0xb249u16, // sxtb r1,r1
+        (2, true) => 0xb209,    // sxth r1,r1
+        (1, false) => 0xb2c9,   // uxtb r1,r1
+        _ => 0xb289,            // uxth r1,r1
+    }
+    let alternate = (extension ^ 0x0010) ^ (if example is .WrongSign { 0x0080u16 } else { 0 }) // source r3
+    let bytes = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0xb082, // sub sp,#8
+        0xb10a, // cbz r2,0x100a
+        extension,
+        0xe000, // b 0x100c
+        alternate,
+        if example is .PartialWord { 0xf8ad } else { 0xf8cd }, 0x1000, // strh.w or str.w r1,[sp]
+        0xf000, 0xf817, // bl 0x1042
+        0xb002, // add sp,#8
+        0xbd10, // pop {r4,pc}
+    ])
+    while bytes.len() < THUMB_NARROW_RESULT_TARGET - ARM_CALL_BOUND_ENTRY { bytes.push(0) }
+    bytes.append_copy(arm_call_bound_thumb_bytes([0x9900, 0x1840, 0x4770])) // ldr r1,[sp]; adds r0,r0,r1; bx lr
+    let callee = arm_call_bound_prototype(5)
+    callee.parameters[4].of = .Integer { size, signed }
+    let program = a32_mode_program(bytes.clone(), [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1), a32_mode_fact(THUMB_NARROW_RESULT_TARGET, 1),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, bytes.len(), .Thumb),
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: arm_call_bound_prototype(4) },
+        .Prototype { at: gutted.model.Address.new(THUMB_NARROW_RESULT_TARGET), prototype: move callee },
+    ])
+    (move program, move bytes)
+}
+
+test "Thumb BL proves a narrow stack word stored once after a branch join" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for (size, signed) in [(1u8, true), (2u8, false)] {
+            let (program, code) = thumb_stack_phi_fixture(size, signed, .Complete)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_NARROW_RESULT_TARGET, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty() && f.calls.len() == 1
+                let call = register_call_instruction(f, THUMB_MIXED_JOIN_CALL) ?? fail NotFound {}
+                let widths = [4u8, 4, 4, 4, size]
+                assert [f.width(arg) for arg in f.args(call)] == widths
+                assert f.calls[0].target == .Some(THUMB_NARROW_RESULT_TARGET) && f.calls[0].preserved_frame_from == .Some(-12)
+                for selector in [0u64, 1] {
+                    let words = [0x1234_5678u64, 0xabcd_807f, selector, 0xfedc_8081]
+                    let value = if selector == 0 { words[3] } else { words[1] }
+                    let physical = a32_narrow_result_word(value, size, signed)
+                    let arguments = [words[0], physical, selector, words[3], value & gutted.ir.mask_of(size)]
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(THUMB_NARROW_RESULT_TARGET, widths.to_vec())
+                    let inputs = thumb_capture_inputs(d, f, words, ARM_CALL_BOUND_STACK, lr.offset, ARM_CALL_BOUND_LINK, mut world)
+                    let outcome = f.run(inputs, mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == arguments
+                    assert outcome == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+                    let leaf_world = gutted.ir.World.new()
+                    let physical_arguments = [words[0], physical, selector, words[3], physical]
+                    let leaf_inputs = thumb_capture_inputs(d, leaf, physical_arguments, ARM_CALL_BOUND_STACK - 16,
+                        lr.offset, THUMB_MIXED_JOIN_NEXT | 1, mut leaf_world)
+                    assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some((words[0] + physical) & 0xffff_ffff))
+                    if stage is .Lift { thumb_mixed_join_machine(p, code, words, words[0], physical)? }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb BL refuses a joined stack word with wrong extension or a partial store" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbStackPhiCase.WrongSign, .PartialWord] {
+            let (program, code) = thumb_stack_phi_fixture(1, true, example)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_MIXED_JOIN_EXIT, what: "the ARM transfer does not have a proved return destination",
+            }]
+            let words = [0x1234_5678u64, 0xabcd_807f, 0, 0xfedc_8081]
+            let stacked = if example is .WrongSign { 0x81u64 } else { (THUMB_MIXED_JOIN_OLD_WORD & 0xffff_0000) | 0xff81 }
+            thumb_mixed_join_machine(p, code, words, words[0], stacked)?
+        }
+    } }
+}

@@ -774,7 +774,8 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         } else {
             e.nonnegative_from_sign_bit(id) ?? e.conditional_complement(id) ?? e.arithmetic(.BitXor, id)
         },
-        .Shl | .Shr | .Sar => e.shift(id),
+        .Shr => e.signed_top_bit(id, id, false, gutted.ir.NOWHERE) ?? e.shift(id),
+        .Shl | .Sar => e.shift(id),
         .Div | .Rem | .SignedDiv | .SignedRem => {
             let has_sign = v.op is .SignedDiv | .SignedRem
             let operator: Operator = if v.op is .Div | .SignedDiv { .Divide } else { .Remainder }
@@ -935,34 +936,45 @@ priv fn Expresser.signed_one_from_mask(mut e: Expresser, id: gutted.ir.ValueId) 
 priv fn Expresser.nonnegative_from_sign_bit(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
     let f = e.plan.f
     let v = f.values[id.index]
-    let width = v.width
-    if v.op != .Xor || v.count != 2 || !(width is 4 | 8) || !e.scalar_slot(id, width, false) { return .None }
+    if v.op != .Xor || v.count != 2 || !(v.width is 4 | 8) { return .None }
     let (a, b) = (f.arg(id, 0), f.arg(id, 1))
-    if f.width(a) != width || f.width(b) != width { return .None }
+    if f.width(a) != v.width || f.width(b) != v.width { return .None }
     for (shift, literal) in [(a, b), (b, a)] {
-        if f.constant(literal) != .Some(1) || f.op(shift) != .Shr || f.args(shift).len() != 2 ||
-            e.plan.is_named[shift.index] || e.plan.is_shared[shift.index] { continue }
-        let (word, amount) = (f.arg(shift, 0), f.arg(shift, 1))
-        if f.width(word) != width || f.constant(amount) != .Some(8 * width.to_u64() - 1) { continue }
-        let source = if f.op(word) == .Truncate { f.arg(word, 0) } else { word }
-        if !(f.op(source) is .Input | .Phi) || !e.scalar_slot(word, width, false) { continue }
-        let input = e.read(word)
-        let signed = CType.integer(width, true)
-        // A logical shift can introduce an unsigned cast around a signed input.
-        // Equal-width conversion to unsigned preserves whether its high bit is set.
-        if e.tree.type_of(input) != signed {
-            if e.tree.expressions[input.index].form is .Cast(inner) && e.tree.type_of(inner) == signed &&
-                e.tree.type_of(input) == CType.integer(width, false) { input = inner } else { continue }
-        }
-        let origin = e.origin(id)
-        let shift_origin = e.origin(shift)
-        let origins = [shift_origin, e.origin(amount), e.origin(literal)]
-        let zero = e.number(0, signed)
-        let condition = e.binary(.GreaterEqual, input, zero, BOOL, origin, .Some(id))
-        e.projected_origins.push((condition, origins))
-        return .Some(e.convert(condition, e.wanted(id)))
+        if f.constant(literal) != .Some(1) { continue }
+        let literal_origin = e.origin(literal)
+        if e.signed_top_bit(id, shift, true, literal_origin) is .Some(value) { return .Some(value) }
     }
     .None
+}
+
+/// The top bit of a signed word is one exactly when that word is negative.
+priv fn Expresser.signed_top_bit(
+    mut e: Expresser, id: gutted.ir.ValueId, shift: gutted.ir.ValueId, inverted: bool, extra_origin: gutted.ir.OriginId,
+) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let width = f.width(id)
+    if !(width is 4 | 8) || !e.scalar_slot(id, width, false) || f.width(shift) != width ||
+        f.op(shift) != .Shr || f.args(shift).len() != 2 { return .None }
+    if shift != id && (e.plan.is_named[shift.index] || e.plan.is_shared[shift.index]) { return .None }
+    let (word, amount) = (f.arg(shift, 0), f.arg(shift, 1))
+    if f.width(word) != width || f.constant(amount) != .Some(8 * width.to_u64() - 1) { return .None }
+    let source = if f.op(word) == .Truncate { f.arg(word, 0) } else { word }
+    if !(f.op(source) is .Input | .Phi) || !e.scalar_slot(word, width, false) { return .None }
+    let input = e.read(word)
+    let signed = CType.integer(width, true)
+    // A logical shift can introduce an unsigned cast around a signed input.
+    // Equal-width conversion to unsigned preserves whether its high bit is set.
+    if e.tree.type_of(input) != signed {
+        if e.tree.expressions[input.index].form is .Cast(inner) && e.tree.type_of(inner) == signed &&
+            e.tree.type_of(input) == CType.integer(width, false) { input = inner } else { return .None }
+    }
+    let origin = e.origin(id)
+    let origins = [e.origin(shift), e.origin(amount), extra_origin]
+    let zero = e.number(0, signed)
+    let operator: Operator = if inverted { .GreaterEqual } else { .Less }
+    let condition = e.binary(operator, input, zero, BOOL, origin, .Some(id))
+    e.projected_origins.push((condition, origins))
+    .Some(e.convert(condition, e.wanted(id)))
 }
 
 /// A zero-extended Boolean is a conditional one-unit update, at the operation width.
@@ -1518,12 +1530,17 @@ pub fn Expresser.place_at(
         let pointer_read = wanted.is_pointer() && !to.points_to_volatile && access is .Read &&
             effect is .Some(id) && e.plan.f.op(id) == .Load &&
             e.plan.f.values[id.index].access == .Ordinary
-        if field_path(e.typing.records, index, indexing_of(reach), reach.offset, width,
+        let indexing = indexing_of(reach)
+        if field_path(e.typing.records, index, indexing, reach.offset, width,
             .Some(wanted.is_float()), pointer_read) is .Some(path) {
             let place = pointer
-            if !reach.indexes.is_empty() && !path.any({ step => step.element is .Some(.Dynamic(_)) }) {
+            let record_size = e.typing.records[index].size
+            if two_record_indexes(indexing, record_size) is .Some((outer, _)) {
+                let element = Reach { base: .None, offset: 0, indexes: [(outer, record_size)] }
+                place = e.element(pointer, element, record_size.to_i64(), origin)
+            } else if !reach.indexes.is_empty() && !path.any({ step => step.element is .Some(.Dynamic { .. }) }) {
                 reach.offset = 0
-                place = e.element(pointer, reach, e.typing.records[index].size.to_i64(), origin)
+                place = e.element(pointer, reach, record_size.to_i64(), origin)
             }
             for step in path {
                 let field = Form.Field { base: place, offset: step.offset }
@@ -1532,7 +1549,7 @@ pub fn Expresser.place_at(
                     let base = e.tree.express(move field, array, origin)
                     let index = match element {
                         .Fixed(number) => e.tree.express(.Number(number), CType.integer(if number <= 0x7FFF_FFFF { 4 } else { 8 }, true), origin),
-                        .Dynamic(value) => e.drop_widening(e.as_integer(e.read(value), pointer_size)),
+                        .Dynamic { index, .. } => e.drop_widening(e.as_integer(e.read(index), pointer_size)),
                     }
                     place = e.tree.express(.Index { base, index }, step.of, origin)
                 } else {

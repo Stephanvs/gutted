@@ -284,24 +284,32 @@ priv fn nominal_x87_edge(
 }
 
 @derive(Copy)
-priv enum X87JoinTail {
-    Return
-    Sign { index: u64, operation: gutted.ir.Op }
-    Arithmetic {
-        index: u64, operation: gutted.ir.Op, conversion: u64, local_arg: u32, local: X87IntegerOperand
-    }
+priv struct X87JoinArithmetic {
+    index: u64
+    operation: gutted.ir.Op
+    conversion: u64
+    local_arg: u32
+    local: X87IntegerOperand
 }
 
-/// Keep memory effects in their original slots. The projected view's
-/// availability check rejects any of them that still consume a removed value.
+@derive(Copy)
+priv struct X87JoinTail {
+    arithmetic: Option<X87JoinArithmetic> = .None
+    sign: Option<(u64, gutted.ir.Op)> = .None
+}
+
+/// One sign operation can follow proved arithmetic. Keep memory effects in
+/// their original slots. Availability validation checks their remaining inputs.
 priv fn x87_join_tail(f: gutted.ir.Function, effects: [gutted.ir.ValueId]) -> Option<X87JoinTail> {
-    let tail = X87JoinTail.Return
+    let tail = X87JoinTail {}
     let conversion: Option<u64> = .None
     for i in 0..effects.len() {
         let effect = effects[i]
         if f.op(effect) is .Load | .Store { continue }
-        if !(tail is .Return) { return .None }
-        if conversion is .Some(at) {
+        if tail.sign.is_some() { return .None }
+        if tail.arithmetic.is_some() {
+            tail.sign = .Some((i, x87_sign_operation(f, effect)?))
+        } else if conversion is .Some(at) {
             let operation = f.extended_float(effect)?
             if !(operation is .FloatAdd | .FloatSub | .FloatMult | .FloatDiv) ||
                 f.float_widths.lookup(f.values[effect.index].number) != .Some(.{ inputs: [10, 10], output: 10 }) { return .None }
@@ -309,14 +317,14 @@ priv fn x87_join_tail(f: gutted.ir.Function, effects: [gutted.ir.ValueId]) -> Op
             let local = x87_integer_operand(f, cast)?
             let local_arg = if x87_exact_storage(f, f.arg(effect, 0), cast) { 0u32 }
                 else if x87_exact_storage(f, f.arg(effect, 1), cast) { 1u32 } else { return .None }
-            tail = .Arithmetic { index: i, operation, conversion: at, local_arg, local }
+            tail.arithmetic = .Some(.{ index: i, operation, conversion: at, local_arg, local })
         } else if f.extended_float(effect) == .Some(.FloatFromInt) {
             conversion = .Some(i)
         } else {
-            tail = .Sign { index: i, operation: x87_sign_operation(f, effect)? }
+            tail.sign = .Some((i, x87_sign_operation(f, effect)?))
         }
     }
-    if conversion.is_some() && tail is .Return { return .None }
+    if conversion.is_some() && tail.arithmetic.is_none() { return .None }
     .Some(tail)
 }
 
@@ -338,16 +346,17 @@ priv fn nominal_x87_join(
     tail: X87JoinTail,
 ) -> Option<gutted.ir.ValueId> {
     let finish = f.blocks[at.index]
-    let shared: Option<(u64, u32)> = match tail {
-        .Return => .None,
-        .Sign { index, .. } => .Some((index, 0)),
-        .Arithmetic { index, local_arg, .. } => .Some((index, 1 - local_arg)),
-    }
-    let joined = if shared is .Some((index, arg)) {
+    let joined = returned
+    if tail.sign is .Some((index, _)) {
         let wide = finish.effects[index]
-        if !x87_exact_storage(f, returned, wide) { return .None }
-        f.arg(wide, arg)
-    } else { returned }
+        if !x87_exact_storage(f, joined, wide) { return .None }
+        joined = f.arg(wide, 0)
+    }
+    if tail.arithmetic is .Some(arithmetic) {
+        let wide = finish.effects[arithmetic.index]
+        if !x87_exact_storage(f, joined, wide) { return .None }
+        joined = f.arg(wide, 1 - arithmetic.local_arg)
+    }
     if finish.phis.is_empty() || finish.before.len() < 2 || f.width(joined) != 16 { return .None }
     let direct = finish.phis.contains(joined)
     if direct && f.args(joined).len() != finish.before.len() { return .None }
@@ -358,12 +367,13 @@ priv fn nominal_x87_join(
         if from == at || f.blocks[from.index].end != .Jump(at) { return .None }
         let edge = X87ReturnEdge { join: at, index: i.to_u32() }
         let value = if direct { f.arg(joined, edge.index) } else { joined }
-        if tail is .Arithmetic { operation, local_arg, local, .. } {
+        if tail.arithmetic is .Some(arithmetic) {
             let incoming = f.blocks[from.index].effects
             if incoming.is_empty() { return .None }
             let remote = x87_integer_operand(f, incoming[incoming.len() - 1])?
-            let exact = if local_arg == 0 { x87_exact_integer_arithmetic(operation, local, remote) }
-                else { x87_exact_integer_arithmetic(operation, remote, local) }
+            let exact = if arithmetic.local_arg == 0 {
+                x87_exact_integer_arithmetic(arithmetic.operation, arithmetic.local, remote)
+            } else { x87_exact_integer_arithmetic(arithmetic.operation, remote, arithmetic.local) }
             if !exact { return .None }
         }
         let (input, part) = nominal_x87_edge(f, mut view, from, value, size, .Some(edge))?
@@ -374,16 +384,19 @@ priv fn nominal_x87_join(
     let nominal = view.push(.Phi, size, values, 0, origin)
     view.blocks[at.index].phis.push(nominal)
     let origin = view.join_origins(origin, f.values[returned.index].origin)
-    match tail {
-        .Return => .Some(nominal),
-        .Sign { index, operation } =>
-            .Some(replace_x87_join_effect(mut view, at, index, operation, size, [nominal], origin)),
-        .Arithmetic { index, operation, conversion, local_arg, local } => {
-            let cast = replace_x87_join_effect(mut view, at, conversion, .FloatFromInt, size, [local.input], gutted.ir.NOWHERE)
-            let args = if local_arg == 0 { [cast, nominal] } else { [nominal, cast] }
-            .Some(replace_x87_join_effect(mut view, at, index, operation, size, args, origin))
-        },
+    let value = nominal
+    if tail.arithmetic is .Some(arithmetic) {
+        let cast = replace_x87_join_effect(
+            mut view, at, arithmetic.conversion, .FloatFromInt, size, [arithmetic.local.input], gutted.ir.NOWHERE,
+        )
+        let args = if arithmetic.local_arg == 0 { [cast, nominal] } else { [nominal, cast] }
+        value = replace_x87_join_effect(mut view, at, arithmetic.index, arithmetic.operation, size, args, origin)
+        origin = view.values[value.index].origin
     }
+    if tail.sign is .Some((index, operation)) {
+        value = replace_x87_join_effect(mut view, at, index, operation, size, [value], origin)
+    }
+    .Some(value)
 }
 
 /// Only the C view uses the nominal precision. A single unproved exit

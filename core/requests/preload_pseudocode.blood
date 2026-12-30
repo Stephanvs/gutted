@@ -1,0 +1,113 @@
+namespace gutted
+
+priv struct PreloadTarget {
+    at: gutted.model.Address
+    place: str
+    key: str
+}
+
+priv fn preload_target(at: gutted.model.Address, place: str) -> PreloadTarget {
+    PreloadTarget { at, place: place.clone(), key: default_source_key(place) }
+}
+
+/// Resolve the whole selection before any worker starts. Two spellings can
+/// address the same function but have different exact request keys.
+priv fn preload_targets(
+    session: Session, functions: [str], limit: Option<u64>, after: Option<str>,
+) -> (Vec<PreloadTarget>, Option<str>) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let targets: Vec<PreloadTarget> = []
+    if !functions.is_empty() {
+        if functions.len > MOST_STORED_RESULTS { fail Refusal.bad_input("Select at most $MOST_STORED_RESULTS functions.", "") }
+        if limit.is_some() || after.is_some() { fail Refusal.bad_input("Paging applies only to a whole project.", "") }
+        let seen: Set<str> = Set.new()
+        for place in functions {
+            check_source_render_cancelled()?
+            if place.len() > 8192 { fail Refusal.bad_input("A preload selector exceeds 8192 bytes.", "") }
+            if !seen.insert(place.clone()) { continue }
+            let at = function_containing(session, session.place(place)?)?
+            targets.push(preload_target(at, place))
+        }
+        return (move targets, .None)
+    }
+    let size = limit ?? 20
+    if size == 0 || size > MOST_STORED_RESULTS { fail Refusal.bad_input("--limit must be between 1 and $MOST_STORED_RESULTS.", "") }
+    let starts = export_starts(session, [], .Some(size), after)?
+    for at in starts {
+        if targets.len() == size { return (move targets, .Some(starts[size - 1].offset_text())) }
+        check_source_render_cancelled()?
+        let name = session.name_of(at)
+        let place = if name.len() <= 8192 && (try session.place(name)).ok() == .Some(at) { move name } else { at.offset_text() }
+        targets.push(preload_target(at, place))
+    }
+    (move targets, .None)
+}
+
+priv fn preload_present(store: PseudocodeStore, target: PreloadTarget) -> bool {
+    store.packed.entries.any({ entry => entry.request == target.key && entry.at == target.at })
+}
+
+/// Only complete entries can become ordinary default decompile hits. A budget
+/// may prevent preparation but never changes the identity of a successful row.
+priv fn preload_result(
+    mut store: PseudocodeStore, target: PreloadTarget, move result: gutted.decompile.CBatchResult,
+) -> str {
+    if result is .TimedOut { return "timed out" }
+    if result is .ReadLimit { return "read limit" }
+    let .Rendered { text, troubles } = move result else { return "refused" }
+    if !troubles.is_empty() { return "incomplete" }
+    trim_linked_end(mut text)
+    let size = stored_size(text) ?? return "too large"
+    insert_pseudocode(mut store, target.key, target.at, text, size)
+    "stored"
+}
+
+/// Prepare exact default requests and return their spelling and final cache
+/// status. Publish the entire page together after the last cancellation check.
+pub fn Session.preload_pseudocode(
+    mut session: Session, functions: [str], limit: Option<u64> = .None, after: Option<str> = .None,
+    jobs: u64 = 4, timeout_ms: Option<u64> = .None,
+) -> Table needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_source_render_cancelled()?
+    if jobs == 0 || jobs > 16 { fail Refusal.bad_input("--jobs must be between 1 and 16.", "") }
+    let (targets, more) = preload_targets(session, functions, limit, after)?
+    let page = new_bounded_table(["address", "place", "status"])
+    if targets.is_empty() { return move page.table }
+    let version = session.program.version()
+    let state = call_edit_state(session)
+    let store = if session.stored.version == .Some(version) && session.stored.packed.state == state {
+        session.stored.clone()
+    } else { PseudocodeStore { version: .Some(version), packed: .{ state: move state } } }
+    let missing: Vec<u64> = []
+    let status: Vec<str> = []
+    for i in 0..targets.len() {
+        if !preload_present(store, targets[i]) { missing.push(i) }
+        status.push("cached")
+    }
+    let limits = gutted.decompile.CBatchLimits {
+        jobs, timeout_ms, render_bytes: MOST_STORED_BYTES, retained_bytes: 64 << 20,
+    }
+    let first = 0u64
+    while first < missing.len() {
+        check_source_render_cancelled()?
+        let end = std.num.min(first + jobs, missing.len())
+        let addresses = [targets[i].at.offset() for i in missing[first..end]]
+        let results = batch_by_address(session, addresses, .{}, limits)?
+        for item in move results {
+            let index = missing[first]
+            status[index] = preload_result(mut store, targets[index], move item.result)
+            first += 1
+        }
+    }
+    for i in 0..targets.len() {
+        let target = targets[i]
+        if (status[i] is "stored" | "cached") && !preload_present(store, target) { status[i] = "evicted" }
+        if !add_bounded_row(mut page, [
+            cell(session.address_text(target.at), .Address, .Some(.Function(target.at))),
+            cell(target.place, .Name, .Some(.Name(target.at))), cell(status[i], .Text, .None),
+        ])? { fail Refusal.bad_input("Preload report exceeds the output limit.", "Select fewer functions.") }
+    }
+    page.table.more = move more
+    check_source_render_cancelled()?
+    if store.dirty { session.stored = move store }
+    move page.table
+}

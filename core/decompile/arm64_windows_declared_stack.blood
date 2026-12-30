@@ -1,13 +1,19 @@
 namespace gutted.decompile
 
 @derive(Copy)
-priv struct WindowsDeclaredStackCopy {
-    argument: u64
-    read: gutted.ir.ValueId
+priv struct WindowsDeclaredStackWrite {
     low: gutted.ir.ValueId
     low_byte: u8
     high: Option<gutted.ir.ValueId> = .None
     high_byte: u8 = 0
+}
+
+@derive(Copy)
+priv struct WindowsDeclaredStackCopy {
+    argument: u64
+    read: gutted.ir.ValueId
+    write: WindowsDeclaredStackWrite
+    alternate: Option<WindowsDeclaredStackWrite> = .None
 }
 
 /// Forward checked outgoing values even when the frame remains addressable by the callee.
@@ -22,7 +28,7 @@ priv fn forward_windows_declared_stack(mut lens: gutted.model.Lens, mut f: gutte
             if f.op(call) != .Call || f.op(f.blocks[block.index].effects[at - 1]) != .Load { continue }
             let copies = windows_declared_stack_copies(mut lens, f, abi, offsets, block, at, call, mut budget) ?? continue
             let args = f.args(call).to_vec()
-            for copy in copies { args[copy.argument] = windows_declared_stack_value(mut f, copy) }
+            for copy in copies { args[copy.argument] = windows_declared_stack_value(mut f, block, copy) }
             f.set_args(call, args)
         }
     }
@@ -39,20 +45,34 @@ priv fn windows_declared_stack_slice(
     resized(mut f, shifted, width, origin)
 }
 
-priv fn windows_declared_stack_value(mut f: gutted.ir.Function, copy: WindowsDeclaredStackCopy) -> gutted.ir.ValueId {
-    let width = f.width(copy.read)
-    let origin = f.join_origins(f.values[copy.read.index].effect_origin, f.values[copy.low.index].effect_origin)
-    if copy.high is .Some(high) {
+priv fn windows_declared_stack_value(
+    mut f: gutted.ir.Function, block: gutted.ir.BlockId, copy: WindowsDeclaredStackCopy,
+) -> gutted.ir.ValueId {
+    let first = windows_declared_stack_written_value(mut f, copy.read, copy.write)
+    let alternate = copy.alternate ?? return first
+    let second = windows_declared_stack_written_value(mut f, copy.read, alternate)
+    let origin = f.join_origins(f.values[first.index].origin, f.values[second.index].origin)
+    let phi = f.push(.Phi, f.width(copy.read), [first, second], 0, origin)
+    f.blocks[block.index].phis.push(phi)
+    phi
+}
+
+priv fn windows_declared_stack_written_value(
+    mut f: gutted.ir.Function, read: gutted.ir.ValueId, write: WindowsDeclaredStackWrite,
+) -> gutted.ir.ValueId {
+    let width = f.width(read)
+    let origin = f.join_origins(f.values[read.index].effect_origin, f.values[write.low.index].effect_origin)
+    if write.high is .Some(high) {
         origin = f.join_origins(origin, f.values[high.index].effect_origin)
-        let low_source = windows_declared_stack_slice(mut f, copy.low, copy.low_byte, 4, origin)
-        let upper_source = windows_declared_stack_slice(mut f, high, copy.high_byte, 4, origin)
+        let low_source = windows_declared_stack_slice(mut f, write.low, write.low_byte, 4, origin)
+        let upper_source = windows_declared_stack_slice(mut f, high, write.high_byte, 4, origin)
         let low = resized(mut f, low_source, width, origin)
         let high_bits = resized(mut f, upper_source, width, origin)
         let shift = f.literal(width, 32, gutted.ir.NOWHERE)
         let upper = f.push(.Shl, width, [high_bits, shift], 0, origin)
         return f.push(.Or, width, [low, upper], 0, origin)
     }
-    let source = windows_declared_stack_slice(mut f, copy.low, copy.low_byte, width, origin)
+    let source = windows_declared_stack_slice(mut f, write.low, write.low_byte, width, origin)
     let zero = f.literal(width, 0, gutted.ir.NOWHERE)
     f.push(.Or, width, [source, zero], 0, origin)
 }
@@ -105,8 +125,10 @@ priv fn windows_declared_stack_copies(
     let saved = abi.kept.clone()
     if abi.link_register is .Some(link) { saved.push(link) }
     let copies: Vec<WindowsDeclaredStackCopy> = []
-    let outside: Set<gutted.ir.ValueId> = Set.new()
-    let containing = win64_scalar_alias_layout(abi)
+    // Native Windows layouts are little-endian. A wider store may supply
+    // either limb. Only the Win64 layout also admits two incoming stores.
+    let win64 = win64_scalar_alias_layout(abi)
+    let containing = native_windows_arm64(abi) || win64
     for i in 0..args.len() {
         let (.Stack(displacement), width) = bound.arguments[i] else { continue }
         if copies.len() >= payloads.len() { return .None }
@@ -117,23 +139,58 @@ priv fn windows_declared_stack_copies(
             f.addresses(f.values[read.index].effect_origin) != [site.instruction] { return .None }
         let slot = base + displacement
         if slot > -width.to_i64() || offsets[f.arg(read, 0).index] != .At(slot) { return .None }
-        let high: Option<gutted.ir.ValueId> = .None
-        let low = if reaching_stack_store(f, offsets, block, before, slot, width, mut budget, outside, containing) is .Some(whole) {
-            whole
-        } else {
-            // Prove each dword separately, including bytes left by a wider Win64 write.
-            if width != 8 { return .None }
-            let first_word = reaching_stack_store(f, offsets, block, before, slot, 4, mut budget, outside, containing)?
-            let last_word = reaching_stack_store(f, offsets, block, before, slot + 4, 4, mut budget, outside, containing)?
-            high = .Some(last_word)
-            first_word
+        let shared = windows_declared_stack_write(f, offsets, block, before, slot, width, caller_sp, saved, mut budget, containing)
+        if shared is .Some(write) {
+            copies.push(.{ argument: i, read, write })
+            continue
         }
-        let writes: Vec<gutted.ir.ValueId> = [low]
-        if high is .Some(word) { writes.push(word) }
-        if !outgoing_argument_stores(f, writes, saved) || !outgoing_stores_fit_frame(f, offsets, writes, caller_sp) { return .None }
-        let low_byte = windows_declared_stack_byte(f, offsets, low, slot, if high.is_some() { 4 } else { width })?
-        let high_byte: u8 = if high is .Some(word) { windows_declared_stack_byte(f, offsets, word, slot + 4, 4)? } else { 0 }
-        copies.push(.{ argument: i, read, low, low_byte, high, high_byte })
+
+        // Different Win64 stores can feed a phi if the join prefix leaves the payload alone
+        // and each incoming edge supplies a complete value in its own block.
+        let edges = f.blocks[block.index].before
+        if !win64 || edges.len() != 2 || edges[0] == edges[1] { return .None }
+        for id in effects[..before] {
+            if budget == 0 || retains_memory_access(f, id) { return .None }
+            budget -= 1
+            if f.op(id) == .Load { continue }
+            if f.op(id) != .Store { return .None }
+            let .At(start) = offsets[f.arg(id, 0).index] else { return .None }
+            let size = f.width(f.arg(id, 1)).to_i64()
+            if start > std.i64.MAX - size || start < slot + width.to_i64() && start + size > slot { return .None }
+        }
+        let writes: Vec<WindowsDeclaredStackWrite> = []
+        for edge in edges {
+            let body = f.blocks[edge.index]
+            if edge == block || body.end != .Jump(block) { return .None }
+            let write = windows_declared_stack_write(f, offsets, edge, body.effects.len(), slot, width, caller_sp, saved, mut budget, true)?
+            if !body.effects.any({ id => id == write.low }) ||
+                write.high is .Some(high) && !body.effects.any({ id => id == high }) { return .None }
+            writes.push(write)
+        }
+        copies.push(.{ argument: i, read, write: writes[0], alternate: .Some(writes[1]) })
     }
     if copies.len() == payloads.len() { .Some(move copies) } else { .None }
+}
+
+priv fn windows_declared_stack_write(
+    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, width: u8,
+    caller_sp: i64, saved: [u64], mut budget: u64, containing: bool,
+) -> Option<WindowsDeclaredStackWrite> {
+    let outside: Set<gutted.ir.ValueId> = Set.new()
+    let high: Option<gutted.ir.ValueId> = .None
+    let low = if reaching_stack_store(f, offsets, block, before, slot, width, mut budget, outside, containing) is .Some(whole) {
+        whole
+    } else {
+        // Prove each dword separately, including bytes left by a wider write.
+        if width != 8 { return .None }
+        let first = reaching_stack_store(f, offsets, block, before, slot, 4, mut budget, outside, containing)?
+        high = .Some(reaching_stack_store(f, offsets, block, before, slot + 4, 4, mut budget, outside, containing)?)
+        first
+    }
+    let writes: Vec<gutted.ir.ValueId> = [low]
+    if high is .Some(word) { writes.push(word) }
+    if !outgoing_argument_stores(f, writes, saved) || !outgoing_stores_fit_frame(f, offsets, writes, caller_sp) { return .None }
+    let low_byte = windows_declared_stack_byte(f, offsets, low, slot, if high.is_some() { 4 } else { width })?
+    let high_byte: u8 = if high is .Some(word) { windows_declared_stack_byte(f, offsets, word, slot + 4, 4)? } else { 0 }
+    .Some(.{ low, low_byte, high, high_byte })
 }
