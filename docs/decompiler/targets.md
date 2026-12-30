@@ -8,18 +8,18 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 74 | 71 |
-| [x86-64 instructions](#x86-64-instructions) | 18 | 24 |
-| [Linux x86-64](#linux-x86-64) | 27 | 25 |
-| [Windows x64](#windows-x64) | 12 | 18 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 80 | 80 |
+| [x86-64 instructions](#x86-64-instructions) | 18 | 25 |
+| [Linux x86-64](#linux-x86-64) | 27 | 26 |
+| [Windows x64](#windows-x64) | 12 | 19 |
 | [Intel macOS](#intel-macos) | 9 | 4 |
-| [ARM64 instructions](#arm64-instructions) | 11 | 21 |
-| [Apple Silicon](#apple-silicon) | 7 | 10 |
-| [Linux ARM64](#linux-arm64) | 14 | 19 |
-| [Windows ARM64](#windows-arm64) | 7 | 15 |
-| [Linux i386](#linux-i386) | 13 | 21 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 4 | 13 |
-| [Linux ARM32](#linux-arm32) | 12 | 28 |
+| [ARM64 instructions](#arm64-instructions) | 12 | 23 |
+| [Apple Silicon](#apple-silicon) | 7 | 11 |
+| [Linux ARM64](#linux-arm64) | 14 | 20 |
+| [Windows ARM64](#windows-arm64) | 7 | 16 |
+| [Linux i386](#linux-i386) | 13 | 23 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 5 | 14 |
+| [Linux ARM32](#linux-arm32) | 13 | 30 |
 
 ## Shared analysis and rendering
 
@@ -185,7 +185,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [split-memory-access](features.tsv#L136) | [Splits a wide record store and restores the original spelling](../../core/decompile/source_record_store_tests.blood#L76) | A proven span of adjacent fields with one evaluation |
 | [builtin-name-style](features.tsv#L205) | [Prints recovered byte swaps with Microsoft intrinsic names](../../core/decompile/builtin_name_style_tests.blood#L47) | Opt-in unsigned integer idioms |
 | [fill-structure](features.tsv#L126) | [Adds an unsigned field to padding without moving existing members](../../core/decompile/fill_structure_tests.blood#L25) | An exact live access through a typed parameter and a current edit |
-| [fill-structure](features.tsv#L126) | **Refused** [Rejects a proposed field when other live accesses overlap or the pointer escapes](../../core/decompile/fill_structure_tests.blood#L93) | Ordinary scalar loads and stores |
+| [fill-structure](features.tsv#L126) | **Refused** [Rejects a proposed field when other live accesses overlap or the pointer escapes](../../core/decompile/fill_structure_tests.blood#L109) | Ordinary scalar loads and stores |
 | [packed-variables](features.tsv#L82) | [Displays two independent halves of a packed unsigned parameter as typed locals](../../core/decompile/packed_variables_tests.blood#L62) | Opt-in view with disjoint uses |
 | [packed-variables](features.tsv#L82) | **Refused** [Keeps the parameter intact for ambiguous, signed or overlapping uses](../../core/decompile/packed_variables_tests.blood#L75) | Requires two distinct unsigned pieces |
 | [expression-cast](features.tsv#L149) | [Applies a pointer cast to one read and restores the original text](../../core/decompile/source_pointer_cast_tests.blood#L42) | One retained render with a compatible receiving pointer |
@@ -220,6 +220,31 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [namespace-display](features.tsv#L247) | **Refused** [Keeps a qualified name distinct from the caller name](../../core/decompile/namespace_fact_tests.blood#L55) | A shorter spelling would hide the callee |
 | [variable-locations](features.tsv#L109) | [Reports successive full-width writes to the same stack slot in execution order](../../core/decompile/source_stack_lifetimes_tests.blood#L143) | At most 32 straight-line blocks |
 | [variable-locations](features.tsv#L109) | **Refused** [Declines to assign lifetimes across joins or cycles](../../core/decompile/source_stack_lifetimes_tests.blood#L163) | One proved successor at each step |
+| [short-circuit](features.tsv#L174) | [Keeps three shared return tests under their enabling guard](../../core/decompile/shared_guard_chain_tests.blood#L91) | The guard still controls every later evaluation |
+| [short-circuit](features.tsv#L174) | [Preserves the compound condition and its instruction link](../../core/decompile/shared_guard_chain_tests.blood#L118) | Checks with the same return destination |
+| [type-propagation](features.tsv#L118) | [Carries a qualified pointer through a choice of direct call results](../../core/decompile/call_pointer_choice_tests.blood#L55) | Matching declared results or a full-width null |
+| [type-propagation](features.tsv#L118) | **Refused** [Leaves the result untyped when a call arm lacks matching evidence](../../core/decompile/call_pointer_choice_tests.blood#L95) | Weak declarations, different types or a narrower result |
+| [shared-number-format](features.tsv#L265) | [Finds matching text replacements for a C literal and its instruction operand](../../core/decompile/shared_number_format_tests.blood#L25) | One unsigned literal and one contiguous full-width immediate |
+| [shared-number-format](features.tsv#L265) | **Refused** [Leaves both views alone if the selected value or encoded width differs](../../core/decompile/shared_number_format_tests.blood#L49) | Stale data, shared expressions or ambiguous origins |
+| [shared-number-format](features.tsv#L265) | **Refused** [Refuses an instruction with more than one immediate](../../core/decompile/shared_number_format_tests.blood#L72) | No choice based on operand position alone |
+| [edit-type](features.tsv#L124) | [Finds the saved type declaration from a linked name or member](../../core/decompile/source_type_declaration_tests.blood#L29) | Retained source with an authoritative record declaration |
+| [edit-type](features.tsv#L124) | **Refused** [Refuses to resolve a type from a different render or changed input](../../core/decompile/source_type_declaration_tests.blood#L77) | Includes file edits that leave the program version unchanged |
+| [fill-structure](features.tsv#L126) | **Refused** [Withdraws a proposed field after a byte change invalidates its access](../../core/decompile/fill_structure_tests.blood#L67) | The program version alone cannot establish freshness |
+| [pseudocode-in-disassembly](features.tsv#L259) | [Groups complete lines of pseudocode by decoded instruction](../../core/decompile/source_listing_lines_tests.blood#L40) | One copy of each linked line per address |
+| [pseudocode-in-disassembly](features.tsv#L259) | [Keeps byte offsets in UTF-8 lines and omits unlinked text](../../core/decompile/source_listing_lines_tests.blood#L64) | The line map belongs to one render |
+| [rename-everywhere](features.tsv#L111) | [Renames matching locals across selected functions as one undoable edit](../../core/requests/rename_locals_tests.blood#L10) | One editable local of that name per function |
+| [rename-everywhere](features.tsv#L111) | **Refused** [Rejects the whole batch for a collision, duplicate function or missing local](../../core/requests/rename_locals_tests.blood#L42) | Checks every requested function before editing |
+| [for-loops](features.tsv#L176) | [Uses ordered comparisons for a strided loop with a runtime limit](../../core/decompile/shape/counters_aligned_tests.blood#L59) | Proved alignment and no possible wrap |
+| [for-loops](features.tsv#L176) | **Refused** [Keeps equality when a stride could skip the limit or wrap](../../core/decompile/shape/counters_aligned_tests.blood#L105) | Unsigned counters |
+| [for-loops](features.tsv#L176) | **Refused** [Preserves a bound read that changes between iterations](../../core/decompile/shape/counters_aligned_tests.blood#L128) | Volatile loop limit |
+| [parameter-pass](features.tsv#L171) | [Records selected callee suggestions and shows their effect on callers](../../core/requests/prototype_suggestions_tests.blood#L3) | One undoable entry for independent nonrecursive proposals |
+| [parameter-pass](features.tsv#L171) | **Refused** [Rejects stale, recursive or dependent selections and protects declarations](../../core/requests/prototype_suggestions_tests.blood#L33) | Review dependent callers again after accepting the callee |
+| [cache-only-run](features.tsv#L304) | [Preloads complete C and source spans in address order](../../core/decompile/cache_preload_tests.blood#L3) | Pages of up to 128 visible main-memory function entries |
+| [cache-only-run](features.tsv#L304) | [Reports whether a result was refused, incomplete, limited or too large to retain](../../core/decompile/cache_preload_tests.blood#L39) | A full cache keeps existing results |
+| [result-cache](features.tsv#L302) | [Retries cancelled pages and discards results after a file or fact change](../../core/decompile/cache_preload_tests.blood#L71) | Only completed entries survive cancellation |
+| [namespace-display](features.tsv#L247) | [Shortens an unambiguous direct call while preserving source links](../../core/requests/source_display_options_tests.blood#L3) | Opt-in C, HTML and decompile requests |
+| [namespace-display](features.tsv#L247) | [Checks the printed C name of a reserved runtime helper before shortening another name](../../core/decompile/namespace_fact_tests.blood#L63) | Keeps the qualified name on a collision |
+| [packed-variables](features.tsv#L82) | [Retains the packed variable display choice across pages](../../core/requests/source_display_options_tests.blood#L33) | C and HTML output only |
 
 ## x86-64 instructions
 
@@ -303,6 +328,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-sse](features.tsv#L206) | [Shifts signed and unsigned word and dword lanes with a shared 64-bit count](../../core/decompile/x86_legacy_left_arithmetic_machine_tests.blood#L33) | Checks counts above the lane width and above 32 bits |
 | [intrinsics-sse](features.tsv#L206) | [Reads the old count before shifting the same destination register](../../core/decompile/x86_legacy_left_arithmetic_machine_tests.blood#L64) | Aliased counts and adjacent packed shifts |
 | [intrinsics-sse](features.tsv#L206) | [Propagates each sign when a large arithmetic shift exceeds its dword lane](../../core/decompile/x86_legacy_left_arithmetic_machine_tests.blood#L151) | MMX shared 64-bit register count |
+| [intrinsics-avx](features.tsv#L208) | [Reads the 16-byte source once before an overlapping write](../../tools/decompile_x86_vex_qword_memory_tests.blood#L3) | Signed VPCMPGTQ lanes and a cleared upper register |
+| [intrinsics-avx](features.tsv#L208) | **Refused** [Rejects a comparison without the decoded memory read](../../core/decompile/x86_vex_qword_memory_tests.blood#L3) | The operand must be a complete 16-byte load |
 
 ## Linux x86-64
 
@@ -343,7 +370,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Does not let an unproved no-return edit hide a reachable malformed callee](../../core/decompile/call_type_sysv64_speculative_fail_tests.blood#L42) | A store to the wrong outgoing slot leaves the later call reachable |
 | [stack-aliasing](features.tsv#L43) | [Checks how many bytes a local leaf reads through an address passed as an integer](../../tools/decompile_x64_pointee_reservations_tests.blood#L128) | A direct register dereference in one straight-line callee |
 | [prologue-epilogue](features.tsv#L36) | [Uses the call override to decide whether an allocation push supplied part of a pointee](../../tools/decompile_x64_pointee_reservations_tests.blood#L135) | Source rendering of initialized four-byte and partially initialized eight-byte locals |
-| [parameter-recovery](features.tsv#L150) | [Forwards mixed floating and integer arguments through a tail jump without a second return-address adjustment](../../core/decompile/call_type_sysv64_tail_mixed_machine_tests.blood#L124) | Declared scalar arguments spilled from both register banks |
+| [parameter-recovery](features.tsv#L150) | [Forwards mixed floating and integer arguments through a tail jump without a second return-address adjustment](../../core/decompile/call_type_sysv64_tail_mixed_machine_tests.blood#L174) | Declared scalar arguments spilled from both register banks |
 | [bitfields](features.tsv#L133) | [Prints an assignment to a declared high field after preserving the low byte](../../tools/decompile_normalized_bitfield_store_tests.blood#L36) | Variable value in a 24-bit field |
 | [bitfields](features.tsv#L133) | **Refused** [Rejects writes with incomplete or ambiguous evidence for preserved bits](../../tools/decompile_normalized_bitfield_store_tests.blood#L61) | Checks the emitted C assignment |
 | [bitfields](features.tsv#L133) | [Prints a signed member read after verifying XOR and subtract sign extension](../../tools/decompile_signed_bitfield_bias_tests.blood#L41) | All 256 byte values |
@@ -404,6 +431,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [variable-locations](features.tsv#L109) | [Follows indexed frame addresses through stack realignment](../../core/decompile/realigned_x64_indexed_call_tests.blood#L124) | Verified address and call boundaries |
 | [parameter-recovery](features.tsv#L150) | [Recovers narrow signed and unsigned arguments in mixed sibling calls](../../core/decompile/sysv_narrow_tail_mixed_tests.blood#L72) | Fixed prototype and unchanged arguments in validated register banks |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines narrow parameters after a change to the forwarded value or bank layout](../../core/decompile/sysv_narrow_tail_mixed_tests.blood#L111) | Mixed tail calls |
+| [parameter-recovery](features.tsv#L150) | [Names stack inputs forwarded by a mixed System V sibling jump](../../core/decompile/call_type_sysv64_tail_mixed_machine_tests.blood#L131) | Fixed signature with exact incoming slots |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Keeps a possibly overwritten incoming argument as a memory read](../../core/decompile/call_type_sysv64_tail_mixed_machine_tests.blood#L158) | Mixed sibling jump |
 
 ## Windows x64
 
@@ -444,8 +473,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [register-variables](features.tsv#L100) | **Refused** [Leaves volatile or unproved XMM high words unknown](../../core/decompile/windows_x64_saved_xmm_tests.blood#L82) | Includes volatile XMM and shortened preserved-register metadata |
 | [parameter-recovery](features.tsv#L150) | [Binds mixed direct-call arguments under declared cdecl and stdcall aliases](../../core/decompile/windows_x64_call_alias_tests.blood#L113) | Validated Windows scalar register layout |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines mixed call aliases outside the validated scalar register layout](../../core/decompile/windows_x64_call_alias_tests.blood#L150) | Fixed direct-call binding |
-| [realigned-frames](features.tsv#L98) | [Forwards a realigned home reload across a diamond](../../tools/decompile_win64_realigned_home_tests.blood#L219) | Windows x64 fixed integer home |
-| [realigned-frames](features.tsv#L98) | **Refused** [Keeps a home reload after a conditional store or overwrite](../../tools/decompile_win64_realigned_home_tests.blood#L223) | Realigned home reload proof |
+| [realigned-frames](features.tsv#L98) | [Forwards a realigned home reload across a diamond](../../tools/decompile_win64_realigned_home_tests.blood#L240) | Windows x64 fixed integer home |
+| [realigned-frames](features.tsv#L98) | **Refused** [Keeps a home reload after a conditional store or overwrite](../../tools/decompile_win64_realigned_home_tests.blood#L252) | Realigned home reload proof |
 | [override-call-type](features.tsv#L160) | [Accepts two exact dword stores for a fifth argument on each branch](../../core/decompile/call_type_windows_split_fifth_tests.blood#L105) | Fixed direct-call override and complete path coverage |
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects missing or overlapping dwords and intervening calls](../../core/decompile/call_type_windows_split_fifth_tests.blood#L147) | Split fifth argument proof |
 | [override-call-type](features.tsv#L160) | [Recovers a fifth argument from one full store or a pair on distinct paths](../../core/decompile/call_type_windows_split_fifth_tests.blood#L201) | One eight-byte Win64 slot |
@@ -460,6 +489,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Preserves narrow integer arguments next to floating-point registers](../../core/decompile/windows_x64_exact_tail_mixed_tests.blood#L88) | A single unchanged jump with an authoritative declaration |
 | [variadic-arguments](features.tsv#L154) | [Recognizes an unchanged double mirrored between argument registers for printf](../../core/decompile/windows_x64_forwarded_format_tests.blood#L111) | Literal format and a verified 64-bit copy |
 | [variadic-arguments](features.tsv#L154) | **Refused** [Declines a partial mirror or weak format declaration](../../core/decompile/windows_x64_forwarded_format_tests.blood#L166) | The full floating-point payload must reach both registers |
+| [member-call-targets](features.tsv#L273) | [Resolves a member target through a RIP-relative memory operand](../../core/decompile/windows_x64_memory_member_call_tests.blood#L142) | The executable call still reads its target at run time |
+| [member-call-targets](features.tsv#L273) | **Refused** [Declines to name an uncertain memory target](../../core/decompile/windows_x64_memory_member_call_tests.blood#L159) | Possible writes or conflicting evidence |
+| [realigned-frames](features.tsv#L98) | [Recovers a home slot reload after a branch rejoins](../../tools/decompile_win64_realigned_home_tests.blood#L244) | One reaching store before the load, with a later write |
+| [realigned-frames](features.tsv#L98) | [Keeps the original load when read preservation is enabled](../../tools/decompile_win64_realigned_home_tests.blood#L248) | Realigned Windows home slot |
 
 ## Intel macOS
 
@@ -542,6 +575,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [conditional-expressions](features.tsv#L93) | **Refused** [Keeps a partial mask explicit in a wider OR](../../core/decompile/aarch64_cond_ones_display_tests.blood#L47) | Unequal operand widths |
 | [target-arm64](features.tsv#L226) | [Widens signed or unsigned lanes before addition and subtraction](../../tools/decompile_arm64_widening_sum_tests.blood#L59) | Low and high source halves, including aliased destinations |
 | [target-arm64](features.tsv#L226) | **Refused** [Declines reserved encodings and neighboring operations](../../tools/decompile_arm64_widening_sum_tests.blood#L135) | Widening add and subtract |
+| [vector-types](features.tsv#L222) | [Identifies vector lane counts, signedness and register slices](../../tools/decompile_arm64_vector_lanes_tests.blood#L3) | Decoded widening arithmetic and shifts |
+| [vector-types](features.tsv#L222) | **Refused** [Refuses an ambiguous or incomplete lane shape](../../tools/decompile_arm64_vector_lanes_tests.blood#L53) | Requires matching decoded operations |
+| [conditional-expressions](features.tsv#L93) | [Displays a conditional register addition at the original width](../../core/decompile/aarch64_guarded_add_display_tests.blood#L21) | One arm contributes zero |
+| [conditional-expressions](features.tsv#L93) | **Refused** [Keeps the arms distinct when their other bits can affect the sum](../../core/decompile/aarch64_guarded_add_display_tests.blood#L62) | Nonzero or partial alternatives |
 
 ## Apple Silicon
 
@@ -585,6 +622,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Retains stack reads after a store that may alias the outgoing frame](../../core/decompile/arm64_apple_packed_calls_tests.blood#L137) | Unresolved write |
 | [parameter-recovery](features.tsv#L150) | [Reconstructs a packed halfword argument from adjacent byte stores](../../core/decompile/arm64_apple_packed_split_tests.blood#L140) | Both exact stores reach the call on every path |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Keeps stack loads when a byte is missing or another write could alias it](../../core/decompile/arm64_apple_packed_split_tests.blood#L146) | Observable accesses remain in order |
+| [parameter-recovery](features.tsv#L150) | [Rebuilds an aligned double after a single byte is overwritten](../../core/decompile/arm64_apple_aligned_overlay_tests.blood#L149) | Proved stack stores before the call |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Keeps stack loads when a store is incomplete or could alias the argument](../../core/decompile/arm64_apple_aligned_overlay_tests.blood#L155) | Aligned double on Apple Silicon |
 
 ## Linux ARM64
 
@@ -640,6 +679,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Uses a call edit to recover forwarded register and stack argument order](../../core/decompile/call_type_aarch64_linux_forwarded_mixed_tests.blood#L106) | A fixed wrapper with unchanged inputs and a direct BL |
 | [return-recovery](features.tsv#L151) | [Infers a binary16 result forwarded unchanged through a wrapper](../../core/decompile/aapcs64_forwarded_half_result_tests.blood#L82) | One authoritative fixed direct call and an unmodified H0 lane |
 | [return-recovery](features.tsv#L151) | **Refused** [Withholds the binary16 result after a write to H0 or with weak type information](../../core/decompile/aapcs64_forwarded_half_result_tests.blood#L118) | No implicit floating conversion |
+| [parameter-recovery](features.tsv#L150) | [Recovers mixed integer and floating-point inputs in the callee declaration order](../../core/decompile/aapcs64_declared_mixed_forwarding_tests.blood#L111) | Unchanged register forwarding through a direct call |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Withholds argument order after a floating-point register changes](../../core/decompile/aapcs64_declared_mixed_forwarding_tests.blood#L140) | Also requires authoritative parameter types |
 
 ## Windows ARM64
 
@@ -680,6 +721,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Rejects modified register banks and mismatched declarations](../../tools/decompile_windows_arm64_tail_tests.blood#L160) | Fixed tail calls |
 | [override-call-type](features.tsv#L160) | [Checks a stack float across a register-only helper](../../core/decompile/call_type_aarch64_windows_leaf_spill_tests.blood#L100) | Known direct leaf and a complete aligned store |
 | [override-call-type](features.tsv#L160) | **Refused** [Declines helpers that alter protected registers or write the spill](../../core/decompile/call_type_aarch64_windows_scratch_spill_tests.blood#L49) | X18, X19 or outgoing frame writes |
+| [override-call-type](features.tsv#L160) | [Finds an outgoing argument addressed through a copied signed index](../../core/decompile/call_type_aarch64_windows_indexed_stack_tests.blood#L102) | A complete word inside the caller frame |
+| [override-call-type](features.tsv#L160) | **Refused** [Rejects a partial spill or unknown stack index](../../core/decompile/call_type_aarch64_windows_indexed_stack_tests.blood#L143) | Preserves the original call |
 
 ## Linux i386
 
@@ -745,6 +788,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Joins adjacent narrow and full-width cdecl arguments across branches](../../tools/decompile_i386_narrow_consumed_tests.blood#L170) | Exact consumed bytes on every incoming path |
 | [x87-stack](features.tsv#L196) | [Preserves operand order when subtracting an integer from a product or reversing the subtraction](../../tools/decompile_i386_x87_scaled_product_sum_tests.blood#L75) | Exact signed products with FISUB and FISUBR |
 | [extended-floats](features.tsv#L199) | **Refused** [Keeps an intermediate when excess precision or an extended store is observable](../../tools/decompile_i386_x87_scaled_product_sum_tests.blood#L105) | x87 source expression only |
+| [parameter-recovery](features.tsv#L150) | [Recovers the typed value of a pushed cdecl argument copy](../../tools/decompile_i386_typed_copy_machine_tests.blood#L71) | The original machine reads remain visible |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Keeps the stack read when the outgoing copy is uncertain](../../tools/decompile_i386_typed_copy_machine_tests.blood#L121) | Conflicting depths, an alias or an intervening call |
+| [x87-stack](features.tsv#L196) | [Tracks x87 depth before and after each instruction on both paths of a branch](../../tools/decompile_i386_x87_function_depth_tests.blood#L18) | Bounded forward control flow with matching join depths |
+| [x87-stack](features.tsv#L196) | **Refused** [Declines to report x87 depth at an unproved join or stack fault](../../tools/decompile_i386_x87_function_depth_tests.blood#L63) | Unsupported effects remain unknown |
 
 ## Windows x86 (32-bit)
 
@@ -787,6 +834,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Preserves argument order across a local stdcall helper](../../core/requests/windows_i386_stdcall_wrapper_machine_tests.blood#L89) | Exact stack cleanup and frame restoration |
 | [target-x86](features.tsv#L223) | [Recovers arithmetic right shifts with signed fill and the correct stack cleanup](../../core/requests/windows_i386_sar_machine_tests.blood#L3) | Fixed immediate counts from 1 through 31 |
 | [target-x86](features.tsv#L223) | **Refused** [Refuses partial operands, unknown counts and stale flag uses](../../core/requests/windows_i386_sar_machine_tests.blood#L32) | Windows i386 integer leaf proof |
+| [detect-convention](features.tsv#L170) | [Reports a callee cleanup candidate for a verified Windows leaf](../../core/requests/windows_i386_cleanup_candidate_tests.blood#L17) | Explicit callers push the same byte count as the return removes |
+| [detect-convention](features.tsv#L170) | **Refused** [Declines a cleanup candidate on disagreement or incomplete evidence](../../core/requests/windows_i386_cleanup_candidate_tests.blood#L34) | Leaves the prototype unchanged |
 
 ## Linux ARM32
 
@@ -870,6 +919,10 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-arm](features.tsv#L225) | **Refused** [Declines an unproved literal byte or machine state](../../tools/decompile_arm32_leaf_byte_literal_tests.blood#L86) | A32 leaf call |
 | [return-recovery](features.tsv#L151) | [Recovers a narrow A32 result after a Thumb call and restores the tagged return link](../../tools/decompile_thumb_blx_narrow_result_tests.blood#L85) | Declared byte and halfword results |
 | [return-recovery](features.tsv#L151) | **Refused** [Refuses an inconsistent return mode, extension or saved link](../../tools/decompile_thumb_blx_narrow_result_tests.blood#L122) | Thumb to A32 call |
+| [encoded-code-pointers](features.tsv#L140) | [Resolves a tagged Thumb address for code lookup without changing the stored pointer](../../tools/decompile_arm32_code_pointer_tests.blood#L82) | Known executable entry with matching decode context |
+| [encoded-code-pointers](features.tsv#L140) | **Refused** [Declines to clear the low bit for data or an uncertain code mode](../../tools/decompile_arm32_code_pointer_tests.blood#L106) | Requires one complete entry instruction |
+| [return-recovery](features.tsv#L151) | [Recovers a halfword result computed by a guarded Thumb instruction](../../tools/decompile_thumb_it_result_call_tests.blood#L68) | Register-only leaf reached by a same-mode call |
+| [return-recovery](features.tsv#L151) | **Refused** [Refuses a guarded store or dependence on incoming flags](../../tools/decompile_thumb_it_result_call_tests.blood#L103) | Thumb IT block |
 
 ## Reproduce the checks
 

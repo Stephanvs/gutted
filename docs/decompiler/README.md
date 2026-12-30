@@ -42,7 +42,11 @@ A retained render supports two reversible edits. Select one pointer read with [`
 
 For a private stack local in a chain of up to 32 blocks ending in a return, [`stack_lifetimes`](../../core/decompile/source_stack_lifetimes.blood) reports the instruction that wrote each value, its last read and the write that replaced it. Follow the rows in execution order, even when a jump goes to a lower address. A write with no read still appears. A join, a loop, an overlapping access or an escaped address can make the answer unavailable.
 
-Two optional [style settings](../../core/decompile/style.blood) affect readability. `short_call_names` prints the last component of a qualified direct call when it is unambiguous. `packed_variables` gives the two independent unsigned halves of one parameter their own names. Both default to `false`.
+Use `gut decompile main --short-call-names --packed-variables` to try two optional [style settings](../../core/decompile/style.blood). The first shortens a qualified direct call such as `math::gcd` to `gcd` when the name is unambiguous. The second gives independent unsigned halves of a parameter their own names. Both options also work with `gut export c` and `gut export html`. They leave the stored names alone.
+
+To trace a source line back to machine code, call [`SourceRender.listing_lines`](../../core/decompile/source_listing_lines.blood). Look up the instruction address and read each returned byte range from the same render. One line can have several origins. [`shared_number_format`](../../core/decompile/shared_number_format.blood) gives the replacement text for both views of a selected unsigned literal when one full-width immediate accounts for it. Instructions with two immediates or a shorter encoded field do not qualify.
+
+To find the saved declaration behind a record name or field, start with [`Decompiler.source_render_for_type_edit`](../../core/decompile/source_type_declaration.blood). Pass the byte offset to `select_type`, then use `type_declaration` with that program and selection. Fetch a new render after an edit, even if only the file bytes changed.
 
 To see why code disappeared, use [`Decompiler.pseudocode_with_unreachable`](../../core/decompile/shape/unreachable_code.blood). Its optional snapshot shows the first proved branch removals, the blocks they cut off and the original effects in those blocks. Use the snapshot's own listing to look up its block and value numbers. The C output still describes only reachable behavior.
 
@@ -54,7 +58,13 @@ For an indirect call, [`assume_indirect_target`](../../core/decompile/assumed_in
 
 For a call tree, pass one or more names or addresses to [`Session.prototype_proposals_for`](../../core/requests/prototype_proposal_order.blood). The plan lists callees before their callers and groups mutually recursive functions. Two callers that share a helper see a single proposal for it. The `unfollowed` list reports recorded calls outside the local graph. Calls without a recorded link do not appear in that list. Each proposal uses the declarations already in the project.
 
+To record selected suggestions, call [`Session.review_prototype_suggestions`](../../core/requests/prototype_suggestions.blood) with the roots and selected addresses. Inspect `edits()` before calling `apply_prototype_suggestions`. The batch creates one undoable suggestion. Select independent callees first, then review their callers again. A recursive selection, an existing declaration or denial, or changed input stops the batch.
+
+[`Session.rename_locals`](../../core/requests/rename_locals.blood) changes one current local spelling in up to 32 selected functions. Each must have one matching editable local and no competing use of the new name. Undo restores all of them together.
+
 For repeated requests, construct a [`CRenderCache`](../../core/decompile/render_cache.blood) with one decompiler and target layout. Call `render` with a program and function address. A complete result reports whether it came from the cache and whether the cache retained it. The default limits are 32 functions and 4 MiB, including a copy of the input bytes. A full cache still returns fresh results without retaining them. A project revision or a change to the input bytes invalidates cached output. Call `clear` to release all entries. Incomplete results and refusals stay out of the cache.
+
+Use [`preload`](../../core/decompile/cache_preload.blood) to fill the cache without exporting source. It visits 20 visible function starts by default and accepts a page size from 1 to 128. Pass `more` as `after` for the next page. Check each row to see which entries fit. If a page is cancelled, retry it to reuse completed entries. Use `cached` to read a retained result without running the decompiler on a miss.
 
 ### ARM64 on Windows, Linux and Apple Silicon
 
