@@ -48,11 +48,40 @@ To trace a source line back to machine code, call [`SourceRender.listing_lines`]
 
 To find the saved declaration behind a record name or field, start with [`Decompiler.source_render_for_type_edit`](../../core/decompile/source_type_declaration.blood). Pass the byte offset to `select_type`, then use `type_declaration` with that program and selection. Fetch a new render after an edit, even if only the file bytes changed.
 
+To rename a stored structure field, open [`Session.source_render_for_field_rename`](../../core/requests/source_field_rename_session.blood), call `report.view.select_field(byte)` and pass the report and selection to `session.rename_source_field`. The edit updates the declaration. All functions using the member see the new spelling on their next render. Undo restores the previous name. An ambiguous member, a duplicate spelling or an outdated selection leaves the declaration alone.
+
+To reuse a comment in different projects, add it to [`StockComments`](../../core/requests/stock_comments.blood) with `set(key, text)`. Save the list with `export_json` and load it with `read_stock_comments`. A list holds up to 256 entries. Pass the list and an exact key to `session.apply_stock_comment` to append or replace a comment at a location. The project keeps its own copy, which you can undo independently of the list.
+
 To see why code disappeared, use [`Decompiler.pseudocode_with_unreachable`](../../core/decompile/shape/unreachable_code.blood). Its optional snapshot shows the first proved branch removals, the blocks they cut off and the original effects in those blocks. Use the snapshot's own listing to look up its block and value numbers. The C output still describes only reachable behavior.
 
 For an indirect call, [`assume_indirect_target`](../../core/decompile/assumed_indirect_target.blood) annotates a checked System V x64 register call with a target you supply. It leaves the actual call indirect. On Windows x64, [`member_call_target`](../../core/decompile/windows_x64_member_call_targets.blood) can instead report evidence for a callback read from an initialized, read-only record field.
 
+### Keep source and assembly together
+
+Open [`Session.open_source_document`](../../core/requests/source_document.blood) with a name or an address. The document remembers the function entry, so renaming it does not break the view. Call `sync(session)` after an edit, undo or redo. The default mode refreshes changed output. In manual mode the document reports `Held` and keeps the previous text until you call `refresh(session)`. An unsuccessful refresh leaves the last successful capture readable.
+
+Call `follow(session, at)` with an instruction start to get all the C lines associated with it. An empty list means no line has that origin. An absent list means the projection is unavailable. To go back, pass the render ID and a UTF-8 byte offset to `instructions_at`. An offset from an earlier capture cannot select anything in the new one.
+
+Use [`SourceRender.slice_lines`](../../core/decompile/source_slice_lines.blood) to follow operands backward or users forward. Each row includes a complete C line and marks the tokens that belong to the slice. Call `line_text` for its linked text and `select` to continue from a marked token.
+
+For a listing with C lines above their instructions, use [`Session.pseudocode_listing`](../../core/requests/pseudocode_function_listing.blood) with `enabled: true`. Inspect the report's `pseudocode` field before displaying it. If source recovery fails, the original disassembly and debug source markers are still available.
+
+On i386, [`x87_instruction_listing`](../../core/requests/x87_instruction_listing.blood) adds the depth before and after each instruction. Pass `entry_depth: .Some(0)` only if you know the floating-point stack starts empty. A question mark indicates an unknown depth, for example when two paths arrive with different numbers of values.
+
 ### Review functions in batches
+
+Use [`Session.pseudocode_batch`](../../core/requests/pseudocode_batch.blood) for up to 256 names or addresses. The session resolves all places before starting work. A result stays in its requested position even if another function finishes first, the same function appears twice, or one function cannot be recovered. Check each entry for linked text and warnings, a refusal or a read limit.
+
+```blood
+let settings = DecompilerSettings { style: .{ indent: 2, numbers: .Hex } }
+let rows = session.pseudocode_batch(["gcd", "main", "gcd"], settings, .{ jobs: 3 })?
+```
+
+Provide `std.tasks.Tasks` and `gutted.analysis.Monitor` in the caller. The [engine](../../core/decompile/pseudocode_batch.blood) accepts 1 to 16 jobs and defaults to four. It checks for cancellation between groups. Cancellation or an overrun of the overall retention budget discards the entire response. A stricter per-function output limit still applies.
+
+To share analysis and layout choices, save [`DecompilerSettings.export_json`](../../core/requests/decompiler_settings.blood) and use `read_decompiler_settings` in another project. Call `settings.source_options()` for an interactive capture. A saved profile excludes edit permissions and selections tied to a particular function.
+
+For finer control of a single render, use `Decompiler.pseudocode_until` with a callback that returns `.None` to continue or a stop reason. [`pseudocode_timed`](../../core/decompile/interruption.blood) takes a millisecond budget and checks the clock and cancellation during recovery. Zero expires immediately. The deadline is cooperative, so the current pass may finish after it. An interruption returns no partial C.
 
 [`Session.prototype_proposals`](../../core/requests/prototype_proposals.blood) lists up to 100 functions per page in address order. Each row gives the stored declaration with its strength, an inferred signature to review, or a reason inference failed. Pass the page's `more` value as `after` to continue. Reviewing these rows leaves the project unchanged.
 
@@ -60,7 +89,11 @@ For a call tree, pass one or more names or addresses to [`Session.prototype_prop
 
 To record selected suggestions, call [`Session.review_prototype_suggestions`](../../core/requests/prototype_suggestions.blood) with the roots and selected addresses. Inspect `edits()` before calling `apply_prototype_suggestions`. The batch creates one undoable suggestion. Select independent callees first, then review their callers again. A recursive selection, an existing declaration or denial, or changed input stops the batch.
 
+For a program with up to 100 functions, [`begin_program_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_program.blood) explains which entries are ready and what blocks the others. Review the first step, then call `apply_prototype_suggestion_step` or `decline_prototype_suggestion_step`. Accepting a callee makes its declaration available when `review_prototype_suggestion_step` recovers the next caller. Declining skips callers that depend on the missing declaration. Each acceptance has its own undo entry. For a smaller selection, use [`begin_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_pass.blood).
+
 [`Session.rename_locals`](../../core/requests/rename_locals.blood) changes one current local spelling in up to 32 selected functions. Each must have one matching editable local and no competing use of the new name. Undo restores all of them together.
+
+To find all the matches first, use [`begin_project_local_renames`](../../core/requests/project_local_rename.blood) and read each page with `next_project_local_renames`. Pass the reviewed slots in page order to `rename_project_locals`. An unresolved function, an incomplete scan or a collision prevents the edit. To withdraw one author's local names in one function while keeping its types, use [`review_local_name_reset`](../../core/requests/local_name_reset.blood) and `reset_local_names`.
 
 For repeated requests, construct a [`CRenderCache`](../../core/decompile/render_cache.blood) with one decompiler and target layout. Call `render` with a program and function address. A complete result reports whether it came from the cache and whether the cache retained it. The default limits are 32 functions and 4 MiB, including a copy of the input bytes. A full cache still returns fresh results without retaining them. A project revision or a change to the input bytes invalidates cached output. Call `clear` to release all entries. Incomplete results and refusals stay out of the cache.
 
