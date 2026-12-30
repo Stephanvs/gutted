@@ -828,6 +828,25 @@ Follow `writers` from a read or `readers` from a write. Different paths can supp
 
 Use `--access` to follow a link outside the current page. For a list, use `--limit` from 1 to 256 and pass `next_after` as `--after` to continue. Access numbers belong to one function and register in the current analysis. Repeat the query after an edit. The [Blood API](../../core/requests/ir_registers.blood) accepts registers from 1 to 64 bytes.
 
+## Follow an instruction into the decompiler
+
+Use `ir-operations FUNCTION INSTRUCTION` to see how the decoder represents one instruction. Both arguments accept names or addresses. The second must name the beginning of a decoded instruction in the selected function. Try the Linux x86-64 `control_flow-O0` sample.
+
+```sh
+gut ir-operations gcd gcd+16 --register RAX
+gut --json ir-operations gcd gcd+10 --operation 1
+gut ir-operations gcd gcd+14
+gut ir-operations gcd gcd+45
+```
+
+At `gcd+16`, operation 2 copies a value to `EAX`. Operation 3 reads it and zero-extends it into `RAX`. With `--register RAX` those operands link to accesses 0, 1 and 2 in `ir-registers gcd RAX`. Omit the option to get access numbers relative to each operand's own register. Choosing a register changes the links and keeps all the operands visible.
+
+The second command selects the `LOAD` operation. Input 0 names the memory space and input 1 holds the address. In `IrOperations.page`, `instruction.operations` lists the decoded operations and their zero-based input slots. An output has a null `input`. An operation skipped by control flow inside the instruction has no block or register link. Some instructions have no operations.
+
+The `values` and `exits` arrays describe the **whole instruction**, even with `--operation`. Several operations can contribute to one lifted value, and some produce no live value. Follow the load at `gcd+10` with `gut ir-storage gcd --value v17` or `gut ir-uses gcd v17`. The branch at `gcd+14` has the same condition and successors as `gut ir-block gcd b4`. At `gcd+45`, the return uses the instruction pointer loaded from the stack.
+
+The [Blood query](../../core/requests/ir_operations.blood) uses the initial lift and leaves the project unchanged. Use the same function and analysis when following its links. An edit or a different optimization stage can change the IDs.
+
 ## Follow a value through the stack
 
 Use `ir-slice` to follow operands back to their definitions. Add `--forward` to find uses, including branches, switches and returns. By default a load leads back to the address calculation. Add `--stack-links` to follow the stores that supplied its bytes as well.
