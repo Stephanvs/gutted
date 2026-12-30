@@ -1,0 +1,130 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum BoundedStoreCase { Writable, ConstRoot, ConstRows, Volatile, Padding, Partial }
+
+priv fn bounded_record_store_fixture(
+    width: u8, example: BoundedStoreCase,
+) -> (gutted.model.Program, gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let row = gutted.model.TypeId.of("TableCell")
+    let table = gutted.model.TypeId.of("DataTable")
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let element: gutted.model.Type = if example == .ConstRows { .Const(.Named(row)) } else { .Named(row) }
+    let receiver: gutted.model.Type = if example == .ConstRoot { .Const(.Named(table)) } else { .Named(table) }
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    says(mut program, "debug", 0, [
+        .Type(.{ name: "TableCell", shape: .Struct { size: 8, fields: [
+            .{ name: "word", offset: 0, of: word.clone() },
+            .{ name: "tag", offset: 4, of: .Character(1) },
+        ] } }),
+        .Type(.{ name: "DataTable", shape: .Struct { size: 2052, fields: [
+            .{ name: "version", offset: 0, of: word.clone() },
+            .{ name: "rows", offset: 4, of: .Array { count: 256, of: move element } },
+        ] } }),
+        .Prototype { at: at(f.address), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "tables", of: .Pointer(move receiver) },
+            .{ name: "bank", of: .Integer { signed: true, size: 2 } },
+            .{ name: "lane", of: .Integer { signed: false, size: 1 } },
+            .{ name: "replacement", of: move word },
+        ] } },
+    ])
+
+    let base = f.input(.Register(0), width)
+    let bank = f.input(.Register(1), 2)
+    let lane = f.input(.Register(2), 1)
+    let replacement = f.input(.Register(3), 4)
+    let outer = f.push(.SignExtend, width, [bank], 0, gutted.ir.NOWHERE)
+    let inner = f.push(.ZeroExtend, width, [lane], 0, gutted.ir.NOWHERE)
+    let bank_stride = f.literal(width, 2052, gutted.ir.NOWHERE)
+    let lane_shift = f.literal(width, 3, gutted.ir.NOWHERE)
+    let bank_bytes = f.push(.Mul, width, [outer, bank_stride], 0, gutted.ir.NOWHERE)
+    let lane_bytes = f.push(.Shl, width, [inner, lane_shift], 0, gutted.ir.NOWHERE)
+    let indices = f.push(.Add, width, [bank_bytes, lane_bytes], 0, gutted.ir.NOWHERE)
+    let adjusted = f.push(.Add, width, [base, indices], 0, gutted.ir.NOWHERE)
+    let displacement = f.literal(width, if example == .Padding { 9u64 } else { 4u64 }, gutted.ir.NOWHERE)
+    let address = f.push(.Add, width, [adjusted, displacement], 0, f.one_origin(f.address + 4))
+    let old = f.push(.Load, 4, [address], 0, f.one_origin(f.address + 8))
+    let value = if example == .Partial { f.push(.Truncate, 2, [replacement], 0, gutted.ir.NOWHERE) } else { replacement }
+    let store = f.push(.Store, 0, [address, value], 0, f.one_origin(f.address + 12))
+    if example == .Volatile { f.mark_volatile(store) }
+    f.blocks.push(.{ effects: [old, store], end: .Return { value: .Some(old) } })
+    (move program, move f, base, old, store)
+}
+
+priv fn bounded_store_abi(width: u8) -> Convention {
+    let abi = return_abi()
+    abi.word_size = width
+    abi.arguments = [0, 1, 2, 3]
+    abi.stack_pointer = 4
+    abi
+}
+
+priv fn bounded_store_types(program: gutted.model.Program, move f: gutted.ir.Function, width: u8) -> IrTypeView fails { NotFound } {
+    let prepared = prepare_typing(mut gutted.model.Lens.new(program), bounded_store_abi(width), false, move f,
+        false, false, InputLayout {}, .None, true)
+    let TypedPlan { plan, typing, .. } = move prepared
+    typed_ir_view(move typing, move plan) ?? fail NotFound {}
+}
+
+test "bounded indexed record stores preserve C field paths and read before write" {
+    for width in [4u8, 8] {
+        let (program, f, base, old, store) = bounded_record_store_fixture(width, .Writable)
+        assert f.faults().is_empty()
+        let view = bounded_store_types(program, f.clone(), width)?
+        let root = class_of(view, base)?
+        let loaded = class_of(view, old)?
+        let store_id = view.listing().operation(store) ?? fail NotFound {}
+        let table = gutted.model.TypeId.of("DataTable")
+        assert root.evidence.any({ fact => fact.kind == .CheckedRecord && fact.record == .Some(table) })
+        assert root.evidence.any({ fact => fact.kind == .MemoryAccess && fact.source == .Some(store_id) &&
+            fact.offset == .Some(4) && fact.width == .Some(4) })
+        assert loaded.values[0].of == CType.integer(4, false) && loaded.evidence.any({ fact => fact.kind == .CheckedMember })
+
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), bounded_store_abi(width), false, [], move f)
+        let text = tree.write_c(source)
+        let read = text.text.find("= tables[bank].rows[lane].word;")?
+        let write = text.text.find("tables[bank].rows[lane].word = replacement;")?
+        assert read < write
+        let outer_link: Option<gutted.model.Slot> = .Some(.Type(table))
+        let inner_link: Option<gutted.model.Slot> = .Some(.Type(gutted.model.TypeId.of("TableCell")))
+        assert record_array_links(text, source.address + 12) == [("rows", outer_link), ("word", inner_link)]
+
+        for (bank, expected) in [(0xffffu64, 0x4810u64), (2, 0x601c)] {
+            let world = gutted.ir.World.new()
+            world.trace_limit = 3
+            world.store(expected, 4, 0x9742_10af)
+            assert source.run([0x5000, bank, 2, 0x8123_abcd], mut world, 4) == .Returned(.Some(0x9742_10af))
+            assert world.load(expected, 4) == 0x8123_abcd && world.trace.len() == 2
+            assert world.trace[0].op == .Load && world.trace[1].op == .Store
+            assert world.trace[0].address == expected && world.trace[1].address == expected
+            assert world.trace[1].width == 4 && world.trace[1].access == .Ordinary &&
+                world.trace[1].instruction == .Some(source.address + 12)
+        }
+    }
+}
+
+test "doubly indexed record writes reject const storage volatile access padding and partial widths" {
+    for example in [BoundedStoreCase.ConstRoot, .ConstRows, .Volatile, .Padding, .Partial] {
+        let (program, f, base, _, store) = bounded_record_store_fixture(8, example)
+        assert f.faults().is_empty()
+        let view = bounded_store_types(program, f.clone(), 8)?
+        let root = class_of(view, base)?
+        assert !root.evidence.any({ fact => fact.kind == .CheckedRecord })
+        let witness = view.listing().operation(store) ?? fail NotFound {}
+        let width = if example == .Partial { 2u8 } else { 4u8 }
+        assert root.evidence.any({ fact => fact.kind == .MemoryAccess && fact.source == .Some(witness) &&
+            fact.width == .Some(width) })
+
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), bounded_store_abi(8), false, [], move f)
+        assert !tree.write_c(source).text.contains("tables[bank].rows[lane].word =")
+        let destination = if example == .Padding { 0x4815u64 } else { 0x4810u64 }
+        let world = gutted.ir.World.new()
+        world.trace_limit = 3
+        world.store(destination, 4, 0x9742_10af)
+        assert source.run([0x5000, 0xffff, 2, 0x8123_abcd], mut world, 4) == .Returned(.Some(0x9742_10af))
+        assert world.trace.len() == 2 && world.trace[1].op == .Store && world.trace[1].width == width &&
+            world.trace[1].address == destination && (world.trace[1].access == .Volatile) == (example == .Volatile)
+        assert world.load(destination, 4) == (if example == .Partial { 0x9742_abcdu64 } else { 0x8123_abcdu64 })
+    }
+}

@@ -1,0 +1,131 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct LocalNameBinding {
+    pub local: gutted.model.Local
+    pub name: str
+}
+
+/// Review two independently declared local slots and their current displayed spellings.
+pub struct LocalNameSwapReview {
+    pub function: gutted.model.Address
+    pub first: LocalNameBinding
+    pub second: LocalNameBinding
+    priv captured_function: gutted.model.Address
+    priv captured_first: LocalNameBinding
+    priv captured_second: LocalNameBinding
+    priv opened: gutted.model.ProgramVersion
+    priv version: gutted.model.ProgramVersion
+    priv revision: gutted.model.Revision
+    priv state: str
+}
+
+priv fn stale_local_swap() -> Refusal {
+    Refusal.bad_input("The local name mapping no longer matches the source capture.", "Render and select both locals again.")
+}
+
+/// Register and stack/frame intervals are disjoint only with exact, nonwrapping extents.
+priv fn local_swap_interval(local: gutted.model.Local) -> Option<(u8, u64, u64)> {
+    let space = local.storage.at.space
+    let kind: u8 = if space == gutted.model.Space.of("register") { 1 } else if space == gutted.model.Space.of("stack") ||
+        space == gutted.model.Space.of("frame") { 2 } else { return .None }
+    let size = local.storage.size.to_u64()
+    if size == 0 { return .None }
+    let start = local.storage.at.offset()
+    if size - 1 > std.u64.MAX - start { return .None }
+    .Some((kind, start, start + size - 1))
+}
+
+priv fn separate_local_swap_slots(a: gutted.model.Local, b: gutted.model.Local) -> bool {
+    let .Some((ak, first, last)) = local_swap_interval(a) else { return false }
+    let .Some((bk, other_first, other_last)) = local_swap_interval(b) else { return false }
+    ak != bk || last < other_first || other_last < first
+}
+
+priv fn local_swap_binding(text: gutted.model.Text, local: gutted.model.Local) -> LocalNameBinding fails { Refusal } {
+    let name: Option<str> = .None
+    for span in text.spans {
+        if span.ink != .Name || span.about != .Some(.LocalName(local)) { continue }
+        let spelling = text.text[span.from..span.to]
+        if name is .Some(previous) && previous != spelling { fail stale_local_swap() }
+        name = .Some(spelling.clone())
+    }
+    let name = name ?? fail stale_local_swap()
+    if name.len() > LONGEST_NAME || !gutted.types.source_identifier(name) || gutted.decompile.identifier(name) != name ||
+        printed_local(text, name)? != local { fail stale_local_swap() }
+    for span in text.spans {
+        if span.ink == .Name && text.text[span.from..span.to] == name && span.about != .Some(.LocalName(local)) {
+            fail Refusal.bad_input("A local spelling conflicts with another source name.", "")
+        }
+    }
+    LocalNameBinding { local, name: move name }
+}
+
+/// Bind two exact local selections from an unmodified, editable source capture.
+/// The pair must have separate physical register or stack storage.
+pub fn Session.review_local_name_swap(
+    session: Session, report: SourceRenderReport,
+    first: gutted.decompile.SourceLocalSelection, second: gutted.decompile.SourceLocalSelection,
+) -> LocalNameSwapReview needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_source_render_cancelled()?
+    let .Some(capture) = report.local_retype else { fail stale_local_swap() }
+    if capture.lineage != report.view.capture_id() || capture.revision != session.program.revision() ||
+        capture.state != call_edit_state(session) || !report.warnings.is_empty() { fail stale_local_swap() }
+    let left = (report.view.selected_local(first) catch { _ => fail stale_local_swap() }) ?? fail stale_local_swap()
+    let right = (report.view.selected_local(second) catch { _ => fail stale_local_swap() }) ?? fail stale_local_swap()
+    if left == right || left.function != report.at || right.function != report.at || !separate_local_swap_slots(left, right) {
+        fail Refusal.bad_input("The selected locals do not have separate proven storage.", "")
+    }
+    let source = report.view.text().to_owned()
+    if source.text.len() > 1_048_576 || source.spans.len() > 65_536 { fail Refusal.bad_input("The source capture is too large to review.", "") }
+    let left_binding = local_swap_binding(source, left)?
+    let right_binding = local_swap_binding(source, right)?
+    // A legacy stored slot can feed a different current variable as a fallback.
+    // Without a visible exact identity the mapping is not safe to commit.
+    let known = existing_local_name_slots(session, report.at)?
+    for local in known {
+        check_source_render_cancelled()?
+        if !source.spans.any({ span => span.ink == .Name && span.about == .Some(.LocalName(local)) }) { fail stale_local_swap() }
+    }
+    if session.program.local_name(left) is .Some(saved) && saved.value != left_binding.name {
+        fail Refusal.bad_input("A saved spelling differs from its displayed identifier.", "Rename it explicitly before swapping.")
+    }
+    if session.program.local_name(right) is .Some(saved) && saved.value != right_binding.name {
+        fail Refusal.bad_input("A saved spelling differs from its displayed identifier.", "Rename it explicitly before swapping.")
+    }
+    if left_binding.name == right_binding.name { fail Refusal.bad_input("The selected names are identical.", "") }
+    let plain = source.clone()
+    trim_linked_end(mut plain)
+    let .Pseudocode { at, text, warnings } = pseudocode(session, report.at.offset_text())? else { fail stale_local_swap() }
+    if at != report.at || !warnings.is_empty() || text != plain { fail stale_local_swap() }
+    check_source_render_cancelled()?
+    if capture.revision != session.program.revision() || capture.state != call_edit_state(session) { fail stale_local_swap() }
+    LocalNameSwapReview { function: at, first: left_binding.clone(), second: right_binding.clone(),
+        captured_function: at, captured_first: move left_binding, captured_second: move right_binding,
+        opened: session.opened_version, version: session.program.version(), revision: session.program.revision(), state: capture.state.clone() }
+}
+
+/// Swap the names at the reviewed slots as one undoable journal entry.
+pub fn Session.swap_local_names(
+    mut session: Session, review: LocalNameSwapReview, asker: Asker,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_source_render_cancelled()?
+    if asker.stamp.id.is_empty() { fail Refusal.bad_input("The id of the request is empty.", "") }
+    if review.opened != session.opened_version || review.function != review.captured_function ||
+        review.first != review.captured_first || review.second != review.captured_second { fail stale_local_swap() }
+    let key = "swap-local-names-v1:${std.json.encode(review.function)}:${std.json.encode(review.first)}:${std.json.encode(review.second)}:${review.state}"
+    let digest = std.enc.hex_str(std.hash.blake3(key)[0..8])
+    if journal_of(session, asker.role).find(asker.stamp.id) is .Some(entry) {
+        if entry.stamp.request != digest { fail Refusal.bad_input("The id '${asker.stamp.id}' belongs to another request: ${entry.label}", "Each request needs an id of its own.") }
+        return Reply { answer: .Done(entry.label.clone()) }
+    }
+    if review.version != session.program.version() || review.revision != session.program.revision() ||
+        review.state != call_edit_state(session) { fail stale_local_swap() }
+    check_source_render_cancelled()?
+    let edits: Vec<gutted.model.Edit> = [
+        .Say(.LocalName { local: review.first.local, name: review.second.name.clone() }),
+        .Say(.LocalName { local: review.second.local, name: review.first.name.clone() }),
+    ]
+    let author = Asker { role: asker.role, stamp: .{ request: move digest, ..asker.stamp.clone() } }
+    change(mut session, author, "Swapped local names in ${session.name_of(review.function)}.", move edits)
+}

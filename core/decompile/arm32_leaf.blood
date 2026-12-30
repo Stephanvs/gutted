@@ -42,7 +42,8 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         let narrow = prototype is .NarrowInteger
         let narrow_exchange = thumb && narrow && bound.result_extension.is_some() &&
             bound.arguments.all({ item => item.1 == 4 })
-        if exchange && !(prototype is .Integer || narrow_exchange) || thumb && wide { continue }
+        if exchange && !(prototype is .Integer || narrow_exchange) ||
+            thumb && wide && !arm32_register_pair_result(bound) { continue }
         if thumb {
             if l.listing.thumb_calls.lookup(site.instruction) != .Some(target) { continue }
         } else if !exchange {
@@ -328,6 +329,10 @@ priv fn arm32_call_signature(
     }
 }
 
+priv fn arm32_register_pair_result(bound: BoundSignature) -> bool {
+    bound.result_high.is_some() && bound.arguments.all({ item => item.0 is .Register(_) })
+}
+
 priv fn arm32_private_leaf(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, target: u64, bound: BoundSignature, thumb: bool,
     same_mode: bool,
@@ -344,11 +349,12 @@ priv fn arm32_private_leaf(
         listing.instructions.is_empty() || listing.code.ops.len() > 4096 { return .None }
     let guarded = listing.code.ops.any({ op => op.opcode == .BranchIf })
     let thumb_forward_jumps = same_mode_thumb && guarded
+    let a32_forward_jumps = !thumb && same_mode && guarded && prototype is .Integer | .NarrowInteger | .WideInteger
     let next = target
     let final_index = 0u32
-    // A Thumb branch diamond can visit its join before the other arm.
+    // A branch diamond can visit its join before the other arm.
     for i in 0..listing.instructions.len().to_u32() {
-        let index = if thumb_forward_jumps { listing.by_address.lookup(next)? } else { i }
+        let index = if thumb_forward_jumps || a32_forward_jumps { listing.by_address.lookup(next)? } else { i }
         let item = listing.instructions[index]
         let width = item.length.to_u64()
         if !item.decoded || item.address != next || width != 4 && !(thumb && width == 2) ||
@@ -364,15 +370,14 @@ priv fn arm32_private_leaf(
     if !(terminal.opcode is .Return | .BranchIndirect) { return .None }
     let exchange = arm_exchange(p, listing.code, end)?
     let pointer = prototype is .Pointer { .. }
-    let separate_signed_returns = same_mode_thumb && guarded && bound.result_extension is .Some(.Sign)
+    let guarded_pair = same_mode && prototype is .WideInteger && arm32_register_pair_result(bound)
+    let separate_thumb_returns = same_mode_thumb && guarded &&
+        (bound.result_extension is .Some(.Sign) || guarded_pair)
     let pointer_choice = !thumb && guarded && prototype is .Pointer { compatible, .. } && compatible != 0
     // The call-site proof already requires the full physical extension of every narrow argument.
     let guarded_a32_scalar = !thumb && same_mode && prototype is .NarrowInteger
-    // A register-only pair result makes both r0 and r1 live in the effect proof.
-    let guarded_a32_pair = !thumb && same_mode && prototype is .WideInteger && bound.result_high.is_some() &&
-        bound.arguments.all({ item => item.0 is .Register(_) })
     if guarded && !(prototype is .Integer || thumb && bound.result_extension.is_some() ||
-        guarded_a32_scalar || guarded_a32_pair || pointer_choice) { return .None }
+        guarded_a32_scalar || guarded_pair || pointer_choice) { return .None }
     let literals: Map<u64, (u64, u8)> = Map.new()
     if !thumb && !guarded && prototype is .Integer {
         for item in listing.instructions {
@@ -388,7 +393,7 @@ priv fn arm32_private_leaf(
     for i in 0..listing.code.ops.len().to_u32() {
         if i < early_end { continue }
         let op = listing.code.ops[i]
-        if separate_signed_returns && i < exchange.first && op.opcode == .IntAnd &&
+        if separate_thumb_returns && i < exchange.first && op.opcode == .IntAnd &&
             thumb_leaf_early_link_end(p, listing, i) is .Some(after) {
             early_end = after
             continue
@@ -400,12 +405,14 @@ priv fn arm32_private_leaf(
             let valid = if thumb {
                 same_mode_thumb && listing.thumb_it_slots.contains(op.address.offset) ||
                     arm32_thumb_leaf_zero_branch(mut lens, p, listing, i)
-            } else { arm32_leaf_guard(p, listing, i) }
+            } else { arm32_leaf_guard(p, listing, i) || a32_forward_jumps && arm_a32_leaf_forward_branch(mut lens, p, listing, i) }
             if !valid { return .None }
             continue
         }
-        if thumb_forward_jumps && op.opcode == .Branch {
-            if !thumb_leaf_forward_jump(mut lens, p, listing, i) { return .None }
+        if op.opcode == .Branch && (thumb_forward_jumps || a32_forward_jumps) {
+            let valid = if thumb { thumb_leaf_forward_jump(mut lens, p, listing, i) }
+                else { arm_a32_leaf_forward_branch(mut lens, p, listing, i) }
+            if !valid { return .None }
             continue
         }
         if !arm32_leaf_opcode(op.opcode, i == exchange.first + 2, i == end) { return .None }
@@ -428,13 +435,15 @@ priv fn arm32_private_leaf(
     let (leaf, link, order, exits) = lift_registers(mut lens, p, abi, target, move listing, Map.new(), .Some(bound.clone()), mut issues)?
     if !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() || leaf.f.values.len() > 8192 ||
         leaf.f.blocks.len() > 1024 || !guarded && order.len() != 2 ||
-        exits.is_empty() || !separate_signed_returns && exits.len() != 1 ||
+        exits.is_empty() || !separate_thumb_returns && exits.len() != 1 ||
         order.any({ block => leaf.f.blocks[block.index].end is .Stop }) ||
         exits.any({ exit => !(leaf.f.blocks[exit.block.index].end is .Return { .. }) }) { return .None }
     if bound.result_high.is_some() {
-        // Require the lifted result that makes both physical words live.
-        let value = leaf.f.blocks[exits[0].block.index].end.reads()?
-        if leaf.f.width(value) != 8 { return .None }
+        // Every exit must keep both physical return words live.
+        for exit in exits {
+            let value = leaf.f.blocks[exit.block.index].end.reads()?
+            if leaf.f.width(value) != 8 { return .None }
+        }
     }
     // Each incoming r0 word must already satisfy the declared physical extension.
     let joined_result = same_mode && guarded
@@ -574,12 +583,45 @@ priv fn arm32_leaf_guard(p: gutted.processors.Processor, listing: Listing, i: u3
         item.next != .Some(next) || !listing.by_address.contains(next) { return false }
     let inputs = listing.code.inputs(op)
     if inputs.len() != 2 { return false }
-    let condition = inputs[1]
-    if condition.size != 1 || !arm32_leaf_varnode(p, condition) ||
-        p.spaces()[condition.space.index].kind is .Register && !arm32_predicated_leaf_register(condition) { return false }
+    if !arm32_leaf_condition(p, inputs[1]) { return false }
     let to = inputs[0]
     if to.space == p.code_space() { return to.offset == next }
     to.space == gutted.pcode.CONSTANT && to.offset == (item.end - i).to_u64()
+}
+
+priv fn arm32_leaf_condition(p: gutted.processors.Processor, condition: gutted.pcode.Varnode) -> bool {
+    condition.size == 1 && arm32_leaf_varnode(p, condition) &&
+        (!(p.spaces()[condition.space.index].kind is .Register) || arm32_predicated_leaf_register(condition))
+}
+
+/// A decoded A32 B may only lead forward to another instruction in this leaf.
+priv fn arm_a32_leaf_forward_branch(mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, i: u32) -> bool {
+    let branch = listing.code.ops[i]
+    let at = branch.address.offset
+    let index = listing.by_address.lookup(at) ?? return false
+    let item = listing.instructions[index]
+    let space = p.code_space()
+    if branch.address.space != space || branch.output.is_some() || !arm_a32_address(at) || at > 0xffff_fff4 ||
+        item.length != 4 || i < item.first || i + 1 != item.end || branch.index != i - item.first { return false }
+    let bytes: [u8; 4] = [0; 4]
+    if lens.read(gutted.model.Address.new(at), mut bytes) != 4 || lens.was_limited() { return false }
+    let word = arm_a32_word(bytes)
+    let condition = word >> 28
+    if word & 0x0f80_0000 != 0x0a00_0000 || condition == 15 { return false }
+    let target = at + 8 + (word & 0x007f_ffff).to_u64() * 4
+    if !arm_a32_address(target) || !listing.by_address.contains(target) { return false }
+    let destination = gutted.pcode.Varnode { space, offset: target, size: 4 }
+    let inputs = listing.code.inputs(branch)
+    if condition == 14 {
+        return branch.opcode == .Branch && item.first == i && item.next.is_none() && inputs == [destination]
+    }
+    if item.next != .Some(at + 4) || !listing.by_address.contains(at + 4) { return false }
+    if branch.opcode == .BranchIf {
+        return inputs.len() == 2 && inputs[0] == destination && arm32_leaf_condition(p, inputs[1])
+    }
+    // A condition can also skip the terminal branch of this instruction.
+    branch.opcode == .Branch && inputs == [destination] && i > item.first &&
+        listing.code.ops[i - 1].opcode == .BranchIf && arm32_leaf_guard(p, listing, i - 1)
 }
 
 /// Guarded code can use caller-saved core registers, flags and decoder scratch.

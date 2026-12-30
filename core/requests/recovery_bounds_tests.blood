@@ -1,0 +1,96 @@
+namespace gutted
+
+test "decoded bytes exclude gaps and unused ranges while missing sites follow live edges" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = split_entry_program()?
+        let base = "decompile 0x1010 --size 7"
+        let pieces = "$base --range cold:4 --range 0x1017:6"
+        let exact = cli.parse<Request>("$pieces --max-code-bytes 11 --max-missing 0".split(" "))?
+        let wire = std.json.encode(exact)
+        assert wire.contains("\"max_code_bytes\":11") && wire.contains("\"max_missing\":0")
+        let answer = session.ask(std.json.decode<Request>(wire)?, asker("exact"))?.answer
+        assert answer is .Pseudocode { text, warnings, .. } && warnings.is_empty() && text.text.contains("return 42;")
+        let short = cli.parse<Request>("$pieces --max-code-bytes 10".split(" "))?
+        let why = (try session.ask(short, asker("short"))).err() ?? fail NotFound {}
+        assert why.reason == .CannotDecompile && why.message.contains("limit of 10 instruction bytes")
+        let missing = cli.parse<Request>("$base --max-code-bytes 7 --max-missing 1".split(" "))?
+        let .Pseudocode { warnings, .. } = session.ask(missing, asker("allowed"))?.answer else { fail NotFound {} }
+        assert warnings.len() == 1 && warnings[0].at == 0x1020
+        let strict = cli.parse<Request>("$base --max-missing 0".split(" "))?
+        let reason = (try session.ask(strict, asker("strict"))).err() ?? fail NotFound {}
+        assert reason.reason == .CannotDecompile && reason.message.contains("more than 0 reachable instruction sites")
+        assert session.stored_pseudocode(strict).is_none()
+        let impossible = Request.Decompile { place: "0x1024", size: .Some(10), max_missing: .Some(0) }
+        let .Pseudocode { text, warnings: notes, .. } = session.ask(impossible, asker("dead"))?.answer else { fail NotFound {} }
+        assert notes.is_empty() && text.text.contains("return 25;")
+        assert session.journal.entries().is_empty()
+    } }
+}
+
+test "new recovery bounds reject zero code bytes and non C exports before looking up functions" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let defaults = std.json.encode(Request.Decompile { place: "gcd" })
+        assert !defaults.contains("max_code_bytes") && !defaults.contains("max_missing") && !defaults.contains("max_stack_depth")
+        for verb in ["decompile", "export c"] {
+            let cmd = cli.parse<Request>("$verb unknown --max-code-bytes 0".split(" "))?
+            let why = (try session.ask(cmd, asker("bad"))).err() ?? fail NotFound {}
+            assert why.reason == .BadInput && why.message.contains("--max-code-bytes")
+        }
+        for option in ["--max-code-bytes 1", "--max-stack-depth 0", "--max-missing 0"] {
+            let cmd = cli.parse<Request>("export ir unknown $option".split(" "))?
+            let why = (try session.ask(cmd, asker("ir"))).err() ?? fail NotFound {}
+            assert why.reason == .BadInput && why.message.contains("require C output")
+        }
+        let invalid = DecompilerSettings { code_byte_limit: .Some(0) }
+        assert (try invalid.export_json()).is_err() && (try invalid.source_options()).is_err()
+        assert (try session.source_render("unknown", .{ code_byte_limit: .Some(0) })).err() is .Some(why) && why.reason == .BadInput
+    } }
+}
+
+test "recovery bounds bypass ordinary cached exports and preserve successful neighbours" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let original = Request.Decompile { place: "gcd" }
+        let cached = session.ask(original, asker("populate"))?.answer.clone()
+        let .Pseudocode { text: expected, .. } = cached else { fail NotFound {} }
+        let cmd = "export c gcd main --max-code-bytes 46 --max-stack-depth 20 --max-missing 0"
+        let serial = session.ask(cli.parse<Request>(cmd.split(" "))?, asker("serial"))?.answer
+        let parallel = cli.parse<Request>("$cmd --jobs 2".split(" "))?
+        assert session.ask(std.json.decode<Request>(std.json.encode(parallel))?, asker("parallel"))?.answer == serial
+        let .Source { functions, .. } = serial else { fail NotFound {} }
+        assert functions.len() == 2 && functions[0].body is .Recovered { text, .. } && text == expected
+        assert functions[1].body is .Refused(reason) && reason.message.contains("instruction bytes")
+        for (option, detail) in [("--max-code-bytes 45", "instruction bytes"), ("--max-stack-depth 19", "configured depth of 19")] {
+            let request = cli.parse<Request>("export c gcd $option".split(" "))?
+            let .Source { functions: rows, .. } = session.ask(request, asker("bound"))?.answer else { fail NotFound {} }
+            assert rows[0].body is .Refused(reason) && reason.message.contains(detail)
+        }
+        assert session.stored_pseudocode(original) == .Some(cached.clone()) && session.journal.entries().is_empty()
+    } }
+}
+
+test "saved code stack and missing site bounds govern live and parallel source recovery" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let old = DecompilerSettings {}.export_json()?
+        assert !old.contains("code_byte_limit") && !old.contains("stack_depth_limit") && !old.contains("missing_code_limit")
+        let profile = DecompilerSettings { code_byte_limit: .Some(46), stack_depth_limit: .Some(20), missing_code_limit: .Some(0) }
+        let settings = read_decompiler_settings(profile.export_json()?)?
+        assert settings == profile
+        let exact = session.source_render("gcd", settings.source_options()?)?
+        let normal = session.source_render("gcd")?
+        assert exact.view.text() == normal.view.text()
+        for (saved, run) in [(45u64, 70u64), (70u64, 45u64)] {
+            let bounded = DecompilerSettings { code_byte_limit: .Some(saved), ..settings.clone() }
+            let rows = session.pseudocode_batch(["gcd", "gcd"], bounded, .{ jobs: 2, max_code_bytes: .Some(run) })?
+            assert rows.len() == 2 && rows.all({ item => item.result is .Refused { troubles } && troubles[0].what.contains("45 instruction bytes") })
+        }
+        let doc = session.open_source_document("gcd")?
+        let view = doc.report().view.id()
+        let bad = DecompilerSettings { stack_depth_limit: .Some(19), ..settings.clone() }
+        let why = (try doc.apply_settings(session, bad)).err() ?? fail NotFound {}
+        assert why.reason == .CannotDecompile && why.message.contains("configured depth of 19")
+        assert doc.report().view.id() == view && doc.report().view.text() == normal.view.text()
+    } }
+}

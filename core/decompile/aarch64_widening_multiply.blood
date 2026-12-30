@@ -12,7 +12,8 @@ priv fn aarch64_widening_binary_word(
     for i in 0u64..4 / bytes {
         let byte = start + i * bytes
         let a = aarch64_lane_slice(mut f, left, byte, size, origin)
-        let b = aarch64_lane_slice(mut f, right, byte, size, origin)
+        // An indexed operand already contains the selected lane.
+        let b = if f.width(right) == size { right } else { aarch64_lane_slice(mut f, right, byte, size, origin) }
         let x = f.push(extend, wide, [a], 0, origin)
         let y = f.push(extend, wide, [b], 0, origin)
         let value = f.push(arithmetic, wide, [x, y], 0, origin)
@@ -50,6 +51,24 @@ priv fn matches_aarch64_lane_op(
         op.output == .Some(output) && code.inputs(op) == inputs
 }
 
+priv fn aarch64_widening_element(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, index: u64, copied: bool,
+    element: gutted.pcode.Varnode, extension: gutted.pcode.Opcode,
+) -> Option<gutted.pcode.Varnode> {
+    let spaces = p.spaces()
+    let input = if copied {
+        let temporary = code.ops[first + index].output?
+        if temporary.size != element.size || temporary.space.index >= spaces.len() || spaces[temporary.space.index].kind != .Unique ||
+            !matches_aarch64_lane_op(code, first, index, .Copy, temporary, [element]) { return .None }
+        temporary
+    } else { element }
+    let at = index + if copied { 1u64 } else { 0u64 }
+    let widened = code.ops[first + at].output?
+    if widened.size != 2 * element.size || widened.space.index >= spaces.len() || spaces[widened.space.index].kind != .Unique ||
+        !matches_aarch64_lane_op(code, first, at, extension, widened, [input]) { return .None }
+    .Some(widened)
+}
+
 /// Check the two widened operands, per-lane arithmetic and trailing register clears.
 priv fn aarch64_widening_binary(
     p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
@@ -57,50 +76,75 @@ priv fn aarch64_widening_binary(
     if bytes.len() < 4 || first >= code.ops.len() { return .None }
     let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
     let upper = word & 0x4000_0000 != 0
-    let (binary, arithmetic, accumulation): (gutted.pcode.Opcode, gutted.ir.Op, Option<gutted.ir.Op>) = match word & 0xbf20_fc00 {
+    let element_opcode = word & 0x9f00_f400
+    let indexed = element_opcode is 0x0f00_2000 | 0x0f00_6000
+    let opcode = if indexed { element_opcode } else { word & 0xbf20_fc00 }
+    let (binary, arithmetic, accumulation): (gutted.pcode.Opcode, gutted.ir.Op, Option<gutted.ir.Op>) = match opcode {
         0x0e20_0000 | 0x2e20_0000 => (.IntAdd, .Add, .None),
         0x0e20_2000 | 0x2e20_2000 => (.IntSub, .Sub, .None),
         0x0e20_c000 => (.IntMult, .Mul, .None),
         0x2e20_c000 if upper => (.IntMult, .Mul, .None),
-        0x0e20_8000 | 0x2e20_8000 => (.IntMult, .Mul, .Some(.Add)),
-        0x0e20_a000 | 0x2e20_a000 => (.IntMult, .Mul, .Some(.Sub)),
+        0x0e20_8000 | 0x2e20_8000 | 0x0f00_2000 => (.IntMult, .Mul, .Some(.Add)),
+        0x0e20_a000 | 0x2e20_a000 | 0x0f00_6000 => (.IntMult, .Mul, .Some(.Sub)),
         _ => return .None,
     }
     let accumulate = accumulation.is_some()
     let signed = word & 0x2000_0000 == 0
     let extension: gutted.pcode.Opcode = if signed { .IntSignExtend } else { .IntZeroExtend }
     let size = 1u32 << (word >> 22 & 3)
-    if size > 4 { return .None }
+    if size > 4 || indexed && size == 1 { return .None }
     let dest = word & 31
     let rn = word >> 5 & 31
-    let rm = word >> 16 & 31
+    let halfword_index = indexed && size == 2
+    let rm = word >> 16 & (if halfword_index { 15 } else { 31 })
     let output = p.register_named("q$dest")?
     let prefix = if upper { "q" } else { "d" }
     let a = p.register_named("$prefix$rn")?
-    let b = p.register_named("$prefix$rm")?
+    let right_prefix = if indexed { "q" } else { prefix }
+    let b = p.register_named("$right_prefix$rm")?
     if output.size != 16 || a.space != output.space || b.space != output.space ||
-        a.size != (if upper { 16 } else { 8 }) || b.size != a.size { return .None }
+        a.size != (if upper { 16 } else { 8 }) || b.size != (if indexed { 16 } else { a.size }) { return .None }
     let offset = if upper { 8u64 } else { 0u64 }
     let left = gutted.pcode.Varnode { size: 8, offset: a.offset + offset, ..a }
-    let right = gutted.pcode.Varnode { size: 8, offset: b.offset + offset, ..b }
+    let right = if indexed {
+        let hl = (word >> 10 & 2) | (word >> 21 & 1)
+        let lane = if halfword_index { (hl << 1) | (word >> 20 & 1) } else { hl }
+        gutted.pcode.Varnode { size, offset: b.offset + (lane * size).to_u64(), ..b }
+    } else { gutted.pcode.Varnode { size: 8, offset: b.offset + offset, ..b } }
 
     let lanes = 8 / size.to_u64()
     let prefix_ops = if upper { 1u64 } else { 0u64 }
     let extensions = lanes + prefix_ops
-    let calculations = 2 * extensions
+    let count = code.ops.len() - first
+    let copied = indexed && count == extensions + 2 * lanes + 4
+    let element_ops = if copied { 2u64 } else { 1u64 }
+    let calculations = extensions + if indexed { element_ops } else { extensions }
     let updates = calculations + lanes
     let end = updates + if accumulate { lanes } else { 0u64 }
-    if code.ops.len() - first != end + 2 { return .None }
-    let names = if upper { ["TMPQ2", "TMPQ4"] } else { ["TMPQ1", "TMPQ2"] }
-    let widened: [gutted.pcode.Varnode; 2] = [p.register_named(names[0])?, p.register_named(names[1])?]
-    if widened.any({ temporary => temporary.size != 16 || temporary.space != output.space }) { return .None }
+    if count != end + 2 { return .None }
+    let left_wide = p.register_named(if upper { "TMPQ2" } else { "TMPQ1" })?
+    if left_wide.size != 16 || left_wide.space != output.space { return .None }
+    let right_wide = if indexed {
+        aarch64_widening_element(p, code, first, extensions, copied, right, extension)?
+    } else {
+        let temporary = p.register_named(if upper { "TMPQ4" } else { "TMPQ2" })?
+        if temporary.size != 16 || temporary.space != output.space { return .None }
+        temporary
+    }
     let product_register: Option<gutted.pcode.Varnode> = if accumulate {
-        let temporary = p.register_named(if upper { "TMPQ5" } else { "TMPQ3" })?
+        let name = match (indexed, upper) {
+            (true, false) => "TMPQ2",
+            (false, true) => "TMPQ5",
+            _ => "TMPQ3",
+        }
+        let temporary = p.register_named(name)?
         if temporary.size != 16 || temporary.space != output.space { return .None }
         .Some(temporary)
     } else { .None }
     let wide = 2 * size
-    for side in 0u64..2 {
+    let widened = [left_wide, right_wide]
+    let vector_operands = if indexed { 1u64 } else { 2u64 }
+    for side in 0u64..vector_operands {
         let input = if side == 0 { left } else { right }
         let start = side * extensions
         let from = if upper {
@@ -117,8 +161,10 @@ priv fn aarch64_widening_binary(
     }
     for i in 0..lanes {
         let byte = i * wide.to_u64()
-        let x = gutted.pcode.Varnode { size: wide, offset: widened[0].offset + byte, ..output }
-        let y = gutted.pcode.Varnode { size: wide, offset: widened[1].offset + byte, ..output }
+        let x = gutted.pcode.Varnode { size: wide, offset: left_wide.offset + byte, ..output }
+        let y = if indexed { right_wide } else {
+            gutted.pcode.Varnode { size: wide, offset: right_wide.offset + byte, ..output }
+        }
         let result = gutted.pcode.Varnode { size: wide, offset: output.offset + byte, ..output }
         let calculated = if product_register is .Some(temporary) {
             gutted.pcode.Varnode { offset: temporary.offset + byte, ..result }

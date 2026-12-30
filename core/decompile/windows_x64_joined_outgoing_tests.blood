@@ -11,9 +11,9 @@ priv const WIN64_JOIN_FLOAT: u64 = 0x8000_0000_0000_0000
 priv const WIN64_JOIN_SEED: u64 = 0x4055_aaaa_dead_beef
 
 @derive(Copy, Eq)
-priv enum Win64JoinedSpill { Complete, Gap, Alias }
+priv enum Win64JoinedSpill { Complete, Gap, Alias, Shared, SharedAlias }
 
-priv fn win64_joined_spill_code(form: Win64JoinedSpill) -> Vec<u8> {
+priv fn win64_joined_spill_prefix(form: Win64JoinedSpill) -> Vec<u8> {
     let code: Vec<u8> = [
         0x48, 0x83, 0xec, 0x38,                    // sub rsp, 56
         0x45, 0x85, 0xc9,                         // test r9d, r9d
@@ -32,6 +32,28 @@ priv fn win64_joined_spill_code(form: Win64JoinedSpill) -> Vec<u8> {
     ])
     let update: Vec<u8> = if form == .Alias { [0x89, 0x11] } else { [0x90, 0x90] } // mov [rcx], edx
     code.append_copy(update)
+    move code
+}
+
+priv fn win64_shared_spill_prefix(aliased: bool) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0x48, 0x83, 0xec, 0x38,                    // sub rsp, 56
+        0xf2, 0x0f, 0x11, 0x54, 0x24, 0x20,        // movsd [rsp+32], xmm2
+        0x89, 0x54, 0x24, 0x28,                   // mov [rsp+40], edx
+        0x45, 0x85, 0xc9,                         // test r9d, r9d
+        0x74, 0x06,                              // jz joined
+    ]
+    let update: Vec<u8> = if aliased { [0x89, 0x11] } else { [0x90, 0x90] } // mov [rcx], edx
+    code.append_copy(update)
+    code.append_copy([0x89, 0x54, 0x24, 0x24])    // mov [rsp+36], edx
+    // Keep the shared call and callee bytes at the same offsets in both fixtures.
+    while code.len() < WIN64_JOIN_CALL - WIN64_JOIN_ENTRY - 11 { code.push(0x90) }
+    move code
+}
+
+priv fn win64_joined_spill_code(form: Win64JoinedSpill) -> Vec<u8> {
+    let code = if form is .Shared | .SharedAlias { win64_shared_spill_prefix(form == .SharedAlias) }
+        else { win64_joined_spill_prefix(form) }
     code.append_copy([
         0x48, 0x8d, 0x4c, 0x24, 0x20,             // lea rcx, [rsp+32]
         0x41, 0xb9, 13, 0, 0, 0,                  // mov r9d, 13
@@ -71,14 +93,14 @@ priv fn win64_joined_spill_program(code: [u8]) -> gutted.model.Program {
 }
 
 priv fn win64_joined_spill_machine(
-    p: gutted.processors.Processor, code: [u8], choice: u64,
+    p: gutted.processors.Processor, code: [u8], choice: u64, alias: u64,
 ) -> Vec<u64> fails { NotFound, gutted.emulate.MemoryFull } {
     let e = gutted.emulate.Emulator.new(p, .{})
     let space = p.code_space()
     let rsp = p.register_named("RSP") ?? fail NotFound {}
     e.state.write(.{ space, offset: WIN64_JOIN_ENTRY, size: code.len().to_u32() }, code)?
     for (name, bits) in [
-        ("RSP", WIN64_JOIN_SP), ("RCX", WIN64_JOIN_SLOT + 4), ("RDX", WIN64_JOIN_WORD),
+        ("RSP", WIN64_JOIN_SP), ("RCX", alias), ("RDX", WIN64_JOIN_WORD),
         ("XMM2_Qa", WIN64_JOIN_FLOAT), ("R9", choice),
     ] { e.state.set(p.register_named(name) ?? fail NotFound {}, bits)? }
     e.state.set(.{ space, offset: WIN64_JOIN_SP, size: 8 }, WIN64_JOIN_EXIT)?
@@ -104,6 +126,8 @@ priv fn check_win64_joined_spill(d: Decompiler, p: gutted.processors.Processor, 
     fails { NotFound, gutted.emulate.MemoryFull } {
     let code = win64_joined_spill_code(form)
     let program = win64_joined_spill_program(code)
+    let shared = form is .Shared | .SharedAlias
+    let alias = if form == .SharedAlias { WIN64_JOIN_SLOT } else { WIN64_JOIN_SLOT + 4 }
     for stage in [IrStage.Lift, .Optimized] {
         let troubles: Vec<Trouble> = []
         let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_JOIN_ENTRY, mut troubles, stage) ?? fail NotFound {}
@@ -112,20 +136,28 @@ priv fn check_win64_joined_spill(d: Decompiler, p: gutted.processors.Processor, 
         let index = f.values.find_index({ v => v.op == .Call }) ?? fail NotFound {}
         let call = gutted.ir.ValueId { index: index.to_u32() }
         assert [f.width(arg) for arg in f.args(call)] == [8u8, 4, 8, 4, 8, 4]
-        let forwarded = stage == .Optimized && form == .Complete
+        let forwarded = stage == .Optimized && (form is .Complete | .Shared)
         for i in [4u32, 5] { assert (f.op(f.settled(f.arg(call, i))) != .Load) == forwarded }
+        if shared && forwarded {
+            let sample = f.settled(f.arg(call, 4))
+            let origins = f.addresses(f.values[sample.index].origin)
+            for address in [WIN64_JOIN_ENTRY + 4, WIN64_JOIN_ENTRY + 0x15, WIN64_JOIN_CALL] {
+                assert origins.any({ origin => origin == address })
+            }
+        }
 
         let abi = d.convention
         for choice in [0u64, 1] {
-            let machine = win64_joined_spill_machine(p, code, choice)?
-            let tag = if choice == 0 { 0u64 } else { WIN64_JOIN_WORD }
-            let high: u64 = if form == .Alias { WIN64_JOIN_WORD } else if choice != 0 { WIN64_JOIN_FLOAT >> 32 }
+            let machine = win64_joined_spill_machine(p, code, choice, alias)?
+            let tag = if shared || choice != 0 { WIN64_JOIN_WORD } else { 0u64 }
+            let high: u64 = if form == .Alias || shared && choice != 0 { WIN64_JOIN_WORD }
+                else if shared || choice != 0 { WIN64_JOIN_FLOAT >> 32 }
                 else if form == .Gap { WIN64_JOIN_SEED >> 32 } else { 0x7ff8_1234 }
-            let low = if choice == 0 { WIN64_JOIN_WORD } else { 0u64 }
+            let low = if !shared && choice == 0 || form == .SharedAlias && choice != 0 { WIN64_JOIN_WORD } else { 0u64 }
             assert machine == [WIN64_JOIN_SLOT, WIN64_JOIN_WORD, WIN64_JOIN_FLOAT, 13, (high << 32) | low, tag]
             let inputs = [match input {
                 .StackPointer => WIN64_JOIN_SP,
-                .Register(offset) if offset == abi.arguments[0] => WIN64_JOIN_SLOT + 4,
+                .Register(offset) if offset == abi.arguments[0] => alias,
                 .Register(offset) if offset == abi.arguments[1] => WIN64_JOIN_WORD,
                 .Register(offset) if offset == abi.float_arguments[2] => WIN64_JOIN_FLOAT,
                 .Register(offset) if offset == abi.arguments[3] => choice,
@@ -143,10 +175,19 @@ priv fn check_win64_joined_spill(d: Decompiler, p: gutted.processors.Processor, 
             assert !world.trace_overflow
             let writes = [(e.address, e.width) for e in world.trace if e.op == .Store &&
                 e.address >= WIN64_JOIN_SLOT && e.address < WIN64_JOIN_SLOT + 16]
-            let expected: Vec<(u64, u8)> = [(WIN64_JOIN_SLOT, if choice == 0 { 4u8 } else { 8u8 })]
-            if choice == 0 && form != .Gap { expected.push((WIN64_JOIN_SLOT + 4, 4u8)) }
-            expected.push((WIN64_JOIN_SLOT + 8, 4u8))
-            if form == .Alias { expected.push((WIN64_JOIN_SLOT + 4, 4u8)) }
+            let expected: Vec<(u64, u8)> = []
+            if shared {
+                expected.append_copy([(WIN64_JOIN_SLOT, 8u8), (WIN64_JOIN_SLOT + 8, 4u8)])
+                if choice != 0 {
+                    if form == .SharedAlias { expected.push((WIN64_JOIN_SLOT, 4u8)) }
+                    expected.push((WIN64_JOIN_SLOT + 4, 4u8))
+                }
+            } else {
+                expected.push((WIN64_JOIN_SLOT, if choice == 0 { 4u8 } else { 8u8 }))
+                if choice == 0 && form != .Gap { expected.push((WIN64_JOIN_SLOT + 4, 4u8)) }
+                expected.push((WIN64_JOIN_SLOT + 8, 4u8))
+                if form == .Alias { expected.push((WIN64_JOIN_SLOT + 4, 4u8)) }
+            }
             assert writes == expected
             assert world.trace.any({ e => e.op == .Load && e.instruction == .Some(WIN64_JOIN_CALL) }) == !forwarded
         }
@@ -166,5 +207,21 @@ test "Windows x64 joined outgoing spills retain loads for an unwritten branch or
         let p = override_processor()?
         let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
         for form in [Win64JoinedSpill.Gap, .Alias] { check_win64_joined_spill(d, p, form)? }
+    }
+}
+
+test "Windows x64 conditional outgoing spills reuse bytes written before the branch" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        check_win64_joined_spill(d, p, .Shared)?
+    }
+}
+
+test "Windows x64 conditional outgoing spills keep loads when an alias can change inherited bytes" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        check_win64_joined_spill(d, p, .SharedAlias)?
     }
 }

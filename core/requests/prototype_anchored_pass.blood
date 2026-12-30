@@ -6,6 +6,9 @@ pub struct AnchoredPrototypeSuggestionPass {
     priv boundaries: Vec<gutted.model.Address>
     priv program_entries: Vec<ProgramPrototypeEntry> = []
     priv windowed: bool = false
+    priv nominated: Vec<gutted.model.Address> = []
+    priv examined: Vec<gutted.model.Address> = []
+    priv continued: bool = false
 }
 
 pub fn AnchoredPrototypeSuggestionPass.remaining(pass: AnchoredPrototypeSuggestionPass) -> u64 { pass.state.remaining() }
@@ -45,6 +48,7 @@ pub fn Session.begin_anchored_prototype_suggestion_pass(
 
 priv fn make_anchored_program_pass(
     session: Session, boundaries: [gutted.model.Address], window: [gutted.model.Address], limit: u64,
+    allow_empty: bool = false,
 ) -> AnchoredPrototypeSuggestionPass needs { gutted.analysis.Monitor } fails { Refusal } {
     let windowed = !window.is_empty()
     let program = if windowed { prototype_program_window_walk(session)? } else { program_prototype_call_walk(session, limit)? }
@@ -82,14 +86,17 @@ priv fn make_anchored_program_pass(
             entries.push(.{ at, disposition: move disposition })
         }
     }
-    if selected.is_empty() {
+    if selected.is_empty() && !allow_empty {
         if windowed { refuse_empty_prototype_window(entries)? }
         fail Refusal.bad_input("No program entry is eligible for anchored prototype review.", "Check the declared signatures and their callers.")
     }
     if !windowed { append_external_prototypes(session, walk, all_entries, mut entries) }
     let used = [walk.entries[node.index] for node in cut if selected_parts.contains(raw_parts.part_of(node))]
     let state = make_prototype_suggestion_pass(session, .None, selected, limit)?
-    AnchoredPrototypeSuggestionPass { state: move state, boundaries: move used, program_entries: move entries, windowed }
+    AnchoredPrototypeSuggestionPass {
+        state: move state, boundaries: move used, program_entries: move entries, windowed,
+        nominated: if windowed { boundaries.to_vec() } else { [] },
+    }
 }
 
 priv fn prototype_program_window_walk(session: Session) -> ProgramPrototypeCallWalk needs { gutted.analysis.Monitor } fails { Refusal } {
@@ -131,15 +138,94 @@ priv fn refuse_empty_prototype_window(entries: [ProgramPrototypeEntry]) fails { 
 pub fn AnchoredPrototypeSuggestionPass.review(
     pass: AnchoredPrototypeSuggestionPass, session: Session,
 ) -> Option<PrototypeSuggestionStep> needs { gutted.analysis.Monitor } fails { Refusal } {
-    check_prototype_cancelled()?
     let state = pass.state
+    check_anchored_pass_snapshot(session, state)?
+    if state.pending.is_empty() { return .None }
+    let (at, edit) = next_anchored_prototype_step(session, state, pass.boundaries, pass.windowed)?
+    .Some(make_prototype_suggestion_step(session, state.id, at, move edit)?)
+}
+
+priv fn check_anchored_pass_snapshot(
+    session: Session, state: PrototypeSuggestionPass,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_prototype_cancelled()?
     if session.program.version() != state.version || digest_of(session.program.file) != state.file_digest {
         fail stale_prototype_suggestion_pass()
     }
     check_prototype_cancelled()?
-    if state.pending.is_empty() { return .None }
-    let (at, edit) = next_anchored_prototype_step(session, state, pass.boundaries, pass.windowed)?
-    .Some(make_prototype_suggestion_step(session, state.id, at, move edit)?)
+}
+
+/// Continue a completed program window with currently reviewable functions.
+/// A window with only refusals has a report and no first step. None means no fresh entry is ready.
+pub fn AnchoredPrototypeSuggestionPass.next_window(
+    mut pass: AnchoredPrototypeSuggestionPass, session: Session,
+) -> Option<(AnchoredPrototypeSuggestionPass, Option<PrototypeSuggestionStep>)> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_anchored_pass_snapshot(session, pass.state)?
+    if !pass.windowed || !pass.state.pending.is_empty() {
+        fail Refusal.bad_input("Finish the current program window before continuing.", "")
+    }
+    if pass.continued { fail Refusal.bad_input("This program window has already been continued.", "Review the next window.") }
+    let examined = pass.examined.clone()
+    let seen: Set<gutted.model.Address> = Set.new()
+    for at in examined { let _ = seen.insert(at) }
+    for row in pass.program_entries {
+        if (row.disposition is .Candidate | .Refused { .. }) && seen.insert(row.at) { examined.push(row.at) }
+    }
+    let limit = pass.state.limit
+    let (selected, boundaries) = ready_prototype_window(session, pass.nominated, seen, limit)?
+    if selected.is_empty() { return .None }
+    if selected.len() + examined.len() > MOST_EXPORTED_FUNCTIONS {
+        fail Refusal.bad_input("The prototype pass has reached the program review work limit.", "")
+    }
+    let next = make_anchored_program_pass(session, boundaries, selected, limit, true)?
+    next.nominated = pass.nominated.clone()
+    next.examined = move examined
+    let first = next.review(session)?
+    pass.continued = true
+    .Some((move next, move first))
+}
+
+priv fn ready_prototype_window(
+    session: Session, nominated: [gutted.model.Address], seen: Set<gutted.model.Address>, limit: u64,
+) -> (Vec<gutted.model.Address>, Vec<gutted.model.Address>) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let program = prototype_program_window_walk(session)?
+    let walk = move program.calls
+    let links = walk.graph.links()
+    let raw_parts = links.strong_parts()
+    // Keep an explicit boundary valid after the other members of its component have been reviewed.
+    let nominated_entries: Set<gutted.model.Address> = Set.new()
+    for i in 0..nominated.len { let _ = nominated_entries.insert(nominated[i]) }
+    let eligible_members: Set<gutted.graph.NodeId> = Set.new()
+    for i in 0..walk.entries.len() {
+        if !nominated_entries.contains(walk.entries[i]) { let _ = eligible_members.insert(gutted.graph.NodeId { index: i }) }
+    }
+    let cut = prototype_recursive_boundaries(session, walk, links, raw_parts, eligible_members, nominated)?
+    let dependencies = anchored_prototype_dependencies(walk, cut)
+    let parts = dependencies.strong_parts()
+    let selected: Vec<gutted.model.Address> = []
+    let selected_parts: Set<u64> = Set.new()
+    for i in 0..parts.len() {
+        check_prototype_cancelled()?
+        let members = parts.nodes(i)
+        if prototype_component_recurses(dependencies, members) { continue }
+        let node = members[0]
+        let at = walk.entries[node.index]
+        if seen.contains(at) || session.program.region_at(at).is_none() || (try check_prototype_suggestion_slot(session, at)).is_err() { continue }
+        let ready = true
+        for target in links.nodes(node, .Forward) {
+            let callee = walk.entries[target.index]
+            if session.program.prototype_at(callee).is_none() {
+                ready = false
+                break
+            }
+        }
+        if !ready || program_prototype_unresolved_call(session, walk, at).is_some() { continue }
+        selected.push(at)
+        let _ = selected_parts.insert(raw_parts.part_of(node))
+        if selected.len() == limit { break }
+    }
+    let boundaries = [walk.entries[node.index] for node in cut if selected_parts.contains(raw_parts.part_of(node))]
+    (move selected, move boundaries)
 }
 
 pub fn AnchoredPrototypeSuggestionPass.apply(
