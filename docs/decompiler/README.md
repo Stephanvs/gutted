@@ -115,6 +115,27 @@ An undecodable first instruction always fails. For a later gap the engine stops 
 
 Omit a flag to use the usual engine and page limits. The output budget excludes JSON encoding and the analysis work needed to recover the function. Cancellation takes priority over an expired deadline.
 
+### Reuse settings across projects
+
+Save a profile before opening any project. Choose a new output path each time.
+
+```sh
+gut --output review.json export settings --indent 2 --braces next --numbers hex --max-code-bytes 8192
+gut --output compact.json export settings --settings review.json --indent 1
+```
+
+With a project open, use the same local file for one function or a page of C.
+
+```sh
+gut decompile gcd --settings review.json
+gut decompile gcd --settings review.json --numbers decimal --max-code-bytes 4096
+gut export c gcd main --jobs 2 --settings review.json
+```
+
+The second command prints decimal numbers and tightens the byte budget to 4096. An explicit layout value replaces the saved value. A switch such as `--keep-unused-reads` enables that choice. Use `--comments all` to restore every comment position. When two limits apply, Gutted takes the smaller value. To increase a saved limit, create a fresh profile with the higher limit.
+
+[`export settings`](../../core/requests/source_profile.blood) prints version 1 JSON with or without `--json`. The document contains analysis and display preferences. It excludes paths, project data, function selections and job counts. The [host](../../host/decompiler_settings.blood) reads a local UTF-8 file of up to 65,536 bytes on each request. A profile with a string display limit works for `decompile`. Full C export requires complete strings.
+
 ### Review functions in batches
 
 Use [`Session.pseudocode_batch`](../../core/requests/pseudocode_batch.blood) for up to 256 names or addresses. The session resolves all places before starting work. A result stays in its requested position even if another function finishes first, the same function appears twice, or one function cannot be recovered. Check each entry for linked text and warnings, a refusal or a read limit.
@@ -138,6 +159,8 @@ For a call tree, pass one or more names or addresses to [`Session.prototype_prop
 
 To record selected suggestions, call [`Session.review_prototype_suggestions`](../../core/requests/prototype_suggestions.blood) with the roots and selected addresses. Inspect `edits()` before calling `apply_prototype_suggestions`. The batch creates one undoable suggestion. Select independent callees first, then review their callers again. An existing declaration or denial at a selected entry, or changed input, stops the batch.
 
+A [fixed declaration without a recovered function body](../../core/requests/prototype_declared_boundary_tests.blood) can supply a direct call signature for whole-program review. Each caller still needs to match that declaration at the call site. A weak, missing or variadic declaration leaves the call unresolved.
+
 For a blocked proposal, [`explain_prototype_dependencies`](../../core/requests/prototype_dependency_explanation.blood) shows the recorded call paths to the callees that still need review. A recursive group normally stays blocked. If a member already has a fixed, nonvariadic declaration from the loader, debug information or a person, pass its address in `recursive_boundaries`. That declaration must break the cycle. Only the other selected entries receive suggestions.
 
 To review selected functions one at a time across a recursive call graph, use [`begin_anchored_prototype_suggestion_pass`](../../core/requests/prototype_anchored_pass.blood). Supply the roots, the entries to review and the fixed declarations that break the cycles. Call `apply` or `decline` on the pass, then `review` to recover the next step from current facts. The pass refuses to guess its way through a remaining cycle.
@@ -152,7 +175,7 @@ For a program with up to 100 functions, [`begin_program_prototype_suggestion_pas
 
 [`Session.rename_locals`](../../core/requests/rename_locals.blood) changes one current local spelling in up to 32 selected functions. Each must have one matching editable local and no competing use of the new name. Undo restores all of them together.
 
-To exchange two local names without an intermediate spelling, capture source with `editable_locals` enabled. Pass the report and two local selections to [`review_local_name_swap`](../../core/requests/local_name_swap.blood). Inspect both bindings, then call `swap_local_names`. The two names change in one undoable edit. Both selections must still identify separate, unambiguous storage.
+To exchange two local names without an intermediate spelling, capture source with `editable_locals` enabled. Pass the report and two local selections to [`review_local_name_swap`](../../core/requests/local_name_swap.blood). Inspect both bindings, then call `swap_local_names`. The two names change in one undoable edit. Both selections must still identify separate, unambiguous storage. One selection can be a [recovered temporary](../../core/requests/local_name_swap_temporary_tests.blood). The parameter retains its original slot.
 
 To save the names the decompiler gave ordinary locals, call [`review_recovered_local_names`](../../core/requests/commit_recovered_locals.blood) at a function entry. Review `entries` and pass the result to `commit_recovered_local_names`. To keep a subset, pass `selected` with the distinct storage slots you reviewed. Omit it to keep them all. The edit keeps each spelling with its storage slot, skips parameters and existing choices, and can be undone as a group. Recovery warnings and ambiguous slots stop the review. Some temporary values have no corresponding operand in the disassembly.
 
@@ -178,7 +201,7 @@ Default `find pseudocode`, `find local`, `calls`, `diagnose` and `export c` quer
 
 Run `gut decompile gcd` again to reuse its C and instruction links. The [host](../../host/stored_pseudocode_tests.blood) keeps up to 64 complete results in its private session cache for this build. The 4 MiB budget counts text and an allowance for each link. Older insertions leave first. Nothing is added to the project directory or edit history.
 
-The entire request must match, including the spelling of the function name or address and all formatting options. Gutted checks input bytes, analysis facts, symbols, library files and both edit journals before reuse. An old or damaged session falls back to fresh analysis. A refusal, a cancelled render, or a result with warnings stays out of the cache.
+The entire request must match, including the spelling of the function name or address and all formatting options. Gutted checks input bytes, analysis facts, symbols, library files and both edit journals before reuse. When a request uses `--settings`, the [cache lookup](../../core/requests/stored_pseudocode.blood) also checks the effective preferences. Replacing the document at the same path can change the output or produce a refusal. An old or damaged session falls back to fresh analysis. A refusal, a cancelled render, or a result with warnings stays out of the cache.
 
 Call [`Session.stored_pseudocode`](../../core/requests/stored_pseudocode.blood) to look up an exact request without rendering on a miss. Use `Session.clear_stored_pseudocode()` to drop all saved results. A host that embeds Gutted can persist this change by packing the session again.
 
@@ -420,7 +443,7 @@ A [union member containing a structure](../../tools/decompile_source_union_tests
 
 The [C writer](../design/decompiler.md) uses compiler builtins for overflow and bit counts. A leading-zero count on a zero input returns the operand's bit width. When the result only feeds a comparison, a simpler test can replace the count. For example, a 32-bit word has 32 leading zeros exactly when it equals zero. Imported `__popcountsi2` and `__popcountdi2` calls count bits in a 32-bit or 64-bit operand respectively. Both return a 32-bit `int`. The matching parity helpers `__paritysi2` and `__paritydi2` become the low bit of the count. An odd number of set bits gives 1. The first-set-bit helpers `__ffssi2` and `__ffsdi2` become `__builtin_ffs` and `__builtin_ffsll`. The count starts at 1 for the least significant bit. A zero input returns 0. The helpers `__clrsbsi2` and `__clrsbdi2` count redundant copies of the sign bit. For example, both 0 and −1 have 31 redundant sign bits in a 32-bit word.
 
-For instructions that count trailing zeros, a zero word returns its bit width. For example, a 32-bit count can appear as `x ? __builtin_ctz(x) : 32`. The guard prevents an undefined call at zero. Gutted also recognizes counts computed by reversing the bits and counting leading zeros, or by counting the ones in `~x & (x - 1)`. The [compiled examples](../../tools/roundtrip/bitops.c) exercise these operations on x86-64, AArch64, RV64 and both A32 calling conventions. On A32, a 64-bit count can come from two reversed 32-bit words. Gutted checks that the high count contributes only when the low word is zero, and that its offset is exactly 32. The same examples check wrapping absolute values at the signed minimum.
+For instructions that count trailing zeros, a zero word returns its bit width. For example, a 32-bit count can appear as `x ? __builtin_ctz(x) : 32`. The guard prevents an undefined call at zero. Gutted also recognizes counts computed by reversing the bits and counting leading zeros, or by counting the ones in `~x & (x - 1)`. The [compiled examples](../../tools/roundtrip/bitops.c) exercise these operations on x86-64, AArch64, RV64 and both A32 calling conventions. On A32, a 64-bit count can come from two reversed 32-bit words. Gutted checks that the high count contributes only when the low word is zero, and that its offset is exactly 32. The same examples check wrapping absolute values at the signed minimum. For an [AArch64 absolute value widened after the choice](../../core/decompile/aarch64_extended_absolute_display_tests.blood), the signed 32-bit minimum stays negative when extended to 64 bits. The expression retains the comparison, negation, both extensions and the selecting instruction.
 
 A [scalar population count](../../tools/roundtrip/scalar_counts.c) and a [NEON reduction](../../tools/roundtrip/neon_popcount.c) can both become `__builtin_popcountll(x)`. Gutted follows the byte counts through widening sums and checks that every input byte contributes exactly once. After AArch64 `CNT`, each byte is between zero and eight, so [signed and unsigned byte sums](../../tools/decompile_arm64_neon_tests.blood) agree. Raw signed bytes, repeated lanes and wider elements keep their own arithmetic.
 
@@ -464,7 +487,7 @@ Use [`x86_sse2_saturating_intrinsic`](../../core/decompile/x86_sse2_saturating_i
 
 [`VPMULHRSW`](../../tools/decompile_x86_vpmul_high_tests.blood) applies the rounded signed product to XMM or YMM lanes. The [SSSE3 horizontal operations](../../tools/decompile_x86_horizontal_tests.blood) instead add or subtract adjacent words or doublewords in each input. `PHADDSW` and `PHSUBSW` clamp each signed result to 16 bits.
 
-[VEX horizontal adds and subtracts](../../tools/decompile_x86_vex_horizontal_tests.blood) handle each 128-bit half independently. Legacy [`PSIGN` and `PABS`](../../tools/decompile_x86_packed_sign_tests.blood) preserve the signed minimum bit pattern when the magnitude does not fit.
+[VEX horizontal adds and subtracts](../../tools/decompile_x86_vex_horizontal_tests.blood) and [VPALIGNR](../../tools/decompile_x86_vex_byte_align_tests.blood) handle each 128-bit half independently. The [SSE2 product view](../../core/decompile/x86_sse2_product_source_tests.blood) keeps both halves of a packed product and links a direct memory operand to its instruction. Legacy [`PSIGN` and `PABS`](../../tools/decompile_x86_packed_sign_tests.blood) preserve the signed minimum bit pattern when the magnitude does not fit.
 
 A [packed comparison](../../tools/decompile_x86_packed_compare_width_tests.blood) produces all ones for every matching word or doubleword. [VEX integer unpacks](../../tools/decompile_vpunpck_x86_tests.blood) interleave the low or high elements of two inputs. Each 128-bit half of a YMM register uses its own pair of inputs.
 
