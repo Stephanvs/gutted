@@ -1,0 +1,85 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum A32NarrowStackJoinCase { Exact, WrongExtension, RawWord, PartialStore }
+
+priv fn a32_narrow_stack_join_fixture(size: u8, signed: bool, example: A32NarrowStackJoinCase) -> Arm32LocalLeafCallFixture {
+    let first = a32_narrow_result_extend(size, signed, 1) | 0x0000_c000
+    let second = (a32_narrow_result_extend(size, if example is .WrongExtension { !signed } else { signed }, 3) & 0x0fff_ffff) | 0x1000_c000
+    let code = a32_real_fp_bytes([
+        0xe92d_4010, 0xe24d_d008, // push {r4,lr}; sub sp,sp,#8
+        0xe352_0000, first,      // cmp r2,#0; extend from r1 into ip
+        if example is .RawWord { 0x11a0_c003 } else { second }, // replace ip on the taken path
+        if example is .PartialStore { 0xe1cd_c0b0 } else { 0xe58d_c000 }, // strh or str ip,[sp]
+        0xeb00_0008, 0xe28d_d008, 0xe8bd_8010, // bl 0x1040; add sp,sp,#8; pop {r4,pc}
+    ])
+    while code.len() < ARM32_LEAF_CALL_TARGET - ARM32_LEAF_CALL_ENTRY { code.push(0) }
+    code.append_copy(a32_real_fp_bytes([
+        0xe59d_c000, 0xe080_000c, 0xe12f_ff1e, // ldr ip,[sp]; add r0,r0,ip; bx lr
+    ]))
+    let caller = a32_link_certificate_signature(4)
+    caller.parameters[0].of = .Integer { size: 1, signed: true }
+    let leaf = caller.clone()
+    leaf.parameters.push(.{ name: "selected", of: .Integer { size, signed } })
+    let entry = gutted.model.Address.new(ARM32_LEAF_CALL_ENTRY)
+    let target = gutted.model.Address.new(ARM32_LEAF_CALL_TARGET)
+    let program = a32_mode_program(code.clone(), [
+        a32_mode_fact(ARM32_LEAF_CALL_ENTRY, 0), a32_mode_fact(ARM32_LEAF_CALL_TARGET, 0),
+        .Name { at: target, name: .{ text: "stack_choice", role: .Function } },
+        .Prototype { at: entry, prototype: move caller }, .Prototype { at: target, prototype: move leaf },
+    ])
+    Arm32LocalLeafCallFixture { code: move code, program: move program, call_at: A32_NARROW_CALL_SITE, return_at: A32_NARROW_CALL_RETURN }
+}
+
+test "A32 narrow stack word stored after a conditional join proves each physical extension" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for (size, signed, first, second) in [(1u8, true, 1u64, 0xffff_ff80u64), (2u8, false, 0x8001u64, 0xff80u64)] {
+            let fixture = a32_narrow_stack_join_fixture(size, signed, .Exact)
+            let source = d.pseudocode(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_ENTRY)
+            assert source.troubles.is_empty() && source.text.text.contains("stack_choice(")
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_TARGET, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty()
+                let call = register_call_instruction(f, fixture.call_at) ?? fail NotFound {}
+                let widths = [1u8, 4, 4, 4, size]
+                assert [f.width(id) for id in f.args(call)] == widths && f.calls[0].preserved_frame_from == .Some(-12)
+                for selector in [0u64, 1, 0x8000_0000] {
+                    let words = [0xffff_ff81u64, 0x1234_8001, selector, 0x7654_ff80]
+                    let stacked = if selector == 0 { first } else { second }
+                    let payloads = [0x81u64, words[1], selector, words[3], stacked & gutted.ir.mask_of(size)]
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(ARM32_LEAF_CALL_TARGET, widths.to_vec())
+                    let outcome = arm_call_bound_run(d, f, words, mut world)
+                    assert world.calls.len() == 1 && world.calls[0].target == ARM32_LEAF_CALL_TARGET && world.calls[0].arguments == payloads
+                    assert outcome == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+                    let leaf_stack = ARM32_LEAF_CALL_SP - 16
+                    let leaf_world = gutted.ir.World.new()
+                    leaf_world.store(leaf_stack, 4, stacked)
+                    let inputs = a32_narrow_call_inputs(d, leaf, payloads, leaf_stack, fixture.call_at + 4, leaf_world)
+                    assert leaf.run(inputs, mut leaf_world, 16) == .Returned(.Some((words[0] + stacked) & 0xffff_ffff))
+                    a32_narrow_call_machine(p, fixture.code, words, words[0], stacked)?
+                }
+            }
+        }
+    } }
+}
+
+test "A32 narrow stack word join refuses one unextended path and a partial store" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [A32NarrowStackJoinCase.WrongExtension, .RawWord, .PartialStore] {
+            let fixture = a32_narrow_stack_join_fixture(1, true, example)
+            assert_a32_pointer_choice_leaf_refused(d, fixture)?
+            if !(example is .PartialStore) {
+                let words = [0xffff_ff81u64, 0x1234_8001, 1, 0x7654_ff80]
+                let stacked = if example is .WrongExtension { 0x80u64 } else { words[3] }
+                a32_narrow_call_machine(p, fixture.code, words, words[0], stacked)?
+            }
+        }
+    } }
+}

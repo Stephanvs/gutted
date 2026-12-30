@@ -7,8 +7,9 @@ priv const MOST_SOURCE_SPANS: u64 = 500_000
 priv fn export_functions(session: Session, request: Request) -> Answer needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
     let .Export {
         kind, functions, callees, jobs, limit, after, bookmark_group, globals, bookmarks, coverage, types, syntax, argument_names, keep_unused_reads, keep_unused_divisions,
-        no_bytes, no_source, byte_width, comment_column, marker, ..
+        no_bytes, no_source, byte_width, comment_column, marker, timeout_ms, max_output_bytes, max_instructions, ..
     } = request else { fail Refusal.bad_input("Expected an export.", "") }
+    let limits = recovery_limits(timeout_ms, max_output_bytes, max_instructions, kind == .C)?
     if jobs is .Some(width) {
         if kind != .C { fail Refusal.bad_input("--jobs requires C output.", "Use 'gut export c --jobs 4'.") }
         if width == 0 || width > 16 { fail Refusal.bad_input("--jobs must be between 1 and 16.", "") }
@@ -45,7 +46,7 @@ priv fn export_functions(session: Session, request: Request) -> Answer needs { g
         return export_html(session, functions, callees, limit, after, bookmarks, coverage, types, syntax, argument_names, style, keep_unused_reads, keep_unused_divisions)?
     }
     if kind == .C {
-        let page = export_c(session, functions, callees, limit, after, argument_names, style, keep_unused_reads, keep_unused_divisions, bookmark_group, globals, jobs ?? 1)?
+        let page = export_c(session, functions, callees, limit, after, argument_names, style, keep_unused_reads, keep_unused_divisions, bookmark_group, globals, jobs ?? 1, limits)?
         let declarations: Option<gutted.model.Text> = if globals { .Some(move page.globals) } else { .None }
         return .Source { functions: move page.functions, more: move page.more, globals: move declarations }
     }
@@ -147,6 +148,7 @@ priv fn export_c(
     session: Session, functions: [str], callees: bool, limit: Option<u64>, after: Option<str>, argument_names: bool,
     style: gutted.decompile.Style, keep_unused_reads: bool = false, keep_unused_divisions: bool = false,
     bookmark_group: Option<str> = .None, include_globals: bool = false, jobs: u64 = 1,
+    limits: CRecoveryLimits = .{},
 ) -> CGlobalExport needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
     check_stored_cancelled()?
     if bookmark_group is .Some(group) && (group.trim().is_empty() || group.len() > 256 || group.trim() != group) {
@@ -182,7 +184,9 @@ priv fn export_c(
             }
         }
         let group = starts[first..end]
-        let rows = export_c_group(session.program, session.target, decompiler, group, include_globals)
+        decompiler.output_limit = limits.max_output_bytes
+        decompiler.instruction_limit = limits.max_instructions
+        let rows = export_c_group(session.program, session.target, decompiler, group, include_globals, limits.timeout_ms)
         check_stored_cancelled()?
         // The caller owns the page limits and global names. Commit in source
         // order so completion order cannot affect the page or its cursor.
@@ -222,17 +226,17 @@ priv struct ExportedCRow {
 /// Only the immutable program, target and decompiler cross the worker boundary.
 priv fn export_c_group(
     program: gutted.model.Program, target: gutted.types.Target, decompiler: gutted.decompile.Decompiler,
-    group: [gutted.model.Address], include_globals: bool,
+    group: [gutted.model.Address], include_globals: bool, timeout_ms: Option<u64>,
 ) -> Vec<ExportedCRow> needs { std.tasks.Tasks } {
-    if group.len == 1 { return [export_c_row(program, target, decompiler, group[0], include_globals)] }
-    std.tasks.par_map_dynamic(group, 1, { at => export_c_row(program, target, decompiler, at, include_globals) })
+    if group.len == 1 { return [export_c_row(program, target, decompiler, group[0], include_globals, timeout_ms)] }
+    std.tasks.par_map_dynamic(group, 1, { at => export_c_row(program, target, decompiler, at, include_globals, timeout_ms) })
 }
 
 priv fn export_c_row(
     program: gutted.model.Program, target: gutted.types.Target, decompiler: gutted.decompile.Decompiler,
-    at: gutted.model.Address, include_globals: bool,
+    at: gutted.model.Address, include_globals: bool, timeout_ms: Option<u64>,
 ) -> ExportedCRow {
-    let (body, _, references) = source_components(program, target, decompiler, at, include_globals)
+    let (body, _, references) = source_components(program, target, decompiler, at, include_globals, timeout_ms)
     ExportedCRow { item: .{ at, body: move body }, references: move references }
 }
 
@@ -252,13 +256,14 @@ priv fn source_parts(
 /// Take global references from the same recovery that produced the emitted text.
 priv fn source_components(
     program: gutted.model.Program, target: gutted.types.Target, decompiler: gutted.decompile.Decompiler,
-    at: gutted.model.Address, include_globals: bool,
+    at: gutted.model.Address, include_globals: bool, timeout_ms: Option<u64> = .None,
 ) -> (SourceBody, Vec<gutted.decompile.SyntaxNode>, Option<Vec<(gutted.model.Address, str)>>) {
     if program.region_at(at).is_none() {
         return (.Refused(Refusal { reason: .NotFound, message: "There is no function body at $at." }), [], .Some([]))
     }
     let lens = gutted.model.Lens.new(program)
-    match move try checked_recovery(at, decompiler.pseudocode(mut lens, at.offset(), .Some(target))) {
+    let recovered = decompiler.pseudocode_until(mut lens, at.offset(), { => .None }, .Some(target), timeout_ms)
+    match move try checked_c_recovery(at, move recovered) {
         .Ok(result) => {
             let refs: Option<Vec<(gutted.model.Address, str)>> =
                 if include_globals { result.tree.rendered_globals(result.text) } else { .Some([]) }

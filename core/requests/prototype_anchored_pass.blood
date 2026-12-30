@@ -1,33 +1,92 @@
 namespace gutted
 
-/// A selected prototype pass that uses explicitly nominated, fixed declarations in recursive components.
+/// A prototype pass that uses explicitly nominated, fixed declarations in recursive components.
 pub struct AnchoredPrototypeSuggestionPass {
     priv state: PrototypeSuggestionPass
     priv boundaries: Vec<gutted.model.Address>
+    priv program_entries: Vec<ProgramPrototypeEntry> = []
 }
 
 pub fn AnchoredPrototypeSuggestionPass.remaining(pass: AnchoredPrototypeSuggestionPass) -> u64 { pass.state.remaining() }
 
+/// The initial eligibility report for a whole-program pass.
+pub fn AnchoredPrototypeSuggestionPass.program_entries(pass: AnchoredPrototypeSuggestionPass) -> [ProgramPrototypeEntry] { pass.program_entries }
+
 /// Review the first selected callee while keeping the nominated declarations fixed for the pass.
+/// Whole-program mode derives the selection and takes empty roots and selected entries.
 pub fn Session.begin_anchored_prototype_suggestion_pass(
     session: Session, roots: [str], selected: [gutted.model.Address],
-    recursive_boundaries: [gutted.model.Address], limit: u64 = MOST_PROTOTYPE_PROPOSALS,
+    recursive_boundaries: [gutted.model.Address], limit: u64 = MOST_PROTOTYPE_PROPOSALS, whole_program: bool = false,
 ) -> (AnchoredPrototypeSuggestionPass, PrototypeSuggestionStep) needs { gutted.analysis.Monitor } fails { Refusal } {
     check_prototype_cancelled()?
     check_prototype_proposal_limit(limit)?
-    if roots.is_empty() || roots.len > MOST_PROTOTYPE_PROPOSALS {
+    if whole_program && (!roots.is_empty() || !selected.is_empty()) {
+        fail Refusal.bad_input("Whole-program review derives roots and selected entries.", "Pass empty roots and selections.")
+    }
+    if !whole_program && (roots.is_empty() || roots.len > MOST_PROTOTYPE_PROPOSALS) {
         fail Refusal.bad_input("Select 1 to $MOST_PROTOTYPE_PROPOSALS roots.", "Use function names or addresses.")
     }
-    if selected.is_empty() || selected.len > limit {
+    if !whole_program && (selected.is_empty() || selected.len > limit) {
         fail Refusal.bad_input("Select between 1 and $limit prototype proposals.", "")
     }
     if recursive_boundaries.is_empty() || recursive_boundaries.len > limit {
         fail Refusal.bad_input("Select between 1 and $limit recursive declaration boundaries.", "")
     }
-    let state = make_prototype_suggestion_pass(session, .Some(roots.to_vec()), selected, limit)?
-    let pass = AnchoredPrototypeSuggestionPass { state: move state, boundaries: recursive_boundaries.to_vec() }
+    let pass = if whole_program { make_anchored_program_pass(session, recursive_boundaries, limit)? } else {
+        let state = make_prototype_suggestion_pass(session, .Some(roots.to_vec()), selected, limit)?
+        AnchoredPrototypeSuggestionPass { state: move state, boundaries: recursive_boundaries.to_vec() }
+    }
     let step = pass.review(session)? ?? fail stale_prototype_suggestion_pass()
     (move pass, move step)
+}
+
+priv fn make_anchored_program_pass(
+    session: Session, boundaries: [gutted.model.Address], limit: u64,
+) -> AnchoredPrototypeSuggestionPass needs { gutted.analysis.Monitor } fails { Refusal } {
+    let program = program_prototype_call_walk(session, limit)?
+    let walk = move program.calls
+    let all_entries = move program.entries
+    let links = walk.graph.links()
+    let raw_parts = links.strong_parts()
+    let ready = [session.program.prototype_at(at).is_some() for at in walk.entries]
+    let untyped: Set<gutted.graph.NodeId> = Set.new()
+    for i in 0..ready.len() {
+        if !ready[i] { let _ = untyped.insert(gutted.graph.NodeId { index: i }) }
+    }
+    let cut = prototype_recursive_boundaries(session, walk, links, raw_parts, untyped, boundaries)?
+    let dependencies = anchored_prototype_dependencies(walk, cut)
+    let parts = dependencies.strong_parts()
+    let selected: Vec<gutted.model.Address> = []
+    let entries: Vec<ProgramPrototypeEntry> = []
+    let selected_parts: Set<u64> = Set.new()
+    for i in 0..parts.len() {
+        let members = parts.nodes(i).to_vec()
+        let recursive = prototype_component_recurses(dependencies, members)
+        members.sort_by { left, right => walk.entries[left.index].cmp(walk.entries[right.index]) }
+        for node in members {
+            check_prototype_cancelled()?
+            let at = walk.entries[node.index]
+            let (disposition, _) = move program_prototype_candidate(session, walk, links, node, recursive, ready)?
+            if disposition is .Candidate {
+                match move try check_recursive_prototype_callees(session, walk, links, raw_parts, node, false) {
+                    .Ok(_) => {
+                        selected.push(at)
+                        let _ = selected_parts.insert(raw_parts.part_of(node))
+                    },
+                    .Err(refusal) => disposition = .Refused { refusal: move refusal },
+                }
+            }
+            ready[node.index] = disposition is .Candidate | .Stored { .. }
+            entries.push(.{ at, disposition: move disposition })
+        }
+    }
+    if selected.is_empty() {
+        fail Refusal.bad_input("No program entry is eligible for anchored prototype review.", "Check the declared signatures and their callers.")
+    }
+    append_external_prototypes(session, walk, all_entries, mut entries)
+    let used = [walk.entries[node.index] for node in cut if selected_parts.contains(raw_parts.part_of(node))]
+    let state = make_prototype_suggestion_pass(session, .None, selected, limit)?
+    AnchoredPrototypeSuggestionPass { state: move state, boundaries: move used, program_entries: move entries }
 }
 
 /// Recheck the recorded graph and recover the next step from current prototype facts.
@@ -84,25 +143,21 @@ priv fn next_anchored_prototype_step(
     let cut = prototype_recursive_boundaries(session, walk, links, parts, original, boundaries)?
     let node = next_anchored_prototype_node(walk, cut, remaining, completed)?
     let at = walk.entries[node.index]
-    let edit = if prototype_component_recurses(links, parts.nodes(parts.part_of(node))) {
+    let anchored = prototype_component_recurses(links, parts.nodes(parts.part_of(node)))
+    if anchored {
         let options = gutted.graph.SearchOptions { avoid: move cut, max_nodes: state.limit }
-        review_anchored_prototype(session, walk, links, parts, node, pending, options)?
-    } else { recover_prototype_suggestion_edit(session, at)? }
+        check_anchored_prototype(session, walk, links, parts, node, pending, options)?
+    }
+    let edit = if state.roots.is_none() { review_program_prototype_edit(session, walk, links, at)? }
+        else if anchored { checked_program_prototype_edit(session, walk, links, node)? }
+        else { recover_prototype_suggestion_edit(session, at)? }
     (at, move edit)
 }
 
 priv fn next_anchored_prototype_node(
     walk: PrototypeCallWalk, cut: [gutted.graph.NodeId], pending: [gutted.graph.NodeId], done: [gutted.graph.NodeId],
 ) -> gutted.graph.NodeId needs { gutted.analysis.Monitor } fails { Refusal } {
-    // Keep function identities and incoming calls. The nominated declaration supplies
-    // the signature without needing proposals from the function it describes.
-    let blocked = Vec.filled(walk.entries.len(), false)
-    for node in cut { blocked[node.index] = true }
-    let graph = gutted.graph.Graph {
-        nodes: walk.graph.nodes.clone(),
-        edges: [edge.clone() for edge in walk.graph.edges if !blocked[edge.from.index]],
-    }
-    let dependencies = graph.links()
+    let dependencies = anchored_prototype_dependencies(walk, cut)
     let callers = dependencies.walk(pending, .Backward)
     if done.any({ node => callers.contains(node) }) {
         fail Refusal.bad_input("A completed prototype step now has a pending callee.", "Review the updated call graph in a new pass.")
@@ -120,4 +175,16 @@ priv fn next_anchored_prototype_node(
         if next.is_none() && pending.any({ node => node == head }) { next = .Some(head) }
     }
     next ?? fail stale_prototype_suggestion_pass()
+}
+
+priv fn anchored_prototype_dependencies(walk: PrototypeCallWalk, cut: [gutted.graph.NodeId]) -> gutted.graph.Links {
+    // Keep function identities and incoming calls. The nominated declaration supplies
+    // the signature without needing proposals from the function it describes.
+    let blocked = Vec.filled(walk.entries.len(), false)
+    for node in cut { blocked[node.index] = true }
+    let graph = gutted.graph.Graph {
+        nodes: walk.graph.nodes.clone(),
+        edges: [edge.clone() for edge in walk.graph.edges if !blocked[edge.from.index]],
+    }
+    graph.links()
 }

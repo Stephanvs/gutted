@@ -9,17 +9,24 @@ pub struct SourceStackWriter {
     pub stored: SourceSelection
 }
 
-/// Cross a private stack transfer from a marked load to its writer. Keep the
-/// transfer separate from SSA operand edges. Only an exact full-width
-/// reaching store in a bounded straight-line capture can supply this link.
+/// Cross a private stack transfer when one writer reaches the marked load.
 pub fn SourceLineSlice.stack_writer(
     slice: SourceLineSlice, render: SourceRender, row: u64, byte: u64,
 ) -> Option<SourceStackWriter> fails { SourceSelectionError } {
+    let writers = slice.stack_writers(render, row, byte)? ?? return .None
+    if writers.len() == 1 { .Some(writers[0]) } else { .None }
+}
+
+/// Return the distinct full-width writers on the incoming control-flow
+/// paths of an acyclic capture. Every path must have an exact writer.
+/// The alternatives are ordered by instruction address.
+pub fn SourceLineSlice.stack_writers(
+    slice: SourceLineSlice, render: SourceRender, row: u64, byte: u64,
+) -> Option<Vec<SourceStackWriter>> fails { SourceSelectionError } {
     let selected = slice.select(render, row, byte)? ?? return .None
     let f = render.f
     if !f.unmodeled.is_empty() || f.values.len() > 2048 { return .None }
-    let effects = stack_lifetime_effects(f)?
-    if effects.any({ item => f.op(item.1) is .Call | .Named || f.is_volatile(item.1) }) { return .None }
+    let effects = source_stack_writer_effects(f)?
     let read = render.stack_read(selected)? ?? return .None
     if read.offset > -read.width.to_i64() || !private_spill_frame(f) { return .None }
     let load = selected.source().value
@@ -31,24 +38,84 @@ pub fn SourceLineSlice.stack_writer(
     let .At(offset) = offsets[address.index] else { return .None }
     if offset != read.offset { return .None }
     let work = 1024u64
-    let store = reaching_stack_store(f, offsets, block, before, read.offset, read.width, mut work)?
+    let stores = reaching_stack_stores(f, offsets, block, before, read.offset, read.width, mut work, Set.new(), false)?
 
-    let origins = 4096u64
-    let wrote = f.values[store.index]
-    let addresses = f.addresses_within(wrote.effect_origin, mut origins)?
-    if addresses.len() != 1 || f.addresses_within(wrote.origin, mut origins)? != addresses { return .None }
-    let instruction = addresses[0]
-    for (_, effect) in effects {
-        if effect == store || !(f.op(effect) is .Load | .Store) { continue }
-        let other = f.addresses_within(f.values[effect.index].effect_origin, mut origins)?
-        if other.contains(instruction) { return .None }
-    }
-
-    let stored = f.arg(store, 1)
+    let reaching: Set<gutted.ir.ValueId> = Set.new()
+    for store in stores { let _ = reaching.insert(store) }
+    let sites = source_stack_writer_sites(f, effects, reaching)?
+    let needed: Set<gutted.ir.ValueId> = Set.new()
+    for (_, value) in sites { let _ = needed.insert(value) }
+    let spans: Map<gutted.ir.ValueId, u64> = Map.new()
     for token in render.output.tokens {
-        if token.source.value != stored { continue }
-        let selection = render.select(render.text().spans[token.span].from)?
-        return .Some(.{ read, instruction, stored: selection })
+        let value = token.source.value
+        if needed.contains(value) && !spans.contains(value) { spans.insert(value, token.span) }
     }
-    .None
+
+    let results: Vec<SourceStackWriter> = []
+    let text = render.text()
+    for (instruction, value) in sites {
+        let span = spans.lookup(value)?
+        let stored = render.select(text.spans[span].from)?
+        results.push(.{ read, instruction, stored })
+    }
+    results.sort_by { left, right => left.instruction.cmp(right.instruction) }
+    .Some(move results)
+}
+
+/// Bound the proof and rule out backedges before the reaching-store walk.
+priv fn source_stack_writer_effects(f: gutted.ir.Function) -> Option<Vec<(gutted.ir.BlockId, gutted.ir.ValueId)>> {
+    let count = f.blocks.len()
+    if count == 0 || count > MOST_SOURCE_STACK_BLOCKS || !f.blocks[0].before.is_empty() { return .None }
+    for block in f.blocks {
+        if !(block.end is .Jump(_) | .Branch { .. } | .Return { .. }) { return .None }
+    }
+    let order = f.order()
+    if order.len() != count { return .None }
+    let positions = Vec.filled(count, count)
+    for i in 0..count { positions[order[i].index] = i }
+    let incoming: Vec<Vec<gutted.ir.BlockId>> = [[] for _ in 0..count]
+    let effects: Vec<(gutted.ir.BlockId, gutted.ir.ValueId)> = []
+    for block in order {
+        for target in f.targets(block) {
+            if positions[target.index] <= positions[block.index] { return .None }
+            incoming[target.index].push(block)
+        }
+        let body = f.blocks[block.index]
+        if body.effects.len() > MOST_SOURCE_STACK_EFFECTS - effects.len() { return .None }
+        for effect in body.effects {
+            if f.op(effect) is .Call | .Named || f.is_volatile(effect) { return .None }
+            effects.push((block, effect))
+        }
+    }
+    // The writer proof walks predecessor lists. Check that they describe the
+    // same edges as the bounded, acyclic successor graph.
+    for i in 0..count {
+        if f.blocks[i].before.len() != incoming[i].len() { return .None }
+        let before = f.blocks[i].before.clone()
+        before.sort()
+        incoming[i].sort()
+        if before != incoming[i] { return .None }
+    }
+    .Some(move effects)
+}
+
+/// Each reaching write needs one instruction unshared by any other access.
+priv fn source_stack_writer_sites(
+    f: gutted.ir.Function, effects: [(gutted.ir.BlockId, gutted.ir.ValueId)], reaching: Set<gutted.ir.ValueId>,
+) -> Option<Vec<(u64, gutted.ir.ValueId)>> {
+    let origins = 4096u64
+    let seen: Set<u64> = Set.new()
+    let shared: Set<u64> = Set.new()
+    let sites: Vec<(u64, gutted.ir.ValueId)> = []
+    for (_, effect) in effects {
+        let memory = f.values[effect.index]
+        if !(memory.op is .Load | .Store) { continue }
+        let addresses = f.addresses_within(memory.effect_origin, mut origins)?
+        for address in addresses { if !seen.insert(address) { let _ = shared.insert(address) } }
+        if !reaching.contains(effect) { continue }
+        if addresses.len() != 1 || f.addresses_within(memory.origin, mut origins)? != addresses { return .None }
+        sites.push((addresses[0], f.arg(effect, 1)))
+    }
+    if sites.len() != reaching.len() || sites.any({ site => shared.contains(site.0) }) { return .None }
+    .Some(move sites)
 }

@@ -1,0 +1,144 @@
+namespace gutted.decompile
+
+priv fn rotated_stride_fixture(lower: u64, raised: u64, inclusive: bool = true) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x20)
+    let initial = f.input(.Parameter(0), 4)
+    let out = f.input(.Parameter(1), 8)
+    let skip = f.input(.Parameter(2), 4)
+    let floor = f.literal(4, lower, f.one_origin(0x20))
+    let foot = f.literal(4, raised, f.one_origin(0x40))
+    let stride = f.literal(4, 3, gutted.ir.NOWHERE)
+    let scale = f.literal(8, 4, gutted.ir.NOWHERE)
+    let index = f.push(.Phi, 4, [], 0, f.one_origin(0x24))
+    let next = f.push(.Sub, 4, [index, stride], 0, f.one_origin(0x3c))
+    let relation = if inclusive { gutted.ir.Op.SignedLessEqual } else { gutted.ir.Op.SignedLess }
+    let starts = f.push(relation, 1, [floor, initial], 0, f.one_origin(0x20))
+    let again = f.push(relation, 1, [foot, index], 0, f.one_origin(0x40))
+    let skips_write = f.push(.Eq, 1, [index, skip], 0, f.one_origin(0x28))
+    let extended = f.push(.SignExtend, 8, [index], 0, gutted.ir.NOWHERE)
+    let offset = f.push(.Mul, 8, [extended, scale], 0, gutted.ir.NOWHERE)
+    let address = f.push(.Add, 8, [out, offset], 0, gutted.ir.NOWHERE)
+    let write = f.push(.Store, 0, [address, index], 0, f.one_origin(0x30))
+    f.mark_volatile(write)
+
+    let head = gutted.ir.BlockId { index: 1 }
+    let store = gutted.ir.BlockId { index: 2 }
+    let latch = gutted.ir.BlockId { index: 3 }
+    let done = gutted.ir.BlockId { index: 4 }
+    let result = f.push(.Phi, 4, [initial, next], 0, gutted.ir.NOWHERE)
+    f.set_args(index, [initial, next])
+    f.blocks.push(.{ end: .Branch { condition: starts, yes: head, no: done } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, latch], phis: [index], end: .Branch { condition: skips_write, yes: latch, no: store } })
+    f.blocks.push(.{ before: [head], effects: [write], end: .Jump(latch) })
+    f.blocks.push(.{ before: [head, store], end: .Branch { condition: again, yes: head, no: done }, end_origin: f.one_origin(0x40) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, latch], phis: [result], end: .Return { value: .Some(result) } })
+    f
+}
+
+test "rotated signed countdowns recover a matching header without moving continue effects" {
+    let rules = gutted.ir.Rules.new(true)?
+    let original = rotated_stride_fixture(0, 3)
+    let b = gutted.ir.Builder.adopt(original.clone(), rules)
+    assert unrotate(mut b)
+    assert original.faults() == [] && b.f.faults() == []
+    let .Branch { condition, .. } = b.f.blocks[5].end else { fail NotFound {} }
+    assert b.f.first_address(b.f.values[condition.index].origin) == .Some(0x40)
+    let cases: Vec<(u64, u64, u64, Vec<(u64, u64)>)> = [
+        (7u64, 255u64, 0xffff_fffeu64, [(0x401cu64, 7u64), (0x4010u64, 4u64), (0x4004u64, 1u64)]),
+        (7u64, 4u64, 0xffff_fffeu64, [(0x401cu64, 7u64), (0x4004u64, 1u64)]),
+        (0xffff_ffffu64, 0u64, 0xffff_ffffu64, []),
+    ]
+    for (first, skip, returned, trace) in cases {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        before.trace_limit = 8
+        after.trace_limit = 8
+        assert original.run([first, 0x4000, skip], mut before, 24) == .Returned(.Some(returned))
+        assert b.f.run([first, 0x4000, skip], mut after, 24) == .Returned(.Some(returned))
+        assert before.trace == after.trace && [(event.address, event.value.low) for event in after.trace] == trace
+        assert after.trace.all({ event => event.op == .Store && event.access == .Volatile })
+    }
+}
+
+test "rotated signed countdowns prove the final step and refuse a different entry bound" {
+    let rules = gutted.ir.Rules.new(true)?
+    let cases: Vec<(u64, bool, u64, u64, bool, Vec<u64>)> = [
+        (0x8000_0002u64, false, 0x8000_0003u64, 0x8000_0000u64, true, [0x400cu64]),
+        (0x8000_0002u64, true, 0x8000_0002u64, 0x7fff_ffffu64, false, [0x4008u64]),
+        (1u64, true, 0u64, 0u64, false, []),
+    ]
+    for (lower, inclusive, first, returned, recovers, addresses) in cases {
+        let raised = if lower == 1 { 3u64 } else { 0x8000_0005u64 }
+        let original = rotated_stride_fixture(lower, raised, inclusive)
+        let b = gutted.ir.Builder.adopt(original.clone(), rules)
+        assert unrotate(mut b) == recovers
+        assert original.faults() == [] && b.f.faults() == []
+        if !recovers { assert original.blocks == b.f.blocks }
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        before.trace_limit = 8
+        after.trace_limit = 8
+        assert original.run([first, 0x2_0000_4000, 255], mut before, 16) == .Returned(.Some(returned))
+        assert b.f.run([first, 0x2_0000_4000, 255], mut after, 16) == .Returned(.Some(returned))
+        assert before.trace == after.trace && [event.address for event in after.trace] == addresses
+    }
+}
+
+test "rotated signed countdowns recover a first-tested x86 loop in C" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let code: Vec<u8> = [
+            0x48, 0x63, 0xc7,                // movsxd rax,edi
+            0x48, 0x85, 0xc0, 0x78, 0x0d,    // test rax,rax; js done
+            0x89, 0x04, 0x86,                // body: mov [rsi+rax*4],eax
+            0x48, 0x83, 0xf8, 3,             // cmp rax,3
+            0x48, 0x8d, 0x40, 0xfd,          // lea rax,[rax-3], preserving flags
+            0x7d, 0xf3, 0xc3,                // jge body; done: ret
+        ]
+        let size = code.len()
+        let program = gutted.model.Program.new(move code, [("person", .Stated), ("file", .Loaded)])
+        says(mut program, "file", 0x1000, [
+            .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(at(0x1000)),
+        ])
+        let word = gutted.model.Type.Integer { signed: true, size: 4 }
+        says(mut program, "person", 0x1000, [
+            .Prototype { at: at(0x1000), prototype: .{ result: .Integer { signed: true, size: 8 }, parameters: [
+                .{ name: "index", of: word.clone() }, .{ name: "items", of: .Pointer(.Volatile(move word)) },
+            ] } },
+        ])
+        for stage in [IrStage.Lift, .Loops] {
+            let issues: Vec<Trouble> = []
+            let lens = gutted.model.Lens.new(program)
+            let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults() == []
+            if stage is .Loops {
+                let loops = simple_loops(f)
+                assert loops.any({ l => f.blocks[l.head.index].end is .Branch { .. } && f.blocks[l.latch.index].end is .Jump(_) })
+            }
+            let cases: Vec<(u64, u64, Vec<u64>)> = [
+                (7u64, std.u64.MAX - 1, [0x401cu64, 0x4010u64, 0x4004u64]),
+                (0xffff_ffffu64, std.u64.MAX, []),
+            ]
+            for (first, returned, addresses) in cases {
+                let inputs: Vec<u64> = [match input {
+                    .Parameter(0) => first, .Parameter(1) => 0x4000u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => first,
+                    .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                    .StackPointer => 0x8000u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.trace_limit = 8
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(returned))
+                assert [event.address for event in world.trace if event.op is .Store] == addresses
+            }
+        }
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        assert source.text.text.contains("for (") || source.text.text.contains("while (")
+        assert source_find_token(source.text, "do", .Keyword).is_none()
+    }
+}
