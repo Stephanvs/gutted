@@ -68,8 +68,8 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
             leaves.insert(target, checked)
             checked
         }
-        if body.is_none() { continue }
-        if (narrow || wide && bound.arguments.any({ item => item.0 is .Stack(_) })) &&
+        let proved = body ?? continue
+        if (narrow || (wide || proved.worker.is_some()) && bound.arguments.any({ item => item.0 is .Stack(_) })) &&
             !arm32_call_arguments_proved(l.f, offsets, l.convention, bound, i, base, !exchange) { continue }
         let end = 0i64
         for (place, width) in bound.arguments {
@@ -85,7 +85,7 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
 /// also needs the prescribed upper bits in its physical register or stack word.
 priv fn arm32_call_arguments_proved(
     f: gutted.ir.Function, offsets: [StackAddress], abi: Convention, bound: BoundSignature, call: u64, base: i64,
-    joined_stack_words: bool,
+    joined_stack_words: bool, forward_stack: bool = false,
 ) -> bool {
     let budget = 4 * (f.values.len() + f.blocks.len())
     for index in 0..f.blocks.len().to_u32() {
@@ -109,6 +109,10 @@ priv fn arm32_call_arguments_proved(
                         !arm32_joined_word_extended(f, f.arg(payload, 0), width, kind, mut left) { return false }
                 }
                 let .Stack(offset) = place else { continue }
+                if forward_stack {
+                    if f.width(args[i]) != width { return false }
+                    continue
+                }
                 for word in 0..std.num.max(4u64, width.to_u64()) / 4 {
                     let slot = base + offset + 4 * word.to_i64()
                     if slot > -4 { return false }
@@ -386,7 +390,7 @@ priv fn arm32_private_leaf(
     let pointer = prototype is .Pointer { .. }
     let guarded_pair = same_mode && prototype is .WideInteger && arm32_register_pair_result(bound)
     let separate_thumb_returns = same_mode_thumb && guarded &&
-        (bound.result_extension is .Some(.Sign) || guarded_pair)
+        (prototype is .Integer || bound.result_extension is .Some(.Sign) || guarded_pair)
     let pointer_choice = !thumb && guarded && prototype is .Pointer { compatible, .. } && compatible != 0
     // The call-site proof already requires the full physical extension of every narrow argument.
     let guarded_a32_scalar = !thumb && same_mode && prototype is .NarrowInteger
@@ -519,11 +523,20 @@ priv fn arm_a32_leaf_tail_signature(bound: BoundSignature) -> bool {
     // The signature marker already establishes even argument pairs and r0:r1 results.
     (prototype is .Integer | .NarrowInteger | .WideInteger) &&
         (bound.width is 1 | 2 | 4 | 8) &&
-        bound.arguments.all({ arg => arg.0 is .Register(_) && (arg.1 is 1 | 2 | 4 | 8) })
+        bound.arguments.all({ arg =>
+            arg.0 is .Register(_) && (arg.1 is 1 | 2 | 4 | 8) || arg.0 is .Stack(_) && (arg.1 is 4 | 8) })
+}
+
+/// A neutral SP forwards exactly the declared words the worker expects.
+priv fn arm_a32_tail_stack_matches(entry: BoundSignature, worker: BoundSignature) -> bool {
+    for argument in worker.arguments {
+        if argument.0 is .Stack(_) && !entry.arguments.contains(argument) { return false }
+    }
+    true
 }
 
 /// Check an A32 wrapper whose only transfer out is an unconditional B to a
-/// declared local worker. A register-only prefix cannot expose SP or LR.
+/// declared local worker. A register-only prefix leaves stack words and LR intact.
 priv fn arm_a32_leaf_tail_worker(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, entry: u64, bound: BoundSignature,
     move listing: Listing, final_index: u32,
@@ -568,7 +581,8 @@ priv fn arm_a32_leaf_tail_worker(
     if !arm_a32_leaf_tail_signature(worker_bound) || worker_bound.width != bound.width ||
         worker_bound.result != bound.result || worker_bound.result_high != bound.result_high ||
         (worker_bound.result_extension is .Some(.Sign)) != (bound.result_extension is .Some(.Sign)) ||
-        !arm32_call_arguments_proved(wrapper.f, [], abi, worker_bound, 0, 0, true) { return .None }
+        !arm_a32_tail_stack_matches(bound, worker_bound) ||
+        !arm32_call_arguments_proved(wrapper.f, [], abi, worker_bound, 0, 0, true, true) { return .None }
     let returns = 0u64
     for block in order {
         match wrapper.f.blocks[block.index].end {
@@ -579,12 +593,24 @@ priv fn arm_a32_leaf_tail_worker(
     }
     if returns != 1 { return .None }
     let inputs = bound_input_places(bound)
+    let stack = worker_bound.arguments.any({ argument => argument.0 is .Stack(_) })
+    let offsets: Vec<StackAddress> = if stack { lift_stack_addresses(wrapper.f, 4, true) } else { [] }
+    if stack && !private_link_slot(wrapper.f, offsets, []) { return .None }
     // The typed call operands keep both words of a pair live through every incoming path.
     let (live, _) = wrapper.f.live_values(order)
     for id in live {
         let value = wrapper.f.values[id.index]
-        if value.op is .Unknown | .Named | .Load | .Store { return .None }
-        if value.op == .Input && !inputs.contains(wrapper.f.inputs[value.number]) { return .None }
+        if value.op is .Unknown | .Named | .Store { return .None }
+        if value.op == .Load {
+            // The prefix contains no machine loads. These reads belong to the typed tail call.
+            if !stack || retains_memory_access(wrapper.f, id) || wrapper.f.first_address(value.origin) != .Some(site.instruction) { return .None }
+            let .At(slot) = offsets[wrapper.f.arg(id, 0).index] else { return .None }
+            if !word_argument_bytes(worker_bound, slot, wrapper.f.width(id).to_i64()) { return .None }
+        }
+        if value.op == .Input {
+            let input = wrapper.f.inputs[value.number]
+            if !(stack && input is .StackPointer) && !inputs.contains(input) { return .None }
+        }
     }
     let worker = arm32_private_leaf(mut lens, p, abi, target, worker_bound, false, true, false)?
     .Some((target, worker.end))
@@ -739,6 +765,14 @@ priv struct ArmA32LeafFrame {
     split_restore: Option<u64> = .None
 }
 
+/// STMDB may include LR. A single core save also has the STR alias.
+priv fn arm_a32_leaf_save_registers(word: u32) -> u32 {
+    if word & 0xffff_b00f == 0xe92d_0000 { return word & 0x4ff0 }
+    let register = word >> 12 & 15
+    if word & 0xffff_0fff == 0xe52d_0004 && register >= 4 && register <= 11 { return 1u32 << register }
+    0
+}
+
 /// The entry push dominates every matching pop. With all other stores
 /// excluded, the existing ordered stack scan sees the same saves on each path.
 priv fn arm_a32_leaf_saved_frame(
@@ -746,10 +780,10 @@ priv fn arm_a32_leaf_saved_frame(
 ) -> Option<ArmA32LeafFrame> {
     let bytes: [u8; 4] = [0; 4]
     if lens.read(gutted.model.Address.new(entry), mut bytes) != 4 { return .None }
-    let push = arm_a32_word(bytes)
-    let saved = push & 0x0ff0
-    // An unconditional STMDB sp!, with LR and at least one of r4 through r11.
-    if saved == 0 || push & 0xffff_f00f != 0xe92d_4000 { return .None }
+    let registers = arm_a32_leaf_save_registers(arm_a32_word(bytes))
+    let saved = registers & 0x0ff0
+    let has_link = registers & 0x4000 != 0
+    if saved == 0 { return .None }
     let first = listing.by_address.lookup(entry)?
     let save = listing.instructions[first]
     if save.next != .Some(entry + 4) { return .None }
@@ -767,13 +801,13 @@ priv fn arm_a32_leaf_saved_frame(
         let exchange = arm_exchange(p, listing.code, last)?
         if exchange.first < item.first { return .None }
         if item.address == final_at && pop == 0xe12f_ff1e {
-            split_restore = .Some(arm_a32_leaf_split_restore(mut lens, p, listing, entry, item, exchange, saved)?)
+            split_restore = .Some(arm_a32_leaf_split_restore(mut lens, p, listing, entry, item, exchange, registers)?)
             returns.insert(item.address, (last, exchange.source))
             continue
         }
         let condition = pop >> 28
         // LDMIA sp!, restoring the same words with PC in the saved LR slot.
-        if condition == 15 || item.address == final_at && condition != 14 ||
+        if !has_link || condition == 15 || item.address == final_at && condition != 14 ||
             pop & 0x0fff_ffff != (0x08bd_8000 | saved) { return .None }
         let skip = false
         for i in item.first..exchange.first {
@@ -794,15 +828,19 @@ priv fn arm_a32_leaf_saved_frame(
 /// The final BX LR can only be reached by falling through its matching POP.
 priv fn arm_a32_leaf_split_restore(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, entry: u64,
-    exit: Decoded, exchange: ArmExchange, saved: u32,
+    exit: Decoded, exchange: ArmExchange, registers: u32,
 ) -> Option<u64> {
     if exit.address <= entry + 4 || exit.next.is_some() || exchange.first != exit.first ||
         p.register_named("lr") != .Some(exchange.source) { return .None }
     let address = exit.address - 4
     let restore = listing.instructions[listing.by_address.lookup(address)?]
     let bytes: [u8; 4] = [0; 4]
-    if restore.next != .Some(exit.address) || lens.read(gutted.model.Address.new(address), mut bytes) != 4 ||
-        arm_a32_word(bytes) != (0xe8bd_4000 | saved) { return .None }
+    if restore.next != .Some(exit.address) || lens.read(gutted.model.Address.new(address), mut bytes) != 4 { return .None }
+    let word = arm_a32_word(bytes)
+    if word != (0xe8bd_0000 | registers) {
+        let register = word >> 12 & 15
+        if word & 0xffff_0fff != 0xe49d_0004 || registers != 1u32 << register { return .None }
+    }
     let code = p.code_space()
     for i in 0..listing.code.ops.len().to_u32() {
         let op = listing.code.ops[i]

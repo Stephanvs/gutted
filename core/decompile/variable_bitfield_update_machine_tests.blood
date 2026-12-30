@@ -1,0 +1,113 @@
+namespace gutted.decompile
+
+priv const VARIABLE_FIELD_UPDATE_ENTRY: u64 = 0x1000
+
+@derive(Copy, Eq)
+priv enum VariableFieldUpdate { Set, Mask, Toggle }
+
+@derive(Copy, Eq)
+priv enum VariableFieldExample { Exact, Neighbor, OtherAddress, InterveningWrite }
+
+priv fn variable_field_update_program(
+    operation: VariableFieldUpdate, example: VariableFieldExample = .Exact,
+) -> (gutted.model.Program, u64) {
+    // mov eax, [rdi] or [rdi + 4]
+    let code: Vec<u8> = if example == .OtherAddress { [0x8b, 0x47, 0x04] } else { [0x8b, 0x07] }
+    let low: u8 = if example == .Neighbor && operation != .Mask { 15 } else { 7 }
+    let insert: Vec<u8> = [0x83, 0xe6, low, 0xc1, 0xe6, 3] // and esi, low; shl esi, 3
+    code.append_copy(insert)
+    if operation == .Mask {
+        let keep: u8 = if example == .Neighbor { 0xc6 } else { 0xc7 }
+        let preserve: Vec<u8> = [0x83, 0xce, keep] // or esi, sign-extended keep
+        code.append_copy(preserve)
+    }
+    let opcode: u8 = match operation { .Set => 0x09, .Mask => 0x21, .Toggle => 0x31 }
+    let update: Vec<u8> = [opcode, 0xf0] // or/and/xor eax, esi
+    code.append_copy(update)
+    if example == .InterveningWrite {
+        let other: Vec<u8> = [0x89, 0x0a] // mov [rdx], ecx
+        code.append_copy(other)
+    }
+    let write = VARIABLE_FIELD_UPDATE_ENTRY + code.len()
+    let ending: Vec<u8> = [0x89, 0x07, 0xc3] // mov [rdi], eax; ret
+    code.append_copy(ending)
+
+    let entry = at(VARIABLE_FIELD_UPDATE_ENTRY)
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("debug", .Debug), ("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let parameters: Vec<gutted.model.Parameter> = [
+        .{ name: "p", of: .Pointer(.Named(gutted.model.TypeId.of("VariableControls"))) },
+        .{ name: "value", of: word.clone() },
+    ]
+    if example == .InterveningWrite {
+        parameters.push(.{ name: "other", of: .Pointer(word.clone()) })
+        parameters.push(.{ name: "replacement", of: word.clone() })
+    }
+    says(mut program, "debug", 0, [
+        .Prototype { at: entry, prototype: .{ result: .Void, parameters: move parameters } },
+        .Type(.{ name: "VariableControls", shape: .Struct { size: 8, fields: [
+            .{ name: "state", offset: 0, of: word.clone(), bits: .Some(.{ first: 0, count: 3 }) },
+            .{ name: "mode", offset: 0, of: word.clone(), bits: .Some(.{ first: 3, count: 3 }) },
+            .{ name: "flags", offset: 0, of: word.clone(), bits: .Some(.{ first: 6, count: 2 }) },
+            .{ name: "tail", offset: 4, of: word.clone() },
+        ] } }),
+    ])
+    (move program, write)
+}
+
+test "x86 variable bitfield operations recover linked compound member writes" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for (operation, sign, expected) in [(VariableFieldUpdate.Set, "|=", 0x1234_567au64),
+            (.Mask, "&=", 0x1234_564au64), (.Toggle, "^=", 0x1234_5672u64)] {
+            let (program, write) = variable_field_update_program(operation)
+            let (render, warnings) = d.source_render_for_type_edit(program, VARIABLE_FIELD_UPDATE_ENTRY).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && render.text().text.contains("p->mode $sign value;")
+            let tag = gutted.model.TypeId.of("VariableControls")
+            let link = field_token(render, tag, "mode", write) ?? fail NotFound {}
+            assert link.ink == .Name && link.at == .Some(at(write)) && link.about == .Some(.Type(tag))
+
+            let pointer = 0x8000u64
+            let argument = 0xffff_fffbu64
+            for stage in [IrStage.Lift, .Optimized] {
+                let trouble: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), VARIABLE_FIELD_UPDATE_ENTRY, mut trouble, stage) ?? fail NotFound {}
+                assert trouble.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => pointer, .Parameter(1) => argument,
+                    .Register(offset) if offset == d.convention.arguments[0] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[1] => argument,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(pointer, 4, 0x1234_566a)
+                world.store(pointer + 4, 4, 0xcafe_beef)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) is .Returned(_)
+                assert world.load(pointer, 4) == expected && world.load(pointer + 4, 4) == 0xcafe_beef
+                let effects = [(event.op, event.width) for event in world.trace if event.address == pointer]
+                assert effects == [(gutted.ir.Op.Load, 4u8), (.Store, 4u8)]
+            }
+        }
+    }
+}
+
+test "x86 variable bitfield updates refuse wider masks unrelated loads and intervening stores" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for (operation, example) in [(VariableFieldUpdate.Set, VariableFieldExample.Neighbor),
+            (.Mask, .Neighbor), (.Toggle, .OtherAddress), (.Set, .InterveningWrite)] {
+            let (program, write) = variable_field_update_program(operation, example)
+            let (render, warnings) = d.source_render_for_type_edit(program, VARIABLE_FIELD_UPDATE_ENTRY).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && !render.text().text.contains("->mode")
+            assert field_token(render, gutted.model.TypeId.of("VariableControls"), "mode", write).is_none()
+        }
+    }
+}

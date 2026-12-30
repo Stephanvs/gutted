@@ -1,0 +1,156 @@
+namespace gutted.tools.decompile
+
+priv fn i386_wide_spill_fixture(mode: u8) -> (gutted.model.Program, Vec<u8>, u64, u64) fails { NotFound } {
+    let opcode: u8 = if mode == 1 { 0xbf } else { 0xbe }
+    let code: Vec<u8> = [
+        0x53, 0x83, 0xec, 12,                // reserve the outgoing pair and a dword spill
+        0x0f, opcode, 0x44, 0x24, 20,       // movsx eax,byte/word [esp+20]
+        0x89, 0x44, 0x24, 8,                 // spill the promoted dword
+    ]
+    if mode == 2 { code.append_copy([0x8bu8, 0x44, 0x24, 24, 0x99].to_vec()) } // cdq on the other input
+    if mode == 3 { code.append_copy([0x8bu8, 0x4c, 0x24, 28, 0xc6, 0x44, 0x0c, 8, 0x66].to_vec()) } // mov byte [esp+ecx+8],0x66
+    let reload = 0x1000 + code.len()
+    code.append_copy([0x8bu8, 0x44, 0x24, 8].to_vec())
+    if mode != 1 && mode != 2 { code.push(0x99) }
+    code.append_copy([0x89u8, 0x04, 0x24].to_vec())
+    if mode == 1 { code.append_copy([0xc7u8, 0x44, 0x24, 4, 0, 0, 0, 0].to_vec()) }
+    else { code.append_copy([0x89u8, 0x54, 0x24, 4].to_vec()) }
+    code.append_copy([0xf3u8, 0x0f, 0x7e, 0x04, 0x24, 0x66, 0x0f, 0x7e, 0xc3].to_vec()) // movq; movd ebx,xmm0
+    let site = 0x1000 + code.len()
+    code.append_copy([0xe8u8, (0x1080 - site - 5).to_u8(), 0, 0, 0].to_vec())
+    code.append_copy([0x89u8, 0xd8, 0x83, 0xc4, 12, 0x5b, 0xc3].to_vec())
+    while code.len() < 0x80 { code.push(0x90) }
+    code.append_copy([0x8bu8, 0x44, 0x24, 4, 0x8b, 0x54, 0x24, 8, 0xc3].to_vec())
+
+    let size: u8 = if mode == 1 { 2 } else { 1 }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    facts.say(.Name { at: target, name: .{ text: "consume_spilled_wide", role: .Function } })
+    facts.say(.Prototype { at: entry, prototype: .{ result: word.clone(), parameters: [
+        .{ name: "value", of: .Integer { size, signed: true } },
+        .{ name: "other", of: move word },
+        .{ name: "index", of: .Integer { size: 4, signed: false } },
+    ] } })
+    facts.say(.Prototype { at: target, prototype: .{ result: .Void, parameters: [
+        .{ name: "value", of: .Integer { size: 8, signed: mode != 1 } },
+    ] } })
+    (mapped_register_call(code.clone(), move facts)?, move code, site, reload)
+}
+
+priv fn i386_wide_spill_machine(p: gutted.processors.Processor, code: [u8], raw: u64, low: u64, high: u64)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, code)?
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (offset, value) in [(0u64, 0x9000u64), (4u64, raw), (8u64, 7u64), (12u64, 1u64)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 + offset }, value)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    machine.set_breakpoints([0x1080])
+    assert machine.run(p, 64) == .Breakpoint(0x1080)
+    let stack = machine.state.get(esp) ?? fail NotFound {}
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 }) == .Some(low)
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 8 }) == .Some(high)
+    machine.set_breakpoints([])
+    assert machine.run(p, 64) == .Finished
+    assert machine.state.get(eax) == .Some(low) && machine.state.get(ebx) == .Some(0xdead_beef)
+    assert machine.state.get(esp) == .Some(0x8004)
+}
+
+priv fn i386_wide_spill_check(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, mode: u8, low: u64, high: u64,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let (program, code, site, reload) = i386_wide_spill_fixture(mode)?
+    let raw = if mode == 1 { 0xa5a5_8001u64 } else { 0xa5a5_5a81u64 }
+    i386_wide_spill_machine(p, code, raw, low, high)?
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+        let call = register_call_instruction(f, site) ?? fail NotFound {}
+        assert f.faults() == [] && troubles.is_empty()
+        assert [f.width(arg) for arg in f.args(call)] == [8u8]
+        if stage == .Lift {
+            let argument = f.arg(call, 0)
+            if mode < 2 {
+                assert f.op(argument) == (if mode == 1 { .ZeroExtend } else { .SignExtend })
+                let read = f.arg(argument, 0)
+                assert f.op(read) == .Load && f.width(read) == 4 && f.addresses(f.values[read.index].source_origin()) == [reload]
+            } else {
+                assert f.op(argument) == .Or
+            }
+            let reads: Vec<u8> = []
+            for block in f.blocks {
+                for id in block.effects {
+                    if f.op(id) == .Load && f.addresses(f.values[id.index].source_origin()) == [site] { reads.push(f.width(id)) }
+                }
+            }
+            if mode < 2 { assert reads.is_empty() } else { assert reads == [4u8, 4] }
+        }
+        for sp in [0x8000u64, 12] {
+            let world = gutted.ir.World.new()
+            world.counted.insert(0x1080, [8])
+            world.store(sp, 4, 0x9000)
+            world.store(sp + 4, 4, raw)
+            world.store(sp + 8, 4, 7)
+            world.store(sp + 12, 4, 1)
+            world.store(0x1_0000_0000, 4, 0xa5a5_a5a5)
+            world.trace_limit = 24
+            let inputs = [match input {
+                .StackPointer => sp,
+                .Stack(4) | .Parameter(0) => raw,
+                .Stack(8) | .Parameter(1) => 7u64,
+                .Stack(12) | .Parameter(2) => 1u64,
+                _ => 0u64,
+            } for input in f.inputs]
+            assert f.run(inputs, mut world, 100) == .Returned(.Some(low))
+            assert world.calls.len() == 1 && world.calls[0].arguments == [(high << 32) | low]
+            if mode == 3 {
+                let overwritten = sp.wrapping_sub(7) & 0xffff_ffff
+                assert world.trace.any({ event => event.op == .Store && event.width == 1 &&
+                    event.address == overwritten && event.value.low == 0x66 })
+            }
+            let observed_high = if sp == 12 { 0xa5a5_a5a5u64 } else { high }
+            let address = sp.wrapping_sub(16) & 0xffff_ffff
+            assert world.trace.any({ event => event.op == .Load && event.width == 8 &&
+                event.address == address && event.value.low == ((observed_high << 32) | low) })
+        }
+    }
+    if mode < 2 {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("consume_spilled_wide(")
+        let at = source.tree.expressions.find_index({ e => e.form is .Call { at: .Some(0x1080), .. } }) ?? fail NotFound {}
+        let .Call { arguments, .. } = source.tree.expressions[at].form else { fail NotFound {} }
+        assert [source.tree.type_of(arg) for arg in arguments] == [gutted.decompile.CType.integer(8, mode != 1)]
+    }
+}
+
+test "i386 cdecl recovers wide arguments from private spills of promoted narrow inputs" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        i386_wide_spill_check(opened.processor, d, 0, 0xffff_ff81, 0xffff_ffff)?
+        i386_wide_spill_check(opened.processor, d, 1, 0xffff_8001, 0)?
+    } }
+}
+
+test "i386 cdecl keeps wide argument reads when a spill may alias or the sign word is unrelated" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        i386_wide_spill_check(opened.processor, d, 2, 0xffff_ff81, 0)?
+        i386_wide_spill_check(opened.processor, d, 3, 0xffff_6681, 0xffff_ffff)?
+    } }
+}

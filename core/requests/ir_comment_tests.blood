@@ -1,0 +1,128 @@
+namespace gutted
+
+priv fn saved_comment_ids(session: Session) -> (u32, u32) needs { gutted.analysis.Monitor } fails { Refusal, NotFound } {
+    let .Ir { constants, .. } = ir_listing(session, "main", false)? else { fail NotFound {} }
+    let literal = constants[constants.find_index({ c => c.number == 84 && c.at == .Some(at(0x1002262)) }) ?? fail NotFound {}]
+    let .IrUses { users, .. } = ir_uses(session, "main", "v${literal.value}")? else { fail NotFound {} }
+    assert users.len() == 1
+    let .Operand { index: 1, value: call, .. } = users[0] else { fail NotFound {} }
+    assert call.op == "call" && call.at == .Some(at(0x1002267))
+    (literal.value, call.id)
+}
+
+priv fn saved_comment_ir(
+    mut session: Session, request: Request,
+) -> (str, Vec<IrConstant>) needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal, NotFound } {
+    let reply = session.ask(request, asker("read-ir"))?
+    let .Ir { text, constants, warnings, .. } = move reply.answer else { fail NotFound {} }
+    assert warnings.is_empty() && reply.additions == Saved {}
+    (move text, move constants)
+}
+
+test "IR operation comments survive project replay and track literal links across line and block edits" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let (_, operation) = saved_comment_ids(session)?
+        let request = Request.Ir { place: "main", detail: true, constant_origins: true, value_numbers: true }
+        let (before, original) = saved_comment_ir(mut session, request)?
+        let add = cli.parse<Request>(["ir-comment", "main", "v${operation}", "--text", "café operand 1 is 84"])?
+        let encoded = std.json.encode(add)
+        let decoded = std.json.decode<Request>(encoded)?
+        assert std.json.encode(decoded) == encoded
+        let changed = session.ask(decoded, asker("save"))?
+        assert !changed.additions.journal.is_empty() && changed.additions.suggestions.is_empty()
+        assert session.ask(add, asker("save"))?.additions == Saved {}
+        let (line, _) = saved_comment_ir(mut session, request)?
+        assert line.contains(" // café operand 1 is 84") && !before.contains("café")
+        let same = session.ask(add, asker("repeat"))?
+        assert same.additions == Saved {}
+        let block = cli.parse<Request>(["ir-comment", "main", "$operation", "--block", "--text", "café */\nnext line"])?
+        let saved = changed.additions
+        saved.journal.push(session.ask(block, asker("replace"))?.additions.journal)
+        let reopened = Session.open(std.sys.Fs.read("samples/bin/linux-x86_64/control_flow-O0")?, saved)?
+        let _ = reopened.analyze()
+        let (annotated, linked) = saved_comment_ir(mut reopened, request)?
+        assert annotated.contains("/* café * /\n   * next line */\n  v${operation}:8") && !annotated.contains("operand 1 is 84")
+        assert original.len() == linked.len() && !linked.is_empty()
+        for i in 0..linked.len() {
+            let (old, new) = (original[i], linked[i])
+            assert (old.value, old.width, old.number, old.at) == (new.value, new.width, new.number, new.at)
+            assert before[old.from..old.to] == annotated[new.from..new.to]
+        }
+        let plain = cli.parse<Request>("ir main --constant-origins --detail --value-numbers --without-comments".split(" "))?
+        assert saved_comment_ir(mut reopened, plain)?.0 == before
+        let snapshot = reopened.ir_snapshot("main")?
+        let call = snapshot.listing().operation(.{ index: operation }) ?? fail NotFound {}
+        assert snapshot.listing().comment(call)? == .Some(.Block("café */\nnext line"))
+        let clear = cli.parse<Request>(["ir-comment", "main", "v${operation}", "--clear"])?
+        let _ = reopened.ask(clear, asker("clear"))?
+        assert saved_comment_ir(mut reopened, request)?.0 == before
+        let _ = reopened.ask(.Undo, asker("restore"))?
+        assert saved_comment_ir(mut reopened, request)?.0 == annotated
+        let _ = reopened.ask(.Undo, asker("restore first"))?
+        assert saved_comment_ir(mut reopened, request)?.0 == line
+        let _ = reopened.ask(.Redo, asker("redo block"))?
+        assert saved_comment_ir(mut reopened, request)?.0 == annotated
+        assert snapshot.listing().comment(call)? == .Some(.Block("café */\nnext line"))
+    } }
+}
+
+test "IR comments are scoped to a stage and kept off a changed function until its listing returns" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let (_, operation) = saved_comment_ids(session)?
+        let add = Request.IrComment { place: "main", value: .Some("v${operation}"), text: .Some("literal is 84") }
+        let list = Request.IrComment { place: "main" }
+        let _ = session.ask(add, asker("note"))?
+        let .Table(initial) = session.ask(list, asker("list"))?.answer else { fail NotFound {} }
+        assert initial.rows.len() == 1 && initial.rows[0].cells[0].text == "v${operation}"
+        assert initial.rows[0].cells[2].text == "current" && initial.rows[0].cells[3].text == "literal is 84"
+        let ordinary = Request.Ir { place: "main" }
+        assert saved_comment_ir(mut session, ordinary)?.0.contains(" // literal is 84")
+        for request in [
+            Request.Ir { place: "main", stage: .Optimized }, .Ir { place: "main", keep_unused_reads: true },
+            .Ir { place: "main", keep_unused_divisions: true }, .Ir { place: "gcd" },
+        ] { assert !saved_comment_ir(mut session, request)?.0.contains("literal is 84") }
+        let _ = change(mut session, asker("byte"), "Change the first argument", [.Say(.Byte { at: at(0x1002263), value: 85 })])
+        let .Ir { text, warnings, .. } = session.ask(ordinary, asker("after change"))?.answer else { fail NotFound {} }
+        assert text.contains("0x55") && !text.contains("literal is 84")
+        assert warnings.any({ warning => warning.what.contains("listing changed") })
+        let .Table(stale) = session.ask(list, asker("stale"))?.answer else { fail NotFound {} }
+        assert stale.rows[0].cells[2].text == "stale"
+        let revision = session.program.revision()
+        assert (try session.ask(add, asker("another"))).err() is .Some(reason) && reason.reason == .BadInput
+        assert revision == session.program.revision()
+        let _ = session.ask(.IrComment { place: "main", value: .Some("$operation"), clear: true }, asker("remove stale"))?
+        assert !saved_comment_ir(mut session, ordinary)?.0.contains("literal is 84")
+        let _ = session.ask(.Undo, asker("undo removal"))?
+        let _ = session.ask(.Undo, asker("undo byte"))?
+        assert saved_comment_ir(mut session, ordinary)?.0.contains(" // literal is 84")
+    } }
+}
+
+test "IR comment edits reject operand-only values invalid options and cancellation without a journal change" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let (literal, operation) = saved_comment_ids(session)?
+        let revision = session.program.revision()
+        let good = Request.IrComment { place: "main", value: .Some("$operation"), text: .Some("operand") }
+        for request in [
+            Request.IrComment { place: "main", value: .Some("$literal"), text: .Some("literal") },
+            .IrComment { place: "main", value: .Some("4294967295"), text: .Some("missing") },
+            .IrComment { place: "main", value: .Some("$operation"), text: .Some(" \n\t") },
+            .IrComment { place: "main", value: .Some("$operation"), text: .Some("x".repeat(4097)) },
+            .IrComment { place: "main", value: .Some("$operation"), text: .Some("x\0y") },
+            .IrComment { place: "main", value: .Some("$operation"), text: .Some("both"), clear: true },
+            .IrComment { place: "main", clear: true }, .IrComment { place: "main", block: true },
+            .IrComment { place: "main", value: .Some("$operation"), clear: true },
+        ] {
+            assert (try session.ask(request, asker("attempt"))).is_err()
+        }
+        provide { Monitor.Stopping } {
+            assert (try session.ask(good, asker("attempt"))).err() is .Some(stop) && stop.reason == .Cancelled
+        }
+        assert session.saved == Saved {} && session.program.revision() == revision
+        let _ = session.ask(good, asker("attempt"))?
+        assert !session.saved.journal.is_empty()
+    } }
+}

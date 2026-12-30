@@ -1,0 +1,97 @@
+namespace gutted
+
+@derive(Copy)
+priv enum LocalCallTypeEvidence { Both, WeakSecond, UnrecordedSecond }
+
+priv fn prototype_local_override_fixture(which: LocalCallTypeEvidence, declare_other: bool = false) -> Session
+    needs { gutted.model.Library } fails { Refusal } {
+    let file = tiny()
+    let caller = at(0x1000)
+    let reader = at(0x1040)
+    let other = at(0x1060)
+    // Save the pointer in RBX, call the reader twice, and return the second result.
+    let code: Vec<u8> = [0x53, 0x48, 0x89, 0xfb, 0xe8, 0x37, 0, 0, 0, 0x48, 0x89, 0xdf, 0xe8, 0x2f, 0, 0, 0, 0x5b, 0xc3]
+    let read: Vec<u8> = [0x8b, 0x07, 0xc3] // mov eax,[rdi]; ret
+    file.append_copy(code)
+    file.append_copy(Vec.filled(0x40 - code.len(), 0xccu8))
+    file.append_copy(read)
+    file.append_copy(Vec.filled(0x20 - read.len(), 0xccu8))
+    file.append_copy(read)
+    let size = file.len() - 64
+    let edits: Vec<gutted.model.Edit> = [
+        .Say(.Region { at: caller, mapped: .{ name: ".text", access: .{ execute: true }, size, file_offset: 64, file_size: size } }),
+        .Say(.Function(caller)), .Say(.Body { part: .{ at: caller, function: caller }, size: code.len().to_u32() }),
+        .Say(.Function(reader)), .Say(.Body { part: .{ at: reader, function: reader }, size: read.len().to_u32() }),
+        .Say(.Link { link: .{ from: at(0x1004), to: reader }, kind: .Call }),
+    ]
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let signature = gutted.model.Prototype { result: word.clone(), parameters: [.{ name: "input", of: .Pointer(move word) }] }
+    edits.push(.Say(.CallType { call: .{ caller, instruction: at(0x1004) }, override: .{ target: reader, prototype: signature.clone() } }))
+    let suggestions = ""
+    if !(which is .UnrecordedSecond) {
+        edits.push(.Say(.Link { link: .{ from: at(0x100c), to: reader }, kind: .Call }))
+        let edit = gutted.model.Edit.Say(.CallType {
+            call: .{ caller, instruction: at(0x100c) }, override: .{ target: reader, prototype: signature.clone() },
+        })
+        if which is .WeakSecond { suggestions = journal_with([move edit]) } else { edits.push(move edit) }
+    }
+    if declare_other {
+        edits.push(.Say(.Function(other)))
+        edits.push(.Say(.Body { part: .{ at: other, function: other }, size: read.len().to_u32() }))
+        edits.push(.Say(.Prototype { at: other, prototype: move signature }))
+    }
+    Session.open(move file, Saved { journal: journal_with(edits), suggestions: move suggestions })?
+}
+
+test "prototype pass can review a caller with two bound call types after declining its callee" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_local_override_fixture(.Both)?
+        let saved = session.saved.clone()
+        let caller = at(0x1000)
+        let reader = at(0x1040)
+        let (pass, first) = session.begin_prototype_suggestion_pass(["0x1000"], [caller, reader])?
+        assert first.at() == reader
+        let decline = session.decline_prototype_suggestion_step(mut pass, first)?
+        assert decline.blocked_callers.is_empty() && session.saved == saved && session.program.prototype_at(reader).is_none()
+        let .Some(step) = session.review_prototype_suggestion_step(pass)? else { fail NotFound {} }
+        let edits = step.edits().to_vec()
+        let .Say(.Prototype { prototype, .. }) = edits[0] else { fail NotFound {} }
+        assert step.at() == caller && prototype.result is .Integer { size: 4, .. } && prototype.parameters.len() == 1 &&
+            prototype.parameters[0].of is .Pointer(.Integer { size: 4, .. })
+        let _ = session.apply_prototype_suggestion_step(mut pass, step, prototype_pass_stamp("review two exact local calls"))?
+        assert session.suggestions.entries()[0].act == .Did(edits) && session.saved.journal == saved.journal &&
+            session.program.prototype_at(caller).is_some() && session.program.prototype_at(reader).is_none()
+    } }
+}
+
+test "prototype pass identifies the second local call when its claim is weak or its link is absent" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (which, reason) in [(LocalCallTypeEvidence.WeakSecond, Reason.BadInput), (.UnrecordedSecond, .CannotDecompile)] {
+            let session = prototype_local_override_fixture(which)?
+            let saved = session.saved.clone()
+            let reply = try session.begin_prototype_suggestion_pass(["0x1000"], [at(0x1000)])
+            assert reply.err() is .Some(why) && why.reason == reason && why.message.contains("0x100c") && why.message.contains("0x1040")
+            assert session.saved == saved && session.program.prototype_at(at(0x1000)).is_none()
+        }
+    } }
+}
+
+test "prototype pass refuses a stale second call override even when the new destination has a prototype" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_local_override_fixture(.Both, true)?
+        let caller = at(0x1000)
+        let (pass, step) = session.begin_prototype_suggestion_pass(["0x1000"], [caller])?
+        let saved = session.saved.clone()
+        let version = session.program.version()
+        let file_site = session.program.file_address(at(0x100d)) ?? fail NotFound {}
+        assert session.program.file[file_site.offset()] == 0x2f
+        session.program.file[file_site.offset()] = 0x4f // Retarget only the second call to 0x1060.
+        let (_, lifted, warnings) = inspect_ir(session, "0x1000", .Calls)?
+        assert warnings.is_empty() && lifted.calls.any({ site => site.instruction == 0x100c && site.target == .Some(0x1060) && !site.overridden })
+        let stale = try session.apply_prototype_suggestion_step(mut pass, step, prototype_pass_stamp("refuse retargeted second call"))
+        assert stale.err() is .Some(why) && why.reason == .BadInput && why.message.contains("earlier program state")
+        let refreshed = try session.begin_prototype_suggestion_pass(["0x1000"], [caller])
+        assert refreshed.err() is .Some(why) && why.reason == .CannotDecompile && why.message.contains("0x100c") && why.message.contains("0x1040")
+        assert session.program.version() == version && session.saved == saved && session.program.prototype_at(caller).is_none()
+    } }
+}

@@ -1,0 +1,168 @@
+namespace gutted
+
+// A vN is local to one exact listing. Keep annotations in the ordinary
+// project journal so they follow undo and redo, never the transient IR cache.
+@derive(Eq, std.Json)
+priv struct IrRowComment {
+    value: u32
+    block: bool
+    text: str
+}
+
+@derive(std.Json)
+priv struct IrComments {
+    listing: str
+    rows: Vec<IrRowComment>
+}
+
+priv const MAX_IR_COMMENTS: u64 = 256
+priv const MAX_IR_COMMENT_BYTES: u64 = 4096
+priv const MAX_IR_COMMENT_FILE: u64 = 131_072
+
+priv fn ir_comment_key(at: gutted.model.Address, stage: gutted.decompile.IrStage, reads: bool, divisions: bool) -> str {
+    let name = std.json.encode(stage).replace("\"", "")
+    "gutted.ir-comments.v1/$at/$name/$reads/$divisions"
+}
+
+priv fn invalid_ir_comments() -> Refusal {
+    Refusal.bad_input("Invalid saved IR comments.", "Use 'gut ir' with --without-comments to read the unannotated operations.")
+}
+
+priv fn valid_ir_comment(text: str) -> bool {
+    text.len() <= MAX_IR_COMMENT_BYTES && !text.trim().is_empty() && !text.contains("\0")
+}
+
+priv fn saved_ir_comments(session: Session, key: str) -> Option<IrComments> fails { Refusal } {
+    let id = gutted.model.PropertyId.of(key)
+    for layer in session.layers {
+        if session.program.layer(layer).facts.properties.word(id, .{}) is .Some(property) && property.name != key {
+            fail Refusal { reason: .Ambiguous, message: "Another property shares this IR comment key." }
+        }
+    }
+    let known = session.program.property(key) ?? return .None
+    if known.value.value.len() > MAX_IR_COMMENT_FILE { fail invalid_ir_comments() }
+    let comments = std.json.decode<IrComments>(known.value.value) catch { _ => fail invalid_ir_comments() }
+    if comments.rows.is_empty() || comments.rows.len() > MAX_IR_COMMENTS || comments.listing.len() != 64 {
+        fail invalid_ir_comments()
+    }
+    let seen: Set<u32> = Set.new()
+    for note in comments.rows {
+        if !seen.insert(note.value) || !valid_ir_comment(note.text) { fail invalid_ir_comments() }
+    }
+    .Some(move comments)
+}
+
+priv fn ir_listing_refusal(error: gutted.ir.ListingError) -> Refusal {
+    match error {
+        .Cancelled => Refusal { reason: .Cancelled, message: "IR listing cancelled." },
+        .TooLarge => Refusal.bad_input("The annotated IR listing exceeds its work or output limit.", "Choose a smaller function or omit annotations."),
+        .InvalidText => Refusal.bad_input("The listing contains invalid UTF-8.", ""),
+    }
+}
+
+// Include the literal origins, operation IDs, predecessor order, input
+// widths, effect addresses and direct uses, independently of display options.
+priv fn ir_comment_identity(key: str, f: gutted.ir.Function) -> str needs { gutted.analysis.Monitor } fails { Refusal } {
+    let options = gutted.ir.ListingOptions { detail: true, constant_origins: true, max_bytes: MOST_SOURCE_BYTES }
+    let view = f.inspect_listing(options, { => gutted.analysis.Monitor.cancelled() }) catch { error =>
+        fail ir_listing_refusal(error)
+    }
+    let hash = std.hash.Blake3.new()
+    hash.update(key)
+    hash.update(view.text)
+    check_ir_uses()?
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn apply_ir_comments(
+    mut listing: gutted.ir.ListingSnapshot, key: str, comments: IrComments, mut warnings: Vec<gutted.decompile.Trouble>,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    if comments.listing != ir_comment_identity(key, listing.function())? {
+        warnings.push(.{ at: listing.function().address, what: "Saved IR comments were hidden because the listing changed. Use 'gut ir-comment' to review them." })
+        return
+    }
+    for note in comments.rows {
+        check_ir_uses()?
+        let row = listing.operation(.{ index: note.value }) ?? fail invalid_ir_comments()
+        let comment: gutted.ir.ListingComment = if note.block { .Block(note.text.clone()) } else { .Line(note.text.clone()) }
+        listing.set_comment(row, .Some(move comment)) catch { _ => fail invalid_ir_comments() }
+    }
+}
+
+priv fn ir_comment_table(rows: [IrRowComment], selected: Option<u32>, status: str) -> Reply fails { Refusal } {
+    let table = Table { columns: ["operation", "style", "status", "comment"], rows: [] }
+    for note in rows {
+        if selected.is_some() && selected != .Some(note.value) { continue }
+        table.rows.push(.{ cells: [
+            cell("v${note.value}", .Name, .None), cell(if note.block { "block" } else { "line" }, .Keyword, .None),
+            cell(status, .Text, .None), cell(note.text, .Text, .None),
+        ] })
+    }
+    if selected.is_some() && table.rows.is_empty() { fail no_ir_comment() }
+    Reply { answer: .Table(move table) }
+}
+
+priv fn no_ir_comment() -> Refusal {
+    Refusal { reason: .NotFound, message: "There is no saved comment on this operation at this stage." }
+}
+
+priv fn ir_comment(
+    mut session: Session, author: Asker, place: str, value: Option<str>, text: Option<str>,
+    block: bool, clear: bool, stage: gutted.decompile.IrStage, reads: bool, divisions: bool,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_ir_uses()?
+    if clear && text.is_some() || block && text.is_none() || value.is_none() && (clear || text.is_some()) {
+        fail Refusal.bad_input("Choose an operation and either --text or --clear. Use --block only with --text.", "")
+    }
+    if text is .Some(note) && !valid_ir_comment(note) {
+        fail Refusal.bad_input("Use a nonblank IR comment of at most $MAX_IR_COMMENT_BYTES UTF-8 bytes with no NUL character.", "")
+    }
+    let id: Option<u32> = if value is .Some(v) { .Some(ir_value_id(v)?.index) } else { .None }
+    let at = function_containing(session, session.place(place)?)?
+    let key = ir_comment_key(at, stage, reads, divisions)
+    let saved = saved_ir_comments(session, key)? ?? IrComments { listing: "", rows: [] }
+    // A changed or no longer liftable function must still allow removal.
+    if !clear {
+        if saved.rows.is_empty() && text.is_none() { return ir_comment_table([], id, "current")? }
+        let (_, f, warnings) = inspect_ir(session, place, stage, reads, divisions) catch { why => {
+            if text.is_none() && why.reason == .CannotDecompile { return ir_comment_table(saved.rows, id, "unavailable")? }
+            fail why
+        } }
+        check_ir_size(f, warnings)?
+        let identity = ir_comment_identity(key, f)?
+        let stale = !saved.rows.is_empty() && saved.listing != identity
+        if text.is_none() { return ir_comment_table(saved.rows, id, if stale { "stale" } else { "current" })? }
+        if stale { fail Refusal.bad_input("This stage has comments from a different IR listing.", "Review them with 'gut ir-comment' and clear the stale rows before editing.") }
+        let index = id ?? fail no_ir_comment()
+        let listing = gutted.ir.Function.listing_snapshot(move f)
+        if listing.operation(.{ index }).is_none() {
+            fail Refusal { reason: .NotFound, message: "No operation row for IR value v$index at this stage.", hint: "Select an operation on its own row in 'gut ir'." }
+        }
+        saved.listing = move identity
+    }
+    let index = id ?? fail no_ir_comment()
+    let count = saved.rows.len()
+    let label = if text is .Some(note) {
+        let row = IrRowComment { value: index, block, text: note.clone() }
+        if saved.rows.contains(row) { return Reply { answer: .Done("The IR comment is unchanged.") } }
+        saved.rows.retain({ old => old.value != index })
+        saved.rows.push(move row)
+        "Commented on IR operation v$index at $at."
+    } else {
+        saved.rows.retain({ old => old.value != index })
+        if saved.rows.len() == count { fail no_ir_comment() }
+        "Cleared the comment on IR operation v$index at $at."
+    }
+    let edits: Vec<gutted.model.Edit> = []
+    if saved.rows.is_empty() { edits.push(.Deny(.Property(gutted.model.PropertyId.of(key)))) }
+    else {
+        let encoded = std.json.encode(saved)
+        if saved.rows.len() > MAX_IR_COMMENTS || encoded.len() > MAX_IR_COMMENT_FILE {
+            fail Refusal.bad_input("IR comments for this stage exceed the project limit.", "Use up to 256 comments and 128 KiB of encoded data.")
+        }
+        edits.push(.Say(.Property(.{ name: move key, value: move encoded })))
+    }
+    check_type_edit_entry(author, label, edits)?
+    check_ir_uses()?
+    change(mut session, author, label, move edits)
+}

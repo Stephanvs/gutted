@@ -1,0 +1,125 @@
+namespace gutted.decompile
+
+/// Present one VEX integer bitwise or wrapping arithmetic instruction with linked operands.
+/// Bitwise operands can include one base-register load. Arithmetic requires two register sources.
+pub fn x86_vex_intrinsic(
+    p: gutted.processors.Processor, bytes: [u8], address: u64,
+) -> Option<gutted.model.Text> {
+    if p.id != "x86:LE:64:default" || p.is_big_endian() || bytes.len() < 4 || bytes.len() > 15 ||
+        address > std.u64.MAX - bytes.len() { return .None }
+    let (control, opcode, rm) = if bytes[0] == 0xc5 { (bytes[1], bytes[2], bytes[3]) }
+        else if bytes[0] == 0xc4 && bytes.len() >= 5 && bytes[1] & 0x1f == 1 { (bytes[2], bytes[3], bytes[4]) }
+        else { return .None }
+    if control & 3 != 1 { return .None } // VEX.66.0F
+    let (operation, tag, lane): (str, str, u32) = match opcode {
+        0xdb => ("and", "vpand", 0), 0xdf => ("andnot", "vpandn", 0),
+        0xeb => ("or", "vpor", 0), 0xef => ("xor", "", 0),
+        0xfc => ("add", "vpaddb", 1), 0xfd => ("add", "vpaddw", 2),
+        0xfe => ("add", "vpaddd", 4), 0xd4 => ("add", "vpaddq", 8),
+        0xf8 => ("sub", "vpsubb", 1), 0xf9 => ("sub", "vpsubw", 2),
+        0xfa => ("sub", "vpsubd", 4), 0xfb => ("sub", "vpsubq", 8),
+        _ => return .None,
+    }
+    if lane != 0 && rm >> 6 != 3 { return .None }
+    let (width, register_prefix, intrinsic_prefix, suffix): (u32, str, str, str) =
+        if control & 4 == 0 { (16, "XMM", "_mm", "si128") } else { (32, "YMM", "_mm256", "si256") }
+    // The decoder emits lane adds for VPADDB/W/D and for the YMM form of VPADDQ.
+    let per_lane = operation == "add" && (lane != 8 || width == 32)
+
+    let instruction = gutted.processors.Instruction.new()
+    if !(try p.decode(bytes, address, p.default_context(address), mut instruction)).is_ok() ||
+        instruction.length().to_u64() != bytes.len() { return .None }
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    if code.ops.len() < 2 { return .None }
+    let i = code.ops.len() - 2
+    if !per_lane && (i > 1 || lane != 0 && i != 0) { return .None }
+    let extension = code.ops[i + 1]
+    let at = gutted.pcode.Address { space: p.code_space(), offset: address }
+    if extension.address != at || extension.index.to_u64() != i + 1 || extension.opcode != .IntZeroExtend { return .None }
+    let extension_args = code.inputs(extension)
+    if extension_args.len() != 1 { return .None }
+    let temporary = extension_args[0]
+    let zmm = extension.output?
+    let dest = gutted.pcode.Varnode { size: width, ..zmm }
+    let spaces = p.spaces()
+    let last_byte = width.to_u64() - 1
+    if temporary.size != width || temporary.space.index >= spaces.len() || spaces[temporary.space.index].kind != .Unique ||
+        temporary.offset > std.u64.MAX - last_byte ||
+        zmm.size != 64 || !x86_vector_register(p, zmm, "ZMM") || !x86_vector_register(p, dest, register_prefix) { return .None }
+    let (left, right) = if per_lane {
+        x86_vex_lane_add_operands(code, at, i + 1, temporary, lane)?
+    } else {
+        let transfer = code.ops[i]
+        if transfer.address != at || transfer.index.to_u64() != i || transfer.output != .Some(temporary) { return .None }
+        let args = code.inputs(transfer)
+        if opcode == 0xef {
+            if transfer.opcode != .IntXor || args.len() != 2 { return .None }
+            (args[0], args[1])
+        } else {
+            if transfer.opcode != .CallOther || args.len() != 3 || args[0].space != gutted.pcode.CONSTANT || args[0].size != 4 { return .None }
+            let form = if width == 16 { "avx" } else { "avx2" }
+            if p.user_operation(args[0].offset)? != "${tag}_$form" { return .None }
+            (args[1], args[2])
+        }
+    }
+    if left.size != width || left.space != zmm.space || !x86_vector_register(p, left, register_prefix) ||
+        right.size != width { return .None }
+
+    let origin = gutted.model.Address.new(address)
+    let text = gutted.model.Text {}
+    text.write(p.register_name(dest)?, .Name, .Some(origin), .None)
+    text.plain(" = ")
+    let result_suffix = if lane == 0 { suffix.clone() } else { "epi${8 * lane.to_u64()}" }
+    text.write("${intrinsic_prefix}_${operation}_${result_suffix}", .Name, .Some(origin), .None)
+    text.plain("(")
+    text.write(p.register_name(left)?, .Name, .Some(origin), .None)
+    text.plain(", ")
+    if per_lane || i == 0 {
+        if right.space != zmm.space || !x86_vector_register(p, right, register_prefix) { return .None }
+        text.write(p.register_name(right)?, .Name, .Some(origin), .None)
+    } else {
+        let load = code.ops[0]
+        if load.address != at || load.index != 0 || right.space.index >= spaces.len() ||
+            spaces[right.space.index].kind != .Unique || right.offset > std.u64.MAX - last_byte { return .None }
+        let base = x86_packed_load_pointer(p, code, load, right)?
+        if !x86_sse2_saturating_base(p, base) { return .None }
+        let of = if width == 16 { "__m128i" } else { "__m256i" }
+        text.write("${intrinsic_prefix}_loadu_${suffix}", .Name, .Some(origin), .None)
+        text.plain("((const $of *)")
+        text.write(p.register_name(base)?, .Name, .Some(origin), .None)
+        text.plain(")")
+    }
+    text.plain(");")
+    .Some(move text)
+}
+
+/// Prove that the decoder wrote every lane of one temporary from the same register pair.
+priv fn x86_vex_lane_add_operands(
+    code: gutted.pcode.Code, at: gutted.pcode.Address, end: u64,
+    result: gutted.pcode.Varnode, lane: u32,
+) -> Option<(gutted.pcode.Varnode, gutted.pcode.Varnode)> {
+    let width = result.size.to_u64()
+    let stride = lane.to_u64()
+    if end != 1 + width / stride { return .None }
+    let init = code.ops[0]
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: result.size, offset: 0 }
+    if init.opcode != .Copy || init.address != at || init.index != 0 ||
+        init.output != .Some(result) || code.inputs(init) != [zero] { return .None }
+
+    let first = code.inputs(code.ops[1])
+    if first.len() != 2 || first[0].offset > std.u64.MAX - (width - 1) ||
+        first[1].offset > std.u64.MAX - (width - 1) { return .None }
+    let left = gutted.pcode.Varnode { size: result.size, ..first[0] }
+    let right = gutted.pcode.Varnode { size: result.size, ..first[1] }
+    for i in 1u64..end {
+        let op = code.ops[i]
+        let offset = stride * (i - 1)
+        let a = gutted.pcode.Varnode { offset: left.offset + offset, size: lane, ..left }
+        let b = gutted.pcode.Varnode { offset: right.offset + offset, size: lane, ..right }
+        let dest = gutted.pcode.Varnode { offset: result.offset + offset, size: lane, ..result }
+        if op.opcode != .IntAdd || op.address != at || op.index.to_u64() != i ||
+            op.output != .Some(dest) || code.inputs(op) != [a, b] { return .None }
+    }
+    .Some((left, right))
+}

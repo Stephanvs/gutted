@@ -242,3 +242,159 @@ test "Windows ARM64 mixed calls retain an outgoing float reload across an unwrit
         check_windows_declared_stack(p, d, .SlicedFloatGap, .Optimized)?
     }
 }
+
+@derive(Copy, Eq)
+priv enum WindowsDeclaredNarrow { Exact, Extended, WrongExtension, Alias, Padding }
+
+priv const WINDOWS_NARROW_INPUT: u64 = 0xdead_beef_f123_8180
+priv const WINDOWS_NARROW_SLOT: u64 = WINDOWS_DECLARED_SP - 32
+
+priv fn windows_declared_narrow_code(form: WindowsDeclaredNarrow) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0xff, 0x83, 0x00, 0xd1, // sub sp, sp, #32
+        0xfe, 0x0f, 0x00, 0xf9, // str x30, [sp, #24]
+    ]
+    if form is .Extended | .WrongExtension {
+        let extension: Vec<u8> = if form == .Extended { [0x21, 0x3c, 0x40, 0x93] } // sxth x1, w1
+            else { [0xe1, 0x03, 0x01, 0x2a] } // mov w1, w1
+        code.append_copy(extension)
+        code.append_copy([0xe1, 0x03, 0x00, 0xf9]) // str x1, [sp]
+    } else {
+        let store: Vec<u8> = if form == .Padding { [0xe1, 0x07, 0x00, 0x79] } // strh w1, [sp, #2]
+            else { [0xe1, 0x03, 0x00, 0x79] } // strh w1, [sp]
+        code.append_copy(store)
+    }
+    if form == .Alias { code.append_copy([0x43, 0x00, 0x00, 0x79]) } // strh w3, [x2]
+    let displacement = (WINDOWS_DECLARED_TARGET - WINDOWS_DECLARED_ENTRY - code.len() - 4) / 4
+    code.append_copy([
+        0xe0, 0x03, 0x00, 0x91, // mov x0, sp
+        displacement.to_u8(), 0, 0, 0x94, // bl worker
+        0xfe, 0x0f, 0x40, 0xf9, // ldr x30, [sp, #24]
+        0xff, 0x83, 0x00, 0x91, // add sp, sp, #32
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ])
+    code.resize_u8(WINDOWS_DECLARED_TARGET - WINDOWS_DECLARED_ENTRY, 0)
+    code.append_copy([0xe0, 0x03, 0xc0, 0x79, 0xc0, 0x03, 0x5f, 0xd6]) // ldrsh w0, [sp]; ret
+    move code
+}
+
+priv fn windows_declared_narrow_signature(spill: bool) -> gutted.model.Prototype {
+    let parameters: Vec<gutted.model.Parameter> = [
+        .{ name: "buffer", of: .Pointer(.Void) },
+        .{ name: "value", of: .Integer { signed: true, size: 2 } },
+        .{ name: "neighbor", of: .Pointer(.Void) },
+    ]
+    for i in 3u64..8 { parameters.push(.{ name: "word$i", of: .Integer { signed: false, size: 8 } }) }
+    if spill { parameters.push(.{ name: "short_value", of: .Integer { signed: true, size: 2 } }) }
+    .{ result: .Integer { signed: true, size: 4 }, parameters: move parameters }
+}
+
+priv fn windows_declared_narrow_program(code: [u8]) -> gutted.model.Program {
+    let entry = at(WINDOWS_DECLARED_ENTRY)
+    let target = at(WINDOWS_DECLARED_TARGET)
+    let program = gutted.model.Program.new(code.to_vec(), [("pe", .Loaded)])
+    says(mut program, "pe", WINDOWS_DECLARED_ENTRY, [
+        .Region { at: entry, mapped: .{ name: ".text", size: code.len(), file_size: code.len(), file_offset: 0,
+            access: .{ execute: true } } },
+        .Function(entry), .Function(target),
+        .Name { at: target, name: .{ text: "consume_narrow", role: .Function } },
+        .Prototype { at: entry, prototype: windows_declared_narrow_signature(false) },
+        .Prototype { at: target, prototype: windows_declared_narrow_signature(true) },
+    ])
+    move program
+}
+
+priv fn windows_declared_narrow_machine(
+    p: gutted.processors.Processor, code: [u8], registers: [u64],
+) -> (Vec<u64>, u64, u64) fails { NotFound, gutted.emulate.MemoryFull } {
+    let emu = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    emu.state.write(.{ space, offset: WINDOWS_DECLARED_ENTRY, size: code.len().to_u32() }, code)?
+    emu.state.set(p.register_named("sp") ?? fail NotFound {}, WINDOWS_DECLARED_SP)?
+    emu.state.set(p.register_named("x30") ?? fail NotFound {}, WINDOWS_DECLARED_EXIT)?
+    let slot = gutted.pcode.Varnode { space, offset: WINDOWS_NARROW_SLOT, size: 8 }
+    emu.state.set(slot, WINDOWS_DECLARED_SAVED_BITS)?
+    for i in 0u64..8 { emu.state.set(p.register_named("x$i") ?? fail NotFound {}, registers[i])? }
+    emu.jump(p, WINDOWS_DECLARED_ENTRY)
+    emu.finish_at(WINDOWS_DECLARED_TARGET)
+    assert emu.run(p, 32) == .Finished
+    let args: Vec<u64> = []
+    for i in 0u64..8 { args.push(emu.state.get(p.register_named("x$i") ?? fail NotFound {}) ?? fail NotFound {}) }
+    args[1] = args[1].to_u16().to_u64()
+    let memory = emu.state.get(slot) ?? fail NotFound {}
+    args.push(memory.to_u16().to_u64())
+    emu.finish_at(WINDOWS_DECLARED_EXIT)
+    assert emu.run(p, 32) == .Finished
+    let returned = emu.state.get(p.register_named("w0") ?? fail NotFound {}) ?? fail NotFound {}
+    (move args, memory, returned)
+}
+
+priv fn check_windows_declared_narrow(
+    p: gutted.processors.Processor, d: Decompiler, form: WindowsDeclaredNarrow,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let proved = form is .Exact | .Extended
+    let code = windows_declared_narrow_code(form)
+    let program = windows_declared_narrow_program(code)
+    let neighbor = if form == .Alias { WINDOWS_NARROW_SLOT } else { 0x9000u64 }
+    let registers: Vec<u64> = [0, WINDOWS_NARROW_INPUT, neighbor, 0x1234, 4, 5, 6, 7]
+    let (machine, memory, result) = windows_declared_narrow_machine(p, code, registers)?
+    let expected_memory: u64 = match form {
+        .Extended => 0xffff_ffff_ffff_8180,
+        .WrongExtension => 0xf123_8180,
+        .Alias => 0x3ff0_5566_1122_1234,
+        .Padding => 0x3ff0_5566_8180_3344,
+        _ => 0x3ff0_5566_1122_8180,
+    }
+    assert memory == expected_memory && machine[0] == WINDOWS_NARROW_SLOT
+    assert machine[8] == expected_memory.to_u16().to_u64()
+    assert result == gutted.ir.signed(machine[8], 2).to_u32().to_u64()
+    for stage in [IrStage.Lift, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_DECLARED_ENTRY, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+        let at = f.values.find_index({ value => value.op == .Call }) ?? fail NotFound {}
+        let call = gutted.ir.ValueId { index: at.to_u32() }
+        let widths: Vec<u8> = [8, 2, 8, 8, 8, 8, 8, 8, 2]
+        assert [f.width(arg) for arg in f.args(call)] == widths && f.calls[0].target == .Some(WINDOWS_DECLARED_TARGET)
+        let forwarded = proved && stage == .Optimized
+        assert (f.op(f.arg(call, 8)) != .Load) == forwarded
+        assert f.addresses(f.values[call.index].source_origin()) == [f.calls[0].instruction]
+        let inputs = [match input {
+            .StackPointer => WINDOWS_DECLARED_SP,
+            .Register(0x40f0) => WINDOWS_DECLARED_EXIT,
+            .Register(reg) => if d.convention.arguments.find_index({ offset => offset == reg }) is .Some(i) { registers[i] } else { 0u64 },
+            .Parameter(i) if i.to_u64() < registers.len() => registers[i],
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.store(WINDOWS_NARROW_SLOT, 8, WINDOWS_DECLARED_SAVED_BITS)
+        let exact = world.clone()
+        world.counted.insert(WINDOWS_DECLARED_TARGET, move widths)
+        let returned = f.run(inputs, mut world, 128)
+        assert world.calls.len() == 1 && world.calls[0].arguments == machine
+        assert world.load(WINDOWS_NARROW_SLOT, 8) == expected_memory
+        assert returned == .Returned(.Some(world.calls[0].answer.to_u32().to_u64()))
+        // Undo World.call's final XOR shift for the first uncounted call.
+        let answer = result ^ (result >> 29) ^ (result >> 58)
+        exact.seed = answer.wrapping_sub(WINDOWS_DECLARED_TARGET)
+        assert f.run(inputs, mut exact, 128) == .Returned(.Some(result))
+    }
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_DECLARED_ENTRY)
+    assert source.text.text.contains("consume_narrow(")
+}
+
+test "Windows ARM64 integer calls forward narrow stack stores and their proven widened copies" {
+    provide { std.sys.SystemFs } {
+        let p = windows_stack_edit_processor()?
+        let d = windows_pair_decompiler(p)?
+        for form in [WindowsDeclaredNarrow.Exact, .Extended] { check_windows_declared_narrow(p, d, form)? }
+    }
+}
+
+test "Windows ARM64 integer calls retain narrow stack reloads after alias or padding writes" {
+    provide { std.sys.SystemFs } {
+        let p = windows_stack_edit_processor()?
+        let d = windows_pair_decompiler(p)?
+        for form in [WindowsDeclaredNarrow.WrongExtension, .Alias, .Padding] { check_windows_declared_narrow(p, d, form)? }
+    }
+}

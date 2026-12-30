@@ -126,7 +126,7 @@ priv fn Shaper.nested_body(mut s: Shaper, flat: [StatementId]) -> Option<Vec<Sta
     s.only_loops = true
     body = s.refine(Set.new(), body)
     test_at_foot(mut s.e, body)
-    .Some(move body)
+    .Some(s.complete_guard_exits(move body))
 }
 
 priv fn Shaper.record_decision(mut s: Shaper, decision: StructuringDecision) {
@@ -580,8 +580,11 @@ priv fn Shaper.own_statements(mut s: Shaper, block: u32) -> Vec<StatementId> {
                     .Write(rhs) => bitfield_value(mut s.e, field, rhs),
                     .Constant(bits) => s.e.tree.express(.Number(bits), CType.integer(4, field.signed), v.origin),
                     .Bitwise { operator, operand } => {
-                        let number = s.e.tree.express(.Number(operand), CType.integer(4, false), v.origin)
-                        s.e.tree.express(.Binary { operator, left: place, right: number }, CType.integer(4, false), v.origin)
+                        let right = match operand {
+                            .Literal(bits) => s.e.tree.express(.Number(bits), CType.integer(4, false), v.origin),
+                            .Value(rhs) => bitfield_value(mut s.e, field, rhs),
+                        }
+                        s.e.tree.express(.Binary { operator, left: place, right }, CType.integer(4, false), v.origin)
                     },
                     .Read => continue,
                 }
@@ -922,13 +925,17 @@ priv struct LabelGuard { at: u64, condition: ExpressionId, skipped: Vec<Statemen
 priv fn Shaper.guard_before_label(mut s: Shaper, arm: [StatementId], after: u32, used: Set<u32>) -> Option<LabelGuard> {
     if arm.len() < 2 { return .None }
     let at = 0u64
-    while at + 1 < arm.len() && at < GUARD_JOIN_LIMIT.to_u64() &&
-        s.e.tree.statements[arm[at].index] is .Assign { .. } | .Do(_) { at += 1 }
+    let prefix = GUARD_JOIN_LIMIT
+    while at + 1 < arm.len() {
+        if s.e.tree.statements[arm[at].index] is .If { yes, no, .. } && no.is_empty() && !yes.is_empty() &&
+            s.e.tree.statements[yes[yes.len() - 1].index] is .GoTo(to) && to == after { break }
+        // Earlier local branches, including early returns, stay where they were.
+        if !s.guard_work_is_local(arm[at..at + 1], used, mut prefix, true) { return .None }
+        at += 1
+    }
     if at + 1 == arm.len() { return .None }
-    let .If { condition: skip, yes: jump, no: other } = s.e.tree.statements[arm[at].index] else { return .None }
-    if !other.is_empty() || jump.is_empty() { return .None }
+    let .If { condition: skip, yes: jump, .. } = s.e.tree.statements[arm[at].index] else { return .None }
     let last = jump.len() - 1
-    if !(s.e.tree.statements[jump[last].index] is .GoTo(to) && to == after) { return .None }
     if last != 0 {
         // Both arms of the diamond must reach the common continuation without another transfer.
         let jumping = GUARD_JOIN_LIMIT
@@ -1049,6 +1056,92 @@ priv fn Shaper.is_same_exit(s: Shaper, a: StatementId, b: StatementId) -> bool {
         (.Return(.None), .Return(.None)) => true,
         _ => false,
     }
+}
+
+/// A single scalar local tested against zero is safe to test again.
+priv fn guard_tested_local(tree: Tree, condition: ExpressionId) -> Option<VariableId> {
+    let tested = condition
+    if tree.expressions[tested.index].form is .Not(inner) { tested = inner }
+    if tree.expressions[tested.index].form is .Binary { operator, left, right } && operator is .Equal | .NotEqual {
+        if tree.expressions[right.index].form is .Number(0) { tested = left }
+        else if tree.expressions[left.index].form is .Number(0) { tested = right }
+    }
+    let .Variable(variable) = tree.expressions[tested.index].form else { return .None }
+    let of = tree.type_of(tested)
+    if of.stars != 0 || !(of.base is .Bool | .Integer { .. }) { return .None }
+    if tree.variables[variable.index].about is .Some(.LocalName(_)) { .Some(variable) } else { .None }
+}
+
+/// One named volatile read from a plain pointer or an offset from it. The
+/// address has no calls or other reads and the assignment writes one local.
+priv fn guard_volatile_word_read(tree: Tree, id: StatementId, result: VariableId) -> bool {
+    let .Assign { to, value } = tree.statements[id.index] else { return false }
+    if !(tree.expressions[to.index].form is .Variable(variable) && variable == result) { return false }
+    let .Follow(pointer) = tree.expressions[value.index].form else { return false }
+    if !tree.type_of(pointer).points_to_volatile { return false }
+    let address = if tree.expressions[pointer.index].form is .Cast(inner) { inner } else { pointer }
+    match tree.expressions[address.index].form {
+        .Variable(_) => true,
+        .Binary { operator: .Add, left, right } => {
+            tree.expressions[left.index].form is .Variable(_) && tree.expressions[right.index].form is .Number(_)
+        },
+        _ => false,
+    }
+}
+
+/// Keep the conditional read as a separate statement. Retest its guard before
+/// the suffix so short-circuiting still protects the conditionally read local.
+priv fn Shaper.complete_guard_arm(mut s: Shaper, arm: [StatementId], label: u32, used: Set<u32>) -> Option<Vec<StatementId>> {
+    if arm.len() < 2 { return .None }
+    let remaining = GUARD_JOIN_LIMIT
+    for at in 0..(arm.len() - 1) {
+        if s.e.tree.statements[arm[at].index] is .If { condition, yes, no } && no.is_empty() && yes.len() == 2 &&
+            s.e.tree.statements[yes[1].index] is .If { condition: skip, yes: jump, no: other } &&
+            other.is_empty() && jump.len() == 1 && s.e.tree.statements[jump[0].index] is .GoTo(to) && to == label {
+            let outer = guard_tested_local(s.e.tree, condition)?
+            let inner = guard_tested_local(s.e.tree, skip)?
+            if inner == outer || !guard_volatile_word_read(s.e.tree, yes[0], inner) ||
+                !s.guard_work_is_local(arm[at + 1..], used, mut remaining, true) { return .None }
+
+            let read = yes[0]
+            let suffix = arm[at + 1..].to_vec()
+            let out = arm[..at].to_vec()
+            let invert = GUARD_JOIN_LIMIT
+            let bypass = s.invert_guard_test(condition, mut invert)
+            let accepted = s.invert_guard_test(skip, mut invert)
+            let take = s.e.tree.express(.Binary { operator: .Or, left: bypass, right: accepted }, BOOL, gutted.ir.NOWHERE)
+            out.push(s.e.tree.state(.If { condition, yes: [read], no: [] }))
+            out.push(s.e.tree.state(.If { condition: take, yes: move suffix, no: [] }))
+            return .Some(move out)
+        }
+        if !s.guard_work_is_local(arm[at..at + 1], used, mut remaining, true) { return .None }
+    }
+    .None
+}
+
+/// Work on the verified layout. The adjacent label already follows either
+/// arm, so omitting the guarded suffix reaches the same continuation.
+priv fn Shaper.complete_guard_exits(mut s: Shaper, move body: Vec<StatementId>) -> Vec<StatementId> {
+    if !body.any({ id => s.e.tree.statements[id.index] is .Label(_) }) { return body }
+    let used: Set<u32> = Set.new()
+    s.e.tree.find_jumps_in(body, mut used)
+    if used.is_empty() { return body }
+    let changed = false
+    for at in 0..body.len().saturating_sub(1) {
+        let .Label(label) = s.e.tree.statements[body[at + 1].index] else { continue }
+        let .If { condition, yes, no } = s.e.tree.statements[body[at].index].clone() else { continue }
+        let first = s.complete_guard_arm(yes, label, used)
+        let second = s.complete_guard_arm(no, label, used)
+        if first.is_none() && second.is_none() { continue }
+        let take = if move first is .Some(arm) { move arm } else { move yes }
+        let leave = if move second is .Some(arm) { move arm } else { move no }
+        body[at] = s.e.tree.state(.If { condition, yes: move take, no: move leave })
+        changed = true
+    }
+    if !changed { return body }
+    let retained: Set<u32> = Set.new()
+    s.e.tree.find_jumps_in(body, mut retained)
+    [id for id in body if !(s.e.tree.statements[id.index] is .Label(label) && !retained.contains(label))]
 }
 
 /// The statement that gives the counter of a loop its first value. Between the two, other variables may get

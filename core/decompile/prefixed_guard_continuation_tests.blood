@@ -1,0 +1,123 @@
+namespace gutted.decompile
+
+priv fn prefixed_guard_program(competing: bool) -> gutted.model.Program {
+    let disabled_distance: u8 = if competing { 63 } else { 50 }
+    let bytes: Vec<u8> = [
+        0x85, 0xff, 0x74, disabled_distance, // test edi, edi; je disabled
+        0x83, 0x3e, 0, 0x75, 32,            // cmp dword ptr [rsi], 0; jne early
+        0xc7, 0x46, 4, 11, 0, 0, 0,         // mov dword ptr [rsi+4], 11
+        0x83, 0x7e, 8, 0, 0x75, 6,          // cmp dword ptr [rsi+8], 0; jne accepted
+        0x83, 0x7e, 12, 0, 0x74, 26,        // cmp dword ptr [rsi+12], 0; je fallback
+        0xc7, 0x46, 16, 22, 0, 0, 0,        // accepted: mov dword ptr [rsi+16], 22
+        0xb8, 73, 0, 0, 0, 0xc3,            // return 73
+        0xc7, 0x46, 20, 33, 0, 0, 0,        // early: mov dword ptr [rsi+20], 33
+        0xb8, 37, 0, 0, 0, 0xc3,            // return 37
+        0xc7, 0x46, 24, 44, 0, 0, 0,        // fallback: mov dword ptr [rsi+24], 44
+        0xb8, 91, 0, 0, 0, 0xc3,            // return 91
+    ]
+    if competing {
+        let disabled: Vec<u8> = [0x83, 0x7e, 28, 0, 0x74, 0xed, 0xeb, 0xde] // cmp [rsi+28], 0; je fallback; jmp early
+        bytes.append_copy(disabled)
+    }
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+    says(mut program, "file", 0x1000, [
+        .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(0x1000)),
+    ])
+    let word = gutted.model.Type.Integer { signed: false, size: 4 }
+    // Ordinary single-use loads can remain in their tests. The competing
+    // fixture also covers ordered reads that must be emitted as statements.
+    let pointee: gutted.model.Type = if competing { .Volatile(word.clone()) } else { word.clone() }
+    says(mut program, "person", 0x1000, [
+        .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "enabled", of: word.clone() }, .{ name: "port", of: .Pointer(move pointee) },
+        ] } },
+    ])
+    program
+}
+
+priv struct PrefixedGuardPath {
+    enabled: u64 = 1
+    stop: u64 = 0
+    cached: u64 = 0
+    probe: u64 = 0
+    alternate: u64 = 0
+    result: u64
+    accesses: Vec<(u64, u64)>
+}
+
+priv fn check_prefixed_guard_path(f: gutted.ir.Function, abi: Convention, path: PrefixedGuardPath) {
+    let inputs = [match input {
+        .Parameter(0) => path.enabled, .Parameter(1) => 0x4000u64,
+        .Register(offset) if offset == abi.arguments[0] => path.enabled,
+        .Register(offset) if offset == abi.arguments[1] => 0x4000u64,
+        .StackPointer => 0x8000u64,
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(0x4000, 4, path.stop)
+    world.store(0x4008, 4, path.cached)
+    world.store(0x400c, 4, path.probe)
+    world.store(0x401c, 4, path.alternate)
+    world.trace_limit = 6
+    assert f.run(inputs, mut world, 16) == .Returned(.Some(path.result))
+    assert [(event.address - 0x4000, event.value.low) for event in world.trace] == path.accesses
+    assert world.trace.all({ event => event.width == 4 }) && !world.trace_overflow
+}
+
+test "x86 shared continuation removes the later jump after a local early return" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = prefixed_guard_program(false)
+        let issues: Vec<Trouble> = []
+        let narrow = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut issues, .Narrow) ?? fail NotFound {}
+        let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), 0x1000) else { fail NotFound {} }
+        assert issues.is_empty() && warnings.is_empty() && narrow.faults() == [] && view.f.faults() == []
+        let text = view.text()
+        assert !text.text.contains("goto ") && text.text.contains(" || ")
+        let earlier = source_find_token(text, "if", .Keyword, 1) ?? fail NotFound {}
+        let later = source_find_token(text, "if", .Keyword, 2) ?? fail NotFound {}
+        let short = source_find_token(text, "||", .Punctuation) ?? fail NotFound {}
+        let started = source_find_token(text, "11", .Number) ?? fail NotFound {}
+        let early = source_find_token(text, "33", .Number) ?? fail NotFound {}
+        let accepted = source_find_token(text, "22", .Number) ?? fail NotFound {}
+        let fallback = source_find_token(text, "44", .Number) ?? fail NotFound {}
+        assert earlier.from < early.from && early.to < started.from && started.to < later.from
+        assert later.to < short.from && short.to < accepted.from && accepted.to < fallback.from
+        assert view.select_branch(earlier.from).is_some() && view.select_branch(later.from).is_some()
+        assert early.at == .Some(at(0x1029)) && started.at == .Some(at(0x1009))
+        assert accepted.at == .Some(at(0x101c)) && fallback.at == .Some(at(0x1036))
+        let paths: Vec<PrefixedGuardPath> = [
+            .{ enabled: 0, result: 91, accesses: [(24u64, 44u64)] },
+            .{ stop: 1, result: 37, accesses: [(0u64, 1u64), (20u64, 33u64)] },
+            .{ cached: 1, result: 73, accesses: [(0u64, 0u64), (4u64, 11u64), (8u64, 1u64), (16u64, 22u64)] },
+            .{ probe: 1, result: 73, accesses: [(0u64, 0u64), (4u64, 11u64), (8u64, 0u64), (12u64, 1u64), (16u64, 22u64)] },
+            .{ result: 91, accesses: [(0u64, 0u64), (4u64, 11u64), (8u64, 0u64), (12u64, 0u64), (24u64, 44u64)] },
+        ]
+        for path in paths {
+            check_prefixed_guard_path(narrow, d.convention, path)
+            check_prefixed_guard_path(view.f, d.convention, path)
+        }
+    }
+}
+
+test "x86 shared continuation keeps a jump to a competing exit" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = prefixed_guard_program(true)
+        let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), 0x1000) else { fail NotFound {} }
+        assert warnings.is_empty() && view.f.faults() == []
+        let text = view.text()
+        assert text.text.contains("goto ") && text.text.contains("return 37;") && text.text.contains("return 91;")
+        let paths: Vec<PrefixedGuardPath> = [
+            .{ enabled: 0, result: 91, accesses: [(28u64, 0u64), (24u64, 44u64)] },
+            .{ enabled: 0, alternate: 1, result: 37, accesses: [(28u64, 1u64), (20u64, 33u64)] },
+            .{ stop: 1, result: 37, accesses: [(0u64, 1u64), (20u64, 33u64)] },
+            .{ result: 91, accesses: [(0u64, 0u64), (4u64, 11u64), (8u64, 0u64), (12u64, 0u64), (24u64, 44u64)] },
+        ]
+        for path in paths { check_prefixed_guard_path(view.f, d.convention, path) }
+    }
+}

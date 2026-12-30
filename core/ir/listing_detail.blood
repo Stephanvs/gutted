@@ -1,0 +1,139 @@
+namespace gutted.ir
+
+/// Extra columns are independent of whether the literal tokens have origins.
+@derive(Copy)
+pub struct ListingOptions {
+    pub detail: bool = false
+    pub value_numbers: bool = false
+    pub constant_origins: bool = false
+    pub max_bytes: u64 = 8_388_608
+}
+
+pub struct InspectedListing {
+    pub text: str
+    pub constants: Vec<ConstantUse>
+}
+
+@derive(Copy, Eq)
+pub enum ListingError { TooLarge, Cancelled, InvalidText }
+
+priv struct ListingNotes {
+    options: ListingOptions = ListingOptions { max_bytes: std.u64.MAX }
+    numbers: ValueNumbers = ValueNumbers { representatives: [] }
+    live: Vec<bool> = []
+    users: SliceUses = SliceUses { offsets: [], slots: [] }
+    exits: Map<ValueId, Vec<BlockId>> = Map.new()
+    origins: Map<OriginId, Vec<u64>> = Map.new()
+}
+
+pub fn Function.inspect_listing(
+    f: Function, options: ListingOptions, cancelled: () -> bool,
+) -> InspectedListing fails { ListingError } {
+    if cancelled() { fail ListingError.Cancelled }
+    if f.blocks.is_empty() || !fits_slice_work(f) { fail ListingError.TooLarge }
+    inspect_rows(f, listing_order(f), Map.new(), options, cancelled)?
+}
+
+pub fn ListingSnapshot.inspect_listing(
+    s: ListingSnapshot, options: ListingOptions, cancelled: () -> bool,
+) -> InspectedListing fails { ListingError } {
+    if cancelled() { fail ListingError.Cancelled }
+    if !fits_slice_work(s.function) { fail ListingError.TooLarge }
+    inspect_rows(s.function, s.order, s.comments, options, cancelled)?
+}
+
+priv fn inspect_rows(
+    f: Function, order: ListingOrder, comments: Map<ValueId, ListingComment>,
+    options: ListingOptions, cancelled: () -> bool,
+) -> InspectedListing fails { ListingError } {
+    let extra = ListingNotes { options }
+    let (values, listed) = ordered_values(f, order.blocks, .Listing)
+    // A name can be repeated on many operation rows. Reject an oversized
+    // individual name before interpolating it into a temporary string.
+    for i in 0..values.len() {
+        if i % 256 == 0 && cancelled() { fail ListingError.Cancelled }
+        let v = f.values[values[i].index]
+        if v.op == .Named && f.names[v.number].len() > options.max_bytes { fail ListingError.TooLarge }
+    }
+    if options.value_numbers {
+        extra.numbers = number_expressions(f, order.blocks, values, cancelled) ?? fail ListingError.Cancelled
+    }
+    if options.detail {
+        if cancelled() { fail ListingError.Cancelled }
+        let (_, live) = f.live_values(order.blocks)
+        extra.live = move live
+        extra.users = slice_uses(f, listed)
+        let remaining = MOST_SLICE_WORK
+        for block in order.blocks {
+            if cancelled() { fail ListingError.Cancelled }
+            let b = f.blocks[block.index]
+            if b.end.reads() is .Some(value) { extra.exits.push_entry(value, block) }
+            record_sites(f, mut extra, b.end_origin, mut remaining)?
+        }
+        for i in 0..listed.len() {
+            if i % 256 == 0 && cancelled() { fail ListingError.Cancelled }
+            if listed[i] && f.values[i].op != .Constant {
+                record_sites(f, mut extra, f.values[i].source_origin(), mut remaining)?
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let constants: Vec<ConstantUse> = []
+    let detail: Detail = if options.constant_origins { .Origins } else { .Constants }
+    let complete = write_listing_rows(f, order, comments, mut out, detail, { token => constants.push(token) }, extra, cancelled)
+    if out.len() > options.max_bytes { fail ListingError.TooLarge }
+    if !complete || cancelled() { fail ListingError.Cancelled }
+    let text = out.to_str() ?? fail ListingError.InvalidText
+    InspectedListing { text, constants: move constants }
+}
+
+priv fn record_sites(f: Function, mut extra: ListingNotes, origin: OriginId, mut remaining: u64) fails { ListingError } {
+    if origin == NOWHERE || extra.origins.contains(origin) { return }
+    let sites = f.addresses_within(origin, mut remaining) ?? fail ListingError.TooLarge
+    extra.origins.insert(origin, move sites)
+}
+
+priv fn write_number(extra: ListingNotes, mut out: std.bytes.Bytes, id: ValueId) {
+    if extra.numbers.number(id) is .Some(number) { out.push_str("#$number") }
+}
+
+priv fn write_sites(extra: ListingNotes, mut out: std.bytes.Bytes, origin: OriginId, cancelled: () -> bool) -> bool {
+    if !extra.options.detail { return true }
+    let .Some(sites) = extra.origins.get_view(origin) else { out.push_str("  @?"); return true }
+    if sites.is_empty() { out.push_str("  @?"); return true }
+    out.push_str("  @")
+    for i in 0..sites.len() {
+        if out.len() > extra.options.max_bytes || i % 256 == 0 && cancelled() { return false }
+        if i > 0 { out.push_str(",") }
+        out.push_str("0x")
+        out.push_hex(sites[i], 1, .Lower)
+    }
+    true
+}
+
+/// Reverse edges are indexed once. Repeated argument slots and loop back
+/// edges are distinct, and terminators have no artificial operation IDs.
+priv fn write_users(f: Function, extra: ListingNotes, mut out: std.bytes.Bytes, id: ValueId, cancelled: () -> bool) -> bool {
+    if !extra.options.detail { return true }
+    if !extra.live[id.index] { out.push_str("  [dead]") }
+    if f.width(id) == 0 { return true }
+    out.push_str("  uses")
+    let first = extra.users.offsets[id.index].to_u64()
+    let past = extra.users.offsets[id.index + 1].to_u64()
+    for i in first..past {
+        if out.len() > extra.options.max_bytes || i % 256 == 0 && cancelled() { return false }
+        let (user, slot) = extra.users.slots[i]
+        out.push_str(" v${user.index}[$slot]")
+    }
+    if extra.exits.get_view(id) is .Some(exits) {
+        for i in 0..exits.len() {
+            if out.len() > extra.options.max_bytes || i % 256 == 0 && cancelled() { return false }
+            let block = exits[i]
+            let label = match f.blocks[block.index].end {
+                .Branch { .. } => "branch", .Switch { .. } => "switch", .Return { .. } => "return", _ => continue,
+            }
+            out.push_str(" b${block.index}.$label")
+        }
+    } else if first == past { out.push_str(" -") }
+    true
+}

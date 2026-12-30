@@ -142,27 +142,40 @@ priv fn apple_packed_call_slice(
     .Some(.{ store, displacement: start - written, position: start - slot, width })
 }
 
-/// Join independently proved values when the call block leaves this slot intact.
-/// Collect every edge's stores before introducing a phi or any of its operands.
+/// Join independently proved values from the incoming edges. A later store in
+/// the call block can supply some bytes without moving its value into a phi.
 priv fn apple_packed_joined_value(
     mut f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, base: i64, slot: i64, width: u8,
     mut budget: u64, outside: Set<gutted.ir.ValueId>, saved: [u64], read_origin: gutted.ir.OriginId,
 ) -> Option<gutted.ir.ValueId> {
     let predecessors = f.blocks[block.index].before
     // Each reaching-store probe spends at least one step per predecessor.
-    if predecessors.len() < 2 || predecessors.len() > budget { return .None }
+    if predecessors.len() < 2 || predecessors.len() > budget || !(width is 1 | 2 | 4 | 8) { return .None }
+    let overlay: Vec<ApplePackedCallSlice> = []
+    let missing = (1u64 << width.to_u32()) - 1
     for i in 0..before {
         if budget == 0 { return .None }
         budget -= 1
-        let effect = f.blocks[block.index].effects[i]
+        let effect = f.blocks[block.index].effects[before - 1 - i]
         if retains_memory_access(f, effect) { return .None }
         if f.op(effect) == .Load { continue }
         if f.op(effect) != .Store ||
             !outgoing_stores_fit_frame(f, offsets, [effect], base) { return .None }
         let .At(start) = offsets[f.arg(effect, 0).index] else { return .None }
         let end = start + f.width(f.arg(effect, 1)).to_i64()
-        if start < slot + width.to_i64() && slot < end { return .None }
+        if start >= slot + width.to_i64() || slot >= end { continue }
+        // The latest store wins independently for each byte of this argument.
+        for byte in 0u8..width {
+            let at = slot + byte.to_i64()
+            let bit = 1u64 << byte.to_u32()
+            if missing & bit == 0 || at < start || at >= end { continue }
+            overlay.push(apple_packed_call_slice(f, offsets, effect, base, slot, at, 1, saved)?)
+            missing ^= bit
+        }
     }
+    if missing == 0 { return .Some(apple_packed_slices_value(mut f, overlay, width, read_origin).0) }
+    // Prove all edges before constructing the phi. Its operands contain only
+    // bytes from those edges. The overlay is combined in the call block.
     let stores: Vec<Vec<ApplePackedCallSlice>> = []
     let distinct: Set<gutted.ir.BlockId> = Set.new()
     for edge in predecessors {
@@ -174,7 +187,16 @@ priv fn apple_packed_joined_value(
         }
         if !direct { return .None }
         let end = f.blocks[edge.index].effects.len()
-        let slices: Vec<ApplePackedCallSlice> = if reaching_stack_store(f, offsets, edge, end, slot, width,
+        let slices: Vec<ApplePackedCallSlice> = if !overlay.is_empty() {
+            let parts: Vec<ApplePackedCallSlice> = []
+            for byte in 0u8..width {
+                if missing & (1u64 << byte.to_u32()) == 0 { continue }
+                let at = slot + byte.to_i64()
+                let write = reaching_stack_store(f, offsets, edge, end, at, 1, mut budget, outside, true)?
+                parts.push(apple_packed_call_slice(f, offsets, write, base, slot, at, 1, saved)?)
+            }
+            move parts
+        } else if reaching_stack_store(f, offsets, edge, end, slot, width,
             mut budget, outside, true) is .Some(store) {
             [apple_packed_call_slice(f, offsets, store, base, slot, slot, width, saved)?]
         } else {
@@ -191,7 +213,9 @@ priv fn apple_packed_joined_value(
     }
     let value = f.push(.Phi, width, sources, 0, origin)
     f.blocks[block.index].phis.push(value)
-    .Some(value)
+    if overlay.is_empty() { return .Some(value) }
+    let (preserved, whole) = apple_packed_slices_value(mut f, overlay, width, origin)
+    .Some(f.push(.Or, width, [value, preserved], 0, whole))
 }
 
 /// Split a partially overwritten slot until each piece has one covering
@@ -224,7 +248,7 @@ priv fn apple_packed_slices_value(
 ) -> (gutted.ir.ValueId, gutted.ir.OriginId) {
     let origin = read_origin
     for part in slices { origin = f.join_origins(origin, f.values[part.store.index].effect_origin) }
-    if slices.len() == 1 {
+    if slices.len() == 1 && slices[0].position == 0 && slices[0].width == width {
         let part = slices[0]
         return (apple_packed_store_slice(mut f, f.arg(part.store, 1), part.displacement, width, origin), origin)
     }
@@ -257,6 +281,15 @@ priv fn apple_packed_call_stack_addresses(f: gutted.ir.Function) -> Vec<StackAdd
             if !(cleared is 1 | 3 | 7 | 15) { continue }
             if offsets[base.index] is .At(offset) {
                 offsets[index] = .At(gutted.ir.signed(offset.to_u64() & mask, 8))
+                derived = true
+            }
+        } else if f.op(id) == .Select {
+            // A conditional address identifies a slot only when both arms agree.
+            let parts = f.args(id)
+            if parts.len() != 3 || f.width(parts[1]) != 8 || f.width(parts[2]) != 8 { continue }
+            let .At(offset) = offsets[parts[1].index] else { continue }
+            if offsets[parts[2].index] == .At(offset) {
+                offsets[index] = .At(offset)
                 derived = true
             }
         } else if derived && stack_adjustment(f, id, true) is .Some((base, displacement)) && offsets[base.index] is .At(offset) {
