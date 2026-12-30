@@ -99,7 +99,9 @@ gut disassemble main --intrinsics --pcode named
 
 In the unoptimized Linux x86-64 control-flow sample, the first instruction of `gcd` pushes the frame pointer. The named view shows the stack adjustment as `RSP:8 = INT_SUB RSP:8, 0x8:8`. The suffix gives the size in bytes. Use `raw` to see the address space, offset and size of each varnode. The named view uses processor names where available, including names for processor-specific operations.
 
-`--intrinsics` adds a call below a recognized x86 packed or ARM64 NEON instruction. If Gutted cannot establish the operand widths, operation or decoding context, the assembly stands on its own. You can combine the two options to see the call before the p-code. Both views link back to the instruction and leave the count of instructions and data items unchanged. Omit both options for the ordinary listing.
+`--intrinsics` adds a call below a recognized instruction. If Gutted cannot establish the operand widths, operation or decoding context, the assembly stands on its own. You can combine the two options to see the call before the p-code. Both views link back to the instruction and leave the count of instructions and data items unchanged. Omit both options for the ordinary listing.
+
+For example, the listing can show `_mm256_andnot_si256` for a 256-bit bitwise operation or `_mm_loadu_si128` for one 128-bit memory operand. Recognized forms include x86 packed arithmetic, ARM64 NEON operations, x86 memory fences and ARM64 barriers such as `__dmb(_ARM64_BARRIER_ISH)`. Fence and barrier calls describe the decoded instruction in the listing. They add no memory-ordering guarantees to the executable IR.
 
 ### Set limits for one function
 
@@ -691,7 +693,7 @@ An unoptimized Windows x64 leaf can leave a pointer in `RAX` after reading throu
 
 Use `gut decompile NAME --keep-unused-reads` to see ordinary memory reads whose results the program discards. For example, a discarded load through a pointer can appear as `(void)*p;`. The flag also keeps stack reads visible and can change which locals survive. A return instruction and a proven restore of a saved register still appear as part of the function exit.
 
-The option works on `decompile`, `ir`, `ir-uses`, `ir-block` and `export c`, `export html` and `export ir`. Pass it consistently when following value or block IDs. It applies to one request and leaves the project unchanged. A compiler can still remove an ordinary read when recompiling the C.
+The option works on `decompile`, `ir`, `ir-comment`, `ir-uses`, `ir-slice`, `ir-block`, `export c`, `export html` and `export ir`. Pass it consistently when following value or block IDs. It applies to one request and leaves the project unchanged. A compiler can still remove an ordinary read when recompiling the C.
 
 A declared volatile object has different semantics. Gutted keeps each recognized read and write in instruction order even with the default settings. A global data declaration can cover any byte of the transfer. A declared `volatile unsigned *p` also protects direct accesses and supported integer offsets through that parameter. A qualifier on the pointer variable alone does not qualify its target. A pointer can also survive a complete store and reload through a private stack slot across blocks. At a join, every incoming path must agree on the slot and the kind of value it contains. An overlapping write, an escaped slot, a call, an unresolved loop edge or an unsupported address calculation can defeat that proof. Use the IR listing to check the `volatile` marker or inspect `is_volatile` on a JSON value.
 
@@ -726,6 +728,23 @@ gut --json ir days_in_month --constant-origins
 In the call operands, `0x54@0x1002262` links 84 to the earlier `MOV ESI,0x54`. The call itself is at `0x1002267`. In `days_in_month`, seven occurrences of 31 come from seven different instructions. Equal numbers alone cannot tell you which instruction supplied a value.
 
 An `@?` suffix means the translator could not attribute the value to one instruction. Examples include masks synthesized during translation and values with merged origins. Omit `--constant-origins` for a shorter listing. In either form, `Ir.constants` in JSON records each occurrence with its function-local value ID, width in bytes, number and optional instruction address. The half-open range from `from` to `to` selects the literal in the UTF-8 bytes of `Ir.text`. These IDs apply to the lifted function before optimization.
+
+## Read an annotated IR listing
+
+```sh
+gut ir gcd --stage optimized --detail --value-numbers
+gut ir main --detail --constant-origins
+```
+
+With `--detail`, the optimized remainder in the Linux x86-64 sample reads as follows.
+
+```text
+v5:4#5 = rem v1:4#1 v0:4#0  @0x1001f55,0x1001f58  uses v0[1]
+```
+
+Operation `v5` produces four bytes. Two instructions contributed to it. Its result supplies operand 1 of the loop phi `v0`. The phi shows which predecessor supplies each operand, such as `[b3]` for block 3. A use such as `b2.return` goes directly to a block exit. A `[dead]` marker identifies an unused result.
+
+The optional `#5` is a [value number](../../core/ir/value_numbers.blood). Two pure expressions with the same number compute the same value in this listing. Equal numbers leave both operation IDs and their separate instruction origins intact. Loads, calls, unknowns and phis keep distinct identities. Different numbers alone do not prove unequal results. Pass the `v` ID to lookup commands and keep the function, stage and preservation flags the same.
 
 ## Follow an IR value
 
@@ -779,6 +798,24 @@ In JSON, `IrBlock.page` gives the predecessors, operations with their direct inp
 
 Set [`StructuringOptions.work_limit`](../../core/decompile/shape/structuring_work.blood) to bound the work spent nesting control flow and checking the resulting layout. The limit counts graph visits. A zero or exhausted budget selects explicit jumps and preserves the original edge assignments and effects.
 
+## Save a comment on an IR operation
+
+```sh
+gut ir-comment main v479 --text 'operand 1 is 84'
+gut ir main --detail
+gut ir-comment main v479 --block --text 'second input to gcd'
+gut ir-comment main
+gut ir main --without-comments
+gut ir-comment main v479 --clear
+gut undo
+```
+
+Use a row with an operation of its own. In the example above, `v479` is a call and `v470` is printed inside it. Attach the note to the call. A line comment follows the operation, while a block comment appears above it. The [project journal](../../core/requests/ir_comments.blood) keeps edits across sessions and supports undo and redo.
+
+Comments belong to one function, stage and combination of `--keep-unused-reads` and `--keep-unused-divisions`. When the underlying listing changes, Gutted hides its old notes and warns you. List them with `ir-comment` and check for `stale` or `unavailable`. You can clear a saved note even if the operation is gone. Restoring the original listing makes its remaining notes visible again.
+
+Each comment accepts up to 4,096 UTF-8 bytes. A stage can store up to 256 comments within 128 KiB of encoded data. Use `--without-comments` on `ir` to inspect the bare listing without editing the project.
+
 ## Retain an IR listing in Blood
 
 Use [`Session.ir_snapshot`](../../core/requests/ir.blood) to inspect one stage repeatedly. The capture keeps the function, stage and recovery warnings together. Bind a value or block number through that capture's `listing()`. A second capture gets a different identity even if every instruction and value number matches. A handle from the first capture remains valid there and is rejected by the second.
@@ -796,7 +833,7 @@ snapshot.listing().write_listing(mut output, .Origins, { _ => {} })
 
 These numbers use the x86-64 sample above. Operand slots start at zero. A phi reference also identifies the predecessor that supplies it. [`block_references`](../../core/requests/ir_snapshot_references.blood) lists each branch arm, case and default separately, including transfers to the same block. `uses`, `slice` and `block` work against the retained function.
 
-Line and block comments stay with their operation in memory. Pass `.None` to remove a comment. Literals printed inside other operations have no row of their own. The writer adjusts the constant offsets for comments and keeps control characters and comment delimiters from changing the listing.
+A fresh snapshot includes the project comments for that stage. Calling `set_comment` edits only the snapshot. Pass `.None` to remove its copy of a comment. Literals printed inside other operations have no row of their own. The writer adjusts the constant offsets for comments and keeps control characters and comment delimiters from changing the listing.
 
 To see why a type was chosen, call [`Session.ir_types`](../../core/requests/ir_types.blood). The report keeps the exact IR used to prepare C, which can include a recognized string operation in place of a loop. Bind value numbers through `report.view.listing()` and use `typed_value` for the chosen type or `class_of` for the observations behind it. These can include an argument declaration, a call site and its prototype owner, memory accesses, a checked record field or a signedness vote. Two equally sized loads from different offsets can have different signedness. A declaration attached to a value at one offset does not automatically apply to its neighbor. A width-based default means the decompiler lacked stronger evidence. The report covers one function.
 
