@@ -1,0 +1,93 @@
+namespace gutted.tools.decompile
+
+test "x86 VEX widening dword products use even lanes and one ordered m128 read" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        d.keep_unused_reads = true
+        let e = gutted.emulate.Emulator.new(p, .{})
+        let ram = p.code_space()
+        let xmm0 = p.register_named("XMM0") ?? fail NotFound {}
+        let xmm1 = p.register_named("XMM1") ?? fail NotFound {}
+        let rsi = p.register_named("RSI") ?? fail NotFound {}
+        let at = 0x1000u64
+        let source = 0x3008u64
+        let a = [0x1111_0001_ffff_ffffu64, 0x7fff_fffe_8000_0000, 0xffff_ffff_7fff_ffff, 0x8000_0000_0000_0002]
+        let b = [0x8000_0000_0000_0003u64, 0x0000_0002_ffff_ffff, 0x8765_4321_8000_0000, 0xffff_fffe_ffff_ffff]
+        let signed_products = [0xffff_ffff_ffff_fffdu64, 0x0000_0000_8000_0000, 0xc000_0000_8000_0000, 0xffff_ffff_ffff_fffe]
+        let unsigned_products = [0x0000_0002_ffff_fffdu64, 0x7fff_ffff_8000_0000, 0x3fff_ffff_8000_0000, 0x0000_0001_ffff_fffe]
+        e.state.set(rsi, source - 8)?
+        for signed in [true, false] {
+            let products = if signed { signed_products } else { unsigned_products }
+            let forms: [(u8, u8, u64, bool); 3] = [
+                (0xf9u8, 0xc1u8, 2u64, false), // xmm0,xmm0,xmm1
+                (0xf5u8, 0xc0u8, 4u64, false), // ymm0,ymm1,ymm0
+                (0xf9u8, 0x46u8, 2u64, true),  // xmm0,xmm0,[rsi+8]
+            ]
+            for (prefix, rm, words, memory) in forms {
+                let instruction: Vec<u8> = if signed { [0xc4, 0xe2, prefix & 0x7f, 0x28, rm] } else { [0xc5, prefix, 0xf4, rm] }
+                if memory { instruction.push(8) }
+                e.state.write(.{ space: ram, offset: at, size: instruction.len().to_u32() }, instruction)?
+                let left = if words == 4 { xmm1.offset } else { xmm0.offset }
+                let right = if words == 4 { xmm0.offset } else { xmm1.offset }
+                let registers: Vec<(u64, u64)> = []
+                for i in 0u64..4 {
+                    registers.push((left + 8 * i, a[i]))
+                    registers.push((right + 8 * i, b[i]))
+                    if memory && i < 2 { e.state.set(.{ space: ram, offset: source + 8 * i, size: 8 }, b[i])? }
+                }
+                for (offset, value) in registers { e.state.set(.{ offset, size: 8, ..xmm0 }, value)? }
+                for i in 4u64..8 { e.state.set(.{ offset: xmm0.offset + 8 * i, size: 8, ..xmm0 }, std.u64.MAX)? }
+                e.jump(p, at)
+                assert e.run(p, 1) == .Limit
+                for i in 0u64..8 {
+                    let expected = if i < words { products[i] } else { 0u64 }
+                    assert e.state.get(.{ offset: xmm0.offset + 8 * i, size: 8, ..xmm0 }) == .Some(expected)
+                }
+
+                instruction.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x02,                     // movdqu [rdx],xmm0
+                    0xc4, 0xe3, 0x7d, 0x19, 0x42, 0x10, 0x01,   // vextractf128 [rdx+16],ymm0,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,        // movq rax,xmm0 and ret
+                ])
+                let byte = gutted.model.Type.Integer { size: 1, signed: false }
+                let program = wide_x86_fragment(move instruction, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "unused", of: .Integer { signed: false, size: 8 } },
+                        .{ name: "source", of: .Pointer(.Volatile(byte.clone())) },
+                        .{ name: "out", of: .Pointer(move byte) },
+                    ],
+                })
+                let out = if memory { source + 8 } else { 0x4000u64 }
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), at, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 16
+                    for i in 0u64..4 { world.store(out + 8 * i, 8, std.u64.MAX) }
+                    world.store(out + 32, 1, 0x75)
+                    if memory {
+                        for i in 0u64..2 { world.store(source + 8 * i, 8, b[i]) }
+                    }
+                    let inputs = x86_vector_fixture_inputs(f, d.convention, [0, source - 8, out], registers)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(products[0]))
+                    for i in 0u64..4 {
+                        let expected = if i < words { products[i] } else { 0u64 }
+                        assert world.load(out + 8 * i, 8) == expected
+                    }
+                    assert world.load(out + 32, 1) == 0x75 && !world.trace_overflow
+                    let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(at)]
+                    if memory {
+                        assert reads.len() == 1 && reads[0].address == source && reads[0].width == 16 && reads[0].access == .Volatile
+                        assert reads[0].value == gutted.ir.Word { low: b[0], high: b[1] }
+                        assert world.trace.len() > 1 && world.trace[0] == reads[0] && world.trace[1].op == .Store
+                        assert world.load(source, 8) == b[0]
+                    } else { assert reads.is_empty() }
+                }
+            }
+        }
+    }
+}

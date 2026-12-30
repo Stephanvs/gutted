@@ -1,0 +1,110 @@
+namespace gutted.decompile
+
+test "SSE2 word shifts expose exact 128-bit memory count source" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let at = X86_RIGHT_ENTRY
+        let cases: [([u8], str, str, bool); 3] = [
+            (b"\x66\x0f\xf1\x0e", "XMM1 = _mm_sll_epi16(XMM1, _mm_loadu_si128((const __m128i *)RSI));", "RSI", false),
+            (b"\x66\x0f\xe1\x06", "XMM0 = _mm_sra_epi16(XMM0, _mm_loadu_si128((const __m128i *)RSI));", "RSI", true),
+            (b"\x66\x45\x0f\xf1\x01", "XMM8 = _mm_sll_epi16(XMM8, _mm_loadu_si128((const __m128i *)R9));", "R9", false),
+        ]
+        for (opcode, expected, base_name, signed) in cases {
+            let shape = x86_legacy_shift_lanes(p, opcode, at) ?? fail NotFound {}
+            let view = x86_sse2_shift_intrinsic(p, opcode, at) ?? fail NotFound {}
+            assert view.text.text == expected && view.source.shape == shape.source
+            let spans = view.text.spans_for(gutted.model.Address.new(at))
+            assert spans.len() == 5 && spans[1].ink == .Name && spans[3].ink == .Name
+            assert shape.source.lanes == 8 && shape.source.lane == CType.integer(2, signed)
+            let .Memory(memory) = shape.count else { fail NotFound {} }
+            let .Memory(argument) = view.count else { fail NotFound {} }
+            let base = p.register_named(base_name) ?? fail NotFound {}
+            assert memory.base == base && memory.width == 16 && memory.active_width == 8
+            assert argument.base == base && argument.width == 16 && argument.active_width == 8
+            assert view.text.text[argument.bytes.from..argument.bytes.to] == base_name
+            let span = view.text.span_at(argument.bytes.from) ?? fail NotFound {}
+            assert span.ink == .Name && span.at == .Some(gutted.model.Address.new(at)) && span.to == argument.bytes.to
+        }
+    }
+}
+
+test "SSE2 memory word shift proof rejects wider address forms and malformed loads" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let declined: [[u8]; 3] = [b"\x66\x0f\xf1\x4e\x10", b"\x66\x0f\xf1\x4c\x8e\x21", b"\xc5\xf1\xf1\x0e"]
+        for bytes in declined { assert x86_sse2_shift_intrinsic(p, bytes, X86_RIGHT_ENTRY).is_none() }
+        let bytes = b"\x66\x0f\xf1\x0e"
+        let original = gutted.pcode.Code.new()
+        let at = decode_half_move(p, bytes, mut original)
+        assert x86_memory_word_shift_lanes(p, original, bytes, at.offset).is_some()
+        let incorrect = gutted.pcode.Code.new()
+        let base = p.register_named("RBX") ?? fail NotFound {}
+        for op in original.ops {
+            let args = original.inputs(op).to_vec()
+            if op.opcode == .Load { args[1] = base }
+            incorrect.push(op.opcode, op.address, op.index, op.output, args)
+        }
+        assert x86_memory_word_shift_lanes(p, incorrect, bytes, at.offset).is_none()
+        let narrow = gutted.pcode.Code.new()
+        for op in original.ops {
+            let args = original.inputs(op).to_vec()
+            let output: Option<gutted.pcode.Varnode> = if op.opcode == .Load && op.output is .Some(value) {
+                .Some(.{ size: 8, ..value })
+            } else { op.output }
+            narrow.push(op.opcode, op.address, op.index, output, args)
+        }
+        assert x86_memory_word_shift_lanes(p, narrow, bytes, at.offset).is_none()
+    }
+}
+
+priv fn x86_memory_word_shift_fixture() -> gutted.model.Program {
+    let code: Vec<u8> = [
+        0x66, 0x48, 0x0f, 0x6e, 0xc7, // movq xmm0,rdi
+        0x66, 0x0f, 0xe1, 0x06,       // psraw xmm0,[rsi]
+        0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,
+    ]
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("person", .Stated), ("file", .Loaded)])
+    says(mut program, "file", X86_RIGHT_ENTRY, [
+        .Region { at: at(X86_RIGHT_ENTRY), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(X86_RIGHT_ENTRY)),
+    ])
+    says(mut program, "person", X86_RIGHT_ENTRY, [
+        .Prototype { at: at(X86_RIGHT_ENTRY), prototype: .{ result: .Integer { signed: false, size: 8 }, parameters: [
+            .{ name: "data", of: .Integer { signed: false, size: 8 } },
+            .{ name: "address", of: .Integer { signed: false, size: 8 } },
+        ] } },
+    ])
+    move program
+}
+
+test "SSE2 memory word shift reads all 16 bytes once and ignores upper count bits" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let program = x86_memory_word_shift_fixture()
+        let pointer = 0x8003u64
+        let data = 0x8001_ffff_1234_5678u64
+        for stage in [IrStage.Lift, .Optimized] {
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+            for (count, high, expected) in [(3u64, 0u64, 0xf000_ffff_0246_0acfu64),
+                (3u64, std.u64.MAX, 0xf000_ffff_0246_0acfu64), (0x1_0000_0000u64, 0u64, 0xffff_ffff_0000_0000u64)] {
+                let inputs = [match input {
+                    .Parameter(0) => data, .Parameter(1) => pointer,
+                    .Register(offset) if offset == d.convention.arguments[0] => data,
+                    .Register(offset) if offset == d.convention.arguments[1] => pointer,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(pointer, 8, count)
+                world.store(pointer + 8, 8, high)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                let reads = [event for event in world.trace if event.op is .Load && event.address == pointer]
+                assert reads.len() == 1 && reads[0].width == 16
+            }
+        }
+    }
+}

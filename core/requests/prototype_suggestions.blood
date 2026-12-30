@@ -11,15 +11,22 @@ pub fn PrototypeSuggestionReview.edits(review: PrototypeSuggestionReview) -> [gu
 
 /// Recover selected proposals in the recorded callee-first order. Review callees before
 /// their callers in separate batches so the later recovery sees the recorded suggestions.
+/// For recursive components, explicitly supply the entries whose fixed declarations
+/// already provide the prototype evidence that breaks the cycle.
 pub fn Session.review_prototype_suggestions(
     session: Session, roots: [str], selected: [gutted.model.Address], limit: u64 = MOST_PROTOTYPE_PROPOSALS,
+    recursive_boundaries: [gutted.model.Address] = [],
 ) -> PrototypeSuggestionReview needs { gutted.analysis.Monitor } fails { Refusal } {
     check_prototype_cancelled()?
     check_prototype_proposal_limit(limit)?
     if selected.is_empty() || selected.len > limit {
         fail Refusal.bad_input("Select between 1 and $limit prototype proposals.", "")
     }
-    prototype_suggestion_review(session, selected_prototype_edits(session, roots, selected, limit)?)?
+    if recursive_boundaries.len > limit {
+        fail Refusal.bad_input("Select at most $limit recursive declaration boundaries.", "")
+    }
+    let edits = selected_prototype_edits(session, roots, selected, limit, recursive_boundaries)?
+    prototype_suggestion_review(session, move edits)?
 }
 
 priv fn prototype_suggestion_review(
@@ -32,7 +39,7 @@ priv fn prototype_suggestion_review(
 }
 
 priv fn selected_prototype_edits(
-    session: Session, roots: [str], selected: [gutted.model.Address], limit: u64,
+    session: Session, roots: [str], selected: [gutted.model.Address], limit: u64, recursive_boundaries: [gutted.model.Address],
 ) -> Vec<gutted.model.Edit> needs { gutted.analysis.Monitor } fails { Refusal } {
     let walk = prototype_walk_for(session, roots, limit)?
     let chosen: Set<gutted.graph.NodeId> = Set.new()
@@ -42,23 +49,92 @@ priv fn selected_prototype_edits(
     }
     let links = walk.graph.links()
     let parts = links.strong_parts()
+    let avoid = prototype_recursive_boundaries(session, walk, links, parts, chosen, recursive_boundaries)?
+    let options = gutted.graph.SearchOptions { avoid: move avoid, max_nodes: limit }
     let edits: Vec<gutted.model.Edit> = []
     for i in 0..parts.len() {
         check_prototype_cancelled()?
-        let members = parts.nodes(i)
+        let members = parts.nodes(i).to_vec()
         if !members.any({ node => chosen.contains(node) }) { continue }
-        let node = members[0]
-        let at = walk.entries[node.index]
-        if members.len() != 1 || links.nodes(node, .Forward).any({ target => target == node }) {
-            fail Refusal.bad_input("The recursive component at $at needs an explicit declaration.", "")
+        let recursive = prototype_component_recurses(links, members)
+        members.sort_by { left, right => walk.entries[left.index].cmp(walk.entries[right.index]) }
+        for node in members {
+            if !chosen.contains(node) { continue }
+            let at = walk.entries[node.index]
+            if recursive {
+                edits.push(review_anchored_prototype(session, walk, links, parts, node, chosen, options)?)
+            } else {
+                let reachable = links.walk([node], .Forward)
+                check_prototype_selection_dependencies(reachable.preorder, chosen, node, at)?
+                edits.push(recover_prototype_suggestion_edit(session, at)?)
+            }
         }
-        let reachable = links.walk([node], .Forward)
-        if reachable.preorder.any({ target => target != node && chosen.contains(target) }) {
-            fail Refusal.bad_input("A callee of $at is also selected.", "Apply the callee suggestion first, then review the caller again.")
-        }
-        edits.push(recover_prototype_suggestion_edit(session, at)?)
     }
     move edits
+}
+
+priv fn prototype_component_recurses(links: gutted.graph.Links, members: [gutted.graph.NodeId]) -> bool {
+    let head = members[0]
+    members.len > 1 || links.nodes(head, .Forward).any({ target => target == head })
+}
+
+priv fn prototype_recursive_boundaries(
+    session: Session, walk: PrototypeCallWalk, links: gutted.graph.Links, parts: gutted.graph.Parts,
+    chosen: Set<gutted.graph.NodeId>, boundaries: [gutted.model.Address],
+) -> Vec<gutted.graph.NodeId> needs { gutted.analysis.Monitor } fails { Refusal } {
+    let avoid: Vec<gutted.graph.NodeId> = []
+    for at in boundaries {
+        check_prototype_cancelled()?
+        let node = walk.nodes.lookup(at) ?? fail Refusal.bad_input("The recursive boundary $at is outside the selected call graph.", "")
+        let members = parts.nodes(parts.part_of(node))
+        if chosen.contains(node) || !members.any({ member => chosen.contains(member) }) || !prototype_component_recurses(links, members) {
+            fail Refusal.bad_input("$at must be an unselected declaration in a selected recursive component.", "")
+        }
+        if avoid.contains(node) { fail Refusal.bad_input("The recursive boundary $at was selected more than once.", "") }
+        let known = session.program.prototype_at(at) ??
+            fail Refusal.bad_input("The recursive boundary $at needs an authoritative fixed prototype.", "")
+        if known.value.variadic || !(session.program.layer(known.by).strength is .Stated | .Debug | .Loaded) {
+            fail Refusal.bad_input("The recursive boundary $at needs an authoritative fixed prototype.", "")
+        }
+        avoid.push(node)
+    }
+    move avoid
+}
+
+priv fn check_prototype_selection_dependencies(
+    reachable: [gutted.graph.NodeId], chosen: Set<gutted.graph.NodeId>, node: gutted.graph.NodeId, at: gutted.model.Address,
+) fails { Refusal } {
+    if reachable.any({ target => target != node && chosen.contains(target) }) {
+        fail Refusal.bad_input("A callee of $at is also selected.", "Apply the callee suggestion first, then review the caller again.")
+    }
+}
+
+priv fn review_anchored_prototype(
+    session: Session, walk: PrototypeCallWalk, links: gutted.graph.Links, parts: gutted.graph.Parts,
+    node: gutted.graph.NodeId, chosen: Set<gutted.graph.NodeId>, options: gutted.graph.SearchOptions,
+) -> gutted.model.Edit needs { gutted.analysis.Monitor } fails { Refusal } {
+    let at = walk.entries[node.index]
+    if options.avoid.is_empty() {
+        fail Refusal.bad_input("The recursive component at $at needs an explicit declaration.", "")
+    }
+    let reachable = links.reach([node], .Forward, options)
+    if reachable.stopped.is_some() { fail call_work_limit() }
+    if links.nodes(node, .Backward).any({ caller => reachable.nodes.contains(caller) }) {
+        fail Refusal.bad_input("A recursive dependency at $at remains after using the declared boundaries.", "")
+    }
+    check_prototype_selection_dependencies(reachable.nodes, chosen, node, at)?
+    check_prototype_suggestion_slot(session, at)?
+    let component = parts.part_of(node)
+    for target in links.nodes(node, .Forward) {
+        if parts.part_of(target) != component { continue }
+        let callee = walk.entries[target.index]
+        let known = session.program.prototype_at(callee) ??
+            fail Refusal.bad_input("The recursive callee $callee of $at still needs a prototype.", "Review the callee first.")
+        if known.value.variadic {
+            fail Refusal.bad_input("The recursive callee $callee of $at needs a fixed prototype.", "")
+        }
+    }
+    checked_program_prototype_edit(session, walk, links, node)?
 }
 
 priv fn recover_prototype_suggestion_edit(session: Session, at: gutted.model.Address) -> gutted.model.Edit fails { Refusal } {

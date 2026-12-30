@@ -1,0 +1,141 @@
+namespace gutted.tools.decompile
+
+priv fn i386_field_offset_call_fixture(mode: u8) -> (gutted.model.Program, Vec<u8>, u64) fails { NotFound } {
+    let code: Vec<u8> = [
+        0x55, 0x89, 0xe5, 0x53,         // push ebp; mov ebp,esp; push ebx
+        0x83, 0xec, 8,                 // reserve the outgoing word and its neighbor
+        0x8b, 0x45, 8, 0x8d, 0x40, 8, // mov eax,[ebp+8]; lea eax,[eax+8]
+    ]
+    if mode == 1 { code.push(0x66) } // write only the low halfword
+    code.append_copy([
+        0x89u8, 0x04, 0x24,                   // mov [esp],eax (or ax)
+        0xc7, 0x44, 0x24, 4, 17, 0, 0, 0,    // mov dword [esp+4],17
+        0xf3, 0x0f, 0x7e, 0x04, 0x24,        // movq xmm0,[esp]
+        0x66, 0x0f, 0x7e, 0xc3,               // movd ebx,xmm0
+    ])
+    if mode == 2 {
+        let clobber = 0x1000 + code.len()
+        code.append_copy([0xe8u8, (0x1070 - clobber - 5).to_u8(), 0, 0, 0])
+    }
+    let site = 0x1000 + code.len()
+    code.append_copy([0xe8u8, (0x1080 - site - 5).to_u8(), 0, 0, 0])
+    code.append_copy([0x89u8, 0xd8, 0x83, 0xc4, 8, 0x5b, 0xc9, 0xc3]) // mov eax,ebx; add esp,8; pop ebx; leave; ret
+    while code.len() < 0x70 { code.push(0x90) }
+    code.append_copy([0xc7u8, 0x44, 0x24, 4, 0x88, 0x77, 0x66, 0x55, 0xc3]) // overwrite the outgoing pointer
+    while code.len() < 0x80 { code.push(0x90) }
+    code.append_copy([0x8bu8, 0x44, 0x24, 4, 0xc3]) // callee: return its pointer argument
+
+    let facts = gutted.model.Draft.new()
+    let pointer = gutted.model.Type.Pointer(.Const(.Integer { size: 4, signed: false }))
+    let prototype = gutted.model.Prototype { result: pointer.clone(), parameters: [.{ name: "base", of: move pointer }] }
+    for address in [0x1000u64, 0x1080] {
+        let at = gutted.model.Address.new(address)
+        facts.say(.Function(at))
+        facts.say(.Prototype { at, prototype: prototype.clone() })
+    }
+    facts.say(.Name { at: gutted.model.Address.new(0x1080), name: .{ text: "consume_offset", role: .Function } })
+    if mode == 2 { facts.say(.Prototype { at: gutted.model.Address.new(0x1070), prototype: .{ result: .Void, parameters: [] } }) }
+    (mapped_register_call(code.clone(), move facts)?, move code, site)
+}
+
+priv fn i386_field_offset_call_machine(p: gutted.processors.Processor, code: [u8], base: u64, argument: u64)
+    -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, code)?
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebp = p.register_named("EBP") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebp, 0xcafe_babe)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (address, value) in [(0x8000u64, 0x9000u64), (0x8004, base), (0x7ff0, 0xa1b2_0000)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: address }, value)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    machine.set_breakpoints([0x1080])
+    assert machine.run(p, 64) == .Breakpoint(0x1080)
+    let stack = machine.state.get(esp) ?? fail NotFound {}
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 }) == .Some(argument)
+    machine.set_breakpoints([])
+    assert machine.run(p, 64) == .Finished
+    assert machine.state.get(esp) == .Some(0x8004) && machine.state.get(ebp) == .Some(0xcafe_babe) && machine.state.get(ebx) == .Some(0xdead_beef)
+    machine.state.get(eax) ?? fail NotFound {}
+}
+
+priv fn i386_field_offset_call_ir(f: gutted.ir.Function, base: u64, argument: u64, observed: u64, keep: bool) {
+    let world = gutted.ir.World.new()
+    world.counted.insert(0x1080, [4])
+    world.store(0x8000, 4, 0x9000)
+    world.store(0x8004, 4, base)
+    world.store(0x7ff0, 4, 0xa1b2_0000)
+    world.trace_limit = 24
+    let inputs = [match input {
+        .StackPointer => 0x8000u64,
+        .Stack(4) | .Parameter(0) => base,
+        _ => 0u64,
+    } for input in f.inputs]
+    assert f.run(inputs, mut world, 100) == .Returned(.Some(observed))
+    assert world.calls.len() == 1 && world.calls[0].target == 0x1080 && world.calls[0].arguments == [argument]
+    assert world.trace.any({ event => event.op == .Load && event.address == 0x7ff0 && event.width == 8 &&
+        event.value.low == ((17u64 << 32) | observed) && (!keep || event.access == .PreserveRead) })
+}
+
+test "i386 cdecl forwards a frame based pointer adjusted by a constant byte offset" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let (program, machine, site) = i386_field_offset_call_fixture(0)?
+        for keep in [false, true] {
+            d.keep_unused_reads = keep
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            let call = register_call_instruction(raw, site) ?? fail NotFound {}
+            assert raw.faults() == [] && troubles.is_empty() && [raw.width(arg) for arg in raw.args(call)] == [4u8]
+            let argument = raw.arg(call, 0)
+            assert raw.op(argument) == .Add && raw.addresses(raw.values[argument.index].origin) == [0x100au64]
+            assert raw.args(argument).any({ id => raw.op(id) == .Load &&
+                raw.addresses(raw.values[id.index].source_origin()) == [0x1007u64] })
+            let optimized = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert optimized.faults() == [] && troubles.is_empty()
+            for (base, adjusted) in [(0x7000u64, 0x7008u64), (0xffff_fffcu64, 4)] {
+                let observed = i386_field_offset_call_machine(opened.processor, machine, base, adjusted)?
+                assert observed == adjusted
+                i386_field_offset_call_ir(raw, base, adjusted, observed, keep)
+                i386_field_offset_call_ir(optimized, base, adjusted, observed, keep)
+            }
+        }
+        d.keep_unused_reads = false
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty()
+        let call = source.tree.expressions.find_index({ e => e.form is .Call { at: .Some(0x1080), .. } }) ?? fail NotFound {}
+        let .Call { arguments, .. } = source.tree.expressions[call].form else { fail NotFound {} }
+        let pointer = gutted.decompile.CType.integer(4, false).pointer_with_size(4).qualified(true)
+        assert arguments.len() == 1 && source.tree.type_of(arguments[0]) == pointer && source.tree.result == pointer
+        assert source.text.text.contains("consume_offset(") && source.text.text.contains("base + 2")
+    } }
+}
+
+test "i386 cdecl retains the pointer argument read for incomplete and stale storage" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let base = 0x1234_7000u64
+        for (mode, argument, observed) in [(1u8, 0xa1b2_7008u64, 0xa1b2_7008u64), (2, 0x5566_7788, 0x1234_7008)] {
+            let (program, machine, site) = i386_field_offset_call_fixture(mode)?
+            assert i386_field_offset_call_machine(opened.processor, machine, base, argument)? == observed
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            let call = register_call_instruction(raw, site) ?? fail NotFound {}
+            assert raw.faults() == [] && [raw.width(arg) for arg in raw.args(call)] == [4u8]
+            let value = raw.arg(call, 0)
+            assert raw.op(value) == .Load && raw.addresses(raw.values[value.index].source_origin()) == [site]
+            if mode == 1 { i386_field_offset_call_ir(raw, base, argument, observed, false) }
+        }
+    } }
+}

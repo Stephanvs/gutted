@@ -196,7 +196,7 @@ priv fn index_start(mut b: gutted.ir.Builder, members: [u32], home: [u32], phi: 
 }
 
 /// Orders a loop header test when the counter reaches its bound exactly, and
-/// narrows guarded unit counters when the bounds fit.
+/// narrows counters when every observed value and the exit update fit.
 priv fn count_with_ints(mut b: gutted.ir.Builder) {
     let home = homes(b.f)
     let order = b.f.order()
@@ -209,13 +209,15 @@ priv fn count_with_ints(mut b: gutted.ir.Builder) {
         if stays == members.find_index({ m => m == no.index }).is_some() { continue }
         let check = if stays { condition } else { b.opposite(condition, b.f.values[condition.index].origin) }
         let op = b.f.op(check)
-        if !(op is .Ne | .SignedLess) { continue }
+        if !(op is .Ne | .SignedLess | .SignedLessEqual) { continue }
         let origin = b.f.values[check.index].origin
         let (x, y) = (b.f.arg(check, 0), b.f.arg(check, 1))
         let (repeat, exit) = if stays { (yes, no) } else { (no, yes) }
         for phi in b.f.blocks[l.head.index].phis.clone() {
             if b.f.settled(phi) != phi { continue }
-            let end = if x == phi { y } else if y == phi && op is .Ne { x } else { continue }
+            let descending_test = op != .Ne && y == phi
+            if op is .SignedLessEqual && !descending_test { continue }
+            let end = if x == phi { y } else if y == phi { x } else { continue }
             let initial = b.f.arg(phi, l.in_edge)
             if op is .Ne && aligned_stride(b.f, phi, initial, b.f.arg(phi, l.back_edge), end) is .Some((stride, descending, ordered)) &&
                 is_fixed(b.f, members, home, end) {
@@ -237,18 +239,26 @@ priv fn count_with_ints(mut b: gutted.ir.Builder) {
                 b.f.blocks[l.head.index].end = .Branch { condition: comparison, yes: repeat, no: exit }
                 break
             }
-            if b.f.width(phi) != 8 || !counts_by_one(b.f, phi, l) ||
-                !is_fixed(b.f, members, home, end) || !(b.f.op(end) is .ZeroExtend | .SignExtend) { continue }
-            let count = b.f.arg(end, 0)
-            if b.f.width(count) != 4 { continue }
-            let is_less = op is .SignedLess
-            let .Some(start) = small_start(mut b, parents, l, initial, count, is_less) else { continue }
+            if b.f.width(phi) != 8 { continue }
+            let .Some(count) = small_counter_bound(mut b, end, descending_test) else { continue }
+            if !is_fixed(b.f, members, home, end) { continue }
+            let update = b.f.arg(phi, l.back_edge)
+            let (start, delta) = if !descending_test && counts_by_one(b.f, phi, l) {
+                let .Some(start) = small_start(mut b, parents, l, initial, count, op is .SignedLess) else { continue }
+                (start, 1u64)
+            } else {
+                if op is .Ne || b.f.op(end) is .ZeroExtend { continue }
+                let .Some(step) = signed_strided_start(mut b, phi, initial, update, count, descending_test, op is .SignedLessEqual) else { continue }
+                step
+            }
             let new = b.f.push(.Phi, 4, [], 0, b.f.values[phi.index].origin)
-            let next = b.make(.Add, 4, [new, b.constant(4, 1, origin)], 0, origin)
+            let step_origin = if delta == 1 { origin } else { b.f.values[update.index].origin }
+            let next = b.make(.Add, 4, [new, b.constant(4, delta, step_origin)], 0, step_origin)
             b.f.set_args(new, if l.back_edge == 1 { [start, next] } else { [next, start] })
             b.f.blocks[l.head.index].phis.push(new)
             b.f.redirect(phi, b.make(.SignExtend, 8, [new], 0, b.f.values[phi.index].origin))
-            let less = b.make(.SignedLess, 1, [new, count], 0, origin)
+            let comparison = if op is .SignedLessEqual { gutted.ir.Op.SignedLessEqual } else { gutted.ir.Op.SignedLess }
+            let less = b.make(comparison, 1, if descending_test { [count, new] } else { [new, count] }, 0, origin)
             b.f.blocks[l.head.index].end = .Branch { condition: less, yes: repeat, no: exit }
             break
         }
@@ -296,6 +306,38 @@ priv fn nonwrapping_loop_length(
     let room = if descending { lowest_base } else { mask - highest_base }
     let (_, longest, _, _) = f.integer_limits(length)?
     if longest <= room { .Some(length) } else { .None }
+}
+
+/// A signed countdown can also have a constant bound, such as zero.
+priv fn small_counter_bound(mut b: gutted.ir.Builder, end: gutted.ir.ValueId, descending: bool) -> Option<gutted.ir.ValueId> {
+    if b.f.op(end) is .ZeroExtend | .SignExtend {
+        let count = b.f.arg(end, 0)
+        return if b.f.width(count) == 4 { .Some(count) } else { .None }
+    }
+    if !descending { return .None }
+    let bound = b.f.constant(end)?
+    if gutted.ir.signed(bound, 4).to_u64() != bound { return .None }
+    .Some(b.constant(4, bound, b.f.values[end.index].origin))
+}
+
+/// The final step can pass a strict bound by stride - 1. An inclusive test
+/// can step the full stride past the bound, so it needs one more value of room.
+priv fn signed_strided_start(
+    mut b: gutted.ir.Builder, phi: gutted.ir.ValueId, initial: gutted.ir.ValueId, next: gutted.ir.ValueId, count: gutted.ir.ValueId,
+    descends: bool, inclusive: bool,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    let (stride, descending) = counter_stride(b.f, phi, next)?
+    let (minimum, maximum) = (std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+    if descending != descends || !descending && stride <= 1 || stride > maximum.to_u64() { return .None }
+    let (_, _, lowest_start, highest_start) = b.f.integer_limits(initial)?
+    let (_, _, lowest_bound, highest_bound) = b.f.integer_limits(count)?
+    if lowest_start < minimum || highest_start > maximum { return .None }
+    let margin = (if inclusive { stride } else { stride - 1 }).to_i64()
+    let fits = if descending { lowest_bound >= minimum + margin } else { highest_bound <= maximum - margin }
+    if !fits { return .None }
+    let start = b.make(.Truncate, 4, [initial], 0, b.f.values[initial.index].origin)
+    let delta = if descending { 0u64.wrapping_sub(stride) & gutted.ir.mask_of(4) } else { stride }
+    .Some((start, delta))
 }
 
 /// The start of a counter in 4 bytes, if it is certain that it is not above `count` and not negative.

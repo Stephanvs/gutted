@@ -1,0 +1,97 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum IntelRealignedReuse { Private, StaleWord, Alias, Preserved }
+
+priv fn intel_realigned_reuse_bytes(case: IntelRealignedReuse) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0x55, 0x48, 0x89, 0xe5,        // push rbp; mov rbp, rsp
+        0x48, 0x83, 0xe4, 0xc0,         // and rsp, -64
+        0x48, 0x83, 0xec, 32,           // sub rsp, 32
+        0x48, 0x89, 0x7c, 0x24, 8,     // 0x100c: mov [rsp+8], rdi
+    ]
+    if case is .Alias { code.append_copy([0x48, 0x89, 0x55, 0xd8]) } // 0x1011: mov [rbp-40], rdx
+    else { code.append_copy([0x90, 0x90, 0x90, 0x90]) }
+    code.append_copy([
+        0x48, 0x8b, 0x44, 0x24, 8,     // 0x1015: mov rax, [rsp+8]
+        0x89, 0x74, 0x24, 12,          // 0x101a: mov [rsp+12], esi
+    ])
+    if case is .StaleWord { code.append_copy([0x48, 0x8b, 0x4c, 0x24, 8]) } // 0x101e: mov rcx, [rsp+8]
+    else { code.append_copy([0x8b, 0x4c, 0x24, 12]) } // 0x101e: mov ecx, [rsp+12]
+    code.append_copy([0x48, 0x31, 0xc8, 0x48, 0x89, 0xec, 0x5d, 0xc3]) // xor rax, rcx; mov rsp, rbp; pop rbp; ret
+    move code
+}
+
+priv fn intel_realigned_reuse_run(
+    f: gutted.ir.Function, case: IntelRealignedReuse, sp: u64, arguments: [u64], expected: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Register(0x38) => arguments[0],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.trace_limit = 16
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && !world.trace_overflow
+    assert world.load(sp, 8) == 0x2000
+
+    let slot = ((sp - 8) & (std.u64.MAX ^ 63u64)) - 24
+    let events: Vec<(gutted.ir.Op, u64, u8, u64)> = []
+    if !promoted {
+        events.push((.Store, slot, 8u8, 0x100cu64))
+        if case is .Alias { events.push((.Store, sp - 48, 8u8, 0x1011u64)) }
+        events.push((.Load, slot, 8u8, 0x1015u64))
+        events.push((.Store, slot + 4, 4u8, 0x101au64))
+        if case is .StaleWord { events.push((.Load, slot, 8u8, 0x101eu64)) }
+        else { events.push((.Load, slot + 4, 4u8, 0x101eu64)) }
+    }
+    let sites: Vec<u64> = [0x100c, 0x1011, 0x1015, 0x101a, 0x101e]
+    assert [(event.op, event.address, event.width, event.instruction ?? 0) for event in world.trace
+        if sites.contains(event.instruction ?? 0)] == events
+    if case is .Preserved {
+        assert world.trace.any({ event => event.instruction == .Some(0x101e) && event.access == .PreserveRead })
+    }
+}
+
+priv fn intel_realigned_reuse_check(cases: [IntelRealignedReuse]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/macos-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word: gutted.model.Type = .Integer { signed: false, size: 8 }
+    for case in cases {
+        d.keep_unused_reads = case is .Preserved
+        let code = intel_realigned_reuse_bytes(case)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+                result: word.clone(), parameters: [.{ name: "value$i", of: word.clone() } for i in 0u64..3],
+            } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        assert !after.inputs.any({ input => input is .Stack(_) })
+        let arguments = [0x8877_6655_4433_2211u64, 0x1234_5678_aabb_ccdd, 0x4567_7654_9999_7777, 0, 0, 0, 0, 0]
+        for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+            let first = if case is .Alias && (sp & 63) == 24 { arguments[2] } else { arguments[0] }
+            let narrow = arguments[1] & 0xffff_ffff
+            let second = if case is .StaleWord { (narrow << 32) | (first & 0xffff_ffff) } else { narrow }
+            let expected = first ^ second
+            assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+            intel_realigned_reuse_run(before, case, sp, arguments, expected, false)
+            intel_realigned_reuse_run(after, case, sp, arguments, expected, case is .Private)
+        }
+    }
+}
+
+test "Intel macOS promotes separately initialized width changes in a reused realigned slot" {
+    provide { std.sys.Host } { intel_realigned_reuse_check([.Private])? }
+}
+
+test "Intel macOS retains reused stack slots across stale values, aliases and observed reads" {
+    provide { std.sys.Host } { intel_realigned_reuse_check([.StaleWord, .Alias, .Preserved])? }
+}

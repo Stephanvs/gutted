@@ -1,0 +1,161 @@
+namespace gutted.tools.decompile
+
+priv fn i386_widening_reservation_fixture(mode: u8) -> (gutted.model.Program, Vec<u8>, u64, u64) fails { NotFound } {
+    let code: Vec<u8> = [
+        0x53, 0x83, 0xec, 8,                         // push ebx; reserve one outgoing pair
+        0x8b, 0x44, 0x24, 16, 0x89, 0x04, 0x24,       // copy first incoming dword to [esp]
+        0xc7, 0x44, 0x24, 4, 0, 0, 0, 0,             // zero the high word
+        0xf3, 0x0f, 0x7e, 0x04, 0x24, 0x66, 0x0f, 0x7e, 0xc3, // movq; movd ebx,xmm0
+    ]
+    let first = 0x1000 + code.len()
+    code.append_copy([0xe8u8, (0x1080 - first - 5).to_u8(), 0, 0, 0])
+    code.append_copy([0x8bu8, 0x44, 0x24, 20, 0x89, 0x04, 0x24]) // copy second incoming dword
+    if mode != 1 { code.append_copy([0xc7u8, 0x44, 0x24, 4, if mode == 2 { 17u8 } else { 0 }, 0, 0, 0]) }
+    code.append_copy([
+        0xf3u8, 0x0f, 0x7e, 0x04, 0x24, 0x66, 0x0f, 0x7e, 0xc1, // movq; movd ecx,xmm0
+        0x31, 0xcb, // xor ebx,ecx
+    ])
+    let second = 0x1000 + code.len()
+    code.append_copy([0xe8u8, (0x1080 - second - 5).to_u8(), 0, 0, 0])
+    code.append_copy([0x89u8, 0xd8, 0x83, 0xc4, 8, 0x5b, 0xc3]) // mov eax,ebx; caller cleanup; ret
+    while code.len() < 0x80 { code.push(0x90) }
+    // A real callee can overwrite its argument. The next call must refresh both words.
+    code.append_copy([0xc7u8, 0x44, 0x24, 8, 0x44, 0x33, 0x22, 0x11, 0xc3])
+
+    let facts = gutted.model.Draft.new()
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    facts.say(.Prototype { at: entry, prototype: .{ result: word.clone(), parameters: [
+        .{ name: "first", of: word.clone() }, .{ name: "second", of: move word },
+    ] } })
+    facts.say(.Name { at: target, name: .{ text: "consume_wide", role: .Function } })
+    facts.say(.Prototype { at: target, prototype: .{ result: .Void, parameters: [
+        .{ name: "value", of: .Integer { size: 8, signed: false } },
+    ] } })
+    (mapped_register_call(code.clone(), move facts)?, move code, first, second)
+}
+
+priv fn i386_widening_reservation_machine(
+    p: gutted.processors.Processor, code: [u8], first: u64, left: u64, right: u64, high: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, code)?
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (offset, value) in [(0u64, 0x9000u64), (4, left), (8, right)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 + offset }, value)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    for (index, low, upper) in [(0u64, left, 0u64), (1, right, high)] {
+        machine.set_breakpoints([0x1080])
+        assert machine.run(p, 64) == .Breakpoint(0x1080)
+        let stack = machine.state.get(esp) ?? fail NotFound {}
+        assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 }) == .Some(low)
+        assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 8 }) == .Some(upper)
+        if index == 0 {
+            machine.set_breakpoints([first + 5])
+            assert machine.run(p, 64) == .Breakpoint(first + 5)
+        }
+    }
+    machine.set_breakpoints([])
+    assert machine.run(p, 64) == .Finished
+    assert machine.state.get(esp) == .Some(0x8004) && machine.state.get(ebx) == .Some(0xdead_beef)
+    machine.state.get(eax) ?? fail NotFound {}
+}
+
+priv fn i386_widening_reservation_ir(
+    f: gutted.ir.Function, stack: u64, left: u64, right: u64, upper: u64, expected: u64,
+) {
+    let world = gutted.ir.World.new()
+    world.counted.insert(0x1080, [8])
+    world.store(stack, 4, 0x9000)
+    world.store(stack + 4, 4, left)
+    world.store(stack + 8, 4, right)
+    world.store(0x1_0000_0000, 4, 0xa5a5_a5a5)
+    world.trace_limit = 24
+    let inputs = [match input {
+        .StackPointer => stack,
+        .Stack(4) | .Parameter(0) => left,
+        .Stack(8) | .Parameter(1) => right,
+        _ => 0u64,
+    } for input in f.inputs]
+    assert f.run(inputs, mut world, 100) == .Returned(.Some(expected))
+    assert world.calls.len() == 2 && world.calls[0].arguments == [left] && world.calls[1].arguments == [(upper << 32) | right]
+    let address = stack.wrapping_sub(12) & 0xffff_ffff
+    let reads = [event.value.low for event in world.trace if event.op == .Load && event.address == address && event.width == 8]
+    if stack == 8 { assert reads == [0xa5a5_a5a5_0000_0000 | left, 0xa5a5_a5a5_0000_0000 | right] }
+    else { assert reads == [left, (upper << 32) | right] }
+}
+
+test "i386 cdecl zero widens fresh words in a reused outgoing reservation" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let (program, machine, first, second) = i386_widening_reservation_fixture(0)?
+        let left = 0xfedc_ba98u64
+        let right = 0x8000_0001u64
+        let expected = i386_widening_reservation_machine(opened.processor, machine, first, left, right, 0)?
+        assert expected == (left ^ right)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+        assert raw.faults() == [] && troubles.is_empty()
+        for site in [first, second] {
+            let call = register_call_instruction(raw, site) ?? fail NotFound {}
+            assert [raw.width(arg) for arg in raw.args(call)] == [8u8]
+            let argument = raw.arg(call, 0)
+            assert raw.op(argument) == .ZeroExtend && raw.op(raw.arg(argument, 0)) == .Load
+        }
+        let optimized = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert optimized.faults() == [] && troubles.is_empty()
+        for stack in [0x8000u64, 8] {
+            i386_widening_reservation_ir(raw, stack, left, right, 0, expected)
+            i386_widening_reservation_ir(optimized, stack, left, right, 0, expected)
+        }
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty()
+        for expression in source.tree.expressions {
+            if expression.form is .Call { at: .Some(0x1080), arguments, .. } {
+                assert [source.tree.type_of(arg) for arg in arguments] == [gutted.decompile.CType.integer(8, false)]
+            }
+        }
+        assert source.text.text.contains("consume_wide(")
+    } }
+}
+
+test "i386 cdecl keeps both wide argument reads when a reused high word is stale or nonzero" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let left = 0x7654_3210u64
+        let right = 0xfedc_ba98u64
+        for (mode, upper) in [(1u8, 0x1122_3344u64), (2, 17)] {
+            let (program, machine, first, second) = i386_widening_reservation_fixture(mode)?
+            let result = i386_widening_reservation_machine(opened.processor, machine, first, left, right, upper)?
+            assert result == (left ^ right)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            let call = register_call_instruction(raw, second) ?? fail NotFound {}
+            assert raw.faults() == [] && [raw.width(arg) for arg in raw.args(call)] == [8u8]
+            assert raw.op(raw.arg(call, 0)) == .Or
+            let reads: Vec<gutted.ir.ValueId> = []
+            for block in raw.blocks {
+                for id in block.effects {
+                    if raw.op(id) == .Load && raw.addresses(raw.values[id.index].source_origin()) == [second] { reads.push(id) }
+                }
+            }
+            assert [raw.width(id) for id in reads] == [4u8, 4]
+            if mode == 2 { i386_widening_reservation_ir(raw, 0x8000, left, right, upper, result) }
+        }
+    } }
+}

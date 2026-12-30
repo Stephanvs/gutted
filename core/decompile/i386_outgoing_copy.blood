@@ -37,25 +37,38 @@ priv fn forward_i386_outgoing_copies(mut l: Lifter, entry: BoundSignature) {
             let (.Stack(_), width) = bound.arguments[i] else { continue }
             if width == 8 && !entry.has_float_parameters {
                 let (low, high) = i386_double_words(l.f, args[i], uses) ?? continue
-                let first = i386_outgoing_copy_word(l.f, offsets, effects, at, low, 4, uses, mut budget) ?? continue
-                let second = i386_outgoing_copy_word(l.f, offsets, effects, at, high, 4, uses, mut budget) ?? continue
-                if first.outgoing + 4 != second.outgoing || first.incoming + 4 != second.incoming ||
-                    !entry.arguments.any({ item => item == (.Stack(first.incoming), 8) }) { continue }
-                let stores = l.f.join_origins(first.store_origin, second.store_origin)
+                let lower = i386_outgoing_read_store(l.f, offsets, effects, at, low, 4, uses, mut budget) ?? continue
+                let higher = i386_outgoing_read_store(l.f, offsets, effects, at, high, 4, uses, mut budget) ?? continue
+                if lower.slot + 4 != higher.slot { continue }
+                let first = i386_outgoing_copy_word(l.f, offsets, effects, lower, 4, mut budget) ?? continue
+                let high_source: Option<gutted.ir.ValueId> = if l.f.constant(l.f.arg(higher.store, 1)) == .Some(0) &&
+                    entry.arguments.any({ item => item == (.Stack(first.incoming), 4) }) {
+                    // A fresh zero high word widens the original dword.
+                    .None
+                } else {
+                    let second = i386_outgoing_copy_word(l.f, offsets, effects, higher, 4, mut budget) ?? continue
+                    if first.incoming + 4 != second.incoming ||
+                        !entry.arguments.any({ item => item == (.Stack(first.incoming), 8) }) { continue }
+                    .Some(second.source)
+                }
+                let stores = l.f.join_origins(l.f.values[lower.store.index].source_origin(), l.f.values[higher.store.index].source_origin())
                 let origin = l.f.join_origins(l.f.values[args[i].index].origin, stores)
                 let lo = resized(mut l.f, first.source, 8, origin)
-                let hi = resized(mut l.f, second.source, 8, origin)
-                let shift = l.f.literal(8, 32, gutted.ir.NOWHERE)
-                let upper = l.f.push(.Shl, 8, [hi, shift], 0, origin)
-                args[i] = l.f.push(.Or, 8, [lo, upper], 0, origin)
+                args[i] = if high_source is .Some(source) {
+                    let hi = resized(mut l.f, source, 8, origin)
+                    let shift = l.f.literal(8, 32, gutted.ir.NOWHERE)
+                    let upper = l.f.push(.Shl, 8, [hi, shift], 0, origin)
+                    l.f.push(.Or, 8, [lo, upper], 0, origin)
+                } else { lo }
                 let _ = removed.insert(low)
                 let _ = removed.insert(high)
             } else {
                 if !(width is 1 | 2 | 4) { continue }
                 let read = args[i]
-                let copy = i386_outgoing_copy_word(l.f, offsets, effects, at, read, width, uses, mut budget, true) ?? continue
+                let write = i386_outgoing_read_store(l.f, offsets, effects, at, read, width, uses, mut budget) ?? continue
+                let copy = i386_outgoing_copy_word(l.f, offsets, effects, write, width, mut budget, true) ?? continue
                 if !entry.arguments.any({ item => item == (.Stack(copy.incoming), copy.incoming_width) }) { continue }
-                let origin = l.f.join_origins(l.f.values[read.index].source_origin(), copy.store_origin)
+                let origin = l.f.join_origins(l.f.values[read.index].source_origin(), l.f.values[write.store.index].source_origin())
                 args[i] = resized(mut l.f, copy.source, width, origin)
                 let _ = removed.insert(read)
             }
@@ -71,16 +84,21 @@ priv struct I386OutgoingCopyWord {
     source: gutted.ir.ValueId
     incoming: i64
     incoming_width: u8
-    outgoing: i64
-    store_origin: gutted.ir.OriginId
+}
+
+@derive(Copy)
+priv struct I386OutgoingReadStore {
+    store: gutted.ir.ValueId
+    slot: i64
+    before: u64
 }
 
 /// Prove one independently addressed word. A containing store can supply a
 /// narrow read only at the same address, so wrapping does not change its bits.
-priv fn i386_outgoing_copy_word(
+priv fn i386_outgoing_read_store(
     f: gutted.ir.Function, offsets: [StackAddress], effects: [gutted.ir.ValueId], at: u64,
-    read: gutted.ir.ValueId, width: u8, uses: [u32], mut budget: u64, allow_spill: bool = false,
-) -> Option<I386OutgoingCopyWord> {
+    read: gutted.ir.ValueId, width: u8, uses: [u32], mut budget: u64,
+) -> Option<I386OutgoingReadStore> {
     let call = effects[at]
     let site = f.calls[f.values[call.index].number]
     let read_origin = f.values[read.index].source_origin()
@@ -91,21 +109,35 @@ priv fn i386_outgoing_copy_word(
     let .At(outgoing) = offsets[f.arg(read, 0).index] else { return .None }
     if outgoing < -MOST_SPILL_DISTANCE || outgoing > -4 || outgoing % 4 != 0 { return .None }
     let store = reaching_stack_store(f, offsets, .{ index: 1 }, before, outgoing, width, mut budget, Set.new(), width < 4)?
-    let stored = f.arg(store, 1)
     if retains_memory_access(f, store) || offsets[f.arg(store, 0).index] != .At(outgoing) ||
-        !(f.width(stored) is 1 | 2 | 4) { return .None }
+        !(f.width(f.arg(store, 1)) is 1 | 2 | 4) { return .None }
+    .Some(.{ store, slot: outgoing, before })
+}
+
+priv fn i386_outgoing_copy_word(
+    f: gutted.ir.Function, offsets: [StackAddress], effects: [gutted.ir.ValueId],
+    write: I386OutgoingReadStore, width: u8, mut budget: u64, scalar: bool = false,
+) -> Option<I386OutgoingCopyWord> {
+    let stored = f.arg(write.store, 1)
     // A promoted push still supplies the original low bytes. The real store
     // keeps its sign or zero extension for any caller read of the padding.
     let source = i386_copy_payload(f, stored)
-    let size = f.width(source)
-    if f.op(source) != .Load || !(size is 1 | 2 | 4) || size < width { return .None }
-    let .At(source_slot) = offsets[f.arg(source, 0).index] else { return .None }
-    let original = source
+    let loaded = source
+    if scalar && width == 4 && f.width(source) == 4 && stack_adjustment(f, source) is .Some((base, displacement)) {
+        // A decoded LEA or constant add can select a field from a passed
+        // pointer. Forward the original four-byte sum with its wrapping.
+        if displacement < -MOST_SPILL_DISTANCE || displacement > MOST_SPILL_DISTANCE { return .None }
+        loaded = base
+    }
+    let size = f.width(loaded)
+    if f.op(loaded) != .Load || !(size is 1 | 2 | 4) || size < width { return .None }
+    let .At(source_slot) = offsets[f.arg(loaded, 0).index] else { return .None }
+    let original = loaded
     if source_slot < 0 {
         // The local reload still executes. Prove what reached it separately
         // from the outgoing store, since either interval can cross a call.
-        if !allow_spill || source_slot < outgoing + 4 || source_slot > -size.to_i64() || source_slot % 4 != 0 { return .None }
-        let reload = effects[..before].find_index({ id => id == source })?
+        if !scalar || source_slot < write.slot + 4 || source_slot > -size.to_i64() || source_slot % 4 != 0 { return .None }
+        let reload = effects[..write.before].find_index({ id => id == loaded })?
         let spill = reaching_stack_store(f, offsets, .{ index: 1 }, reload, source_slot, size, mut budget)?
         if retains_memory_access(f, spill) { return .None }
         original = i386_copy_payload(f, f.arg(spill, 1))
@@ -115,7 +147,7 @@ priv fn i386_outgoing_copy_word(
     if !(incoming_width is 1 | 2 | 4) || incoming_width < width { return .None }
     let .At(incoming) = offsets[f.arg(original, 0).index] else { return .None }
     if incoming < 4 || incoming % 4 != 0 { return .None }
-    .Some(.{ source, incoming, incoming_width, outgoing, store_origin: f.values[store.index].source_origin() })
+    .Some(.{ source, incoming, incoming_width })
 }
 
 priv fn i386_copy_payload(f: gutted.ir.Function, value: gutted.ir.ValueId) -> gutted.ir.ValueId {

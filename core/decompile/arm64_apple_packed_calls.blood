@@ -1,6 +1,6 @@
 namespace gutted.decompile
 
-/// Recover the values consumed by fixed calls whose outgoing frame stays in memory.
+/// Recover arguments whose outgoing frame stays in memory.
 priv fn forward_apple_packed_call_arguments(mut lens: gutted.model.Lens, mut f: gutted.ir.Function, abi: Convention) -> bool {
     if !f.calls.any({ site => !site.is_jump && site.target.is_some() && !site.overridden }) { return false }
     let offsets = apple_packed_call_stack_addresses(f)
@@ -17,21 +17,16 @@ priv fn forward_apple_packed_call_arguments(mut lens: gutted.model.Lens, mut f: 
             if site.is_jump || site.overridden { continue }
             let address = gutted.model.Address.new(target)
             let (owner, known, strength) = prototype_source(mut lens, address) ?? continue
-            if owner != address || !authoritative_declaration(strength) || known.variadic { continue }
-            let bound = bind_signature(abi, known, .Callee).ok() ?? continue
-            if !bound.packed_stack { continue }
-            let payloads = declared_stack_payloads(mut lens, abi, known, bound)
+            if owner != address || !authoritative_declaration(strength) { continue }
             let args = f.args(call).to_vec()
-            if payloads.is_empty() || args.len() != bound.arguments.len() { continue }
+            let slots = apple_forwarded_call_slots(mut lens, abi, known, f, args, site)
+            if slots.is_empty() { continue }
             // Argument loads are contiguous at the call and share its instruction origin.
             let before = at - 1
             while before > 0 && f.op(f.blocks[block.index].effects[before - 1]) == .Load { before -= 1 }
-            let payload_index = 0u64
             let replaced = false
-            for i in 0..args.len() {
-                let (.Stack(displacement), width) = bound.arguments[i] else { continue }
-                let payload = payloads[payload_index]
-                payload_index += 1
+            for (i, payload) in slots {
+                let (displacement, width) = (payload.offset, payload.width)
                 let read = args[i]
                 if payload.volatile || retains_memory_access(f, read) || f.op(read) != .Load || f.width(read) != width ||
                     f.addresses(f.values[read.index].effect_origin) != [site.instruction] ||
@@ -50,13 +45,8 @@ priv fn forward_apple_packed_call_arguments(mut lens: gutted.model.Lens, mut f: 
                     let origin = f.join_origins(read_origin, f.values[write.index].effect_origin)
                     args[i] = apple_packed_store_slice(mut f, source, slot - start, width, origin)
                 } else {
-                    let split = apple_packed_split_value(mut f, offsets, block, before, base, slot, width,
-                        mut budget, outside, abi.kept, read_origin)
-                    let proved: Option<gutted.ir.ValueId> = if split.is_none() && width == 8 && displacement % 8 == 0 {
-                        apple_packed_doubleword_overwrite(mut f, offsets, block, before, base, slot,
-                            mut budget, outside, abi.kept, read_origin)
-                    } else { split }
-                    args[i] = proved ?? continue
+                    args[i] = apple_packed_split_value(mut f, offsets, block, before, base, slot, width,
+                        mut budget, outside, abi.kept, read_origin) ?? continue
                 }
                 replaced = true
             }
@@ -69,6 +59,37 @@ priv fn forward_apple_packed_call_arguments(mut lens: gutted.model.Lens, mut f: 
     changed
 }
 
+/// A floating Darwin variadic layout reaches this pass only after the raw lift
+/// proves every unnamed payload. Its fixed prefix stays in the registers.
+priv fn apple_forwarded_call_slots(
+    mut lens: gutted.model.Lens, abi: Convention, known: gutted.model.Prototype, f: gutted.ir.Function,
+    args: [gutted.ir.ValueId], site: gutted.ir.CallSite,
+) -> Vec<(u64, StackPayload)> {
+    let bound = bind_signature(abi, known, .Callee).ok() ?? return []
+    let fixed = bound.arguments.len()
+    let slots: Vec<(u64, StackPayload)> = []
+    if known.variadic {
+        if site.double_arguments == 0 || args.len() <= fixed || args.len() > MOST_PARAMETERS ||
+            bound.arguments.any({ item => item.0 is .Stack(_) }) { return [] }
+        for i in fixed..args.len() {
+            let width = f.width(args[i])
+            if !(width is 4 | 8) || site.is_double_argument(i) && width != 8 { continue }
+            slots.push((i, .{ offset: 8 * (i - fixed).to_i64(), width, volatile: false }))
+        }
+    } else {
+        if !bound.packed_stack || args.len() != fixed { return [] }
+        let payloads = declared_stack_payloads(mut lens, abi, known, bound)
+        if payloads.is_empty() { return [] }
+        let payload_index = 0u64
+        for i in 0..fixed {
+            if !(bound.arguments[i].0 is .Stack(_)) { continue }
+            slots.push((i, payloads[payload_index]))
+            payload_index += 1
+        }
+    }
+    move slots
+}
+
 /// The reaching-store proof already covers every byte in this slice.
 priv fn apple_packed_store_slice(
     mut f: gutted.ir.Function, source: gutted.ir.ValueId, displacement: i64, width: u8, origin: gutted.ir.OriginId,
@@ -79,70 +100,50 @@ priv fn apple_packed_store_slice(
     resized(mut f, slice, width, origin)
 }
 
-/// Each half must have a common reaching definition on every path. A wider
-/// packed store can supply the bytes outside a later partial overwrite.
+@derive(Copy)
+priv struct ApplePackedCallSlice {
+    store: gutted.ir.ValueId
+    displacement: i64
+    position: i64
+    width: u8
+}
+
+/// Split a partially overwritten slot until each piece has one covering
+/// reaching store on every path. The largest scalar takes at most eight pieces.
 priv fn apple_packed_split_value(
     mut f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64,
     base: i64, slot: i64, width: u8, mut budget: u64, outside: Set<gutted.ir.ValueId>, saved: [u64], read_origin: gutted.ir.OriginId,
 ) -> Option<gutted.ir.ValueId> {
+    if !(width is 2 | 4 | 8) { return .None }
     let half = width / 2
-    if half == 0 { return .None }
-    let upper_slot = slot + half.to_i64()
-    let low = reaching_stack_store(f, offsets, block, before, slot, half, mut budget, outside, true)?
-    let high = reaching_stack_store(f, offsets, block, before, upper_slot, half, mut budget, outside, true)?
-    let writes = [low, high]
-    if !outgoing_argument_stores(f, writes, saved) || !outgoing_stores_fit_frame(f, offsets, writes, base) { return .None }
-    let .At(low_start) = offsets[f.arg(low, 0).index] else { return .None }
-    let .At(high_start) = offsets[f.arg(high, 0).index] else { return .None }
-    let low_source = f.arg(low, 1)
-    let high_source = f.arg(high, 1)
-    if !(f.width(low_source) is 1 | 2 | 4 | 8) || !(f.width(high_source) is 1 | 2 | 4 | 8) { return .None }
-    let written = f.join_origins(f.values[low.index].effect_origin, f.values[high.index].effect_origin)
-    let origin = f.join_origins(read_origin, written)
-    let low_bits = apple_packed_store_slice(mut f, low_source, slot - low_start, half, origin)
-    let high_bits = apple_packed_store_slice(mut f, high_source, upper_slot - high_start, half, origin)
-    let lo = resized(mut f, low_bits, width, origin)
-    let hi = resized(mut f, high_bits, width, origin)
-    let shift = f.literal(width, 8 * half.to_u64(), gutted.ir.NOWHERE)
-    let upper = f.push(.Shl, width, [hi, shift], 0, origin)
-    .Some(f.push(.Or, width, [lo, upper], 0, origin))
-}
-
-/// A narrow overwrite in the call block can replace part of a complete doubleword.
-priv fn apple_packed_doubleword_overwrite(
-    mut f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64,
-    base: i64, slot: i64, mut budget: u64, outside: Set<gutted.ir.ValueId>, saved: [u64], read_origin: gutted.ir.OriginId,
-) -> Option<gutted.ir.ValueId> {
-    let at = before
-    while at > 0 && budget > 0 {
-        at -= 1
-        budget -= 1
-        let overwrite = f.blocks[block.index].effects[at]
-        let op = f.op(overwrite)
-        if op is .Call | .Named { return .None }
-        if op != .Store { continue }
-        let .At(start) = offsets[f.arg(overwrite, 0).index] else { return .None }
-        let source = f.arg(overwrite, 1)
-        let size = f.width(source)
-        if start > std.i64.MAX - size.to_i64() { return .None }
-        let end = start + size.to_i64()
-        if end <= slot || start >= slot + 8 { continue }
-        if start < slot || end > slot + 8 || !(size is 1 | 2 | 4) { return .None }
-
-        let whole = reaching_stack_store(f, offsets, block, at, slot, 8, mut budget, outside)?
-        let stores = [whole, overwrite]
-        if !outgoing_argument_stores(f, stores, saved) || !outgoing_stores_fit_frame(f, offsets, stores, base) { return .None }
-        let written = f.join_origins(f.values[whole.index].effect_origin, f.values[overwrite.index].effect_origin)
-        let origin = f.join_origins(read_origin, written)
-        let count = 8 * (start - slot).to_u64()
-        let mask = f.literal(8, std.u64.MAX ^ (gutted.ir.mask_of(size) << count), gutted.ir.NOWHERE)
-        let shift = f.literal(8, count, gutted.ir.NOWHERE)
-        let rest = f.push(.And, 8, [f.arg(whole, 1), mask], 0, origin)
-        let bytes = resized(mut f, source, 8, origin)
-        let changed = f.push(.Shl, 8, [bytes, shift], 0, origin)
-        return .Some(f.push(.Or, 8, [rest, changed], 0, origin))
+    let pending: Vec<(i64, u8)> = [(slot + half.to_i64(), half), (slot, half)]
+    let slices: Vec<ApplePackedCallSlice> = []
+    while pending.try_pop() is .Some((start, size)) {
+        if budget == 0 { return .None }
+        if reaching_stack_store(f, offsets, block, before, start, size, mut budget, outside, true) is .Some(store) {
+            if !outgoing_argument_stores(f, [store], saved) || !outgoing_stores_fit_frame(f, offsets, [store], base) ||
+                !(f.width(f.arg(store, 1)) is 1 | 2 | 4 | 8) { return .None }
+            let .At(written) = offsets[f.arg(store, 0).index] else { return .None }
+            slices.push(.{ store, displacement: start - written, position: start - slot, width: size })
+        } else {
+            let half = size / 2
+            if half == 0 { return .None }
+            pending.push((start + half.to_i64(), half))
+            pending.push((start, half))
+        }
     }
-    .None
+
+    let origin = read_origin
+    for part in slices { origin = f.join_origins(origin, f.values[part.store.index].effect_origin) }
+    let value = f.literal(width, 0, gutted.ir.NOWHERE)
+    for part in slices {
+        let data = apple_packed_store_slice(mut f, f.arg(part.store, 1), part.displacement, part.width, origin)
+        let extended = resized(mut f, data, width, origin)
+        let bits = f.literal(width, 8 * part.position.to_u64(), gutted.ir.NOWHERE)
+        let shifted = f.push(.Shl, width, [extended, bits], 0, origin)
+        value = f.push(.Or, width, [value, shifted], 0, origin)
+    }
+    .Some(value)
 }
 
 /// Entry SP on Apple Silicon is aligned to 16 bytes. Clearing only those low

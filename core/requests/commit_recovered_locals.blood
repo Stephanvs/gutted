@@ -1,0 +1,135 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct RecoveredLocalName {
+    pub local: gutted.model.Local
+    pub name: str
+}
+
+/// The exact non-parameter local names and storage slots to be committed.
+pub struct RecoveredLocalReview {
+    pub function: gutted.model.Address
+    pub entries: Vec<RecoveredLocalName>
+    priv captured_function: gutted.model.Address
+    priv captured_entries: Vec<RecoveredLocalName>
+    priv revision: gutted.model.Revision
+    priv opened: gutted.model.ProgramVersion
+    priv version: gutted.model.ProgramVersion
+    priv state: str
+}
+
+priv fn commit_locals_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Local name commit cancelled." } }
+}
+
+priv fn stale_recovered_locals() -> Refusal {
+    Refusal.bad_input("The recovered local review no longer matches the project.", "Review the function again.")
+}
+
+/// Collect explicit local-name words, including denials in either journal. A legacy or hidden
+/// slot cannot safely be mapped to a current local and makes this operation refuse.
+priv fn existing_local_name_slots(session: Session, at: gutted.model.Address) -> Vec<gutted.model.Local>
+    needs { gutted.analysis.Monitor } fails { Refusal } {
+    let found: Vec<gutted.model.Local> = []
+    let budget: u64 = 65_536
+    for layer in session.layers {
+        commit_locals_cancelled()?
+        let names = session.program.layer(layer).facts.local_names
+        if names.len() > budget { fail Refusal.bad_input("There are too many stored local names to inspect.", "") }
+        budget -= names.len()
+        names.for_each { local, _, _ => if local.function == at { found.push(local) } }
+    }
+    for role in [Role.Person, .Assistant] {
+        let journal = journal_of(session, role)
+        let entries = journal.entries()
+        if entries.len() > 2_048 { fail Refusal.bad_input("The local name journal is too large to inspect.", "") }
+        let count: u64 = 0
+        for entry in entries {
+            commit_locals_cancelled()?
+            if entry.act is .Did(edits) {
+                if edits.len() > 32_768 - count { fail Refusal.bad_input("The local name journal is too large to inspect.", "") }
+                count += edits.len()
+            }
+        }
+        let words = journal.words_about { slot => slot is .LocalName(local) && local.function == at }
+        for word in words { if word.slot() is .LocalName(local) { found.push(local) } }
+    }
+    found.sort()
+    found.dedup()
+    if found.len() > 512 { fail Refusal.bad_input("There are too many local names in this function.", "") }
+    move found
+}
+
+/// Review visible non-parameter locals from one exact function. Existing names and denials are
+/// retained; recovery warnings or ambiguous/legacy identities prevent a partial proposal.
+pub fn Session.review_recovered_local_names(
+    session: Session, place: str,
+) -> RecoveredLocalReview needs { gutted.analysis.Monitor } fails { Refusal } {
+    commit_locals_cancelled()?
+    let at = session.place(place)?
+    if at.space != gutted.model.Space.main() || session.program.function_at(at).is_none() { fail Refusal.not_found(place) }
+    let state = call_edit_state(session)
+    let revision = session.program.revision()
+    let version = session.program.version()
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_for(processor, session, at)?
+    let recovered = recover_function(session, engine, at)?
+    commit_locals_cancelled()?
+    if !recovered.troubles.is_empty() { fail Refusal.bad_input("The function has recovery warnings.", "Resolve them before committing local names.") }
+    if recovered.tree.variables.len() > 512 || recovered.text.text.len() > 1_048_576 || recovered.text.spans.len() > 65_536 {
+        fail Refusal.bad_input("The function is too large to review its local names.", "")
+    }
+    let known = existing_local_name_slots(session, at)?
+    let slots: std.BTreeSet<gutted.model.Local> = std.BTreeSet.new()
+    for variable in recovered.tree.variables {
+        if variable.about is .Some(.LocalName(local)) {
+            if local.function != at || local.storage.size == 0 || !slots.insert(local) {
+                fail Refusal.bad_input("The function has an ambiguous local identity.", "")
+            }
+        }
+    }
+    for local in known {
+        if !slots.contains(local) { fail Refusal.bad_input("A stored local name has no unique current slot.", "") }
+    }
+    let proposals: Vec<RecoveredLocalName> = []
+    for index in 0..recovered.tree.variables.len() {
+        commit_locals_cancelled()?
+        if recovered.tree.parameters.any({ parameter => parameter.index.to_u64() == index }) { continue }
+        let variable = recovered.tree.variables[index]
+        let .Some(.LocalName(local)) = variable.about else { continue }
+        if known.any({ previous => previous == local }) { continue }
+        if variable.name.len() > LONGEST_NAME || !gutted.types.source_identifier(variable.name) ||
+            gutted.decompile.identifier(variable.name) != variable.name { fail Refusal.bad_input("A recovered local has an unsafe name.", "") }
+        let selected = try printed_local(recovered.text, variable.name)
+        match selected {
+            .Ok(chosen) => if chosen != local { fail Refusal.bad_input("A recovered local spelling is ambiguous.", "") },
+            .Err(why) => if why.reason is .NotFound { continue } else { fail move why },
+        }
+        proposals.push(RecoveredLocalName { local, name: variable.name.clone() })
+    }
+    if revision != session.program.revision() || version != session.program.version() || state != call_edit_state(session) { fail stale_recovered_locals() }
+    commit_locals_cancelled()?
+    RecoveredLocalReview { function: at, entries: proposals.clone(), captured_function: at, captured_entries: move proposals,
+        revision, opened: session.opened_version, version, state: move state }
+}
+
+/// Journal the reviewed names and exact storage slots as one undoable change.
+pub fn Session.commit_recovered_local_names(
+    mut session: Session, review: RecoveredLocalReview, asker: Asker,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    commit_locals_cancelled()?
+    if asker.stamp.id.is_empty() { fail Refusal.bad_input("The id of the request is empty.", "") }
+    if review.function != review.captured_function || review.entries != review.captured_entries || review.opened != session.opened_version { fail stale_recovered_locals() }
+    if review.entries.is_empty() { fail Refusal.bad_input("There are no recovered local names to commit.", "") }
+    let key = "commit-recovered-local-names-v1:${std.json.encode(review.function)}:${std.json.encode(review.entries)}:${review.state}"
+    let digest = std.enc.hex_str(std.hash.blake3(key)[0..8])
+    if journal_of(session, asker.role).find(asker.stamp.id) is .Some(entry) {
+        if entry.stamp.request != digest { fail Refusal.bad_input("The id '${asker.stamp.id}' belongs to another request: ${entry.label}", "Each request needs an id of its own.") }
+        return Reply { answer: .Done(entry.label.clone()) }
+    }
+    if review.revision != session.program.revision() || review.version != session.program.version() || review.state != call_edit_state(session) { fail stale_recovered_locals() }
+    let edits: Vec<gutted.model.Edit> = [.Say(.LocalName { local: item.local, name: item.name.clone() }) for item in review.captured_entries]
+    commit_locals_cancelled()?
+    let author = Asker { role: asker.role, stamp: .{ request: move digest, ..asker.stamp.clone() } }
+    change(mut session, author, "Committed recovered local names in ${session.name_of(review.function)}.", move edits)
+}

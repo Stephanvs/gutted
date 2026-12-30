@@ -15,8 +15,95 @@ priv struct FieldAddressChoice {
     arms: Vec<FieldAddress>
 }
 
-/// Certify only direct, naturally laid out scalar fields of declared
-/// objects. The cache includes failures and bounds independent layout work.
+priv struct FieldAddressLayout {
+    root: u32
+    records: Vec<Record>
+    qualifiers: Map<(u32, u64), FieldQualifiers>
+}
+
+/// Check every alias used by the layout, including neighbors that determine
+/// offsets and tail padding. Keep qualifiers lost by the layout's CType.
+priv fn address_field_qualifiers(
+    mut lens: gutted.model.Lens, of: gutted.model.Type, mut qualifiers: FieldQualifiers, depth: u8 = 0,
+) -> bool {
+    if depth == 16 || lens.is_exhausted() { return false }
+    match of {
+        .Const(inner) => {
+            qualifiers.read_only = true
+            address_field_qualifiers(mut lens, inner, mut qualifiers, depth + 1)
+        },
+        .Volatile(inner) => {
+            qualifiers.is_volatile = true
+            address_field_qualifiers(mut lens, inner, mut qualifiers, depth + 1)
+        },
+        .Array { of: element, count } => count > 0 && address_field_qualifiers(mut lens, element, mut qualifiers, depth + 1),
+        .Named(tag) => {
+            let strength = lens.declaration_strength(tag) ?? return false
+            if !authoritative_declaration(strength) { return false }
+            let declaration = lens.declaration_view(tag) ?? return false
+            if declaration.shape is .Alias(alias) {
+                let target = alias.clone()
+                address_field_qualifiers(mut lens, target, mut qualifiers, depth + 1)
+            } else { declaration.shape is .Struct { .. } }
+        },
+        _ => global_scalar(of),
+    }
+}
+
+priv fn checked_field_address_layout(
+    mut lens: gutted.model.Lens, tag: gutted.model.TypeId, target: gutted.types.Target,
+) -> Option<FieldAddressLayout> {
+    let records: Vec<Record> = []
+    let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
+    let defined: Map<gutted.model.TypeId, (u32, u64)> = Map.new()
+    let pending = PendingLayouts {}
+    let (root, _) = named_record(mut lens, mut aliases, tag, mut records, defined, gutted.types.Sizes { target }, mut pending)?
+    let qualifiers: Map<(u32, u64), FieldQualifiers> = Map.new()
+    for index in 0u32..records.len().to_u32() {
+        let owner = records[index].declaration?
+        if !authoritative_declaration(lens.declaration_strength(owner)?) { return .None }
+        let declaration = lens.declaration_view(owner)?.to_owned()
+        let .Struct { fields, .. } = declaration.shape else { return .None }
+        for field in fields {
+            let qualifier = FieldQualifiers {}
+            if !address_field_qualifiers(mut lens, field.of, mut qualifier) { return .None }
+            if qualifier.read_only || qualifier.is_volatile { qualifiers.insert((index, field.offset), qualifier) }
+        }
+    }
+    .Some(.{ root, records: move records, qualifiers: move qualifiers })
+}
+
+/// Descend only through the exact beginnings of scalar elements. An
+/// embedded record's start could also name the record as a whole.
+priv fn nested_field_address(layout: FieldAddressLayout, offset: i64, pointer_size: u8) -> Option<CType> {
+    if offset <= 0 || offset.to_u64() >= layout.records[layout.root].size { return .None }
+    for width in [1u8, 2, 4, 8] {
+        let .Some(path) = field_path(layout.records, layout.root, .Direct, offset, width) else { continue }
+        let index = layout.root
+        let remaining = offset.to_u64()
+        let read_only = false
+        let is_volatile = false
+        for step in path {
+            remaining -= step.offset
+            let qualifier = layout.qualifiers.lookup((index, step.offset)) ?? FieldQualifiers {}
+            read_only = read_only || qualifier.read_only || step.read_only
+            is_volatile = is_volatile || qualifier.is_volatile
+            if step.of.base is .Record(child) {
+                if step.element.is_some() { remaining %= layout.records[child].size }
+                if remaining == 0 { return .None }
+                index = child
+            } else {
+                if step.of.is_pointer() { return .None }
+                return .Some(CType { points_to_const: read_only, points_to_volatile: is_volatile,
+                    ..step.of.pointer_with_size(pointer_size) })
+            }
+        }
+    }
+    .None
+}
+
+/// Certify scalar addresses within independent, naturally laid out roots.
+/// Cache each root's checked layout, including failures.
 priv fn field_address_choices(
     mut lens: gutted.model.Lens, mut t: Typing, f: gutted.ir.Function, values: [gutted.ir.ValueId], live: [bool],
     parameters: [(gutted.ir.ValueId, CType)], signature: gutted.model.Prototype, target: gutted.types.Target,
@@ -33,7 +120,7 @@ priv fn field_address_choices(
     }
     let choices: Vec<FieldAddressChoice> = []
     if bases.is_empty() { return move choices }
-    let members: Map<(gutted.model.TypeId, i64), Option<CType>> = Map.new()
+    let layouts: Map<gutted.model.TypeId, Option<FieldAddressLayout>> = Map.new()
     let addresses: Map<gutted.ir.ValueId, FieldAddress> = Map.new()
     for id in values {
         if f.op(id) != .Add || f.width(id) != target.pointer || f.args(id).len() != 2 { continue }
@@ -46,14 +133,13 @@ priv fn field_address_choices(
         let offset = gutted.ir.signed(bits, target.pointer)
         // The start of a record is also the address of the record itself.
         if offset <= 0 { continue }
-        let member = members.lookup((tag, offset)) ?? {
-            if members.len() >= 64 { continue }
-            let checked = checked_scalar_member(mut lens, target, tag, offset.to_u64())
-            let of: Option<CType> = if checked is .Some(member) { .Some(member.pointer) } else { .None }
-            members.insert((tag, offset), of)
-            of
+        if !layouts.contains(tag) {
+            if layouts.len() == 64 { continue }
+            let checked = checked_field_address_layout(mut lens, tag, target)
+            layouts.insert(tag, move checked)
         }
-        let .Some(member) = member else { continue }
+        let .Some(.Some(layout)) = layouts.get_view(tag) else { continue }
+        let member = nested_field_address(layout, offset, target.pointer) ?? continue
         let of = CType { points_to_const: member.points_to_const || qualifier.is_const,
             points_to_volatile: member.points_to_volatile || qualifier.is_volatile, ..member }
         addresses.insert(id, FieldAddress { value: id, base, tag, offset, of })

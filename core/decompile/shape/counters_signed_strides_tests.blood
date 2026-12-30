@@ -1,0 +1,150 @@
+namespace gutted.decompile
+
+priv fn signed_index_loop_fixture(mask_bound: bool, unsigned_bound: bool = false) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x20)
+    let first = f.input(.Parameter(0), 4)
+    let size = f.input(.Parameter(1), 4)
+    let port = f.input(.Parameter(2), 8)
+    let stop = f.input(.Parameter(3), 4)
+    let mask = f.literal(4, 0xffff_fff8, f.one_origin(0x20))
+    let three = f.literal(8, 3, f.one_origin(0x24))
+    let eight = f.literal(8, 8, gutted.ir.NOWHERE)
+    let bounded = if mask_bound { f.push(.And, 4, [size, mask], 0, f.one_origin(0x20)) } else { size }
+    let limit = f.push(if unsigned_bound { .ZeroExtend } else { .SignExtend }, 8, [bounded], 0, f.one_origin(0x28))
+    let initial = f.push(.SignExtend, 8, [first], 0, f.one_origin(0x2c))
+    let counter = f.push(.Phi, 8, [], 0, f.one_origin(0x2c))
+    let next = f.push(.Add, 8, [counter, three], 0, f.one_origin(0x30))
+    let done = f.push(.SignedLessEqual, 1, [limit, counter], 0, f.one_origin(0x34))
+    let other = f.push(.SignExtend, 8, [stop], 0, gutted.ir.NOWHERE)
+    let early = f.push(.Eq, 1, [counter, other], 0, f.one_origin(0x38))
+    let offset = f.push(.Mul, 8, [counter, eight], 0, f.one_origin(0x3c))
+    let address = f.push(.Add, 8, [port, offset], 0, f.one_origin(0x3c))
+    let store = f.push(.Store, 0, [address, counter], 0, f.one_origin(0x3c))
+    f.mark_volatile(store)
+
+    let head = gutted.ir.BlockId { index: 1 }
+    let body = gutted.ir.BlockId { index: 2 }
+    let latch = gutted.ir.BlockId { index: 3 }
+    let exit = gutted.ir.BlockId { index: 4 }
+    f.set_args(counter, [next, initial])
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: [latch, gutted.ir.ENTRY], phis: [counter], end: .Branch { condition: done, yes: exit, no: body } })
+    f.blocks.push(.{ before: [head], effects: [store], end: .Branch { condition: early, yes: exit, no: latch } })
+    f.blocks.push(.{ before: [body], end: .Jump(head) })
+    f.blocks.push(.{ before: [head, body], end: .Return { value: .Some(counter) } })
+    f
+}
+
+test "signed strided indices preserve negative values, early exits and the last update" {
+    let rules = gutted.ir.Rules.none()
+    let original = signed_index_loop_fixture(true)
+    let b = gutted.ir.Builder.adopt(original.clone(), rules)
+    count_with_ints(mut b)
+    let narrowed = move b.f
+    let reduced = narrowed.simplify(rules)
+    assert original.faults() == [] && reduced.faults() == []
+    assert reduced.blocks.any({ block => block.phis.any({ phi => reduced.width(phi) == 4 }) })
+    let (live, _) = reduced.live_values(reduced.order())
+    assert live.any({ id => reduced.op(id) == .Add && reduced.width(id) == 4 && reduced.constant(reduced.arg(id, 1)) == .Some(3) &&
+        reduced.first_address(reduced.values[id.index].origin) == .Some(0x30) })
+
+    let minus_four = std.u64.MAX - 3
+    let minus_one = std.u64.MAX
+    let runs: Vec<(u64, u64, u64, Vec<(u64, u64)>)> = [
+        (0xffff_fffcu64, 3u64, 2u64, [(0x3fe0u64, minus_four), (0x3ff8u64, minus_one)]),
+        (0xffff_fffcu64, 0xffff_ffffu64, minus_one, [(0x3fe0u64, minus_four), (0x3ff8u64, minus_one)]),
+        (5u64, 0u64, 5u64, []),
+    ]
+    for (from, stop, returned, trace) in runs {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        before.trace_limit = 8
+        after.trace_limit = 8
+        assert original.run([from, 7, 0x4000, stop], mut before, 16) == .Returned(.Some(returned))
+        assert reduced.run([from, 7, 0x4000, stop], mut after, 16) == .Returned(.Some(returned))
+        assert before.trace == after.trace && [(event.address, event.value.low) for event in after.trace] == trace
+        assert after.trace.all({ event => event.op == .Store && event.width == 8 && event.access == .Volatile })
+    }
+}
+
+test "signed strided indices retain a wide update that can cross the signed maximum" {
+    let rules = gutted.ir.Rules.none()
+    for zero_extended in [false, true] {
+        let original = signed_index_loop_fixture(zero_extended, zero_extended)
+        let b = gutted.ir.Builder.adopt(original.clone(), rules)
+        count_with_ints(mut b)
+        assert original.faults() == [] && b.f.faults() == [] && original.blocks == b.f.blocks
+        let (from, limit, returned) = if zero_extended { (0x7fff_fffdu64, 0x8000_0000u64, 0x8000_0000u64) }
+            else { (0x7fff_fffeu64, 0x7fff_ffffu64, 0x8000_0001u64) }
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        before.trace_limit = 4
+        after.trace_limit = 4
+        assert original.run([from, limit, 0x4000, 0], mut before, 8) == .Returned(.Some(returned))
+        assert b.f.run([from, limit, 0x4000, 0], mut after, 8) == .Returned(.Some(returned))
+        assert before.trace == after.trace && [event.value.low for event in after.trace] == [from]
+    }
+}
+
+test "signed strided indices recover a bounded x86 indexed loop in C" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let bytes: Vec<u8> = [
+            0x31, 0xc0,                     // xor eax,eax
+            0x83, 0xe7, 0xf8,               // and edi,-8
+            0x48, 0x63, 0xd7,               // movsxd rdx,edi
+            0x48, 0x39, 0xd0, 0x7d, 0x09,   // head: cmp rax,rdx; jge done
+            0x89, 0x04, 0x86,               // mov [rsi+rax*4],eax
+            0x48, 0x83, 0xc0, 3,            // add rax,3
+            0xeb, 0xf2, 0xc3,               // jmp head; done: ret
+        ]
+        let size = bytes.len()
+        let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+        says(mut program, "file", 0x1000, [
+            .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(at(0x1000)),
+        ])
+        let word = gutted.model.Type.Integer { signed: true, size: 4 }
+        says(mut program, "person", 0x1000, [
+            .Prototype { at: at(0x1000), prototype: .{ result: .Integer { signed: true, size: 8 }, parameters: [
+                .{ name: "limit", of: word.clone() }, .{ name: "items", of: .Pointer(.Volatile(move word)) },
+            ] } },
+        ])
+        for stage in [IrStage.Lift, .Counters] {
+            let issues: Vec<Trouble> = []
+            let lens = gutted.model.Lens.new(program)
+            let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults() == []
+            if stage is .Counters {
+                assert f.blocks.any({ block => block.phis.any({ phi => f.width(phi) == 4 }) })
+                assert f.blocks.any({ block => block.end is .Branch { condition, .. } &&
+                    (f.op(condition) is .SignedLess | .SignedLessEqual) && f.width(f.arg(condition, 0)) == 4 })
+            }
+            let runs: Vec<(u64, u64, Vec<(u64, u64)>)> = [
+                (0xffff_ffffu64, 0u64, []), (7u64, 0u64, []),
+                (15u64, 9u64, [(0x4000u64, 0u64), (0x400cu64, 3u64), (0x4018u64, 6u64)]),
+            ]
+            for (bound, returned, stores) in runs {
+                let inputs: Vec<u64> = [match input {
+                    .Parameter(0) => bound, .Parameter(1) => 0x4000u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => bound,
+                    .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                    .StackPointer => 0x8000u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(returned))
+                assert [(event.address, event.value.low) for event in world.trace if event.op is .Store] == stores
+            }
+        }
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        assert source.text.text.contains("for (") || source.text.text.contains("while (")
+        assert source.text.text.contains(" < ") || source.text.text.contains(" >= ") ||
+            source.text.text.contains(" > ") || source.text.text.contains(" <= ")
+        assert source.text.text.contains(" + 3") || source.text.text.contains(" += 3")
+    }
+}
