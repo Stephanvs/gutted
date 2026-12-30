@@ -118,7 +118,8 @@ priv fn unused_leaf_signature(
 priv fn x64_unused_parameters(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64, count: u64, rendered: [u64] = [], pristine: bool = false,
 ) -> Option<UnusedLeafParameters> {
-    let (parameters, _) = x64_register_leaf(d, mut lens, address, count, rendered, pristine)?
+    let (parameters, _) = x64_register_leaf_body(d.processor, d.convention, mut lens, address, count, rendered, pristine,
+        MOST_UNUSED_LEAF_INSTRUCTIONS, .None, true)?
     .Some(move parameters)
 }
 
@@ -133,6 +134,7 @@ priv fn x64_register_leaf(
 priv fn x64_register_leaf_body(
     p: gutted.processors.Processor, abi: Convention, mut lens: gutted.model.Lens, address: u64, count: u64,
     rendered: [u64], pristine: bool, maximum: u64, complement_width: Option<u8> = .None,
+    allow_private_saves: bool = false,
 ) -> Option<(UnusedLeafParameters, gutted.ir.Function)> {
     if rendered.len() > maximum { return .None }
     let start = gutted.model.Address.new(address)
@@ -147,6 +149,11 @@ priv fn x64_register_leaf_body(
     let next = address
     let unused = Vec.filled(count, true)
     let spaces = p.spaces()
+    let private_saves = allow_private_saves && abi.shared_slots && abi.name == "__fastcall" && complement_width.is_none()
+    let saved: Vec<u64> = []
+    let saw_body = false
+    let restoring = false
+    let writes_result = false
     // Machine encoding numbers in ABI position order. Windows uses the four
     // shared integer/FP positions, and the bound signature above admits GPRs only.
     let argument_numbers: Vec<u8> = if abi.shared_slots { [1, 2, 8, 9] } else { [7, 6, 2, 1, 8, 9] }
@@ -165,6 +172,18 @@ priv fn x64_register_leaf_body(
                 listing.code.ops[ins.end - 1].opcode != .Return { return .None }
         } else {
             if ins.next != .Some(next) { return .None }
+            if private_saves && x64_unused_save(p, abi, spaces, listing.code, ins.first, ins.end, bytes[..ins.length]) is .Some((register, push)) {
+                if push {
+                    if saw_body || saved.contains(register) { return .None }
+                    saved.push(register)
+                } else {
+                    if !saw_body || saved.try_pop() != .Some(register) { return .None }
+                    restoring = true
+                }
+                continue
+            }
+            if restoring { return .None }
+            saw_body = true
             if complement_width is .Some(width) {
                 if !x64_inline_complement_instruction(bytes[..ins.length], i, width) { return .None }
             } else if !x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused) { return .None }
@@ -178,7 +197,12 @@ priv fn x64_register_leaf_body(
             if op.output is .Some(output) {
                 if !unused_leaf_varnode(spaces, abi, output) { return .None }
                 if complement && output.space == abi.registers && (output.offset != abi.result || !(output.size is 4 | 8)) { return .None }
-                if !terminal && output.space == abi.registers && abi.kept.any({ saved => unused_parameter_overlap(output, saved) }) { return .None }
+                if !terminal && output.space == abi.registers {
+                    for kept in abi.kept {
+                        if unused_parameter_overlap(output, kept) && !saved.contains(kept) { return .None }
+                    }
+                    if output.offset == abi.result && output.size >= bound.width.to_u32() { writes_result = true }
+                }
             } else if !terminal { return .None }
             for input in listing.code.inputs(op) {
                 if !unused_leaf_varnode(spaces, abi, input) { return .None }
@@ -190,7 +214,8 @@ priv fn x64_register_leaf_body(
             }
         }
     }
-    if !unused_leaf_executable(mut lens, p, start, next - address, start, pristine) { return .None }
+    if !saved.is_empty() || restoring && !writes_result ||
+        !unused_leaf_executable(mut lens, p, start, next - address, start, pristine || restoring) { return .None }
 
     let widths = [item.1 for item in bound.arguments]
     let issues: Vec<Trouble> = []
@@ -198,7 +223,49 @@ priv fn x64_register_leaf_body(
     if lens.was_limited() || !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() ||
         !exits.is_empty() || order.len() != 2 || !(leaf.f.blocks[order[1].index].end is .Return { .. }) ||
         !leaf.f.faults().is_empty() { return .None }
+    if restoring && (!leaf.f.unmodeled.is_empty() || !(leaf.f.blocks[order[1].index].end is .Return { value: .Some(_) })) { return .None }
     .Some((UnusedLeafParameters { unused: move unused, widths: move widths }, move leaf.f))
+}
+
+/// A canonical full-register push/pop must use only the private RSP slot.
+priv fn x64_unused_save(
+    p: gutted.processors.Processor, abi: Convention, spaces: [gutted.pcode.Space], code: gutted.pcode.Code,
+    first: u32, end: u32, bytes: [u8],
+) -> Option<(u64, bool)> {
+    if !(bytes.len == 1 || bytes.len == 2 && bytes[0] == 0x41) { return .None }
+    let opcode = bytes[bytes.len - 1]
+    if opcode < 0x50 || opcode > 0x5f { return .None }
+    let push = opcode < 0x58
+    let names = ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
+    let number = (opcode & 7).to_u64() + if bytes.len == 2 { 8 } else { 0 }
+    let register = p.register_named(names[number])?
+    if register.space != abi.registers || register.size != 8 || register.offset == abi.stack_pointer || register.offset == abi.result ||
+        !(abi.arguments.contains(register.offset) || abi.kept.contains(register.offset)) { return .None }
+    let sp = gutted.pcode.Varnode { space: abi.registers, offset: abi.stack_pointer, size: 8 }
+    let word = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 8, size: 8 }
+    let memory = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: spaces[p.code_space().index].code, size: 8 }
+    if end - first != (if push { 3u32 } else { 4u32 }) { return .None }
+    let first_copy = code.ops[first]
+    let temporary = first_copy.output?
+    if first_copy.opcode != .Copy || temporary.size != 8 || temporary.space.index >= spaces.len() ||
+        spaces[temporary.space.index].kind != .Unique { return .None }
+    if push {
+        let adjust = code.ops[first + 1]
+        let store = code.ops[first + 2]
+        if code.inputs(first_copy) != [register] || adjust.opcode != .IntSub || adjust.output != .Some(sp) ||
+            code.inputs(adjust) != [sp, word] || store.opcode != .Store || store.output.is_some() ||
+            code.inputs(store) != [memory, sp, temporary] { return .None }
+    } else {
+        let load = code.ops[first + 1]
+        let adjust = code.ops[first + 2]
+        let restore = code.ops[first + 3]
+        let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 8 }
+        if code.inputs(first_copy) != [zero] || load.opcode != .Load || load.output != .Some(temporary) ||
+            code.inputs(load) != [memory, sp] || adjust.opcode != .IntAdd || adjust.output != .Some(sp) ||
+            code.inputs(adjust) != [sp, word] || restore.opcode != .Copy || restore.output != .Some(register) ||
+            code.inputs(restore) != [temporary] { return .None }
+    }
+    .Some((register.offset, push))
 }
 
 priv fn arm64_unused_abi(d: Decompiler) -> bool {

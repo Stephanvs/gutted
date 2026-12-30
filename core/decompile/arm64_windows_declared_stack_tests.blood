@@ -3,6 +3,7 @@ namespace gutted.decompile
 @derive(Copy, Eq)
 priv enum WindowsDeclaredSpill {
     Complete, Weak, Missing, Unsupported, WordPair, MissingPairHigh, SlicedFloat, OverlayDouble, SlicedFloatGap,
+    PrivateFirst, AliasedLast,
 }
 
 priv const WINDOWS_DECLARED_ENTRY: u64 = 0x1000
@@ -37,9 +38,12 @@ priv fn windows_declared_code(form: WindowsDeclaredSpill) -> Vec<u8> {
         bytes.append_copy([0xe2, 0x07, 0x00, 0xf9]) // str x2, [sp, #8]
     } else if form == .Missing { bytes.append_copy([0xe1, 0x03, 0x00, 0xf9]) } // str x1, [sp]
     else { bytes.append_copy([0xe1, 0x0b, 0x00, 0xa9]) } // stp x1, x2, [sp]
-    let displacement = (WINDOWS_DECLARED_TARGET - (WINDOWS_DECLARED_ENTRY + bytes.len() + 4)) / 4
+    if form == .AliasedLast { bytes.append_copy([0x83, 0x00, 0x00, 0xf9]) } // str x3, [x4]
+    let buffer: Vec<u8> = if form is .PrivateFirst | .AliasedLast { [0xe0, 0x23, 0x00, 0x91] } // add x0, sp, #8
+        else { [0xe0, 0x03, 0x00, 0x91] } // mov x0, sp
+    bytes.append_copy(buffer)
+    let displacement = (WINDOWS_DECLARED_TARGET - WINDOWS_DECLARED_ENTRY - bytes.len()) / 4
     bytes.append_copy([
-        0xe0, 0x03, 0x00, 0x91, // mov x0, sp
         displacement.to_u8(), 0x00, 0x00, 0x94, // bl 0x1040
         0x00, 0x04, 0x00, 0x11, // add w0, w0, #1
         0xfe, 0x0f, 0x40, 0xf9, // ldr x30, [sp, #24]
@@ -84,8 +88,9 @@ priv fn windows_declared_program(code: [u8], form: WindowsDeclaredSpill) -> gutt
     move program
 }
 
-priv fn windows_declared_machine(p: gutted.processors.Processor, code: [u8]) -> (Vec<u64>, u64)
-fails { NotFound, gutted.emulate.MemoryFull } {
+priv fn windows_declared_machine(
+    p: gutted.processors.Processor, code: [u8], gp: [u64],
+) -> (Vec<u64>, u64) fails { NotFound, gutted.emulate.MemoryFull } {
     let emu = gutted.emulate.Emulator.new(p, .{})
     let space = p.code_space()
     let slot = WINDOWS_DECLARED_SP - 32
@@ -95,7 +100,7 @@ fails { NotFound, gutted.emulate.MemoryFull } {
     emu.state.set(.{ space, offset: slot, size: 8 }, WINDOWS_DECLARED_SAVED_BITS)?
     emu.state.set(.{ space, offset: slot + 8, size: 8 }, 0x4321)?
     for i in 0u64..8 {
-        emu.state.set(p.register_named("x$i") ?? fail NotFound {}, WINDOWS_DECLARED_GP[i])?
+        emu.state.set(p.register_named("x$i") ?? fail NotFound {}, gp[i])?
         emu.state.set(p.register_named("d$i") ?? fail NotFound {}, WINDOWS_DECLARED_FP[i])?
     }
     emu.jump(p, WINDOWS_DECLARED_ENTRY)
@@ -129,7 +134,7 @@ priv fn check_windows_declared_stack(p: gutted.processors.Processor, d: Decompil
     assert [f.width(arg) for arg in args] == widths
     let forwarded = (form is .Complete | .WordPair | .SlicedFloat | .OverlayDouble) && stage == .Optimized
     assert (f.op(args[9]) != .Load) == forwarded && (f.op(args[17]) != .Load) == forwarded
-    let (machine, result) = windows_declared_machine(p, code)?
+    let (machine, result) = windows_declared_machine(p, code, WINDOWS_DECLARED_GP[..])?
     let real_bits = match form {
         .WordPair => 0x4023_1234_89ab_cdefu64,
         .MissingPairHigh => 0x3ff0_5566_89ab_cdefu64,
@@ -396,5 +401,82 @@ test "Windows ARM64 integer calls retain narrow stack reloads after alias or pad
         let p = windows_stack_edit_processor()?
         let d = windows_pair_decompiler(p)?
         for form in [WindowsDeclaredNarrow.WrongExtension, .Alias, .Padding] { check_windows_declared_narrow(p, d, form)? }
+    }
+}
+
+priv fn check_windows_declared_private_stack(
+    p: gutted.processors.Processor, d: Decompiler, form: WindowsDeclaredSpill,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let code = windows_declared_code(form)
+    let program = windows_declared_program(code, form)
+    let gp = WINDOWS_DECLARED_GP.to_vec()
+    let slot = WINDOWS_DECLARED_SP - 32
+    let alias = form == .AliasedLast
+    let instruction = WINDOWS_DECLARED_ENTRY + (if alias { 20u64 } else { 16u64 })
+    if alias { gp[4] = slot + 8 }
+    let (machine, result) = windows_declared_machine(p, code, gp)?
+    let last = if alias { gp[3] } else { gp[2] }
+    assert machine[8] == slot + 8 && machine[9] == gp[1] && machine[17] == last
+    let worker_result = last.to_u32().to_u64()
+    assert result == last.to_u32().wrapping_add(1).to_u64()
+    for stage in [IrStage.Lift, .Stack, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_DECLARED_ENTRY, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+        let index = f.values.find_index({ value => value.op == .Call }) ?? fail NotFound {}
+        let call = gutted.ir.ValueId { index: index.to_u32() }
+        assert f.calls[0].target == .Some(WINDOWS_DECLARED_TARGET) && f.args(call).len() == 18
+        assert f.calls[0].instruction == instruction
+        // Simplifying the result read can join the following ADD into the call value's origin.
+        let origins = f.addresses(f.values[call.index].source_origin())
+        assert origins == [instruction] || stage != .Lift && origins == [instruction, instruction + 4]
+        if !alias { assert (f.op(f.arg(call, 9)) != .Load) == (stage != .Lift) }
+        assert (f.op(f.arg(call, 17)) != .Load) == (!alias && stage == .Optimized)
+        let inputs = [match input {
+            .StackPointer => WINDOWS_DECLARED_SP,
+            .Register(0x40f0) => WINDOWS_DECLARED_EXIT,
+            .Register(reg) => {
+                if d.convention.arguments.find_index({ offset => offset == reg }) is .Some(i) { gp[i] }
+                else if d.convention.float_arguments.find_index({ offset => offset == reg }) is .Some(i) { WINDOWS_DECLARED_FP[i] }
+                else { 0u64 }
+            },
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.store(slot, 8, WINDOWS_DECLARED_SAVED_BITS)
+        world.store(slot + 8, 8, 0x4321)
+        let exact = world.clone()
+        world.trace_limit = 16
+        world.counted.insert(WINDOWS_DECLARED_TARGET, Vec.filled(18, 8u8))
+        let returned = f.run(inputs, mut world, 128)
+        assert world.calls.len() == 1 && world.calls[0].arguments == machine
+        assert world.load(slot + 8, 8) == last
+        let writes = [event.value.low for event in world.trace
+            if event.op == .Store && event.address == slot + 8 && event.width == 8]
+        let expected_writes: Vec<u64> = if alias { [gp[2], gp[3]] } else { [gp[2]] }
+        assert writes == expected_writes
+        assert returned == .Returned(.Some(world.calls[0].answer.to_u32().wrapping_add(1).to_u64()))
+        let answer = worker_result ^ (worker_result >> 29) ^ (worker_result >> 58)
+        exact.seed = answer.wrapping_sub(WINDOWS_DECLARED_TARGET)
+        assert f.run(inputs, mut exact, 128) == .Returned(.Some(result))
+    }
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_DECLARED_ENTRY)
+    assert source.text.text.contains("consume(")
+    if !alias { assert source.text.text.contains(", word2)") }
+}
+
+test "Windows ARM64 declared calls reuse an escaped argument after private slot promotion" {
+    provide { std.sys.SystemFs } {
+        let p = windows_stack_edit_processor()?
+        let d = windows_pair_decompiler(p)?
+        check_windows_declared_private_stack(p, d, .PrivateFirst)?
+    }
+}
+
+test "Windows ARM64 declared calls retain an escaped argument reload after an aliasing store" {
+    provide { std.sys.SystemFs } {
+        let p = windows_stack_edit_processor()?
+        let d = windows_pair_decompiler(p)?
+        check_windows_declared_private_stack(p, d, .AliasedLast)?
     }
 }

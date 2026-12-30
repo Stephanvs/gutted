@@ -1,0 +1,117 @@
+namespace gutted.decompile
+
+priv const SCALAR_COMPARE_ENTRY: u64 = 0x1000
+priv const SCALAR_COMPARE_KEY: u64 = 0xaabb_ccdd_1122_3344
+
+@derive(Copy, Eq)
+priv enum ScalarCompareCase { Exact, Padding, Volatile, InterveningStore }
+
+priv fn scalar_compare_program(equal: bool, example: ScalarCompareCase = .Exact) -> gutted.model.Program {
+    let code: Vec<u8> = [0x48, 0x8b, 0x07] // mov rax, [rdi]
+    if example == .InterveningStore {
+        let write: Vec<u8> = [0xc7, 0x06, 0, 0, 0, 0] // mov dword [rsi], 0
+        code.append_copy(write)
+    }
+    let constant: Vec<u8> = [0x48, 0xb9, 0x44, 0x33, 0x22, 0x11, 0xdd, 0xcc, 0xbb, 0xaa] // movabs rcx, key
+    code.append_copy(constant)
+    let setcc: u8 = if equal { 0x94 } else { 0x95 }
+    let ending: Vec<u8> = [0x48, 0x39, 0xc8, 0x0f, setcc, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]
+    code.append_copy(ending) // cmp rax, rcx; setcc al; movzx eax, al; ret
+
+    let size = code.len()
+    let entry = at(SCALAR_COMPARE_ENTRY)
+    let program = gutted.model.Program.new(move code, [("debug", .Debug), ("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let named = gutted.model.Type.Named(gutted.model.TypeId.of("RecordKey"))
+    let source: gutted.model.Type = if example == .Volatile { .Volatile(named.clone()) } else { .Const(named.clone()) }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "key", of: .Pointer(move source) }]
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    if example == .InterveningStore { parameters.push(.{ name: "other", of: .Pointer(word.clone()) }) }
+    let low: gutted.model.Type = if example == .Padding { .Integer { size: 1, signed: false } } else { word.clone() }
+    says(mut program, "debug", 0, [
+        .Prototype { at: entry, prototype: .{ result: word.clone(), parameters: move parameters } },
+        .Type(.{ name: "RecordKey", shape: .Struct { size: 8, fields: [
+            .{ name: "code", offset: 0, of: move low }, .{ name: "generation", offset: 4, of: word.clone() },
+        ] } }),
+    ])
+    move program
+}
+
+priv fn check_scalar_compare_machine(
+    d: Decompiler, program: gutted.model.Program, samples: [(u64, u64)], intervening: bool = false,
+) fails { NotFound } {
+    let pointer = 0x8000u64
+    for stage in [IrStage.Lift, .Optimized] {
+        let warnings: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), SCALAR_COMPARE_ENTRY, mut warnings, stage) ?? fail NotFound {}
+        assert warnings.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+        let inputs = [match input {
+            .Parameter(0) | .Parameter(1) => pointer,
+            .Register(offset) if offset == d.convention.arguments[0] => pointer,
+            .Register(offset) if intervening && offset == d.convention.arguments[1] => pointer,
+            .StackPointer => 0x9000u64, _ => 0u64,
+        } for input in f.inputs]
+        for (word, expected) in samples {
+            let world = gutted.ir.World.new()
+            world.store(pointer, 8, word)
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+            let effects = [(event.op, event.width) for event in world.trace if event.address == pointer]
+            if intervening {
+                assert effects == [(gutted.ir.Op.Load, 8u8), (.Store, 4u8)] && world.load(pointer, 4) == 0
+            } else { assert effects == [(gutted.ir.Op.Load, 8u8)] && world.load(pointer, 8) == word }
+        }
+    }
+}
+
+test "x86 split record comparison links every field and evaluates both comparisons" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for equal in [true, false] {
+            let program = scalar_compare_program(equal)
+            d.set_optimizations(.{ substitute_byte_operations: false })
+            let (wide, _) = d.source_render_for_type_edit(program, SCALAR_COMPARE_ENTRY).ok() ?? fail NotFound {}
+            assert !wide.text().text.contains("->code")
+            d.set_optimizations(.{ split_combined_fields: true, substitute_byte_operations: false })
+            let (render, warnings) = d.source_render_for_type_edit(program, SCALAR_COMPARE_ENTRY).ok() ?? fail NotFound {}
+            let compare = if equal { "==" } else { "!=" }
+            let combine = if equal { " & " } else { " | " }
+            let text = render.text().text
+            assert warnings.is_empty() && text.contains("->code $compare") && text.contains("->generation $compare") && text.contains(combine)
+            let tag = gutted.model.TypeId.of("RecordKey")
+            for name in ["code", "generation"] {
+                assert field_token(render, tag, name, SCALAR_COMPARE_ENTRY).is_some()
+            }
+            let same: u64 = if equal { 1 } else { 0 }
+            let different: u64 = if equal { 0 } else { 1 }
+            check_scalar_compare_machine(d, program, [(SCALAR_COMPARE_KEY, same),
+                (0xaabb_ccdd_1122_3345u64, different), (0xaabb_ccde_1122_3344u64, different)])?
+        }
+    }
+}
+
+test "x86 split record comparison preserves padding volatile loads and values read before an aliasing store" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for example in [ScalarCompareCase.Padding, .Volatile, .InterveningStore] {
+            let program = scalar_compare_program(true, example)
+            d.set_optimizations(.{ substitute_byte_operations: false })
+            let (wide, _) = d.source_render_for_type_edit(program, SCALAR_COMPARE_ENTRY).ok() ?? fail NotFound {}
+            d.set_optimizations(.{ split_combined_fields: true, substitute_byte_operations: false })
+            let (render, warnings) = d.source_render_for_type_edit(program, SCALAR_COMPARE_ENTRY).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && render.text() == wide.text()
+            assert !render.text().text.contains("->code") && !render.text().text.contains("->generation")
+            if example == .Padding {
+                check_scalar_compare_machine(d, program, [(SCALAR_COMPARE_KEY, 1u64), (0xaabb_ccdd_1122_3244u64, 0u64)])?
+            }
+            if example == .InterveningStore {
+                check_scalar_compare_machine(d, program, [(SCALAR_COMPARE_KEY, 1u64)], true)?
+            }
+        }
+    }
+}

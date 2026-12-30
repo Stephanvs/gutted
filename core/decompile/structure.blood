@@ -129,8 +129,8 @@ priv fn Shaper.nested_body(mut s: Shaper, flat: [StatementId]) -> Option<Vec<Sta
     .Some(s.complete_guard_exits(move body))
 }
 
-priv fn Shaper.record_decision(mut s: Shaper, decision: StructuringDecision) {
-    if s.trace_limit is .Some(limit) { record_structuring_step(mut s.trace, limit, decision) }
+priv fn Shaper.record_decision(mut s: Shaper, decision: StructuringDecision, begin: Option<u64> = .None) {
+    if s.trace_limit is .Some(limit) { record_structuring_step(mut s.trace, limit, decision, begin) }
 }
 
 /// Keep a direct transcription as a reference and as a fallback. Only the transfers differ between the two
@@ -290,6 +290,7 @@ priv fn Shaper.place_block(mut s: Shaper, block: u32, around: Around) -> Vec<Sta
 }
 
 priv fn Shaper.place_loop(mut s: Shaper, block: u32, around: Around, mut out: Vec<StatementId>, mut items: Vec<Item>) {
+    let begin = s.trace.placed.len()
     out.push(s.e.tree.state(.Label(block)))
     let behind: Vec<u32> = []
     for member in s.loops[block].clone() {
@@ -322,7 +323,7 @@ priv fn Shaper.place_loop(mut s: Shaper, block: u32, around: Around, mut out: Ve
             _ => .Unconditional,
         }
         let exit: Option<gutted.ir.BlockId> = if follow == NOWHERE_ELSE { .None } else { .Some(.{ index: follow }) }
-        s.record_decision(.Loop { head: .{ index: block }, follow: exit, condition })
+        s.record_decision(.Loop { head: .{ index: block }, follow: exit, condition }, .Some(begin))
     }
     push_items(mut items, behind, around)
 }
@@ -363,6 +364,8 @@ priv fn Shaper.choose_follow(s: Shaper, head: u32, behind: [u32]) -> u32 {
 
 /// The statements of a block and its branch. The blocks that come together behind it become items.
 priv fn Shaper.place_one(mut s: Shaper, block: u32, around: Around, mut out: Vec<StatementId>, mut items: Vec<Item>) {
+    let begin = s.trace.placed.len()
+    if s.trace_limit is .Some(limit) && s.trace.steps.len() < limit { s.trace.placed.push(block) }
     out.append_copy(s.plain[block].body)
     let joins: Vec<u32> = []
     let layout = s.switch_layout(block)
@@ -393,13 +396,13 @@ priv fn Shaper.place_one(mut s: Shaper, block: u32, around: Around, mut out: Vec
                 out.append_copy(if is_swapped { s.branch(check, move second, move first) } else { s.branch(check, move first, move second) })
             }
             if s.trace_limit.is_some() && first_statement < out.len() && s.e.tree.statements[out[first_statement].index] is .If { .. } {
-                s.record_decision(.If { block: .{ index: block }, yes, no })
+                s.record_decision(.If { block: .{ index: block }, yes, no }, .Some(begin))
             }
         },
         .Switch { table, other, .. } => {
             let .Some(on) = s.plain[block].check else { return }
             out.push(s.switch_statement(block, on, other.index, layout, next))
-            s.record_decision(.Switch { block: .{ index: block }, table, other })
+            s.record_decision(.Switch { block: .{ index: block }, table, other }, .Some(begin))
         },
         .Return { .. } | .Stop => {},
     }
@@ -442,12 +445,14 @@ priv fn Shaper.switch_layout(s: Shaper, block: u32) -> SwitchLayout {
     let forwarded = [s.switch_forward(block, entry, other) for entry in entries]
     let routes = [(entries[i].index, if forwarded[i] is .Some((to, _)) { to } else { entries[i].index }) for i in 0..entries.len()]
     let arms = s.switch_arms(block, other.index, routes)
+    arms = s.switch_fallthrough_order(block, other.index, arms, routes)
     let next: Map<u32, u32> = Map.new()
     for i in 0..arms.len().saturating_sub(1) { next.insert(arms[i], arms[i + 1]) }
     // Both arms must be adjacent so the new case really represents fallthrough.
     if forwarded.any({ edge => edge is .Some((to, from)) && next.lookup(from) != .Some(to) }) {
         routes = [(entry.index, entry.index) for entry in entries]
         arms = s.switch_arms(block, other.index, routes)
+        arms = s.switch_fallthrough_order(block, other.index, arms, routes)
     }
     if s.switch_default_predecessor(block, other) is .Some(from) {
         let ordered: Vec<u32> = []
@@ -486,6 +491,42 @@ priv fn Shaper.switch_arms(s: Shaper, block: u32, other: u32, routes: [(u32, u32
     for (_, at) in routes { if s.switch_case_site(block, at, at != other) && seen.insert(at) { arms.push(at) } }
     s.sort_blocks(mut arms)
     arms
+}
+
+/// Put each fallthrough chain together, anchored at its first case in code
+/// order. A destination must have only the dispatch route and one fallthrough.
+priv fn Shaper.switch_fallthrough_order(
+    s: Shaper, block: u32, other: u32, arms: [u32], routes: [(u32, u32)],
+) -> Vec<u32> {
+    let placed: Set<u32> = Set.new()
+    for arm in arms { let _ = placed.insert(arm) }
+    let next: Map<u32, u32> = Map.new()
+    let tails: Set<u32> = Set.new()
+    let f = s.e.plan.f
+    for (entry, arm) in routes {
+        if arm == other || !placed.contains(arm) { continue }
+        let target = f.blocks[arm]
+        let dispatch = if entry == arm { block } else { entry }
+        if target.before.len() != 2 || entry == arm && !target.phis.is_empty() { continue }
+        let from = if target.before[0].index == dispatch { target.before[1].index }
+            else if target.before[1].index == dispatch { target.before[0].index }
+            else { continue }
+        if !placed.contains(from) || s.e.plan.place[from] >= s.e.plan.place[arm] { continue }
+        if f.blocks[from].end != .Jump(.{ index: arm }) { continue }
+        next.insert(from, arm)
+        let _ = tails.insert(arm)
+    }
+    if tails.is_empty() { return arms.to_vec() }
+    let order: Vec<u32> = []
+    for first in arms {
+        if tails.contains(first) { continue }
+        let arm = first
+        for _ in 0..arms.len() {
+            order.push(arm)
+            arm = next.lookup(arm) ?? break
+        }
+    }
+    move order
 }
 
 priv fn Shaper.switch_statement(
@@ -974,14 +1015,21 @@ priv fn Shaper.join_case_break(mut s: Shaper, used: Set<u32>, move body: Vec<Sta
     let end = body.len() - 1
     if !(s.e.tree.statements[body[end].index] is .Break) { return body }
     let at = 0u64
-    while at + 1 < end && s.e.tree.statements[body[at].index] is .Assign { .. } | .Do(_) | .Label(_) { at += 1 }
+    let remaining = GUARD_JOIN_LIMIT
+    while at + 1 < end {
+        let statement = s.e.tree.statements[body[at].index]
+        if statement is .If { yes, no, .. } && no.is_empty() && !yes.is_empty() &&
+            s.e.tree.statements[yes[yes.len() - 1].index] is .Break { break }
+        // Earlier local tests can return before either path to the break.
+        if !(statement is .Assign { .. } | .Do(_) | .Label(_)) &&
+            !s.guard_work_is_local(body[at..at + 1], used, mut remaining, true) { return body }
+        at += 1
+    }
     if at + 1 == end { return body }
-    let .If { condition, yes, no } = s.e.tree.statements[body[at].index] else { return body }
-    if !no.is_empty() || yes.is_empty() || !(s.e.tree.statements[yes[yes.len() - 1].index] is .Break) { return body }
+    let .If { condition, yes, .. } = s.e.tree.statements[body[at].index] else { return body }
 
     let first = yes[..yes.len() - 1]
     let second = body[at + 1..end]
-    let remaining = GUARD_JOIN_LIMIT
     if !s.guard_work_is_local(first, used, mut remaining, true) || !s.guard_work_is_local(second, used, mut remaining, true) { return body }
 
     let taken = first.to_vec()

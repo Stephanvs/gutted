@@ -2,7 +2,7 @@ namespace gutted.decompile
 
 /// Independent register banks leave the original interleaving ambiguous.
 /// A wrapper can use the fixed call's order for unchanged inputs. A BL
-/// wrapper may supply constants or widen integer inputs when the entry
+/// wrapper may supply constants or convert scalar inputs when the entry
 /// allocation of the remaining arguments is still exact.
 priv fn elf_arm64_forwarded_mixed_inputs(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Option<InputLayout> {
     if f.calls.len() != 1 || !f.unmodeled.is_empty() || !f.faults().is_empty() { return .None }
@@ -30,14 +30,17 @@ priv fn elf_arm64_forwarded_mixed_inputs(mut lens: gutted.model.Lens, f: gutted.
     if f.width(call) != bound.width { return .None }
     let projects_result = !site.is_jump && !bound.floating_result && known.result is .Integer { .. }
     let returns = false
+    let projection: Option<gutted.ir.ValueId> = .None
     for block in order {
         let body = f.blocks[block.index]
-        if !body.effects.is_empty() && body.effects != [call] { return .None }
         match body.end {
             .Jump(_) => {},
             .Return { value: .None } if bound.width == 0 => returns = true,
             .Return { value: .Some(id) } if bound.width != 0 => {
-                if f.settled(id) != call && !(projects_result && elf_arm64_projected_call_result(f, id, call)) { return .None }
+                if f.settled(id) != call {
+                    if !projects_result || projection.is_some() { return .None }
+                    projection = .Some(id)
+                }
                 returns = true
             },
             _ => return .None,
@@ -48,8 +51,10 @@ priv fn elf_arm64_forwarded_mixed_inputs(mut lens: gutted.model.Lens, f: gutted.
     let args = f.args(call)
     if args.len() != bound.arguments.len() { return .None }
     let layout = InputLayout {}
-    let forwarded: Vec<(u64, Option<bool>)> = []
-    let widened = false
+    let forwarded: Vec<(u64, u8, Option<bool>)> = []
+    let converted = false
+    let floating_conversions: Set<gutted.ir.ValueId> = Set.new()
+    let forwarded_integers: Set<gutted.ir.ValueId> = Set.new()
     let seen: Vec<gutted.ir.Input> = []
     for i in 0..args.len() {
         let (place, width) = bound.arguments[i]
@@ -62,16 +67,24 @@ priv fn elf_arm64_forwarded_mixed_inputs(mut lens: gutted.model.Lens, f: gutted.
             elf_arm64_exact_forwarded_type(mut lens, f.address, site, i, of)
         if !(width is 4 | 8 || narrow) || f.width(arg) != width { return .None }
         if !site.is_jump && f.op(arg) == .Constant { continue }
+        let floating = half || scalar_float(of).is_some()
         let input = arg
         let signed: Option<bool> = .None
         if f.op(arg) != .Input {
             let op = f.op(arg)
-            if site.is_jump || width != 8 || !(of is .Integer { size: 8, .. }) || !(op is .SignExtend | .ZeroExtend) ||
+            if site.is_jump || !(op is .SignExtend | .ZeroExtend | .FloatFromFloat) ||
                 !elf_arm64_exact_forwarded_type(mut lens, f.address, site, i, of) { return .None }
             input = f.settled(f.arg(arg, 0))
-            if f.op(input) != .Input || f.width(input) != 4 { return .None }
-            signed = .Some(op == .SignExtend)
-            widened = true
+            if f.op(input) != .Input { return .None }
+            let from = f.width(input)
+            if op == .FloatFromFloat {
+                if !floating || !(from is 4 | 8) || !(width is 4 | 8) || from == width { return .None }
+                let _ = floating_conversions.insert(arg)
+            } else {
+                if from != 4 || width != 8 || !(of is .Integer { size: 8, .. }) { return .None }
+                signed = .Some(op == .SignExtend)
+            }
+            converted = true
         }
         let incoming = f.inputs[f.values[input.index].number]
         if incoming != place {
@@ -86,18 +99,35 @@ priv fn elf_arm64_forwarded_mixed_inputs(mut lens: gutted.model.Lens, f: gutted.
         }
         // Keep the callee's interleaving and consume each incoming bank in ABI order.
         layout.places.push(place)
-        forwarded.push((i, signed))
-        if half || scalar_float(of).is_some() { let _ = layout.floating.insert(arg) }
+        forwarded.push((i, f.width(input), signed))
+        if floating { let _ = layout.floating.insert(input) }
+        if projection.is_some() && of is .Integer { .. } { let _ = forwarded_integers.insert(input) }
     }
     if layout.floating.is_empty() || layout.floating.len() == forwarded.len() || lens.was_limited() { return .None }
-    if widened || forwarded.len() != args.len() {
+
+    // Only jumps and a return are reachable. Each conversion must occur on
+    // this path before the call and supply an actual argument.
+    let before_call = true
+    for block in order {
+        for effect in f.blocks[block.index].effects {
+            if effect == call { before_call = false }
+            else {
+                if !before_call || !floating_conversions.contains(effect) { return .None }
+                let _ = floating_conversions.remove(effect)
+            }
+        }
+    }
+    if before_call || !floating_conversions.is_empty() { return .None }
+
+    if converted || forwarded.len() != args.len() {
         // Rebind after dropping constants and using the widths before casts.
         // Each live input must keep its exact bank index or stack offset.
         let parameters: Vec<gutted.model.Parameter> = []
         for at in 0..forwarded.len() {
-            let (i, sign) = forwarded[at]
+            let (i, width, sign) = forwarded[at]
             let parameter = known.parameters[i].clone()
-            if sign is .Some(signed) { parameter.of = .Integer { size: 4, signed } }
+            if sign is .Some(signed) { parameter.of = .Integer { size: width, signed } }
+            else if width != bound.arguments[i].1 { parameter.of = .Float(width) }
             parameters.push(move parameter)
         }
         let wrapper = gutted.model.Prototype {
@@ -105,19 +135,20 @@ priv fn elf_arm64_forwarded_mixed_inputs(mut lens: gutted.model.Lens, f: gutted.
         }
         let entry = bind_signature(abi, wrapper).ok()?
         for i in 0..forwarded.len() {
-            let (at, sign) = forwarded[i]
-            let (place, width) = bound.arguments[at]
-            let incoming_width = if sign.is_some() { 4u8 } else { width }
-            if entry.arguments[i] != (place, incoming_width) { return .None }
+            let (at, width, _) = forwarded[i]
+            if entry.arguments[i] != (bound.arguments[at].0, width) { return .None }
         }
     }
+    if projection is .Some(result) && !elf_arm64_projected_call_result(f, result, call, forwarded_integers) { return .None }
     if moves && !elf_arm64_tail_register_moves(mut lens, f, site, target) { return .None }
     .Some(move layout)
 }
 
-/// A scalar projection can normalize the result of BL without introducing
-/// another input or effect. Stop at the call without inspecting its operands.
-priv fn elf_arm64_projected_call_result(f: gutted.ir.Function, result: gutted.ir.ValueId, call: gutted.ir.ValueId) -> bool {
+/// A scalar projection can also reuse an integer input already proved by the
+/// call arguments. Match the exact input value, including its width.
+priv fn elf_arm64_projected_call_result(
+    f: gutted.ir.Function, result: gutted.ir.ValueId, call: gutted.ir.ValueId, forwarded_integers: Set<gutted.ir.ValueId>,
+) -> bool {
     let open: Vec<gutted.ir.ValueId> = [result]
     let seen: Set<gutted.ir.ValueId> = Set.new()
     let depends_on_call = false
@@ -127,7 +158,7 @@ priv fn elf_arm64_projected_call_result(f: gutted.ir.Function, result: gutted.ir
         if !seen.insert(value) { continue }
         if seen.len() > 16 || !(f.width(value) is 1 | 2 | 4 | 8) { return false }
         let op = f.op(value)
-        if op == .Constant { continue }
+        if op == .Constant || op == .Input && forwarded_integers.contains(value) { continue }
         if !(op.compares() || op is .ZeroExtend | .SignExtend | .Truncate | .Select | .Add | .Sub | .And | .Or | .Xor) { return false }
         for arg in f.args(value) { open.push(arg) }
     }

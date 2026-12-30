@@ -1,0 +1,142 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+pub enum SourceLocalReferenceKind { Read, Write, ReadWrite, Address }
+
+@derive(Eq)
+pub struct SourceLocalReference {
+    pub kind: SourceLocalReferenceKind
+    /// The local's name token in this render.
+    pub bytes: SourceWindow
+    /// Origins of the recovered value. A shared address can include several instructions.
+    pub instructions: Vec<gutted.model.Address>
+}
+
+pub struct SourceLocalReferences {
+    pub render: SourceRenderId
+    pub local: gutted.model.Local
+    pub occurrences: Vec<SourceLocalReference>
+    pub incomplete: bool
+    pub truncated: bool
+}
+
+priv const MOST_LOCAL_REFERENCES: u64 = 4096
+
+/// Find ordinary references to a selected scalar local in source order.
+/// Unclassified occurrences set incomplete. An empty instruction list means the
+/// classified name has no proven decoded origin. Uninitialized declarations
+/// and parameter declarations introduce names without adding a reference.
+pub fn SourceRender.local_references(
+    render: SourceRender, selected: SourceLocalSelection, limit: u64 = MOST_LOCAL_REFERENCES,
+) -> Option<SourceLocalReferences> fails { SourceSelectionError } {
+    let location = render.local_location(selected)? ?? return .None
+    let tree = render.presentation.tree
+    let variable = tree.variables[selected.variable.index]
+    let of = variable.of
+    if variable.count.is_some() || !(of.is_pointer() || scalar_type(of, of.size(), true)) ||
+        render.f.instructions.len() > 65_536 { return .None }
+    let decoded: Set<u64> = Set.new()
+    for instruction in render.f.instructions { let _ = decoded.insert(instruction) }
+    let remaining = 1_000_000u64
+    let maximum = std.num.min(limit, MOST_LOCAL_REFERENCES)
+    let text = render.text()
+    let marks = render.output.blank_line_sites.view_of()
+    let occurrences: Vec<SourceLocalReference> = []
+    let incomplete = false
+    let truncated = false
+    let next_address = 0u64
+    let found_declaration = false
+    for i in 0..text.spans.len() {
+        let span = text.spans[i]
+        if span.ink != .Name || span.about != .Some(.LocalName(location.local)) { continue }
+        while next_address < location.addresses.len() && location.addresses[next_address].bytes.to < span.to { next_address += 1 }
+        let bytes = SourceWindow { from: span.from, to: span.to }
+        if next_address < location.addresses.len() && location.addresses[next_address].bytes.to == span.to &&
+            location.addresses[next_address].bytes.from < span.from {
+            if occurrences.len() == maximum { truncated = true; break }
+            let instructions = location.addresses[next_address].instructions.clone()
+            occurrences.push(.{ kind: .Address, bytes, instructions: move instructions })
+            continue
+        }
+
+        let kind: Option<SourceLocalReferenceKind> = .None
+        let origin = gutted.ir.NOWHERE
+        let index = marks.partition_point { mark => mark.bytes.to <= span.from }
+        if index < marks.len() && marks[index].bytes.from <= span.from && span.to <= marks[index].bytes.to {
+            let mark = marks[index]
+            match tree.statements[mark.statement.index] {
+                .Assign { to, .. } if mark.bytes.from == span.from && i + 1 < text.spans.len() &&
+                    text.spans[i + 1].to <= mark.bytes.to &&
+                    tree.expressions[to.index].form is .Variable(target) && target == selected.variable => {
+                    kind = local_reference_assignment(text, text.spans[i + 1])
+                    origin = tree.expressions[to.index].origin
+                },
+                .Declare { variable: declared, value } if declared == selected.variable && !found_declaration => {
+                    found_declaration = true
+                    let initial = value ?? continue
+                    kind = .Some(.Write)
+                    origin = local_reference_initial_store(render, location.local, initial, mut remaining)?
+                },
+                .Return(.Some(value)) if tree.expressions[value.index].form is .Variable(result) && result == selected.variable => {
+                    kind = .Some(.Read)
+                    origin = tree.expressions[value.index].origin
+                },
+                _ => {},
+            }
+        }
+        if kind.is_none() && source_token_at(render, span.from) is .Some(token) {
+            if token.source.role == .Read {
+                kind = .Some(.Read)
+                origin = listing_token_origin(render, token)
+            } else if token.source.role == .Definition && tree.parameters.contains(selected.variable) { continue }
+        }
+        let .Some(use_kind) = kind else { incomplete = true; continue }
+        if occurrences.len() == maximum { truncated = true; break }
+        let instructions: Vec<gutted.model.Address> = []
+        if origin != gutted.ir.NOWHERE {
+            let candidates = render.f.addresses_within(origin, mut remaining)?
+            for instruction in candidates {
+                if decoded.contains(instruction) { instructions.push(gutted.model.Address.new(instruction)) }
+            }
+        }
+        if instructions.is_empty() && span.at is .Some(at) && at.space == gutted.model.Space.main() && decoded.contains(at.offset()) {
+            instructions.push(at)
+        }
+        occurrences.push(.{ kind: use_kind, bytes, instructions: move instructions })
+    }
+    .Some(.{ render: render.id(), local: location.local, occurrences: move occurrences, incomplete, truncated })
+}
+
+priv fn local_reference_assignment(text: gutted.model.Text, span: gutted.model.Span) -> Option<SourceLocalReferenceKind> {
+    if span.ink != .Punctuation { return .None }
+    match text.text[span.from..span.to] {
+        "=" => .Some(.Write),
+        "++" | "--" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "^=" | "|=" => .Some(.ReadWrite),
+        _ => .None,
+    }
+}
+
+/// A declaration name has no ordinary origin. Link a stack initializer only
+/// if its marked value reaches a unique full-width store to the same slot.
+priv fn local_reference_initial_store(
+    render: SourceRender, local: gutted.model.Local, initial: ExpressionId, mut remaining: u64,
+) -> Option<gutted.ir.OriginId> {
+    let .Some((offset, size)) = local_stack_storage(local.storage) else { return .Some(gutted.ir.NOWHERE) }
+    let .Some(initializer) = expression_source(render.presentation.tree, initial) else { return .Some(gutted.ir.NOWHERE) }
+    let f = render.f
+    if f.width(initializer.value).to_u32() != size { return .Some(gutted.ir.NOWHERE) }
+    let origin = gutted.ir.NOWHERE
+    for block in f.blocks {
+        spend_render(mut remaining, 1 + block.effects.len())?
+        for effect in block.effects {
+            if !render.live[effect.index] || f.op(effect) != .Store || f.arg(effect, 1) != initializer.value { continue }
+            let address = f.arg(effect, 0)
+            if source_stack_read_offset(f, address) != .Some(offset) { continue }
+            let store = f.values[effect.index].effect_origin
+            let evidence = f.addresses_within(store, mut remaining)?
+            if origin != gutted.ir.NOWHERE || evidence.len() != 1 { return .Some(gutted.ir.NOWHERE) }
+            origin = store
+        }
+    }
+    .Some(origin)
+}

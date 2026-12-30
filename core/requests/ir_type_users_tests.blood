@@ -1,0 +1,113 @@
+namespace gutted
+
+priv fn typed_record_consumers() -> Session needs { gutted.model.Library } fails { Refusal } {
+    let file = tiny()
+    // Three getters use identical instructions and two equally shaped records.
+    file.push_bytes(b"\x8b\x47\x04\xc3\x8b\x47\x04\xc3\x8b\x47\x04\xc3")
+    let entry = at(0x1000)
+    let edits: Vec<gutted.model.Edit> = [
+        .Say(.Region { at: entry, mapped: .{ name: ".text", access: .{ execute: true }, size: 12, file_offset: 64, file_size: 12 } }),
+        literal_test_struct("struct Readout", 8, [literal_test_field("tag", 0, 4), literal_test_field("value", 4, 4)]),
+        literal_test_struct("struct Other", 8, [literal_test_field("tag", 0, 4), literal_test_field("value", 4, 4)]),
+        .Say(.Type(.{ name: "Number", shape: .Alias(.Integer { size: 4, signed: true }) })),
+    ]
+    for i in 0u64..3 {
+        let start = at(0x1000 + 4 * i)
+        let tag = gutted.model.TypeId.of(if i == 1 { "struct Other" } else { "struct Readout" })
+        edits.push(.Say(.Function(start)))
+        edits.push(.Say(.Body { part: .{ at: start, function: start }, size: 4 }))
+        edits.push(.Say(.Prototype { at: start, prototype: .{
+            result: .Integer { signed: false, size: 4 }, parameters: [.{ name: "p", of: .Pointer(.Named(tag)) }],
+        } }))
+    }
+    let saved = Saved { journal: journal_with(edits) }
+    Session.open(move file, saved)?
+}
+
+test "IR type users distinguish equal record layouts and page past functions without matches" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = typed_record_consumers()?
+        let before = session.program.revision()
+        let tag = "struct Readout"
+        let cmd = cli.parse<Request>(["ir-type-users", "--record", tag.clone(), "--limit", "2"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(cmd))?, asker("record uses"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .IrTypeUsers(page) = reply.answer else { fail NotFound {} }
+        assert page.scanned == 2 && page.more == .Some("0x1004") && page.functions.len() == 1
+        let first = page.functions[0]
+        assert first.at == at(0x1000) && first.refusal.is_none()
+        assert first.uses.any({ item => item.role == .ResolvedType && item.type_name == "struct struct_Readout *" })
+        assert first.uses.any({ item => item.witness is .Some(fact) && fact.record == .Some(gutted.model.TypeId.of(tag)) &&
+            fact.record_name == .Some("struct Readout") && fact.kind == .CheckedMember })
+        assert reply.answer.to_text().contains("record struct Readout")
+        let detail = ir_types_answer(session, "0x1000", .None)?
+        assert detail.to_text().contains("record struct Readout")
+        let empty = session.ir_type_users(.None, .Some(tag.clone()), 1, .Some("0x1000"))?
+        assert empty.scanned == 1 && empty.more == page.more && empty.functions.is_empty()
+        let next = session.ir_type_users(.None, .Some(tag.clone()), 2, page.more)?
+        assert next.scanned == 1 && next.more.is_none() && next.functions.len() == 1 && next.functions[0].at == at(0x1008)
+        let all = session.ir_type_users(.None, .Some(tag))?
+        assert all.scanned == 3 && all.functions.len() == 2 && all.functions[0] == first && all.functions[1] == next.functions[0]
+        let other = session.ir_type_users(.None, .Some("struct Other"))?
+        assert other.functions.len() == 1 && other.functions[0].at == at(0x1004)
+        assert session.program.revision() == before
+    } }
+}
+
+test "IR type users link an imported prototype to the caller witness and separate its direct target" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let main = session.place("main")?
+        let .IrTypes(report) = ir_types_answer(session, "main", .None)? else { fail NotFound {} }
+        let source: Option<gutted.model.Address> = .None
+        let direct: Option<gutted.model.Address> = .None
+        for group in report.classes {
+            for fact in group.evidence {
+                if fact.kind == .CallArgument && fact.prototype_owner.is_some() && fact.target != fact.prototype_owner {
+                    source = fact.prototype_owner
+                    direct = fact.target
+                }
+            }
+        }
+        let owner = source ?? fail NotFound {}
+        let target = direct ?? fail NotFound {}
+        let prior = main.offset() - 1
+        let after: Option<str> = .Some(at(prior).offset_text())
+        for (address, role) in [(owner, IrTypeUseRole.Prototype), (target, .CallTarget)] {
+            let cmd = cli.parse<Request>(["ir-type-users", "$address", "--after", at(prior).offset_text(), "--limit", "1"])?
+            let answer = session.ask(cmd, asker("type dependency"))?.answer
+            let .IrTypeUsers(page) = answer else { fail NotFound {} }
+            assert page.scanned == 1 && page.address == .Some(address) && page.functions.len() == 1
+            let row = page.functions[0]
+            assert row.at == main && row.uses.any({ use => use.role == role && use.witness is .Some(fact) &&
+                fact.kind == .CallArgument && fact.prototype_owner == .Some(owner) && fact.target == .Some(target) })
+            assert answer.to_text().contains("CallArgument")
+            for item in row.uses {
+                let .IrTypes(details) = ir_types_answer(session, "main", .Some("v${item.value}"))? else { fail NotFound {} }
+                assert details.classes.len() == 1 && details.classes[0].evidence.contains(item.witness ?? fail NotFound {})
+            }
+        }
+        let miss = session.ir_type_users(.Some("0x1234"), .None, 1, after)?
+        assert miss.scanned == 1 && miss.more == .Some(main.offset_text())
+        // A nonmatch can still have diagnostics. Dropping them would make an
+        // incomplete analysis look like proof that the type has no consumers.
+        assert !report.warnings.is_empty() && miss.functions.len() == 1
+        let skipped = miss.functions[0]
+        assert skipped.at == main && skipped.uses.is_empty() && skipped.refusal.is_none() && skipped.warnings == report.warnings
+    } }
+}
+
+test "IR type user search refuses ambiguous filters unknown records invalid limits and cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = typed_record_consumers()?
+        let before = session.program.revision()
+        assert (try session.ir_type_users(.None, .None)).is_err()
+        assert (try session.ir_type_users(.Some("0x1000"), .Some("struct Readout"))).is_err()
+        for name in ["struct Missing", "Number"] { assert (try session.ir_type_users(.None, .Some(name.clone()))).is_err() }
+        for limit in [0u64, 129] { assert (try session.ir_type_users(.Some("0x1000"), .None, limit)).is_err() }
+        provide { Monitor.Stopping } {
+            assert (try session.ir_type_users(.Some("0x1000"), .None)).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert session.program.revision() == before
+    } }
+}

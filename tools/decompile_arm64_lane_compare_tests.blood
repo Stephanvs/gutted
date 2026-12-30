@@ -1,0 +1,133 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum Aarch64TestRelation { Equal, SignedGreater, SignedAtLeast, UnsignedGreater, UnsignedAtLeast, SignedLess, SignedAtMost }
+
+priv fn aarch64_lane_compare_expected(a: u64, b: u64, size: u8, relation: Aarch64TestRelation) -> u64 {
+    let bits = 8 * size.to_u64()
+    let sign = 1u64 << (bits - 1)
+    let mask = gutted.ir.mask_of(size)
+    let result = 0u64
+    for lane in 0u64..64 / bits {
+        let shift = lane * bits
+        let x = a >> shift & mask
+        let y = b >> shift & mask
+        let holds = match relation {
+            .Equal => x == y,
+            .SignedGreater => (x ^ sign) > (y ^ sign),
+            .SignedAtLeast => (x ^ sign) >= (y ^ sign),
+            .UnsignedGreater => x > y,
+            .UnsignedAtLeast => x >= y,
+            .SignedLess => (x ^ sign) < (y ^ sign),
+            .SignedAtMost => (x ^ sign) <= (y ^ sign),
+        }
+        if holds { result |= mask << shift }
+    }
+    result
+}
+
+test "AArch64 vector comparison masks preserve signed boundaries and aliased original lanes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len()
+        let arguments: [u64; 8] = [
+            0x8000_ffff_0000_7fff, 0xffff_ffff_ffff_ffff, 0x7fff_0000_8000_ff80, 0x8000_0000_0000_0000,
+            0x8000_00ff_0000_0001, 0x7fff_ffff_ffff_ffff, 0, 0,
+        ]
+        let cases: [([u8; 4], u8, bool, u64, Option<u64>, Aarch64TestRelation); 10] = [
+            ([0x00, 0x8c, 0x62, 0x6e], 2u8, true, 0u64, .Some(2u64), .Equal),
+            ([0x20, 0x34, 0xa0, 0x4e], 4u8, true, 1u64, .Some(0u64), .SignedGreater),
+            ([0x00, 0x3c, 0x62, 0x0e], 2u8, false, 0u64, .Some(2u64), .SignedAtLeast),
+            ([0x20, 0x34, 0x22, 0x2e], 1u8, false, 1u64, .Some(2u64), .UnsignedGreater),
+            ([0x00, 0x3c, 0xe0, 0x6e], 8u8, true, 0u64, .Some(0u64), .UnsignedAtLeast),
+            ([0x20, 0x98, 0xa0, 0x4e], 4u8, true, 1u64, .None, .Equal),
+            ([0x20, 0x88, 0x60, 0x0e], 2u8, false, 1u64, .None, .SignedGreater),
+            ([0x00, 0x88, 0xe0, 0x6e], 8u8, true, 0u64, .None, .SignedAtLeast),
+            ([0x20, 0xa8, 0xe0, 0x4e], 8u8, true, 1u64, .None, .SignedLess),
+            ([0x20, 0x98, 0xa0, 0x2e], 4u8, false, 1u64, .None, .SignedAtMost),
+        ]
+        for (opcode, size, full, left, right, relation) in cases {
+            for half in 0u64..2 {
+                let program = aarch64_widening_sum_fixture(opcode, half)
+                let image = gutted.tools.decompile_check.image_of(program)?
+                let machine = gutted.tools.decompile_check.Machine.new(p, d.convention.clone(), image)?
+                let rhs = if right is .Some(register) { arguments[2 * register + half] } else { 0u64 }
+                let active = full || half == 0
+                let expected = if active { aarch64_lane_compare_expected(arguments[2 * left + half], rhs, size, relation) } else { 0u64 }
+                let actual = machine.run(p, AARCH64_WIDENING_SUM_ENTRY, arguments, mut gutted.ir.World.new(), [], 8)?
+                assert actual == .Some(expected)
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && gutted.decompile.unmodeled_locations(f).is_empty()
+                    if stage == .Lift && active {
+                        let (live, _) = f.live_values(f.order())
+                        let selected = false
+                        for id in live {
+                            if !f.addresses(f.values[id.index].origin).any({ source => source == at }) { continue }
+                            assert f.op(id) != .Mul && f.op(id) != .And
+                            if f.op(id) == .Select && f.width(id) == size { selected = true }
+                        }
+                        assert selected
+                    }
+                    let inputs = aarch64_widening_sum_inputs(f, d.convention, arguments)
+                    assert f.run(inputs, mut gutted.ir.World.new(), 32) == .Returned(actual)
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 CMGT links signed lane comparisons to the instruction in ordinary C" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let opcode: [u8; 4] = [0x20, 0x34, 0xe2, 0x4e] // cmgt v0.2d,v1.2d,v2.2d
+        let at = gutted.model.Address.new(AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len())
+        for half in 0u64..2 {
+            let program = aarch64_widening_sum_fixture(opcode, half)
+            let result = d.pseudocode(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY)
+            let source = result.text.text
+            assert result.troubles.is_empty() && source.contains("return ")
+            assert result.text.spans.any({ span => span.at == .Some(at) &&
+                (source[span.from..span.to] == "<" || source[span.from..span.to] == ">") })
+        }
+    }
+}
+
+test "AArch64 vector comparison recovery leaves scalar CMGT and reserved lane sizes separate" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len()
+        let invalid = gutted.processors.Instruction.new()
+        for bytes in [[0x20u8, 0x34, 0xe2, 0x0e], [0x20u8, 0x88, 0xe0, 0x2e]] {
+            assert (try p.decode(bytes, at, p.default_context(at), mut invalid)).is_err()
+        }
+        let opcode: [u8; 4] = [0x20, 0x34, 0xe2, 0x5e] // cmgt d0,d1,d2
+        let arguments: [u64; 6] = [0, 3, 0x7fff_ffff_ffff_ffff, 0, 0x8000_0000_0000_0000, 0]
+        for (half, expected) in [(0u64, std.u64.MAX), (1u64, 0u64)] {
+            let program = aarch64_widening_sum_fixture(opcode, half)
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty()
+                if stage == .Lift && half == 0 {
+                    let (live, _) = f.live_values(f.order())
+                    let multiply = false
+                    for id in live {
+                        if f.op(id) == .Mul && f.addresses(f.values[id.index].origin).any({ source => source == at }) {
+                            multiply = true
+                        }
+                    }
+                    assert multiply
+                }
+                let inputs = aarch64_widening_sum_inputs(f, d.convention, arguments)
+                assert f.run(inputs, mut gutted.ir.World.new(), 32) == .Returned(.Some(expected))
+            }
+        }
+    }
+}

@@ -1,0 +1,121 @@
+namespace gutted.decompile
+
+priv const SCALAR_COPY_ENTRY: u64 = 0x1000
+
+@derive(Copy, Eq)
+priv enum ScalarCopyCase { Exact, Overlap, OtherBase, DifferentFields, Padding, Volatile }
+
+priv fn scalar_copy_program(example: ScalarCopyCase) -> (gutted.model.Program, u64) {
+    // mov rax, [rdi + 8], [rdi], or [rsi + 8]
+    let code: Vec<u8> = match example {
+        .Overlap => [0x48, 0x8b, 0x07],
+        .OtherBase => [0x48, 0x8b, 0x46, 8],
+        _ => [0x48, 0x8b, 0x47, 8],
+    }
+    let store = SCALAR_COPY_ENTRY + code.len()
+    let ending: Vec<u8> = if example == .Overlap { [0x48, 0x89, 0x47, 4, 0xc3] } // mov [rdi + 4], rax; ret
+        else { [0x48, 0x89, 0x07, 0xc3] } // mov [rdi], rax; ret
+    code.append_copy(ending)
+
+    let size = code.len()
+    let entry = at(SCALAR_COPY_ENTRY)
+    let program = gutted.model.Program.new(move code, [("debug", .Debug), ("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let named = gutted.model.Type.Named(gutted.model.TypeId.of("Envelope"))
+    let destination: gutted.model.Type = if example == .Volatile { .Volatile(named.clone()) } else { named.clone() }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "packet", of: .Pointer(move destination) }]
+    if example == .OtherBase { parameters.push(.{ name: "other", of: .Pointer(.Const(named.clone())) }) }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let half = gutted.model.Type.Integer { size: 2, signed: false }
+    let first: gutted.model.Type = match example {
+        .DifferentFields => half.clone(),
+        .Padding => .Integer { size: 1, signed: false },
+        _ => word.clone(),
+    }
+    let fields: Vec<gutted.model.Field> = [
+        .{ name: "saved_code", offset: 0, of: word.clone() },
+        .{ name: "saved_id", offset: 4, of: word.clone() },
+        .{ name: "current_code", offset: 8, of: move first },
+    ]
+    if example == .DifferentFields { fields.push(.{ name: "fragment", offset: 10, of: half.clone() }) }
+    fields.push(.{ name: "current_id", offset: 12, of: word.clone() })
+    says(mut program, "debug", 0, [
+        .Prototype { at: entry, prototype: .{ result: .Void, parameters: move parameters } },
+        .Type(.{ name: "Envelope", shape: .Struct { size: 16, fields: move fields } }),
+    ])
+    (move program, store)
+}
+
+priv fn check_scalar_copy_machine(d: Decompiler, program: gutted.model.Program, overlap: bool) fails { NotFound } {
+    let pointer = 0x8000u64
+    let read = if overlap { pointer } else { pointer + 8 }
+    let write = if overlap { pointer + 4 } else { pointer }
+    for stage in [IrStage.Lift, .Optimized] {
+        let warnings: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), SCALAR_COPY_ENTRY, mut warnings, stage) ?? fail NotFound {}
+        assert warnings.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+        let inputs = [match input {
+            .Parameter(0) => pointer,
+            .Register(offset) if offset == d.convention.arguments[0] => pointer,
+            .StackPointer => 0x9000u64, _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.store(pointer, 8, 0x1122_3344_5566_7788)
+        world.store(pointer + 8, 8, 0xcafe_beef_0123_4567)
+        world.trace_limit = 16
+        assert f.run(inputs, mut world, 32) is .Returned(_)
+        if overlap {
+            assert world.load(pointer, 4) == 0x5566_7788 && world.load(pointer + 4, 8) == 0x1122_3344_5566_7788
+            assert world.load(pointer + 12, 4) == 0xcafe_beef
+        } else {
+            assert world.load(pointer, 4) == 0x0123_4567 && world.load(pointer + 4, 4) == 0xcafe_beef
+            assert world.load(pointer + 8, 8) == 0xcafe_beef_0123_4567
+        }
+        let effects = [(event.op, event.address, event.width) for event in world.trace if event.address >= pointer && event.address < pointer + 16]
+        assert effects == [(gutted.ir.Op.Load, read, 8u8), (.Store, write, 8u8)]
+    }
+}
+
+test "x86 split record copy preserves exact source and destination member links" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let (program, write) = scalar_copy_program(.Exact)
+        d.set_optimizations(.{ split_combined_fields: true, substitute_byte_operations: false })
+        let (wide, _) = d.source_render_for_type_edit(program, SCALAR_COPY_ENTRY).ok() ?? fail NotFound {}
+        assert !wide.text().text.contains("->saved_code =")
+
+        d.set_optimizations(.{ split_combined_fields: true, split_combined_copies: true, substitute_byte_operations: false })
+        let (render, warnings) = d.source_render_for_type_edit(program, SCALAR_COPY_ENTRY).ok() ?? fail NotFound {}
+        let tag = gutted.model.TypeId.of("Envelope")
+        assert warnings.is_empty() && render.text().text.contains("->saved_code =") && render.text().text.contains("->saved_id =")
+        for (destination, source) in [("saved_code", "current_code"), ("saved_id", "current_id")] {
+            let from = field_token(render, tag, source, SCALAR_COPY_ENTRY) ?? fail NotFound {}
+            let to = field_token(render, tag, destination, write) ?? fail NotFound {}
+            let text = render.text().text
+            assert to.to < from.from && text[to.to..from.from].contains(" = ")
+            assert from.at == .Some(at(SCALAR_COPY_ENTRY)) && to.at == .Some(at(write))
+        }
+        check_scalar_copy_machine(d, program, false)?
+    }
+}
+
+test "x86 split record copy refuses overlap unknown alias padding and mismatched field types" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for example in [ScalarCopyCase.Overlap, .OtherBase, .DifferentFields, .Padding, .Volatile] {
+            let (program, _) = scalar_copy_program(example)
+            d.set_optimizations(.{ split_combined_fields: true, substitute_byte_operations: false })
+            let (wide, _) = d.source_render_for_type_edit(program, SCALAR_COPY_ENTRY).ok() ?? fail NotFound {}
+            d.set_optimizations(.{ split_combined_fields: true, split_combined_copies: true, substitute_byte_operations: false })
+            let (render, warnings) = d.source_render_for_type_edit(program, SCALAR_COPY_ENTRY).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && render.text() == wide.text()
+            assert !render.text().text.contains("->saved_code =") && !render.text().text.contains("->saved_id =")
+            if example == .Overlap { check_scalar_copy_machine(d, program, true)? }
+        }
+    }
+}

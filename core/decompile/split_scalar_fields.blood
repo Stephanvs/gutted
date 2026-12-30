@@ -28,11 +28,16 @@ priv fn split_scalar_span(
     if f.width(address) != t.pointer_size { return .None }
     let reach = reach_of(plan, t, address, .None)
     if reach.base != .Some(base) || !reach.indexes.is_empty() || reach.offset != access.offset { return .None }
-    let record = t.records[index]
+    let span = split_scalar_extent(t.records[index], index, base, access.offset.to_u64(), access.size)?
+    .Some((span, bits))
+}
+
+priv fn split_scalar_extent(
+    record: Record, index: u32, base: gutted.ir.ValueId, start: u64, size: u8,
+) -> Option<CombinedSpan> {
     if record.is_union() || !record.arrays.is_empty() || !record.bit_fields.is_empty() { return .None }
-    let start = access.offset.to_u64()
-    let end = start + access.size.to_u64()
-    if end > record.size { return .None }
+    if start >= record.size || size.to_u64() > record.size - start { return .None }
+    let end = start + size.to_u64()
     let begin = record.fields.find_index({ field => field.0 == start })?
     let cursor = start
     let last = start
@@ -48,7 +53,40 @@ priv fn split_scalar_span(
         count += 1
     }
     if cursor != end || count < 2 { return .None }
-    .Some((CombinedSpan { record: index, base, offset: start, first: start, last }, bits))
+    .Some(CombinedSpan { record: index, base, offset: start, first: start, last })
+}
+
+/// Match both sides of one adjacent word copy before letting either effect
+/// bypass ordinary member typing.
+priv fn split_scalar_copy_spans(
+    plan: Plan, t: Typing, index: u32, base: gutted.ir.ValueId, access: MemoryUse, load: gutted.ir.ValueId,
+) -> Option<(CombinedSpan, CombinedSpan)> {
+    let f = plan.f
+    if access.is_load || access.indexing != .Direct || access.offset < 0 ||
+        access.size != 8 || f.width(load) != access.size { return .None }
+    let source = f.arg(load, 0)
+    let target = f.arg(access.effect, 0)
+    if f.width(source) != t.pointer_size || f.width(target) != t.pointer_size { return .None }
+    let reach = reach_of(plan, t, source, .None)
+    if reach.base != .Some(base) || !reach.indexes.is_empty() || reach.offset < 0 { return .None }
+    let record = t.records[index]
+    let to = split_scalar_extent(record, index, base, access.offset.to_u64(), access.size)?
+    let from = split_scalar_extent(record, index, base, reach.offset.to_u64(), access.size)?
+    let distance = std.num.max(to.offset, from.offset) - std.num.min(to.offset, from.offset)
+    if distance < access.size.to_u64() || !direct_combined_array_address(f, target, to) ||
+        !direct_combined_array_address(f, source, from) { return .None }
+
+    let fields = record.fields.view_of()
+    let destination = fields.find_index({ field => field.0 == to.first })?
+    let origin = fields.find_index({ field => field.0 == from.first })?
+    for i in destination..fields.len() {
+        let offset = fields[i].0
+        if offset > to.last { break }
+        let other = origin + (i - destination)
+        if other >= fields.len() || fields[other].0 != from.offset + (offset - to.offset) ||
+            fields[other].1 != fields[i].1 { return .None }
+    }
+    .Some((to, from))
 }
 
 /// A naturally aligned field can straddle the two limbs when a machine
@@ -72,12 +110,8 @@ priv fn split_scalar_store(mut e: Expresser, id: gutted.ir.ValueId) -> Option<Ve
     let origin = f.values[id.index].effect_origin
     let literal_origin = f.values[stored.index].source_origin()
     let fields = e.typing.records[span.record].fields.clone()
-    let base = combined_base(mut e, span, true)?
-    let pointer_type = e.tree.type_of(base)
-    let variable = VariableId { index: e.tree.variables.len().to_u32() }
-    e.tree.variables.push(Variable { name: WAITING.clone(), of: pointer_type })
-    let local = e.tree.express(.Variable(variable), pointer_type, origin)
-    let statements: Vec<StatementId> = [e.tree.state(.Assign { to: local, value: base })]
+    let (local, capture) = split_scalar_receiver(mut e, span, origin)?
+    let statements: Vec<StatementId> = [capture]
     for (offset, of) in fields {
         if offset < span.first || offset > span.last { continue }
         let value = scalar_field_bits(bits, offset - span.offset, of.size(), size, big)
@@ -86,4 +120,104 @@ priv fn split_scalar_store(mut e: Expresser, id: gutted.ir.ValueId) -> Option<Ve
         statements.push(e.tree.state(.Assign { to: field, value: literal }))
     }
     .Some(move statements)
+}
+
+priv fn split_scalar_receiver(
+    mut e: Expresser, span: CombinedSpan, origin: gutted.ir.OriginId,
+) -> Option<(ExpressionId, StatementId)> {
+    let base = combined_base(mut e, span, true)?
+    let pointer_type = e.tree.type_of(base)
+    let variable = VariableId { index: e.tree.variables.len().to_u32() }
+    e.tree.variables.push(Variable { name: WAITING.clone(), of: pointer_type })
+    let local = e.tree.express(.Variable(variable), pointer_type, origin)
+    .Some((local, e.tree.state(.Assign { to: local, value: base })))
+}
+
+/// Both spans use the same fixed base and have no common byte.
+priv fn split_scalar_copy(
+    mut e: Expresser, store: gutted.ir.ValueId, to: CombinedSpan, from: CombinedSpan, mut out: Vec<StatementId>,
+) -> Option<()> {
+    let f = e.plan.f
+    let load = f.arg(store, 1)
+    let write = f.values[store.index].effect_origin
+    let read = f.values[load.index].effect_origin
+    let fields = e.typing.records[to.record].fields.clone()
+    let (local, capture) = split_scalar_receiver(mut e, to, read)?
+    out.push(capture)
+    for (offset, of) in fields {
+        if offset < to.first || offset > to.last { continue }
+        let value = e.tree.express(.Field { base: local, offset: from.offset + (offset - to.offset) }, of, read)
+        let place = e.tree.express(.Field { base: local, offset }, of, write)
+        out.push(e.tree.state(.Assign { to: place, value }))
+    }
+    .Some(())
+}
+
+/// Only a single unmaterialized ordinary load can become member reads.
+priv fn split_scalar_comparisons(
+    plan: Plan, values: [gutted.ir.ValueId], formals: Map<u32, CombinedFormal>,
+) -> Map<gutted.ir.ValueId, gutted.ir.ValueId> {
+    let compared: Map<gutted.ir.ValueId, gutted.ir.ValueId> = Map.new()
+    let enabled = false
+    for formal in formals.values_view() {
+        if formal.options.split_combined_fields {
+            enabled = true
+            break
+        }
+    }
+    if !enabled { return compared }
+    let f = plan.f
+    for id in values {
+        if !(f.op(id) is .Eq | .Ne) || f.width(id) != 1 || plan.is_shared[id.index] { continue }
+        let (a, b) = (f.arg(id, 0), f.arg(id, 1))
+        let (load, literal) = if f.op(a) == .Load { (a, b) } else { (b, a) }
+        let width = f.width(load)
+        if f.op(load) != .Load || !(width is 4 | 8) || f.width(literal) != width || f.constant(literal).is_none() ||
+            f.values[load.index].access != .Ordinary || plan.is_shared[load.index] || plan.is_named[load.index] { continue }
+        compared.insert(load, id)
+    }
+    move compared
+}
+
+priv fn split_scalar_comparison_span(
+    f: gutted.ir.Function, record: Record, index: u32, base: gutted.ir.ValueId, access: MemoryUse,
+) -> Option<CombinedSpan> {
+    if !access.is_load || access.indexing != .Direct || access.offset != 0 ||
+        record.size != access.size.to_u64() { return .None }
+    let span = split_scalar_extent(record, index, base, 0, access.size)?
+    if !direct_combined_array_address(f, f.arg(access.effect, 0), span) { return .None }
+    .Some(span)
+}
+
+/// Eager Boolean combination keeps every member read even after a mismatch.
+priv fn split_scalar_comparison(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let (a, b) = (f.arg(id, 0), f.arg(id, 1))
+    let (load, literal) = if f.op(a) == .Load { (a, b) } else { (b, a) }
+    let .CompareScalars(span, compared, big) = e.typing.combined.lookup(load)? else { return .None }
+    if compared != id { return .None }
+    let bits = gutted.ir.Word { low: f.constant(literal)? }
+    let size = f.width(load)
+    let read = f.values[load.index].effect_origin
+    let origin = f.values[id.index].source_origin()
+    let literal_origin = f.values[literal.index].source_origin()
+    let equal = f.op(id) == .Eq
+    let comparison: Operator = if equal { .Equal } else { .NotEqual }
+    let combine: Operator = if equal { .BitAnd } else { .BitOr }
+    let fields = e.typing.records[span.record].fields.clone()
+    let base = combined_base(mut e, span, false)?
+    if !(e.tree.expressions[base.index].form is .Variable(_)) { return .None }
+    let result: Option<ExpressionId> = .None
+    for (offset, of) in fields {
+        let field = e.tree.express(.Field { base, offset }, of, read)
+        let part = scalar_field_bits(bits, offset, of.size(), size, big)
+        let number = e.tree.express(.Number(part), of, literal_origin)
+        let condition = e.tree.express(.Binary { operator: comparison, left: field, right: number }, BOOL, origin)
+        if result is .Some(previous) {
+            result = .Some(e.tree.express(.Binary { operator: combine, left: previous, right: condition }, BOOL, origin))
+        } else { result = .Some(condition) }
+    }
+    let combined = result?
+    record_source(mut e.tree, combined, .{ value: id, role: .Operation })
+    .Some(combined)
 }

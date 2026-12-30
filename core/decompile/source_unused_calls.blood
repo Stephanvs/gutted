@@ -36,7 +36,7 @@ priv fn prove_source_unused_calls(d: Decompiler, mut lens: gutted.model.Lens, re
     if render.f.calls.is_empty() || render.live.len() > MOST_SOURCE_MARKS || !render.f.unmodeled.is_empty() ||
         lens.was_limited() || !(arm64 || x64_unused_abi(d)) || !lens.begin_best_effort(32_768, 1) { return move marks }
     let seen: Set<u32> = Set.new()
-    let proof_by_target: Map<(u64, u64), Option<UnusedLeafParameters>> = Map.new()
+    let proof_by_target: Map<(u64, u64, u8), Option<UnusedLeafParameters>> = Map.new()
     for token in render.output.tokens {
         let id = token.source.value
         if token.source.role != .Call || !seen.insert(id.index) { continue }
@@ -46,9 +46,14 @@ priv fn prove_source_unused_calls(d: Decompiler, mut lens: gutted.model.Lens, re
         if found != id || call.overridden || call.double_arguments != 0 || lens.call_type_at(site.key).is_some() { continue }
         let args = render.f.args(id)
         if args.is_empty() || args.len() > d.convention.arguments.len() || !trusted_source_leaf_call(d, mut lens, site, arm64) { continue }
-        let key = (site.target.offset(), args.len())
+        let target = unused_call_leaf_target(d, mut lens, site, arm64) ?? continue
+        let via_thunk = target != site.target
+        let result_width = if via_thunk { render.f.width(id) } else { 0u8 }
+        if via_thunk && !(result_width is 4 | 8) { continue }
+        let key = (target.offset(), args.len(), result_width)
         if !proof_by_target.contains(key) {
             let witness = if arm64 { arm64_unused_parameters(d, mut lens, key.0, key.1) }
+                else if via_thunk { x64_unused_thunk_leaf(d, mut lens, key.0, key.1, key.2) }
                 else { x64_unused_parameters(d, mut lens, key.0, key.1, [], true) }
             proof_by_target.insert(key, move witness)
         }
@@ -73,24 +78,72 @@ priv fn trusted_source_leaf_call(d: Decompiler, mut lens: gutted.model.Lens, sit
     if lens.links_from(at).any({ link => link.1 is .Jump || link.1 is .Call && link.0.to != site.target }) { return false }
     if !unused_leaf_executable(mut lens, d.processor, at, length, site.key.caller, true) { return false }
 
-    // Recheck the original direct encoding and its exact decoded destination.
-    let (next, displacement) = if arm64 {
-        if at.offset() % 4 != 0 || !arm64_unused_context(mut lens, d.processor, at.offset()) { return false }
-        let word = unused_leaf_word(mut lens, at) ?? return false
-        if word & 0xfc00_0000 != 0x9400_0000 { return false }
-        // BL sign-extends imm26, scales it by four, and adds the instruction PC.
-        (at.offset(), (word << 6).to_i32().to_i64() >> 4)
-    } else {
-        if !lens.mode_agrees(at, "longMode", 1) { return false }
-        let bytes: [u8; 5] = [0; 5]
-        if lens.read(at, mut bytes) != 5 || bytes[0] != 0xe8 { return false }
-        let raw = bytes[1].to_u32() | bytes[2].to_u32() << 8 | bytes[3].to_u32() << 16 | bytes[4].to_u32() << 24
-        (at.offset() + 5, raw.to_i32().to_i64())
+    if !arm64 { return x64_unused_near_target(mut lens, at, 0xe8) == .Some(site.target) }
+    if at.offset() % 4 != 0 || !arm64_unused_context(mut lens, d.processor, at.offset()) { return false }
+    let word = unused_leaf_word(mut lens, at) ?? return false
+    if word & 0xfc00_0000 != 0x9400_0000 { return false }
+    // BL sign-extends imm26, scales it by four, and adds the instruction PC.
+    unused_relative_target(at.offset(), (word << 6).to_i32().to_i64() >> 4) == .Some(site.target)
+}
+
+priv fn unused_call_leaf_target(
+    d: Decompiler, mut lens: gutted.model.Lens, site: SourceCallSite, arm64: bool,
+) -> Option<gutted.model.Address> {
+    let stub = site.target
+    let target = lens.thunk_at(stub) ?? return .Some(stub)
+    if arm64 || target.space != gutted.model.Space.main() || target == stub || target == site.key.caller ||
+        lens.import_at(stub).is_some() || lens.prototype_declaration_at(stub).is_some() ||
+        !lens.given_function_at(target) || lens.returns_at(target) == .Some(false) { return .None }
+    if lens.name_declaration_at(target) is .Some((name, _)) && name.role is .Import | .Export { return .None }
+    for (link, kind) in lens.links_from(stub) {
+        if kind is .Call || kind is .Jump && link.to != target { return .None }
     }
+    // A single relative JMP leaves all argument registers and the caller's return address intact.
+    if !unused_leaf_executable(mut lens, d.processor, stub, 5, stub, true) ||
+        x64_unused_near_target(mut lens, stub, 0xe9) != .Some(target) { return .None }
+    .Some(target)
+}
+
+priv fn x64_unused_thunk_leaf(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, count: u64, result_width: u8,
+) -> Option<UnusedLeafParameters> {
+    let (proof, leaf) = x64_register_leaf(d, mut lens, address, count, [], true)?
+    if !leaf.unmodeled.is_empty() { return .None }
+    settle_result(mut lens, mut leaf, d.convention)
+    let f = leaf.simplify(d.rules)
+    let order = f.order()
+    if order.is_empty() || !f.faults().is_empty() { return .None }
+    let last = order[order.len() - 1]
+    let .Return { value: .Some(result) } = f.blocks[last.index].end else { return .None }
+    if f.width(result) != result_width { return .None }
+    for block in f.blocks { if !block.effects.is_empty() { return .None } }
+    let (live, _) = f.live_values(order)
+    for id in live {
+        let value = f.values[id.index]
+        if value.op == .Unknown { return .None }
+        if value.op != .Input { continue }
+        let .Register(offset) = f.inputs[value.number] else { return .None }
+        let parameter = d.convention.arguments[..count].find_index({ register => register == offset }) ?? return .None
+        if proof.unused[parameter] { return .None }
+    }
+    .Some(move proof)
+}
+
+priv fn x64_unused_near_target(mut lens: gutted.model.Lens, at: gutted.model.Address, opcode: u8) -> Option<gutted.model.Address> {
+    if at.offset() > std.u64.MAX - 5 || !lens.mode_agrees(at, "longMode", 1) { return .None }
+    let bytes: [u8; 5] = [0; 5]
+    if lens.read(at, mut bytes) != 5 || bytes[0] != opcode { return .None }
+    let raw = bytes[1].to_u32() | bytes[2].to_u32() << 8 | bytes[3].to_u32() << 16 | bytes[4].to_u32() << 24
+    unused_relative_target(at.offset() + 5, raw.to_i32().to_i64())
+}
+
+priv fn unused_relative_target(next: u64, displacement: i64) -> Option<gutted.model.Address> {
     if displacement < 0 {
         let back = (-displacement).to_u64()
-        return next >= back && next - back == site.target.offset()
+        if next < back { return .None }
+        return .Some(gutted.model.Address.new(next - back))
     }
     let ahead = displacement.to_u64()
-    next <= std.u64.MAX - ahead && next + ahead == site.target.offset()
+    if next > std.u64.MAX - ahead { return .None }
+    .Some(gutted.model.Address.new(next + ahead))
 }

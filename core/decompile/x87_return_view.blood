@@ -143,12 +143,24 @@ priv fn x87_exact_integer_arithmetic(operation: gutted.ir.Op, left: X87IntegerOp
 @derive(Copy)
 priv enum X87ArithmeticOperand {
     Integer(gutted.ir.ValueId)
-    Scale(u64)
+    Real(u64)
 }
 
-/// A normal power of two only moves the exponent. The factor and every
-/// nonzero result must stay normal at the projected width.
-priv fn x87_exact_real_scale(
+/// Bound the sum of magnitudes in units shared by the integer and the
+/// coefficient. Every nonzero result is normal even in binary32, and
+/// the same bound covers either subtraction order.
+priv fn x87_exact_real_offset(magnitude: u64, significand: u64, exponent: i64) -> bool {
+    let zeros = significand.trailing_zeros()
+    let units = significand >> zeros
+    let shift = exponent + zeros.to_i64()
+    let limit = X87_INTEGER_LIMIT.to_u64()
+    if units > limit || shift < -24 || shift > 24 { return false }
+    let sum = if shift < 0 { (magnitude << (-shift).to_u64()) + units }
+        else { magnitude + (units << shift.to_u64()) }
+    sum <= limit
+}
+
+priv fn x87_exact_real_operand(
     f: gutted.ir.Function, conversion: gutted.ir.ValueId, operation: gutted.ir.Op,
     integer: X87IntegerOperand, size: u8,
 ) -> Option<u64> {
@@ -161,13 +173,26 @@ priv fn x87_exact_real_scale(
     let bits = f.constant(input)?
     let (fraction, mask) = if bytes == 4 { (23u64, 0xFFu64) } else { (52u64, 0x7FFu64) }
     let encoded = bits >> fraction & mask
-    if encoded == 0 || encoded == mask || bits & ((1u64 << fraction) - 1) != 0 { return .None }
-    let factor = encoded.to_i64() - (mask / 2).to_i64()
-    let shift = if operation == .FloatDiv { -factor } else { factor }
+    if encoded == 0 || encoded == mask { return .None }
+    let implicit = 1u64 << fraction
+    let tail = bits & (implicit - 1)
+    let exponent = encoded.to_i64() - (mask / 2).to_i64()
     let magnitude = std.num.max(integer.least.unsigned_abs(), integer.greatest.unsigned_abs())
-    let top = (63 - (magnitude | 1).leading_zeros()).to_i64()
-    let bias: i64 = if size == 4 { 127 } else { 1023 }
-    if factor < 1 - bias || factor > bias || shift < 1 - bias || shift + top > bias { return .None }
+    match operation {
+        .FloatAdd | .FloatSub => {
+            if !x87_exact_real_offset(magnitude, implicit | tail, exponent - fraction.to_i64()) { return .None }
+        },
+        .FloatMult | .FloatDiv => {
+            // A normal power of two only moves the exponent. The factor and
+            // every nonzero result must stay normal at the projected width.
+            if tail != 0 { return .None }
+            let shift = if operation == .FloatDiv { -exponent } else { exponent }
+            let top = (63 - (magnitude | 1).leading_zeros()).to_i64()
+            let bias: i64 = if size == 4 { 127 } else { 1023 }
+            if exponent < 1 - bias || exponent > bias || shift < 1 - bias || shift + top > bias { return .None }
+        },
+        _ => return .None,
+    }
     gutted.emulate.scalar_float(.FloatFromFloat, size, [bytes.to_u8()], [bits])
 }
 
@@ -181,12 +206,22 @@ priv fn x87_arithmetic_operands(
         return .Some([.Integer(first.input), .Integer(second.input)])
     }
     let signed = if integers[0].is_some() { 0u64 } else { 1u64 }
-    if !(operation is .FloatMult | .FloatDiv) || operation == .FloatDiv && signed != left { return .None }
+    if operation == .FloatDiv && signed != left { return .None }
     let integer = integers[signed]?
-    let scale = x87_exact_real_scale(f, conversions[1 - signed], operation, integer, size)?
-    let operands: [X87ArithmeticOperand; 2] = if signed == 0 { [.Integer(integer.input), .Scale(scale)] }
-        else { [.Scale(scale), .Integer(integer.input)] }
+    let literal = x87_exact_real_operand(f, conversions[1 - signed], operation, integer, size)?
+    let operands: [X87ArithmeticOperand; 2] = if signed == 0 { [.Integer(integer.input), .Real(literal)] }
+        else { [.Real(literal), .Integer(integer.input)] }
     .Some(operands)
+}
+
+priv fn nominal_x87_integer_cast(
+    f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId,
+    conversion: gutted.ir.ValueId, input: gutted.ir.ValueId, size: u8,
+) -> gutted.ir.ValueId {
+    let original = f.values[conversion.index]
+    let cast = ordered_effect(mut view, at, .FloatFromInt, size, [input], 0, original.origin)
+    view.values[cast.index].effect_origin = original.effect_origin
+    cast
 }
 
 /// Keep floating arithmetic whose exact result fits even the 24-bit x87 precision setting.
@@ -194,15 +229,29 @@ priv fn nominal_x87_arithmetic(
     f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, index: u64,
     operation: gutted.ir.Op, size: u8, origin: gutted.ir.OriginId,
 ) -> Option<(gutted.ir.ValueId, gutted.ir.OriginId)> {
-    if index < 2 { return .None }
+    if index == 0 { return .None }
     let effects = f.blocks[at.index].effects
     let wide = effects[index]
     if f.float_widths.lookup(f.values[wide.index].number) != .Some(.{ inputs: [10, 10], output: 10 }) { return .None }
-    let conversions = [effects[index - 2], effects[index - 1]]
+    let previous = effects[index - 1]
     let lhs = f.arg(wide, 0)
+    let rhs = f.arg(wide, 1)
+    if operation == .FloatMult && x87_exact_storage(f, lhs, previous) && x87_exact_storage(f, rhs, previous) {
+        // FMUL ST(0), ST(0) reads one conversion twice.
+        let integer = x87_integer_operand(f, previous)?
+        if !x87_exact_integer_arithmetic(operation, integer, integer) { return .None }
+        view.blocks[at.index].effects.truncate(index - 1)
+        let cast = nominal_x87_integer_cast(f, mut view, at, previous, integer.input, size)
+        let origin = view.join_origins(origin, f.values[previous.index].origin)
+        let square = ordered_effect(mut view, at, operation, size, [cast, cast], 0, origin)
+        view.values[square.index].effect_origin = f.values[wide.index].effect_origin
+        return .Some((square, origin))
+    }
+    if index < 2 { return .None }
+    let conversions = [effects[index - 2], previous]
     let left = if x87_exact_storage(f, lhs, conversions[0]) { 0u64 }
         else if x87_exact_storage(f, lhs, conversions[1]) { 1u64 } else { return .None }
-    if !x87_exact_storage(f, f.arg(wide, 1), conversions[1 - left]) { return .None }
+    if !x87_exact_storage(f, rhs, conversions[1 - left]) { return .None }
     let operands = x87_arithmetic_operands(f, conversions, left, operation, size)?
     view.blocks[at.index].effects.truncate(index - 2)
     let values: Vec<gutted.ir.ValueId> = []
@@ -211,12 +260,8 @@ priv fn nominal_x87_arithmetic(
         let part = f.values[conversions[i].index].origin
         origin = view.join_origins(origin, part)
         let value = match operands[i] {
-            .Integer(input) => {
-                let cast = ordered_effect(mut view, at, .FloatFromInt, size, [input], 0, part)
-                view.values[cast.index].effect_origin = f.values[conversions[i].index].effect_origin
-                cast
-            },
-            .Scale(bits) => view.push(.Constant, size, [], bits, part),
+            .Integer(input) => nominal_x87_integer_cast(f, mut view, at, conversions[i], input, size),
+            .Real(bits) => view.push(.Constant, size, [], bits, part),
         }
         values.push(value)
     }

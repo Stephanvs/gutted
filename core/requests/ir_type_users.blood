@@ -1,0 +1,187 @@
+namespace gutted
+
+@derive(Copy, Eq, std.Json)
+pub enum IrTypeUseRole { Prototype, Override, CallTarget, Data, Local, Instruction, Record, ResolvedType }
+
+/// Follow value with ir-types in this function. The witness can be another
+/// member of its class, or a contributing operation without a typed result.
+@derive(Eq, std.Json)
+pub struct IrTypeUse {
+    pub value: u32
+    pub type_name: str
+    pub at: Option<gutted.model.Address>
+    pub role: IrTypeUseRole
+    pub witness: Option<IrTypeWitness> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct IrTypeConsumer {
+    pub at: gutted.model.Address
+    pub name: str
+    pub uses: Vec<IrTypeUse> = []
+    pub warnings: Vec<gutted.decompile.Trouble> = []
+    pub refusal: Option<Refusal> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct IrTypeUsersPage {
+    pub address: Option<gutted.model.Address>
+    pub record: Option<str>
+    pub scanned: u64 = 0
+    pub functions: Vec<IrTypeConsumer> = []
+    pub more: Option<str> = .None
+}
+
+@derive(Copy)
+priv enum IrTypeTarget { Address(gutted.model.Address), Record(gutted.model.TypeId) }
+
+priv fn ir_uses_record(
+    report: gutted.decompile.IrTypeView, of: gutted.decompile.CType, tag: gutted.model.TypeId,
+) -> bool {
+    if of.base is .Record(index) && index < report.records().len() {
+        return report.records()[index].declaration == .Some(tag)
+    }
+    false
+}
+
+priv fn ir_type_role(
+    report: gutted.decompile.IrTypeView, target: IrTypeTarget,
+    fact: gutted.decompile.IrTypeEvidence<gutted.ir.SnapshotValueId>,
+) -> Option<IrTypeUseRole> {
+    match target {
+        .Record(tag) => {
+            if fact.record == .Some(tag) || fact.proposed is .Some(of) && ir_uses_record(report, of, tag) { return .Some(.Record) }
+        },
+        .Address(at) => {
+            if fact.call_override is .Some(key) && key.instruction == at { return .Some(.Override) }
+            if fact.prototype_owner == .Some(at) { return .Some(.Prototype) }
+            if fact.target == .Some(at) { return .Some(.CallTarget) }
+            if fact.data == .Some(at) { return .Some(.Data) }
+            if fact.local is .Some(local) && local.set_at == at { return .Some(.Local) }
+            if fact.at == .Some(at) { return .Some(.Instruction) }
+        },
+    }
+    .None
+}
+
+priv fn type_user_limit() -> Refusal {
+    Refusal.bad_input("Type-use results exceed 10,000 matches or 2 MiB.", "Use a smaller --limit or inspect one function with 'gut ir-types'.")
+}
+
+priv fn add_ir_type_use(mut row: IrTypeConsumer, move item: IrTypeUse, mut size: u64) fails { Refusal } {
+    if row.uses.len() >= MOST_IR_EDGES { fail type_user_limit() }
+    size += std.json.encode(item).len() + 1
+    if size > MAX_STORED_OUTPUT { fail type_user_limit() }
+    row.uses.push(move item)
+}
+
+priv fn ir_type_consumer(
+    session: Session, at: gutted.model.Address, target: IrTypeTarget,
+) -> IrTypeConsumer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let report = ir_types_at(session, at)?
+    let types = report.view
+    check_ir_size(types.listing().function(), report.warnings)?
+    let lens = gutted.model.Lens.new(session.program)
+    let row = IrTypeConsumer { at, name: session.name_of(at), warnings: move report.warnings }
+    let size = std.json.encode(row).len()
+    for group in types.classes() {
+        check_ir_uses()?
+        if target is .Record(tag) {
+            for i in 0..group.values.len() {
+                if i % 128 == 0 { check_ir_uses()? }
+                let value = group.values[i]
+                if ir_uses_record(types, value.of, tag) {
+                    add_ir_type_use(mut row, .{
+                        value: value.id.value().index, type_name: types.spelling(value.of) ?? fail ir_types_limit(),
+                        at: value.at, role: .ResolvedType,
+                    }, mut size)?
+                }
+            }
+        }
+        for i in 0..group.evidence.len() {
+            if i % 128 == 0 { check_ir_uses()? }
+            let fact = group.evidence[i]
+            let role = ir_type_role(types, target, fact) ?? continue
+            let item = types.typed_value(fact.value) catch { _ => fail ir_types_limit() }
+            let value = item ?? group.values[0]
+            add_ir_type_use(mut row, .{
+                value: value.id.value().index, type_name: types.spelling(value.of) ?? fail ir_types_limit(),
+                at: fact.at, role, witness: .Some(ir_type_witness(mut lens, types, fact)?),
+            }, mut size)?
+        }
+    }
+    move row
+}
+
+/// Search the current program's main-memory function entries. A cursor
+/// advances across nonmatching functions too. Failures stay visible.
+pub fn Session.ir_type_users(
+    session: Session, place: Option<str>, record: Option<str>, limit: u64 = 25, after: Option<str> = .None,
+) -> IrTypeUsersPage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    if place.is_some() == record.is_some() {
+        fail Refusal.bad_input("Choose an address or --record.", "Use 'gut ir-type-users PLACE' or 'gut ir-type-users --record NAME'.")
+    }
+    if limit == 0 || limit > 128 { fail Refusal.bad_input("--limit must be between 1 and 128 functions.", "") }
+    let page = IrTypeUsersPage { address: .None, record: record.clone() }
+    let target: IrTypeTarget = if record is .Some(name) {
+        let declared = local_type(session.program, name)?
+        if !(declared.part is .Definition(.Struct { .. }) | .Definition(.Union { .. })) {
+            fail Refusal.bad_input("Expected a declared structure or union.", "Use 'gut type-uses' for stored declarations.")
+        }
+        .Record(gutted.model.TypeId.of(name))
+    } else {
+        let at = session.place(place ?? fail Refusal.not_found(""))?
+        page.address = .Some(at)
+        .Address(at)
+    }
+    let starts = export_starts(session, [], .Some(limit), after)?
+    let size = std.json.encode(page).len() + 64
+    if size > MAX_STORED_OUTPUT { fail type_user_limit() }
+    let matches = 0u64
+    for at in starts {
+        check_ir_uses()?
+        if page.scanned == limit { break }
+        let row = ir_type_consumer(session, at, target) catch { why => {
+            if why.reason == .Cancelled { fail why }
+            IrTypeConsumer { at, name: session.name_of(at), refusal: .Some(move why) }
+        } }
+        if !row.uses.is_empty() || !row.warnings.is_empty() || row.refusal.is_some() {
+            size += std.json.encode(row).len() + 1
+            matches += row.uses.len()
+            if size > MAX_STORED_OUTPUT || matches > MOST_IR_EDGES {
+                if page.scanned == 0 { fail type_user_limit() }
+                break
+            }
+            page.functions.push(move row)
+        }
+        page.scanned += 1
+    }
+    if page.scanned < starts.len() { page.more = .Some(starts[page.scanned - 1].offset_text()) }
+    check_ir_uses()?
+    move page
+}
+
+priv fn ir_type_users_text(page: IrTypeUsersPage) -> str {
+    let out = "Examined ${page.scanned} functions\n"
+    for row in page.functions {
+        out.push("${row.at} ${escape_control_characters(row.name)}\n")
+        if row.refusal is .Some(why) { out.push("  Skipped: ${why.to_text()}\n") }
+        out.push(warning_text(row.warnings))
+        for item in row.uses {
+            let role = std.json.encode(item.role).replace("\"", "")
+            out.push("  v${item.value}  ${escape_control_characters(item.type_name)}  $role ${ir_site(item.at)}")
+            if item.witness is .Some(fact) {
+                let kind = std.json.encode(fact.kind).replace("\"", "")
+                out.push("  $kind v${fact.value}")
+                if fact.source is .Some(id) { out.push(" from v$id") }
+                if fact.record_name is .Some(name) { out.push(" record ${escape_control_characters(name)}") }
+                if fact.parameter is .Some(index) { out.push(" parameter $index") }
+                if fact.proposed is .Some(name) { out.push(" proposes ${escape_control_characters(name)}") }
+            }
+            out.push("\n")
+        }
+    }
+    if page.more is .Some(cursor) { out.push("Continue with --after $cursor\n") }
+    out
+}

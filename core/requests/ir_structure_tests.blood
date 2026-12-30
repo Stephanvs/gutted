@@ -1,0 +1,130 @@
+namespace gutted
+
+/// Rebuild the node partition independently, using only the published steps.
+priv fn check_structure_partition(before: IrStructurePage, page: IrStructurePage) {
+    let owners: Map<u32, u32> = Map.new()
+    for group in before.regions {
+        assert group.blocks == [group.head]
+        owners.insert(group.head, group.head)
+    }
+    let count = before.regions.len()
+    for row in page.steps {
+        assert owners.lookup(row.block) == .Some(row.block)
+        for head in row.absorbed {
+            assert head != row.block && owners.lookup(head) == .Some(head)
+            for original in before.regions {
+                if owners.lookup(original.head) == .Some(head) { owners.insert(original.head, row.block) }
+            }
+            count -= 1
+        }
+        assert row.remaining == count
+    }
+    let used: Set<u32> = Set.new()
+    assert count == page.regions.len()
+    for group in page.regions {
+        assert group.blocks.contains(group.head)
+        for block in group.blocks {
+            assert owners.lookup(block) == .Some(group.head) && used.insert(block)
+        }
+        let targets: Set<u32> = Set.new()
+        for successor in group.successors {
+            assert targets.insert(successor) && owners.lookup(successor) == .Some(successor)
+            assert before.regions.any({ original => group.blocks.contains(original.head) &&
+                original.successors.any({ to => owners.lookup(to) == .Some(successor) }) })
+        }
+        for original in before.regions {
+            if !group.blocks.contains(original.head) { continue }
+            for to in original.successors {
+                assert owners.lookup(to) == .Some(group.head) || group.successors.any({ next => owners.lookup(to) == .Some(next) })
+            }
+        }
+    }
+    assert used.len() == before.regions.len()
+}
+
+test "IR structure replays each gcd loop step with the same recovered source and graph partition" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let before = session.program.revision()
+        let plain = session.source_render("gcd")?
+        let traced = session.source_render("gcd", .{ structuring: .{ trace_steps: .Some(4096) } })?
+        assert plain.view.structure_trace().is_none()
+        assert traced.view.text().text == plain.view.text().text && traced.view.text().spans == plain.view.text().spans
+        let request = cli.parse<Request>(["ir-structure", "gcd"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("structure"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .IrStructure(page) = reply.answer else { fail NotFound {} }
+        assert page.at == plain.at && page.outcome == .Structured && !page.truncated
+        assert page.steps.len() == page.recorded && page.steps.any({ s => s.decision is .Loop { .. } })
+        assert reply.answer.to_text().contains("  loop ") && reply.answer.to_text().contains("Regions\n")
+        let inside = plain.at.plus(1) ?? fail NotFound {}
+        let zero = session.ir_structure("$inside", .Some(0))?
+        assert zero.steps.is_empty() && zero.recorded == page.recorded && zero.regions.len() > page.regions.len()
+        let f = traced.view.structure_ir()
+        assert zero.regions.len() == f.order().len()
+        for group in zero.regions {
+            assert group.successors == [b.index for b in f.targets(.{ index: group.head })]
+        }
+        for i in 0..(page.recorded + 1) {
+            let prefix = session.ir_structure("gcd", .Some(i))?
+            assert prefix.steps == page.steps[..i]
+            check_structure_partition(zero, prefix)
+            let limited = session.ir_structure("gcd", .None, i)?
+            assert limited.steps == prefix.steps && limited.regions == prefix.regions
+            assert limited.truncated == (i < page.recorded)
+        }
+        assert session.program.revision() == before
+    } }
+}
+
+test "IR structure preserves every switch case and the default from the captured dispatch" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let capture = session.source_render("days_in_month", .{ structuring: .{ trace_steps: .Some(4096) } })?
+        let f = capture.view.structure_ir()
+        let page = session.ir_structure("days_in_month")?
+        let zero = session.ir_structure("days_in_month", .Some(0))?
+        check_structure_partition(zero, page)
+        let found = false
+        for row in page.steps {
+            let .Switch { table, cases, other } = row.decision else { continue }
+            let .Switch { table: id, other: fallback, .. } = f.blocks[row.block].end else { fail NotFound {} }
+            assert table == id && other == fallback.index
+            let dispatch = f.tables[id]
+            assert cases.len() == dispatch.values.len() && !cases.is_empty()
+            for i in 0..cases.len() {
+                assert cases[i].number == dispatch.values[i] && cases[i].target == dispatch.targets[i].index
+            }
+            found = true
+        }
+        assert found && ir_structure_text(page).contains("default -> b")
+    } }
+}
+
+test "IR structure exposes explicit edges at zero work and refuses invalid or cancelled traces" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let before = session.program.revision()
+        let request = cli.parse<Request>(["ir-structure", "gcd", "--work-limit", "0", "--limit", "16"])?
+        let answer = session.ask(request, asker("no work"))?.answer
+        let .IrStructure(page) = answer else { fail NotFound {} }
+        let before_layout = session.ir_structure("gcd", .Some(0), 16, .Some(0))?
+        assert page.outcome == .ExplicitAfterWorkLimit && !page.truncated && !page.steps.is_empty()
+        assert page.regions == before_layout.regions && answer.to_text().contains("jump to b")
+        for row in page.steps {
+            let .Jump { edge_target, label } = row.decision else { fail NotFound {} }
+            assert row.absorbed.is_empty() && edge_target == label
+            assert page.regions.any({ group => group.head == row.block && group.successors.contains(edge_target) })
+        }
+        let omitted = cli.parse<Request>(["ir-structure", "gcd", "--limit", "0", "--step", "0"])?
+        let truncated = session.ask(omitted, asker("no decisions"))?.answer
+        assert truncated.to_text().contains("trace truncated")
+        assert (try session.ir_structure("gcd", .Some(1), 0)).is_err()
+        assert (try session.ir_structure("gcd", .None, 4097)).is_err()
+        assert (try session.ir_structure("puts")).is_err()
+        provide { Monitor.Stopping } {
+            assert (try session.ir_structure("gcd")).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert session.program.revision() == before
+    } }
+}

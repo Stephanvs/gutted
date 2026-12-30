@@ -1,0 +1,125 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct Aarch64LaneCompare {
+    left: gutted.pcode.Varnode
+    right: Option<gutted.pcode.Varnode>
+    output: gutted.pcode.Varnode
+    size: u8
+    comparison: gutted.ir.Op
+    reverse: bool
+    end: u32
+}
+
+priv fn aarch64_lane_compare_unique(
+    spaces: [gutted.pcode.Space], temporary: gutted.pcode.Varnode, size: u32,
+) -> bool {
+    temporary.size == size && temporary.space.index < spaces.len() && spaces[temporary.space.index].kind is .Unique
+}
+
+/// Check the exact lane predicates, all-ones mask, and writes above the vector result.
+priv fn aarch64_lane_compare(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
+) -> Option<Aarch64LaneCompare> {
+    if bytes.len() < 4 || first >= code.ops.len() || p.is_big_endian() { return .None }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    let unary = word & 0xbf3f_fc00
+    let against_zero = unary is 0x0e20_9800 | 0x0e20_8800 | 0x2e20_8800 | 0x2e20_9800 | 0x0e20_a800
+    let encoding = if against_zero { unary } else { word & 0xbf20_fc00 }
+    let (opcode, comparison, reverse): (gutted.pcode.Opcode, gutted.ir.Op, bool) = match encoding {
+        0x2e20_8c00 => (.IntEqual, .Eq, false),
+        0x0e20_3400 => (.IntSignedLess, .SignedLess, true),
+        0x0e20_3c00 => (.IntSignedLessEqual, .SignedLessEqual, true),
+        0x2e20_3400 => (.IntLess, .Less, true),
+        0x2e20_3c00 => (.IntLessEqual, .LessEqual, true),
+        0x0e20_9800 if against_zero => (.IntEqual, .Eq, false),
+        0x0e20_8800 if against_zero => (.IntSignedLess, .SignedLess, true),
+        0x2e20_8800 if against_zero => (.IntSignedLessEqual, .SignedLessEqual, true),
+        0x2e20_9800 if against_zero => (.IntSignedLessEqual, .SignedLessEqual, false),
+        0x0e20_a800 if against_zero => (.IntSignedLess, .SignedLess, false),
+        _ => return .None,
+    }
+    let full = word & 0x4000_0000 != 0
+    let width: u32 = if full { 16 } else { 8 }
+    let size = 1u32 << (word >> 22 & 3)
+    if size == 8 && !full { return .None }
+    let prefix = if full { "q" } else { "d" }
+    let rd = word & 31
+    let rn = word >> 5 & 31
+    let rm = word >> 16 & 31
+    let output = p.register_named("$prefix$rd")?
+    let left = p.register_named("$prefix$rn")?
+    if output.size != width || left.size != width || output.space != left.space ||
+        (output.offset | left.offset) % 32 != 0 { return .None }
+    let right: Option<gutted.pcode.Varnode> = if against_zero { .None } else {
+        let register = p.register_named("$prefix$rm")?
+        if register.size != width || register.space != output.space || register.offset % 32 != 0 { return .None }
+        .Some(register)
+    }
+
+    let prepare = if against_zero { 2u64 } else { 1u64 }
+    let operations = if size == 1 { 2u64 } else { 3u64 }
+    let lanes = width.to_u64() / size.to_u64()
+    let end = prepare + operations * lanes
+    let clears = (32 - width.to_u64()) / 8
+    if code.ops.len() - first != end + clears { return .None }
+    let spaces = p.spaces()
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size, offset: 0 }
+    let mask = code.ops[first].output?
+    if !aarch64_lane_compare_unique(spaces, mask, size) ||
+        !matches_aarch64_lane_op(code, first, 0, .IntNot, mask, [zero]) { return .None }
+    let rhs = if right is .Some(register) { register } else {
+        let temporary = code.ops[first + 1].output?
+        if !aarch64_lane_compare_unique(spaces, temporary, size) || aarch64_compare_overlap(temporary, mask) ||
+            !matches_aarch64_lane_op(code, first, 1, .Copy, temporary, [zero]) { return .None }
+        temporary
+    }
+    for i in 0u64..lanes {
+        let byte = i * size.to_u64()
+        let from = prepare + operations * i
+        let x = gutted.pcode.Varnode { size, offset: left.offset + byte, ..left }
+        let y = if against_zero { rhs } else { gutted.pcode.Varnode { size, offset: rhs.offset + byte, ..rhs } }
+        let inputs = if reverse { [y, x] } else { [x, y] }
+        let predicate = code.ops[first + from].output?
+        if !aarch64_lane_compare_unique(spaces, predicate, 1) || aarch64_compare_overlap(predicate, mask) ||
+            aarch64_compare_overlap(predicate, rhs) || !matches_aarch64_lane_op(code, first, from, opcode, predicate, inputs) {
+            return .None
+        }
+        let term = if size == 1 { predicate } else {
+            let extended = code.ops[first + from + 1].output?
+            if !aarch64_lane_compare_unique(spaces, extended, size) || aarch64_compare_overlap(extended, mask) ||
+                aarch64_compare_overlap(extended, rhs) ||
+                !matches_aarch64_lane_op(code, first, from + 1, .IntZeroExtend, extended, [predicate]) { return .None }
+            extended
+        }
+        let result = gutted.pcode.Varnode { size, offset: output.offset + byte, ..output }
+        if !matches_aarch64_lane_op(code, first, from + operations - 1, .IntMult, result, [term, mask]) { return .None }
+    }
+    for i in 0u64..clears {
+        let clear = gutted.pcode.Varnode { size: 8, offset: output.offset + width.to_u64() + 8 * i, ..output }
+        if !matches_aarch64_lane_op(code, first, end + i, .Copy, clear, [.{ size: 8, ..zero }]) { return .None }
+    }
+    .Some(Aarch64LaneCompare { left, right, output, size: size.to_u8(), comparison, reverse, end: (first + end).to_u32() })
+}
+
+priv fn aarch64_lane_compare_word(
+    mut f: gutted.ir.Function, left: gutted.ir.ValueId, right: gutted.ir.ValueId, size: u8,
+    comparison: gutted.ir.Op, reverse: bool, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let yes = f.push(.Constant, size, [], gutted.ir.mask_of(size), origin)
+    let no = f.push(.Constant, size, [], 0, origin)
+    let packed = f.push(.Constant, 8, [], 0, origin)
+    for i in 0u64..8 / size.to_u64() {
+        let byte = i * size.to_u64()
+        let x = aarch64_lane_slice(mut f, left, byte, size, origin)
+        let y = aarch64_lane_slice(mut f, right, byte, size, origin)
+        let args = if reverse { [y, x] } else { [x, y] }
+        let condition = f.push(comparison, 1, args, 0, origin)
+        let lane = f.push(.Select, size, [condition, yes, no], 0, origin)
+        if size == 8 { return lane }
+        let shift = f.push(.Constant, 8, [], 8 * byte, origin)
+        let part = f.push(.Shl, 8, [resized(mut f, lane, 8, origin), shift], 0, origin)
+        packed = f.push(.Or, 8, [packed, part], 0, origin)
+    }
+    packed
+}

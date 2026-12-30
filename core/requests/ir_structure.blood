@@ -1,0 +1,154 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub enum IrStructureKind {
+    If { yes: u32, no: u32 }
+    Loop { follow: Option<u32>, condition: gutted.decompile.StructuringLoopTest }
+    Switch { table: u32, cases: Vec<IrSwitchCase>, other: u32 }
+    Jump { edge_target: u32, label: u32 }
+}
+
+@derive(Eq, std.Json)
+pub struct IrStructureStep {
+    pub block: u32
+    pub end_at: Option<gutted.model.Address>
+    pub decision: IrStructureKind
+    /// Previously visible region heads incorporated into this block.
+    pub absorbed: Vec<u32> = []
+    pub remaining: u64
+}
+
+@derive(Eq, std.Json)
+pub struct IrRegion {
+    pub head: u32
+    pub blocks: Vec<u32> = []
+    pub successors: Vec<u32> = []
+}
+
+@derive(Eq, std.Json)
+pub struct IrStructurePage {
+    pub at: gutted.model.Address
+    pub outcome: gutted.decompile.StructuringOutcome
+    pub recorded: u64
+    pub truncated: bool
+    pub steps: Vec<IrStructureStep> = []
+    pub regions: Vec<IrRegion> = []
+    pub warnings: Vec<gutted.decompile.Trouble>
+}
+
+priv fn ir_structure_limit() -> Refusal {
+    Refusal.bad_input("The structuring graph exceeds the inspection limit.", "Inspect a smaller function or use a shorter trace.")
+}
+
+priv fn structure_choice(
+    f: gutted.ir.Function, step: gutted.decompile.StructuringDecision, mut budget: u64,
+) -> (u32, IrStructureKind) needs { gutted.analysis.Monitor } fails { Refusal } {
+    match step {
+        .If { block, yes, no } => (block.index, .If { yes: yes.index, no: no.index }),
+        .Loop { head, follow, condition } => {
+            let exit: Option<u32> = if follow is .Some(next) { .Some(next.index) } else { .None }
+            (head.index, .Loop { follow: exit, condition })
+        },
+        .Switch { block, table, other } => {
+            let cases: Vec<IrSwitchCase> = []
+            let entries = f.tables[table]
+            if entries.values.len() > budget { fail ir_structure_limit() }
+            budget -= entries.values.len()
+            for i in 0..entries.values.len() {
+                if i % 256 == 0 { check_ir_uses()? }
+                cases.push(.{ number: entries.values[i], target: entries.targets[i].index })
+            }
+            (block.index, .Switch { table, cases: move cases, other: other.index })
+        },
+        .Jump { from, edge_target, label } => (from.index, .Jump { edge_target: edge_target.index, label: label.index }),
+    }
+}
+
+/// Collapse precisely the blocks the structurer placed inside each arm or
+/// loop. Joins postponed until after an arm retain their independent entry.
+priv fn ir_structure_page(
+    at: gutted.model.Address, f: gutted.ir.Function, trace: gutted.decompile.StructuringTrace, step: Option<u64>,
+    warnings: [gutted.decompile.Trouble],
+) -> IrStructurePage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    check_ir_size(f, warnings)?
+    let through = step ?? trace.steps.len()
+    if through > trace.steps.len() {
+        fail Refusal.bad_input("This trace recorded ${trace.steps.len()} steps.", "Use --step 0 for the original graph or omit --step for the last recorded graph.")
+    }
+    if f.blocks.len() > MOST_IR_EDGES { fail ir_structure_limit() }
+    let order = f.order()
+    let owner = Vec.filled(f.blocks.len(), gutted.ir.NOT_THERE)
+    for id in order { owner[id.index] = id.index }
+    let page = IrStructurePage {
+        at, outcome: trace.outcome, recorded: trace.steps.len(), truncated: trace.truncated, warnings: warnings.to_vec(),
+    }
+    let cases = MOST_IR_EDGES
+    let work = MOST_IR_WORK
+    let live = order.len()
+    let loops: Set<u32> = Set.new()
+    for i in 0..through {
+        check_ir_uses()?
+        let (head, decision) = structure_choice(f, trace.steps[i], mut cases)?
+        if head >= owner.len() || owner[head] != head { fail ir_structure_limit() }
+        let row = IrStructureStep { block: head, decision: move decision, end_at: ir_origin(f, f.blocks[head].end_origin), remaining: live }
+        if row.decision is .Loop { .. } { let _ = loops.insert(head) }
+        let members = trace.members(i)
+        if members.len() > work { fail ir_structure_limit() }
+        work -= members.len()
+        for j in 0..members.len() {
+            if j % 256 == 0 { check_ir_uses()? }
+            let member = members[j]
+            if member >= owner.len() || owner[member] == gutted.ir.NOT_THERE { fail ir_structure_limit() }
+            if member != head && owner[member] == member {
+                row.absorbed.push(member)
+                live -= 1
+            }
+            owner[member] = head
+        }
+        row.remaining = live
+        page.steps.push(move row)
+    }
+    let position: Vec<Option<u64>> = Vec.filled(f.blocks.len(), .None)
+    for id in order {
+        if owner[id.index] != id.index { continue }
+        position[id.index] = .Some(page.regions.len())
+        page.regions.push(.{ head: id.index })
+    }
+    let seen: Set<(u32, u32)> = Set.new()
+    let edges = MOST_IR_EDGES
+    for id in order {
+        check_ir_uses()?
+        let from = owner[id.index]
+        let index = position[from] ?? fail ir_structure_limit()
+        page.regions[index].blocks.push(id.index)
+        if f.blocks[id.index].end is .Switch { table, .. } && f.tables[table].targets.len() > MOST_IR_EDGES {
+            fail ir_structure_limit()
+        }
+        let next = f.targets(id)
+        if next.len() > edges { fail ir_structure_limit() }
+        edges -= next.len()
+        for i in 0..next.len() {
+            if i % 256 == 0 { check_ir_uses()? }
+            let to = owner[next[i].index]
+            // Leave a back edge to the head until its loop has been placed.
+            if from == to && (next[i].index != from || loops.contains(from)) { continue }
+            if seen.insert((from, to)) { page.regions[index].successors.push(to) }
+        }
+    }
+    if page.regions.len() != live || std.json.encode(page).len() > MAX_STORED_OUTPUT { fail ir_structure_limit() }
+    check_ir_uses()?
+    move page
+}
+
+/// Step zero is the untouched graph. Decision IDs, blocks and case labels
+/// refer to the same presentation IR that produced the recovered function.
+pub fn Session.ir_structure(
+    session: Session, place: str, step: Option<u64> = .None, limit: u64 = 4096, work_limit: Option<u64> = .None,
+) -> IrStructurePage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    if limit > gutted.decompile.MAX_STRUCTURING_STEPS { fail Refusal.bad_input("--limit must be between 0 and 4096.", "") }
+    let capture = session.source_render(place, .{ structuring: .{ trace_steps: .Some(limit), work_limit } })?
+    let trace = capture.view.structure_trace() ?? fail Refusal.not_found("structuring trace")
+    ir_structure_page(capture.at, capture.view.structure_ir(), trace, step, capture.warnings)?
+}
