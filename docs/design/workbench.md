@@ -110,6 +110,8 @@ Run `blood test prototypes/workbench` for registry, menu, search, argument and d
 
 Use `blood run gutted.workbench.main -- --gallery` from the repository root with a working renderer. On Linux, run `python3 prototypes/workbench/linux.py --gallery`. The [gallery](../../prototypes/workbench/gallery.blood) posts keyboard, pointer, resize, and close events through the native host. It checks command selection, focus, cancellation, navigation and layout changes. It writes captures to `build/workbench/` and logs the address, pin, open window count, and group structure. Coordinates target the Windows 1× render. Inspect the results if font metrics or platform controls differ.
 
+Run `blood run gutted.workbench.main -- --capture` to render the opening Split view at 2× and save `build/workbench/split-2x.png` at 2520 by 1520 pixels.
+
 | Captures | What to check |
 |---|---|
 | `file-menu.png`, `view-menu.png`, `go-menu.png`, `from-menu.png` | Follow F10 and the arrow keys to the function picker. |

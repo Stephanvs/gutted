@@ -1,4 +1,6 @@
-# Implementation order
+# Roadmap
+
+## Implementation order
 
 The [feature index](README.md) groups work by subsystem. A person reading a program crosses several of those groups in the first few minutes. Gutted already had a loader, instruction decoder, decompiler, emulator and edit journal. Putting those results together makes them useful earlier and exposes disagreements between the engines.
 
