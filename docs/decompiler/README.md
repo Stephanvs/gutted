@@ -705,6 +705,24 @@ The option works on `decompile`, `ir`, `ir-comment`, `ir-uses`, `ir-storage`, `i
 
 A declared volatile object has different semantics. Gutted keeps each recognized read and write in instruction order even with the default settings. A global data declaration can cover any byte of the transfer. A declared `volatile unsigned *p` also protects direct accesses and supported integer offsets through that parameter. A qualifier on the pointer variable alone does not qualify its target. A pointer can also survive a complete store and reload through a private stack slot across blocks. At a join, every incoming path must agree on the slot and the kind of value it contains. An overlapping write, an escaped slot, a call, an unresolved loop edge or an unsupported address calculation can defeat that proof. Use the IR listing to check the `volatile` marker or inspect `is_volatile` on a JSON value.
 
+## Read thread-local variables
+
+On System V x86-64 ELF, Gutted recognizes the thread pointer at function entry. When a load or store covers one named scalar in the main executable's static thread block, the source links to that object. For example, `gut export c replace_count --globals` can show the following code.
+
+```c
+extern _Thread_local unsigned int count;
+
+int replace_count(void) {
+    int v1 = (int)count;
+    count = 7;
+    return v1;
+}
+```
+
+An ELF symbol can establish the size of an object without establishing its signedness. The export uses unsigned storage in that case and keeps the signed interpretation of the read. The load still precedes the store.
+
+The loader checks the `PT_TLS` layout and the bounds of each `STT_TLS` symbol. It accepts a fixed executable or a position-independent executable with an interpreter and the PIE flag. A shared library, partial access, ambiguous name or unproven placement leaves the address explicit. You may then see `__builtin_thread_pointer()` in the expression. This recognition does not apply to GS or dynamic TLS lookups.
+
 ## Recognize integer expressions
 
 A compiler can replace `x / 7` with a multiplication by `0x24924925`, a correction and two shifts. For [unsigned 32-bit division](../../core/decompile/x86_corrected_unsigned_division_machine_tests.blood), the optimizer checks the multiplier, shift counts and source value before recovering the divisor. A nearby multiplier can give a different result, so the arithmetic stays visible if the check fails.
