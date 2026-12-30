@@ -1376,6 +1376,8 @@ class Gutted(CliClient):
         always_brace: bool = False,
         blank_lines: bool = False,
         align_assignments: bool = False,
+        short_call_names: bool = False,
+        packed_variables: bool = False,
         hide_casts: bool = False,
         hide_nan_checks: bool = False,
         string_limit: int | None = None,
@@ -1424,6 +1426,10 @@ class Gutted(CliClient):
             '    Separate blocks and labels with empty lines\n'
             'align_assignments\n'
             '    Align neighboring assignments\n'
+            'short_call_names\n'
+            '    Shorten unambiguous qualified direct-call names\n'
+            'packed_variables\n'
+            '    Name the two independent unsigned halves of a packed parameter\n'
             'hide_casts\n'
             '    Hide casts for reading only. This can change the meaning of the C code.\n'
             'hide_nan_checks\n'
@@ -1466,6 +1472,8 @@ class Gutted(CliClient):
                 ('always_brace', 'bool', always_brace),
                 ('blank_lines', 'bool', blank_lines),
                 ('align_assignments', 'bool', align_assignments),
+                ('short_call_names', 'bool', short_call_names),
+                ('packed_variables', 'bool', packed_variables),
                 ('hide_casts', 'bool', hide_casts),
                 ('hide_nan_checks', 'bool', hide_nan_checks),
                 ('string_limit', 'Option<u64>', string_limit),
@@ -1812,6 +1820,8 @@ class Gutted(CliClient):
         always_brace: bool = False,
         blank_lines: bool = False,
         align_assignments: bool = False,
+        short_call_names: bool = False,
+        packed_variables: bool = False,
         hide_casts: bool = False,
         hide_nan_checks: bool = False,
         string_limit: int | None = None,
@@ -1878,6 +1888,10 @@ class Gutted(CliClient):
             '    Separate blocks and labels with empty lines\n'
             'align_assignments\n'
             '    Align neighboring assignments\n'
+            'short_call_names\n'
+            '    Shorten unambiguous qualified direct-call names\n'
+            'packed_variables\n'
+            '    Name the two independent unsigned halves of a packed parameter\n'
             'hide_casts\n'
             '    Hide casts for reading only. This can change the meaning of the C code.\n'
             'hide_nan_checks\n'
@@ -1938,6 +1952,8 @@ class Gutted(CliClient):
                 ('always_brace', 'bool', always_brace),
                 ('blank_lines', 'bool', blank_lines),
                 ('align_assignments', 'bool', align_assignments),
+                ('short_call_names', 'bool', short_call_names),
+                ('packed_variables', 'bool', packed_variables),
                 ('hide_casts', 'bool', hide_casts),
                 ('hide_nan_checks', 'bool', hide_nan_checks),
                 ('string_limit', 'Option<u64>', string_limit),
