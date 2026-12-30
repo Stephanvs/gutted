@@ -1,0 +1,163 @@
+namespace gutted
+
+/// Every identifier refers to the same snapshot before the discarded blocks
+/// disappeared. A switch may have several labels for one discarded block.
+@derive(Eq, std.Json)
+pub enum IrFixedTransfer {
+    Branch { condition: u32 }
+    Switch { index: u32, key: u64, matched_case: bool }
+}
+
+@derive(Eq, std.Json)
+pub struct IrUnreachableCause {
+    pub block: u32
+    pub transfer: IrFixedTransfer
+    pub kept: u32
+    pub discarded: Vec<u32>
+    pub instructions: Vec<gutted.model.Address>
+}
+
+@derive(Eq, std.Json)
+pub struct IrUnreachableEffect {
+    pub definition: IrValue
+    pub instructions: Vec<gutted.model.Address>
+}
+
+@derive(Eq, std.Json)
+pub struct IrUnreachableBlock {
+    pub block: u32
+    pub end_instructions: Vec<gutted.model.Address>
+    pub effects: Vec<IrUnreachableEffect> = []
+}
+
+@derive(Eq, std.Json)
+pub struct IrUnreachablePage {
+    pub at: gutted.model.Address
+    pub reachable: gutted.model.Text
+    pub warnings: Vec<gutted.decompile.Trouble>
+    pub causes: Vec<IrUnreachableCause> = []
+    pub blocks: Vec<IrUnreachableBlock> = []
+    pub listing: Option<str> = .None
+}
+
+priv fn unreachable_page_limit() -> Refusal {
+    Refusal.bad_input("Unreachable code exceeds the inspection limit.", "Omit --listing or inspect a smaller function.")
+}
+
+priv fn unreachable_addresses(
+    origins: [u64], mut remaining: u64,
+) -> Vec<gutted.model.Address> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    if origins.len() > remaining { fail unreachable_page_limit() }
+    remaining -= origins.len()
+    [gutted.model.Address.new(at) for at in origins]
+}
+
+priv fn record_unreachable(
+    mut page: IrUnreachablePage, removed: gutted.decompile.RetainedUnreachableCode, listing: bool,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let f = removed.listing.function()
+    check_ir_size(f, page.warnings)?
+    let remaining = MOST_IR_EDGES
+    for branch in removed.branches {
+        page.causes.push(.{
+            block: branch.block.index, transfer: .Branch { condition: branch.condition.index },
+            kept: branch.kept.index, discarded: [branch.discarded.index],
+            instructions: unreachable_addresses(branch.instructions, mut remaining)?,
+        })
+    }
+    for choice in removed.switches {
+        if choice.discarded.len() > remaining { fail unreachable_page_limit() }
+        remaining -= choice.discarded.len()
+        page.causes.push(.{
+            block: choice.block.index, transfer: .Switch {
+                index: choice.index.index, key: choice.key, matched_case: choice.matched_case,
+            },
+            kept: choice.kept.index, discarded: [id.index for id in choice.discarded],
+            instructions: unreachable_addresses(choice.instructions, mut remaining)?,
+        })
+    }
+    for block in removed.blocks {
+        let row = IrUnreachableBlock {
+            block: block.block.index, end_instructions: unreachable_addresses(block.end_instructions, mut remaining)?,
+        }
+        for effect in block.effects {
+            row.effects.push(.{
+                definition: ir_value(f, effect.value, .Some(block.block.index))?,
+                instructions: unreachable_addresses(effect.instructions, mut remaining)?,
+            })
+        }
+        page.blocks.push(move row)
+    }
+    if listing {
+        let options = gutted.ir.ListingOptions { detail: true, constant_origins: true, max_bytes: MOST_SOURCE_BYTES }
+        let shown = removed.listing.inspect_listing(options, { => gutted.analysis.Monitor.cancelled() }) catch { error =>
+            fail ir_listing_refusal(error)
+        }
+        page.listing = .Some(move shown.text)
+    }
+}
+
+/// Keep recovered C separate from the first complete, pre-removal IR snapshot.
+/// An empty list means the engine did not capture a complete proof.
+pub fn Session.ir_unreachable(
+    session: Session, place: str, listing: bool = false,
+) -> IrUnreachablePage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    let at = function_containing(session, session.place(place)?)?
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_with_settings(processor, session, at, .{})?
+    let lens = gutted.model.Lens.new(session.program)
+    let view = engine.pseudocode_with_unreachable_until(mut lens, at.offset(), { => gutted.analysis.Monitor.cancelled() }, .Some(session.target))
+    check_ir_uses()?
+    let .Some(capture) = move view else { fail Refusal { reason: .Cancelled, message: "IR lookup cancelled." } }
+    let source = checked_recovery(at, move capture.reachable)?
+    let page = IrUnreachablePage {
+        at, reachable: move source.text, warnings: move source.troubles,
+    }
+    if capture.removed is .Some(removed) { record_unreachable(mut page, removed, listing)? }
+    check_ir_uses()?
+    if std.json.encode(page).len() > MAX_STORED_OUTPUT { fail unreachable_page_limit() }
+    check_ir_uses()?
+    move page
+}
+
+priv fn unreachable_sites(addresses: [gutted.model.Address]) -> str {
+    let text = ""
+    for address in addresses { text.push(" @$address") }
+    text
+}
+
+priv fn ir_unreachable_text(page: IrUnreachablePage) -> str {
+    let out = warning_text(page.warnings)
+    out.push("Reachable source at ${page.at}\n${page.reachable.text}\n")
+    if page.blocks.is_empty() {
+        out.push("No complete removal proof was captured.\n")
+        return out
+    }
+    out.push("Fixed transfers before removal\n")
+    for cause in page.causes {
+        out.push("  b${cause.block}${unreachable_sites(cause.instructions)}")
+        match cause.transfer {
+            .Branch { condition } => out.push("  branch v$condition"),
+            .Switch { index, key, matched_case } => {
+                let route = if matched_case { "case" } else { "default" }
+                out.push("  switch v$index = $key ($route)")
+            },
+        }
+        out.push("  kept b${cause.kept}  discarded ${structure_heads(cause.discarded)}\n")
+    }
+    out.push("Unreachable blocks\n")
+    for block in page.blocks {
+        out.push("  b${block.block}  exit${unreachable_sites(block.end_instructions)}\n")
+        for effect in block.effects {
+            out.push("    ${ir_value_text(effect.definition)}")
+            if effect.instructions.len() != 1 || effect.definition.at != .Some(effect.instructions[0]) {
+                out.push("  instructions${unreachable_sites(effect.instructions)}")
+            }
+            out.push("\n")
+        }
+    }
+    if page.listing is .Some(listing) { out.push("\nIR before removal\n$listing\n") }
+    out
+}

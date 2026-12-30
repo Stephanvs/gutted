@@ -15,6 +15,7 @@ priv struct BufferInitializer {
     destination: BufferDestination
     last: gutted.ir.OriginId
     content: BufferContent
+    write_origins: Vec<gutted.ir.OriginId> = []
 }
 
 priv struct BufferWrite {
@@ -214,13 +215,59 @@ priv fn buffer_initializer(e: Expresser, writes: Map<gutted.ir.ValueId, BufferWr
     .Some((BufferInitializer { destination, last, content: .Fill { byte: repeated, count: covered } }, consumed))
 }
 
+/// Join immediate string pieces around one ordinary direct store whose
+/// complete range is outside the string's frame object.
+priv fn interleaved_stack_text(
+    e: Expresser, writes: Map<gutted.ir.ValueId, BufferWrite>, effects: [gutted.ir.ValueId],
+) -> Option<(BufferInitializer, u64, gutted.ir.ValueId)> {
+    let f = e.plan.f
+    if effects.is_empty() || !f.unmodeled.is_empty() { return .None }
+    let initial = writes.lookup(effects[0])?
+    let .Frame(start) = initial.destination else { return .None }
+    let (_, end, _) = e.object_at(start)?
+    let gap: Option<gutted.ir.ValueId> = .None
+    let positions: Vec<u64> = []
+    let pieces: Vec<gutted.ir.ValueId> = []
+    let written: [bool; 256] = [false; 256]
+    for at in 0..std.num.min(effects.len(), 16u64) {
+        let id = effects[at]
+        if writes.lookup(id) is .Some(write) && write.destination == initial.destination {
+            if write.width > 8 || f.constant(f.arg(id, 1)).is_none() { break }
+            for byte in write.offset..write.offset + write.width {
+                if written[byte] { return .None }
+                written[byte] = true
+            }
+            positions.push(at)
+            pieces.push(id)
+            continue
+        }
+        // An independent initializer still needs its own opportunity to match.
+        if at == 0 || gap.is_some() || writes.contains(id) || f.op(id) != .Store ||
+            f.values[id.index].access != .Ordinary { break }
+        let address = f.arg(id, 0)
+        if f.width(address) != 8 { break }
+        let other = frame_offset(f, address) ?? break
+        let width = f.width(f.arg(id, 1)).to_i64()
+        if width == 0 || other > std.i64.MAX - width || (other < end && other + width > start) { break }
+        gap = .Some(id)
+    }
+    let skipped = gap?
+    let (init, count) = buffer_initializer(e, writes, pieces)?
+    let consumed = positions[count - 1] + 1
+    if consumed == count || !(init.content is .Text(_)) { return .None }
+    for id in pieces[..count] { init.write_origins.push(f.values[id.index].effect_origin) }
+    .Some((move init, consumed, skipped))
+}
+
 /// A shared vector can disappear only when this initializer consumes all
 /// its uses. An extra use in another statement or block keeps the original.
-priv fn consumes_temporaries(e: Expresser, uses: [u32], effects: [gutted.ir.ValueId]) -> bool {
+priv fn consumes_temporaries(
+    e: Expresser, uses: [u32], effects: [gutted.ir.ValueId], kept: Option<gutted.ir.ValueId>,
+) -> bool {
     let seen: Map<gutted.ir.ValueId, u32> = Map.new()
     let open = 0u64
     for id in effects {
-        if !(e.plan.f.op(id) is .Store) { continue }
+        if kept == .Some(id) || !(e.plan.f.op(id) is .Store) { continue }
         let source = e.plan.f.arg(id, 1)
         if uses[source.index] <= 1 || (!e.plan.is_named[source.index] && !(e.plan.f.op(source) is .Load)) { continue }
         let count = seen.lookup(source) ?? 0
@@ -236,6 +283,7 @@ priv fn consumes_temporaries(e: Expresser, uses: [u32], effects: [gutted.ir.Valu
 priv fn recover_buffer_initializers(
     mut lens: gutted.model.Lens, mut e: Expresser, slots: [LocalSlots],
     parameters: [(gutted.ir.ValueId, CType)], known: Option<gutted.model.Prototype>, fold_read_only_scalars: bool,
+    native_x64_frame: bool = false,
 ) {
     let inputs: Set<gutted.ir.ValueId> = Set.new()
     if known is .Some(prototype) {
@@ -263,13 +311,20 @@ priv fn recover_buffer_initializers(
         let at: u64 = 0
         while at < effects.len() {
             let first = effects[at]
-            let .Some((init, count)) = buffer_initializer(e, writes, effects[at..]) else { at += 1; continue }
-            if !consumes_temporaries(e, uses, effects[at..at + count]) { at += 1; continue }
+            let (init, count, kept): (BufferInitializer, u64, Option<gutted.ir.ValueId>) =
+                if buffer_initializer(e, writes, effects[at..]) is .Some((one, count)) { (move one, count, .None) }
+                else {
+                    if !native_x64_frame || !e.shows_texts { at += 1; continue }
+                    let .Some((one, count, skipped)) = interleaved_stack_text(e, writes, effects[at..]) else { at += 1; continue }
+                    (move one, count, .Some(skipped))
+                }
+            if !consumes_temporaries(e, uses, effects[at..at + count], kept) { at += 1; continue }
             if init.destination is .Frame(start) && passes_text(e, start, effects[at + count - 1..]) {
                 let _ = buffers.insert(start)
             }
             e.readable.buffer_initializers.insert(first, move init)
             for id in effects[at..at + count] {
+                if kept == .Some(id) { continue }
                 if id != first { let _ = hidden.insert(id) }
                 if e.plan.f.op(id) is .Store {
                     let source = e.plan.f.arg(id, 1)
@@ -318,6 +373,8 @@ pub fn Expresser.initialize_buffer(mut e: Expresser, move init: BufferInitialize
         },
     }
     let count = e.number(size, CType.integer(8, false))
-    let call = e.tree.express(.Call { name, at: .None, arguments: [destination, source, count] }, ANY_POINTER, first)
+    let origin = first
+    for write in init.write_origins { origin = e.plan.f.join_origins(origin, write) }
+    let call = e.tree.express(.Call { name, at: .None, arguments: [destination, source, count] }, ANY_POINTER, origin)
     e.tree.state(.Do(call))
 }

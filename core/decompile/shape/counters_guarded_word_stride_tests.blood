@@ -1,0 +1,113 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum WordStrideGuard { UnsignedBound, SignedBound, OtherInput }
+
+priv struct GuardedWordStrideRun {
+    bound: u64
+    stop: u64 = 0xffff_ffff
+    returned: u64
+    stores: Vec<(u64, u64)>
+}
+
+priv fn guarded_word_stride_program(check: WordStrideGuard) -> gutted.model.Program {
+    let start: Vec<u8> = if check is .UnsignedBound { [0xb8, 2, 0, 0, 0] } else { [0xb8, 0xfe, 0xff, 0xff, 0xff] }
+    let body: Vec<u8> = [
+        0x83, if check is .OtherInput { 0xfa } else { 0xff }, 16, // cmp edx/edi, 16
+        if check is .SignedBound { 0x7f } else { 0x77 }, 0x17,   // jg/ja done
+        0x48, 0x8d, 0x4e, 8,                                    // lea rcx, [rsi+8]
+        0x39, 0xf8, 0x73, 0xf,                                   // head: cmp eax, edi; jae done
+        0x89, 0x01,                                              // mov [rcx], eax
+        0x39, 0xd0, 0x74, 9,                                     // cmp eax, edx; je done
+        0x48, 0x83, 0xc1, 4,                                     // add rcx, 4
+        0x83, 0xc0, 4, 0xeb, 0xed,                               // add eax, 4; jmp head
+        0xc3,                                                    // done: ret
+    ]
+    start.append_copy(body)
+    let size = start.len()
+    let program = gutted.model.Program.new(move start, [("person", .Stated), ("file", .Loaded)])
+    says(mut program, "file", 0x1000, [
+        .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(0x1000)),
+    ])
+    let word = gutted.model.Type.Integer { signed: false, size: 4 }
+    says(mut program, "person", 0x1000, [
+        .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "bound", of: word.clone() },
+            .{ name: "items", of: .Pointer(.Volatile(word.clone())) },
+            .{ name: "stop", of: move word },
+        ] } },
+    ])
+    move program
+}
+
+priv fn check_guarded_word_stride(
+    d: Decompiler, program: gutted.model.Program, runs: [GuardedWordStrideRun], joined: bool,
+) fails { NotFound } {
+    for stage in [IrStage.Lift, .Counters, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let lens = gutted.model.Lens.new(program)
+        let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults() == []
+        if stage is .Counters {
+            let loops = simple_loops(f)
+            assert loops.len() == 1
+            let l = loops[0]
+            let phis = f.blocks[l.head.index].phis
+            if joined {
+                assert phis.len() == 1 && f.width(phis[0]) == 4 && f.constant(f.arg(phis[0], l.in_edge)) == .Some(2)
+            } else {
+                assert phis.any({ phi => f.width(phi) == 8 })
+            }
+        }
+        for sample in runs {
+            let inputs: Vec<u64> = [match input {
+                .Parameter(0) => sample.bound, .Parameter(1) => 0x4000u64, .Parameter(2) => sample.stop,
+                .Register(offset) if offset == d.convention.arguments[0] => sample.bound,
+                .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                .Register(offset) if offset == d.convention.arguments[2] => sample.stop,
+                .StackPointer => 0x8000u64,
+                _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 10
+            assert f.run(inputs, mut world, 32) == .Returned(.Some(sample.returned)) && !world.trace_overflow
+            assert [(event.address, event.value.low) for event in world.trace if event.op is .Store] == sample.stores
+            assert world.trace.all({ event => event.op != .Store || (event.width == 4 && event.instruction == .Some(0x1012)) })
+        }
+    }
+}
+
+test "guarded word stride uses a checked unsigned bound to recover one x64 index" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = guarded_word_stride_program(.UnsignedBound)
+        let runs: Vec<GuardedWordStrideRun> = [
+            .{ bound: 17, returned: 2, stores: [] },
+            .{ bound: 1, returned: 2, stores: [] },
+            .{ bound: 16, returned: 18, stores: [(0x4008u64, 2u64), (0x400cu64, 6u64), (0x4010u64, 10u64), (0x4014u64, 14u64)] },
+            .{ bound: 16, stop: 6, returned: 6, stores: [(0x4008u64, 2u64), (0x400cu64, 6u64)] },
+        ]
+        check_guarded_word_stride(d, program, runs, true)?
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        let text = source.text.text
+        assert text.contains(" = 2;") && (text.contains("for (") || text.contains("while ("))
+        assert text.contains(" += 4") || text.contains(" + 4")
+    }
+}
+
+test "guarded word stride refuses signed and unrelated checks before an unsigned wrap" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let runs: Vec<GuardedWordStrideRun> = [.{ bound: 0xffff_ffff, stop: 2, returned: 2,
+            stores: [(0x4008u64, 0xffff_fffeu64), (0x400cu64, 2u64)] }]
+        for check in [WordStrideGuard.SignedBound, .OtherInput] {
+            let program = guarded_word_stride_program(check)
+            check_guarded_word_stride(d, program, runs, false)?
+        }
+    }
+}
