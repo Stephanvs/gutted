@@ -1132,7 +1132,23 @@ Set [`Style.containing_records`](../../core/decompile/containing_record.blood) t
 
 Set `Decompiler.output_limit` to `.Some(bytes)` to bound the UTF-8 output of one C render. Raw, aligned and wrapped text must each fit. The limit also bounds span counts, comment preparation and source scans. If rendering runs out of space, the result contains a diagnostic and no partial text, spans or syntax rows. The default `.None` leaves rendering uncapped. The limit does not bound the memory needed for the initial analysis or for serializing a result.
 
-[`Decompiler.unmodeled`](../../core/decompile/unmodeled.blood) reports each decoded instruction that produced a missing-semantics marker or a named placeholder during lifting. A single address can have several names. Check the recovery warnings for incomplete coverage. `bookmark_unmodeled` groups the findings into analysis bookmarks in a draft and leaves existing bookmarks alone. The program changes only when you apply the draft.
+## Find instructions with incomplete semantics
+
+Use [`mark-unmodeled`](../../core/requests/mark_unmodeled.blood) to preview the places where the initial lift recorded missing semantics or a named placeholder. Several instructions can produce the same warning. The preview lists each address once, groups the operation names at that address and shows which bookmarks already exist.
+
+```sh
+gut mark-unmodeled gcd days_in_month
+gut mark-unmodeled gcd days_in_month --apply
+gut undo
+gut --json mark-unmodeled --limit 2
+gut mark-unmodeled --limit 2 --after 0x1001d00
+```
+
+Name up to 64 functions, or omit the names to scan a page of the project. Each page covers 20 functions by default. Choose 1 to 64 with `--limit` and pass the returned `more` cursor to `--after` for the next page. The cursor advances even when a page has no new marks. Check the warnings and failed functions for gaps in coverage. An instruction that fails to decode can prevent the lift from reaching later instructions. Both x86 decoders reject instructions longer than 15 bytes.
+
+`--apply` scans the selection again and adds one analysis bookmark per unmarked instruction. Existing notes stay intact. One undo reverts the entire change. An assistant's edit follows the usual suggestion workflow. Cancellation, a failed lift, more than 1,000 new marks or a new description longer than 4,096 bytes leave the selection unchanged.
+
+Blood clients can inspect `Session.unmodeled_page` and call `UnmodeledPage.apply_refusal` to check a preview. For a single function, [`Decompiler.unmodeled`](../../core/decompile/unmodeled.blood) returns the original locations. Use `bookmark_unmodeled` to add them to a draft while preserving existing and pending bookmarks.
 
 ## Export optimized IR
 
