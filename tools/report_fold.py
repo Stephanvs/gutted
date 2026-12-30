@@ -1,5 +1,7 @@
 """Verify folding, search, navigation and copying in the standalone code browser."""
 
+FIXTURE = "startup"
+
 CHECKS = r"""
 const code = one('#source .code'), text = () => all('#source .row').map(row => row.textContent).join('\n');
 const line = n => one('#source .row[data-line="' + n + '"]');
@@ -94,8 +96,12 @@ pref.click();
 click('#settings-apply');
 check(!expanded(2), 'apply the default to the current function');
 await visit('main');
-check(!expanded(2) && line(3).hidden && !line(4).hidden && !toggle(4),
-    'apply the default to arrays and pointers in the next function and stop before a cast');
+check(!toggle(2) && !line(3).hidden && !toggle(3) && !toggle(4) &&
+    line(3).textContent.includes('__builtin_thread_pointer()'),
+    'the cast and thread-local access separate the array and scalar declarations');
+await visit('_start');
+check(!expanded(2) && line(3).hidden && line(4).hidden && line(5).hidden && !line(6).hidden && !toggle(6),
+    'apply the default across the array and pointer declarations and stop before the store');
 click('#settings');
 click('#settings-reset-fold');
 click('#settings-apply');

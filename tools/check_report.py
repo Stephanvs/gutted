@@ -743,6 +743,8 @@ enum ViewerStatus : signed char { ViewerFailed = -1, ViewerReady = 2 };
         open_sample(SAMPLE)
         if fixture == "functions":
             return export(fixture, "gcd", "main", "--callees", "--bookmarks")
+        if fixture == "startup":
+            return export(fixture, "gcd", "main", "_start", "--callees", "--bookmarks")
         if fixture == "syntax":
             return export(fixture, "gcd", "main", "--callees", "--syntax", "--bookmarks")
         if fixture == "paged":

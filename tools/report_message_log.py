@@ -1,6 +1,6 @@
 """Verify report diagnostics and the offline message log controls."""
 
-FIXTURE = "functions"
+FIXTURE = "startup"
 
 COMMON = r"""
 const log = el('message-log'), output = el('message-log-entries');
@@ -80,10 +80,10 @@ check(footer.startsWith('Line '), 'select a bracket to produce a report status')
 await Promise.resolve();
 
 const data = JSON.parse(el('data').textContent);
-const main = data.functions.find(entry => entry.listing.name === 'main');
-const warning = main.source.Recovered.warnings[0]?.what;
+const startup = data.functions.find(entry => entry.listing.name === '_start');
+const warning = startup.source.Recovered.warnings[0]?.what;
 check(warning, 'the report fixture contains a real decompiler warning');
-await navigate(() => { location.hash = main.listing.at; });
+await navigate(() => { location.hash = startup.listing.at; });
 openLog();
 check(contains('info','Filter results'), 'record a command executed through the palette');
 check(contains('info',footer), 'record the report status before changing functions');
