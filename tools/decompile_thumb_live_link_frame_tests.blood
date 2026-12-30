@@ -1,0 +1,120 @@
+namespace gutted.tools.decompile
+
+priv fn thumb_live_link_frame_fixture(wide: bool, bypass: bool = false) -> (gutted.model.Program, Vec<u8>) {
+    let code = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0xf000, 0xf81e, // bl 0x1042
+        0x3003, 0xbd10, // adds r0,#3   pop {r4,pc}
+    ])
+    let caller_size = code.len()
+    let leaf_offset = THUMB_GUARDED_SAVE_LEAF - ARM_CALL_BOUND_ENTRY
+    while code.len() < leaf_offset { code.push(0) }
+    if wide { code.append_copy(arm_call_bound_thumb_bytes([0xe92d, 0x0110])) } // push.w {r4,r8}
+    else { code.append_copy(arm_call_bound_thumb_bytes([0xb430])) } // push {r4,r5}
+    code.append_copy(arm_call_bound_thumb_bytes([
+        0x4604, if wide { 0x4688 } else { 0x460d }, // mov r4,r0   mov r8 or r5,r1
+        if wide { 0x4640 } else { 0x4628 }, // mov r0,r8 or r5
+        0x4060, 0x2c00, // eors r0,r4   cmp r4,#0
+        if bypass { if wide { 0xd002 } else { 0xd001 } } else { 0xd000 }, // beq to pop or bx
+        0x3007, // adds r0,#7
+    ]))
+    if wide { code.append_copy(arm_call_bound_thumb_bytes([0xe8bd, 0x0110])) } // pop.w {r4,r8}
+    else { code.append_copy(arm_call_bound_thumb_bytes([0xbc30])) } // pop {r4,r5}
+    code.append_copy(arm_call_bound_thumb_bytes([0x4770])) // bx lr
+    let target = gutted.model.Address.new(THUMB_GUARDED_SAVE_LEAF)
+    let program = a32_mode_program(code.clone(), [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1), a32_mode_fact(THUMB_GUARDED_SAVE_LEAF, 1),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, caller_size, .Thumb),
+        thumb_test_range(THUMB_GUARDED_SAVE_LEAF, code.len() - leaf_offset, .Thumb),
+        .Name { at: target, name: .{ text: "mix_and_restore", role: .Function } },
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: arm_call_bound_prototype(2) },
+        .Prototype { at: target, prototype: arm_call_bound_prototype(2) },
+    ])
+    (move program, move code)
+}
+
+priv fn thumb_live_link_frame_machine(
+    p: gutted.processors.Processor, code: [u8], wide: bool, words: [u64], expected: u64, link: u64, bypass: bool = false,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_CALL_BOUND_ENTRY)
+    context.set(variables[mode], 1)
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r1 = p.register_named("r1") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let other = p.register_named(if wide { "r8" } else { "r5" }) ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    e.state.write(.{ space, offset: ARM_CALL_BOUND_ENTRY, size: code.len().to_u32() }, code)?
+    for (reg, input) in [(r0, words[0]), (r1, words[1]), (r4, THUMB_GUARDED_SAVE_R4),
+        (other, THUMB_GUARDED_SAVE_OTHER), (sp, ARM_CALL_BOUND_STACK), (lr, link)] {
+        e.state.set(reg, input)?
+    }
+    e.state.set(p.register_named("CY") ?? fail NotFound {}, 0)?
+    e.jump_with(p, ARM_CALL_BOUND_ENTRY, context)
+    e.finish_at(THUMB_GUARDED_SAVE_NEXT)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(r0) == .Some(expected) && e.state.get(lr) == .Some(THUMB_GUARDED_SAVE_NEXT | 1)
+    if bypass {
+        assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - 16)
+        assert e.state.get(r4) == .Some(words[0]) && e.state.get(other) == .Some(words[1])
+        return
+    }
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - 8)
+    assert e.state.get(r4) == .Some(THUMB_GUARDED_SAVE_R4) && e.state.get(other) == .Some(THUMB_GUARDED_SAVE_OTHER)
+    e.finish_at(link & 0xffff_fffe)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK) && e.state.get(r0) == .Some((expected + 3) & 0xffff_ffff)
+}
+
+test "Thumb BL certifies guarded frames that keep the return link in LR" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for wide in [false, true] {
+            let (program, code) = thumb_live_link_frame_fixture(wide)
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY)
+            assert source.troubles.is_empty() && source.text.text.contains("mix_and_restore(")
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_GUARDED_SAVE_LEAF, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty()
+                assert arm_call_bound_site(f, THUMB_GUARDED_SAVE_CALL, THUMB_GUARDED_SAVE_LEAF, 2, -8)
+                for (words, expected, link) in [
+                    ([0u64, 0x8765_4321u64], 0x8765_4321u64, ARM_CALL_BOUND_LINK),
+                    ([0xffff_fffeu64, 3u64], 4u64, 0x3000u64),
+                ] {
+                    let world = gutted.ir.World.new()
+                    let leaf_inputs = thumb_capture_inputs(d, leaf, words, ARM_CALL_BOUND_STACK - 8, lr.offset,
+                        THUMB_GUARDED_SAVE_NEXT | 1, mut world)
+                    assert leaf.run(leaf_inputs, mut world, 32) == .Returned(.Some(expected))
+                    world.counted.insert(THUMB_GUARDED_SAVE_LEAF, [4, 4])
+                    let inputs = thumb_capture_inputs(d, f, words, ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    let outcome = f.run(inputs, mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].target == THUMB_GUARDED_SAVE_LEAF && world.calls[0].arguments == words
+                    assert outcome == .Returned(.Some(((world.calls[0].answer & 0xffff_ffff) + 3) & 0xffff_ffff))
+                    if stage is .Lift { thumb_live_link_frame_machine(p, code, wide, words, expected, link)? }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb BL refuses a live LR return that can bypass the kept register pop" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let (program, code) = thumb_live_link_frame_fixture(true, true)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+        assert troubles == [gutted.decompile.Trouble {
+            at: THUMB_GUARDED_SAVE_RETURN, what: "the ARM transfer does not have a proved return destination",
+        }]
+        thumb_live_link_frame_machine(p, code, true, [0u64, 0x8765_4321u64], 0x8765_4321, ARM_CALL_BOUND_LINK, true)?
+    } }
+}

@@ -1,0 +1,163 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum WindowsFrameSpill { Exact, Overlap, IndirectSetup, WrongRestore }
+
+priv const WINDOWS_FRAME_SPILL_FP: u64 = 0x8120
+
+priv fn windows_frame_spill_code(form: WindowsFrameSpill) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0xfd, 0x7b, 0xbe, 0xa9, // stp x29, x30, [sp, #-32]!
+        0xfd, 0x03, 0x00, 0x91, // mov x29, sp
+        0xe0, 0x0b, 0x00, 0xf9, // str x0, [sp, #16]
+        0xe0, if form == .Overlap { 0x0b } else { 0x0f }, 0x00, 0xfd, // str d0, [sp, #16 or #24]
+    ]
+    if form == .IndirectSetup { code.append_copy([0x20, 0x01, 0x3f, 0xd6]) } // blr x9
+    else { code.append_copy([0x14, 0x00, 0x00, 0x94]) } // bl prepare_saved_inputs
+    code.append_copy([
+        0xe0, 0x0b, 0x40, 0xf9, // ldr x0, [sp, #16]
+        0xe0, if form == .Overlap { 0x0b } else { 0x0f }, 0x40, 0xfd, // ldr d0, [sp, #16 or #24]
+        0x09, 0x00, 0x00, 0x94, // bl mix_saved_inputs
+        if form == .WrongRestore { 0xfc } else { 0xfd }, 0x7b, 0xc2, 0xa8, // ldp x28 or x29, x30, [sp], #32
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ])
+    code.resize_u8(WINDOWS_SAVED_WORKER - WINDOWS_SAVED_ENTRY, 0)
+    let original = windows_saved_forwarder_code(.Exact)
+    code.append_copy(original[WINDOWS_SAVED_WORKER - WINDOWS_SAVED_ENTRY..].to_vec())
+    move code
+}
+
+priv fn windows_frame_spill_machine(
+    p: gutted.processors.Processor, code: [u8], form: WindowsFrameSpill, bits: u64, integer: u64,
+) -> (u64, u64) fails { NotFound, gutted.emulate.MemoryFull } {
+    let emu = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let x9 = p.register_named("x9") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    emu.state.write(.{ space, offset: WINDOWS_SAVED_ENTRY, size: code.len().to_u32() }, code)?
+    for (reg, value) in [(x0, integer), (d0, bits), (x9, WINDOWS_SAVED_SETUP), (fp, WINDOWS_FRAME_SPILL_FP),
+        (sp, WINDOWS_SAVED_SP), (link, WINDOWS_SAVED_EXIT)] { emu.state.set(reg, value)? }
+    emu.jump(p, WINDOWS_SAVED_ENTRY)
+    emu.finish_at(WINDOWS_SAVED_SETUP)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(WINDOWS_SAVED_SETUP_CALL + 4)
+    assert emu.state.get(fp) == .Some(WINDOWS_SAVED_SP - 32)
+    let received = if form == .Overlap { bits } else { integer }
+    assert emu.state.get(.{ space, offset: WINDOWS_SAVED_SP - 16, size: 8 }) == .Some(received)
+    emu.finish_at(WINDOWS_SAVED_SETUP_CALL + 4)
+    assert emu.run(p, 32) == .Finished && emu.state.get(x0) == .Some(42) && emu.state.get(d0) == .Some(0)
+    emu.finish_at(WINDOWS_SAVED_WORKER)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(WINDOWS_SAVED_WORKER_CALL + 4)
+    assert emu.state.get(sp) == .Some(WINDOWS_SAVED_SP - 32)
+    assert emu.state.get(d0) == .Some(bits) && emu.state.get(x0) == .Some(received)
+    emu.finish_at(WINDOWS_SAVED_EXIT)
+    assert emu.run(p, 32) == .Finished
+    assert emu.state.get(sp) == .Some(WINDOWS_SAVED_SP) && emu.state.get(link) == .Some(WINDOWS_SAVED_EXIT)
+    if form == .WrongRestore {
+        let x28 = p.register_named("x28") ?? fail NotFound {}
+        assert emu.state.get(fp) == .Some(WINDOWS_SAVED_SP - 32) && emu.state.get(x28) == .Some(WINDOWS_FRAME_SPILL_FP)
+    } else { assert emu.state.get(fp) == .Some(WINDOWS_FRAME_SPILL_FP) }
+    let result = emu.state.get(x0) ?? fail NotFound {}
+    assert result == (bits ^ received)
+    (received, result)
+}
+
+priv fn check_windows_frame_spill(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, form: WindowsFrameSpill,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    assert d.convention.arm64 == .Some(.Windows) && d.convention.native_arm64_spec
+    let word = gutted.model.Type.Integer { size: 8, signed: false }
+    let signature = gutted.model.Prototype { result: word.clone(), parameters: [
+        .{ name: "bits", of: .Float(8) }, .{ name: "integer", of: move word },
+    ] }
+    let code = windows_frame_spill_code(form)
+    let program = windows_saved_forwarder_program(code.clone(), signature.clone())
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let x9 = p.register_named("x9") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY)
+    let expected = [parameter.of.clone() for parameter in signature.parameters]
+    assert source.text.text.contains("mix_saved_inputs(")
+    if form == .Exact {
+        let recovered = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.troubles.is_empty() && recovered.result == signature.result
+        assert source.text.text.contains("prepare_saved_inputs();") && source.text.text.contains("return mix_saved_inputs(")
+        assert [parameter.of.clone() for parameter in recovered.parameters] == expected
+    } else if source.tree.recovered_prototype().ok() is .Some(recovered) {
+        assert [parameter.of.clone() for parameter in recovered.parameters] != expected
+    }
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let issues: Vec<gutted.decompile.Trouble> = []
+        let wrapper = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY, mut issues, stage) ?? fail NotFound {}
+        let worker = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_WORKER, mut issues, stage) ?? fail NotFound {}
+        assert wrapper.faults().is_empty() && worker.faults().is_empty() && wrapper.calls.len() == 2
+        let setup = register_call_instruction(wrapper, WINDOWS_SAVED_SETUP_CALL) ?? fail NotFound {}
+        let call = register_call_instruction(wrapper, WINDOWS_SAVED_WORKER_CALL) ?? fail NotFound {}
+        let site = wrapper.calls[wrapper.values[setup.index].number]
+        assert !site.is_jump && !site.overridden
+        if form == .IndirectSetup { assert site.target.is_none() && site.call_type_target.is_none() }
+        else { assert issues.is_empty() && wrapper.width(setup) == 0 && site.call_type_target == .Some(WINDOWS_SAVED_SETUP) }
+        assert wrapper.addresses(wrapper.values[call.index].source_origin()) == [WINDOWS_SAVED_WORKER_CALL]
+        assert wrapper.width(call) == 8 && [wrapper.width(arg) for arg in wrapper.args(call)] == [8u8, 8]
+        for (bits, integer) in [(0x8000_0000_0000_0000u64, 0xfedc_ba98_7654_3210u64), (0x7ff8_0000_1234_5678, 0x0102_0304_0506_0708)] {
+            let (received, result) = windows_frame_spill_machine(p, code, form, bits, integer)?
+            let inputs = [match input {
+                .StackPointer => WINDOWS_SAVED_SP,
+                .Register(reg) if reg == x0.offset => integer,
+                .Register(reg) if reg == x9.offset => WINDOWS_SAVED_SETUP,
+                .Register(reg) if reg == d0.offset => bits,
+                .Register(reg) if reg == fp.offset => WINDOWS_FRAME_SPILL_FP,
+                .Register(reg) if reg == link.offset => WINDOWS_SAVED_EXIT,
+                _ => 0u64,
+            } for input in wrapper.inputs]
+            let world = gutted.ir.World.new()
+            world.counted.insert(WINDOWS_SAVED_WORKER, [8u8, 8])
+            let outcome = wrapper.run(inputs, mut world, 32)
+            assert [item.target for item in world.calls] == [WINDOWS_SAVED_SETUP, WINDOWS_SAVED_WORKER]
+            assert world.calls[1].arguments == [bits, received] && outcome == .Returned(.Some(world.calls[1].answer))
+            let worker_inputs = [match input {
+                .Register(reg) if reg == x0.offset => received,
+                .Register(reg) if reg == d0.offset => bits,
+                _ => 0u64,
+            } for input in worker.inputs]
+            assert worker.run(worker_inputs, mut gutted.ir.World.new(), 16) == .Returned(.Some(result))
+        }
+    }
+}
+
+test "Windows ARM64 recovers mixed inputs reloaded from a frame record after setup" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_frame_spill(opened.processor, d, .Exact)?
+    }
+}
+
+test "Windows ARM64 refuses mixed frame spills clobbered by an overlapping store" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_frame_spill(opened.processor, d, .Overlap)?
+    }
+}
+
+test "Windows ARM64 refuses mixed frame forwarding across an unresolved call" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_frame_spill(opened.processor, d, .IndirectSetup)?
+    }
+}
+
+test "Windows ARM64 refuses mixed frame forwarding when the frame register changes" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_frame_spill(opened.processor, d, .WrongRestore)?
+    }
+}

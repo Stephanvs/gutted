@@ -1,0 +1,146 @@
+namespace gutted.decompile
+
+priv fn signed_one_bit_sample(
+    width: u8, op: gutted.ir.Op, mask: u64 = 1, factor: Option<u64> = .None, reverse: bool = false,
+) -> (Plan, Map<gutted.ir.ValueId, gutted.ir.ValueId>, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let (f, load) = bitfield_read_fixture(1)
+    let origin = gutted.ir.NOWHERE
+    let word = if width == 1 { load } else { f.push(.ZeroExtend, width, [load], 0, origin) }
+    let distance = f.literal(width, 3, origin)
+    let shift = f.push(.Shr, width, [word, distance], 0, origin)
+    let limit = f.literal(width, mask, origin)
+    let bit = f.push(.And, width, [shift, limit], 0, origin)
+    let literal = f.literal(width, factor ?? (if op == .Sub { 0 } else { gutted.ir.mask_of(width) }), origin)
+    let result = f.push(op, width, if reverse { [literal, bit] } else { [bit, literal] }, 0, origin)
+    let plan = bitfield_read_test_plan(move f, load, result)
+    let users = bitfield_read_test_users([(word, shift), (shift, bit), (bit, result)])
+    if word != load { users.insert(load, word) }
+    (plan, move users, load, bit, result)
+}
+
+test "signed one-bit extraction recognizes exact modular negation" {
+    for width in [1u8, 2, 4, 8] {
+        for (op, reverse) in [(gutted.ir.Op.Mul, false), (.Mul, true), (.Sub, true)] {
+            let (plan, users, load, _, result) = signed_one_bit_sample(width, op, 1, .None, reverse)
+            assert signed_bitfield_read(plan, users, load, .Some((3u8, 1u8))) == .Some((result, 3, 1))
+            assert signed_bitfield_read(plan, users, load, .Some((3u8, 2u8))).is_none()
+            assert signed_bitfield_read(plan, users, load, .Some((4u8, 1u8))).is_none()
+            check_signed_bitfield_samples(plan, load, result, 3, 1, 0)
+        }
+    }
+}
+
+test "signed one-bit extraction refuses a non-bit operand and an observed load" {
+    for (op, mask, literal) in [(gutted.ir.Op.Mul, 3u64, 0xffff_ffffu64), (.Mul, 1, 2), (.Sub, 1, 0)] {
+        let (plan, users, load, _, _) = signed_one_bit_sample(4, op, mask, .Some(literal))
+        assert signed_bitfield_read(plan, users, load).is_none()
+    }
+    let (plan, users, load, bit, _) = signed_one_bit_sample(4, .Mul)
+    plan.is_shared[bit.index] = true
+    assert signed_bitfield_read(plan, users, load).is_none()
+    plan.is_shared[bit.index] = false
+    plan.is_named[bit.index] = true
+    assert signed_bitfield_read(plan, users, load).is_none()
+    plan.is_named[bit.index] = false
+    plan.f.mark_volatile(load)
+    assert signed_bitfield_read(plan, users, load).is_none()
+}
+
+priv fn signed_one_bit_program(width: u8, address: u64, example: str = "exact") -> gutted.model.Program {
+    // ldr w0, [x0]; sbfx w0/x0, w0/x0, #10, #1 or #2; ret.
+    let imms: u8 = if example == "crossing" { 0x2c } else { 0x28 }
+    let (immr, opcode) = if width == 4 { (0x0au8, 0x13u8) } else { (0x4au8, 0x93u8) }
+    let code: Vec<u8> = [0x00, 0x00, 0x40, 0xb9, 0x00, imms, immr, opcode, 0xc0, 0x03, 0x5f, 0xd6]
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("debug", .Debug), ("file", .Loaded)])
+    let entry = at(address)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let named = gutted.model.Type.Named(gutted.model.TypeId.of("SignedFlagRegister"))
+    let source: gutted.model.Type = if example == "volatile" { .Volatile(move named) } else { .Const(move named) }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let count: u8 = if example == "partial" { 2 } else { 1 }
+    says(mut program, "debug", 0, [
+        .Prototype { at: entry, prototype: .{ result: .Integer { size: width, signed: true }, parameters: [
+            .{ name: "p", of: .Pointer(move source) },
+        ] } },
+        .Type(.{ name: "SignedFlagRegister", shape: .Struct { size: 4, fields: [
+            .{ name: "prefix", offset: 0, of: word.clone(), bits: .Some(.{ first: 0, count: 10 }) },
+            .{ name: "delta", offset: 0, of: .Integer { size: 4, signed: example != "unsigned" },
+                bits: .Some(.{ first: 10, count }) },
+            .{ name: "suffix", offset: 0, of: move word, bits: .Some(.{ first: 10 + count, count: 22 - count }) },
+        ] } }),
+    ])
+    move program
+}
+
+test "AArch64 SBFX links a signed one-bit member at both result widths" {
+    provide { std.sys.SystemFs } {
+        let processor = aarch64_cond_compare_processor()?
+        let d = Decompiler.new(processor)?
+        let address = 0x1000u64
+        let pointer = 0x8000u64
+        let tag = gutted.model.TypeId.of("SignedFlagRegister")
+        for (width, spelling) in [(4u8, "return p->delta;"), (8, "return (int64_t)p->delta;")] {
+            let program = signed_one_bit_program(width, address)
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && render.text().text.contains(spelling)
+            let span = field_token(render, tag, "delta", address) ?? fail NotFound {}
+            let selected = render.select_field(span.from) ?? fail NotFound {}
+            let hover = render.hover_field(selected).ok() ?? fail NotFound {}
+            assert hover.parent == tag && hover.offset == 0 && hover.bits == .Some(.{ first: 10, count: 1 })
+            assert hover.of == .Integer { size: 4, signed: true }
+            for stage in [IrStage.Lift, .Optimized] {
+                let trouble: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), address, mut trouble, stage) ?? fail NotFound {}
+                assert trouble.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => pointer,
+                    .Register(offset) if offset == d.convention.arguments[0] => pointer,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.trace_limit = 4
+                for word in [0u64, 0x3ff, 0x400, 0x800, 0xffff_ffff] {
+                    world.store(pointer, 4, word)
+                    world.trace.clear()
+                    let expected = if word & 0x400 == 0 { 0u64 } else { gutted.ir.mask_of(width) }
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                    assert world.load(pointer, 4) == word
+                    let effects = [(event.op, event.width) for event in world.trace if event.address == pointer]
+                    assert effects == [(gutted.ir.Op.Load, 4u8)]
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 signed one-bit members require an exact signed slice" {
+    provide { std.sys.SystemFs } {
+        let processor = aarch64_cond_compare_processor()?
+        let d = Decompiler.new(processor)?
+        let address = 0x1000u64
+        let tag = gutted.model.TypeId.of("SignedFlagRegister")
+        for width in [4u8, 8] {
+            for example in ["crossing", "partial", "unsigned", "volatile"] {
+                let program = signed_one_bit_program(width, address, example)
+                let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+                assert warnings.is_empty()
+                if example == "unsigned" {
+                    // The single bit still names the member. Its negation must survive.
+                    let token = field_token(render, tag, "delta", address) ?? fail NotFound {}
+                    let selected = render.select_field(token.from) ?? fail NotFound {}
+                    let hover = render.hover_field(selected).ok() ?? fail NotFound {}
+                    assert hover.of == .Integer { size: 4, signed: false }
+                    let c = render.text().text
+                    assert c.contains("-(unsigned)p->delta") || c.contains("-(uint64_t)p->delta")
+                } else {
+                    assert !render.text().text.contains("p->delta")
+                    assert field_token(render, tag, "delta", address).is_none()
+                }
+            }
+        }
+    }
+}

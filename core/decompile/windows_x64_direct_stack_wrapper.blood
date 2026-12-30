@@ -1,11 +1,11 @@
 namespace gutted.decompile
 
-/// A framed direct wrapper can forward every positional argument, including
-/// a byte or halfword copied from its incoming stack slot to the outgoing slot.
+/// A framed direct wrapper can forward narrow integers alongside other scalars
+/// by copying its contiguous incoming stack slots to their outgoing positions.
 priv fn win64_direct_stack_wrapper_inputs(
     mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention,
 ) -> Option<InputLayout> {
-    if !win64_scalar_alias_layout(abi) || f.instructions.len() != 6 || f.calls.len() != 1 ||
+    if !win64_scalar_alias_layout(abi) || !(f.instructions.len() is 6 | 8 | 10) || f.calls.len() != 1 ||
         !f.unmodeled.is_empty() || !f.faults().is_empty() { return .None }
     let site = f.calls[0]
     let target = site.target?
@@ -13,16 +13,24 @@ priv fn win64_direct_stack_wrapper_inputs(
         site.double_arguments != 0 || target == f.address { return .None }
     let at = gutted.model.Address.new(target)
     let (raw, strength) = lens.prototype_declaration_at(at)?
-    if !authoritative_declaration(strength) || raw.variadic || raw.parameters.len() != 5 { return .None }
+    if !authoritative_declaration(strength) || raw.variadic || raw.parameters.len() < 5 || raw.parameters.len() > 7 { return .None }
     let known = resolve_prototype(mut lens, move raw, true)
-    let .Integer { size, .. } = known.parameters[4].of else { return .None }
-    if !(size is 1 | 2) { return .None }
     let bound = bind_call_type(abi, known, true).ok()?
     if !bound.has_float_parameters || !(bound.width is 4 | 8) ||
         !bound.arguments[..4].any({ item => item.0 is .Register(reg) && abi.arguments.contains(reg) }) { return .None }
     let payloads = declared_stack_payloads(mut lens, abi, known, bound)
-    if payloads.len() != 1 || payloads[0].offset != abi.stack_arguments.to_i64() || payloads[0].width != size ||
-        payloads[0].volatile { return .None }
+    if payloads.len() != known.parameters.len() - 4 || f.instructions.len() != 4 + 2 * payloads.len() { return .None }
+    let narrow = false
+    for i in 0..payloads.len() {
+        let part = payloads[i]
+        if part.offset != (abi.stack_arguments + i * abi.word_size.to_u64()).to_i64() || part.volatile { return .None }
+        if part.width is 1 | 2 {
+            let .Integer { size, .. } = known.parameters[4 + i].of else { return .None }
+            if size != part.width { return .None }
+            narrow = true
+        }
+    }
+    if !narrow { return .None }
     let result_lane: Option<u8> = if bound.floating_result { .Some(bound.width) } else { .None }
     if f.float_result != result_lane { return .None }
 
@@ -44,24 +52,26 @@ priv fn win64_direct_stack_wrapper_inputs(
         layout.places.push(place)
         if scalar_float(known.parameters[i].of).is_some() { let _ = layout.floating.insert(value) }
     }
-    if !win64_direct_stack_wrapper_frame(mut lens, f, site, size, abi.stack_arguments.to_u8(), abi.popped.to_u8()) { return .None }
+    if !win64_direct_stack_wrapper_frame(mut lens, f, site, payloads, abi.popped.to_u8()) { return .None }
     .Some(move layout)
 }
 
 /// Verify the frame and scratch register from the original instructions.
 /// Optimized value equality does not prove that the wrapper preserved registers.
 priv fn win64_direct_stack_wrapper_frame(
-    mut lens: gutted.model.Lens, f: gutted.ir.Function, site: gutted.ir.CallSite, width: u8, slot: u8, popped: u8,
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, site: gutted.ir.CallSite, payloads: [StackPayload], popped: u8,
 ) -> bool {
     let instructions = f.instructions
-    if instructions[0] != f.address || instructions[3] != site.instruction ||
-        f.address > std.u64.MAX - 32 || instructions.any({ address => address < f.address || address - f.address >= 32 }) { return false }
+    let call_index = instructions.len() - 3
+    if instructions[0] != f.address || instructions[call_index] != site.instruction ||
+        f.address > std.u64.MAX - 64 || instructions.any({ address => address < f.address || address - f.address >= 64 }) { return false }
     let offsets = [address - f.address for address in instructions]
     for i in 1..offsets.len() { if offsets[i] <= offsets[i - 1] { return false } }
-    let transfer = offsets[3]
+    let transfer = offsets[call_index]
     let next = transfer + 5
-    let length = offsets[5] + 1
-    if offsets[1] != 4 || offsets[4] != next || offsets[5] != next + 4 { return false }
+    let ret = offsets[call_index + 2]
+    let length = ret + 1
+    if offsets[1] != 4 || offsets[call_index + 1] != next || ret != next + 4 { return false }
 
     let start = gutted.model.Address.new(f.address)
     let span = gutted.model.Extent.new(start, length) ?? return false
@@ -78,22 +88,36 @@ priv fn win64_direct_stack_wrapper_frame(
             if !context.is_empty() { return false }
         }
     }
-    let bytes = [0u8; 32]
+    let bytes = [0u8; 64]
     if lens.read(start, mut bytes[..length]) != length || bytes[..3] != b"\x48\x83\xec" ||
-        bytes[next..next + 3] != b"\x48\x83\xc4" || bytes[next + 3] != bytes[3] || bytes[offsets[5]] != 0xc3 ||
+        bytes[next..next + 3] != b"\x48\x83\xc4" || bytes[next + 3] != bytes[3] || bytes[ret] != 0xc3 ||
         bytes[transfer] != 0xe8 { return false }
     let frame = bytes[3]
-    if frame < slot || frame > 127 - slot || frame % 16 != popped { return false }
+    let last = payloads[payloads.len() - 1].offset.to_u8()
+    // Include the complete final slot below entry RSP to protect the return address and caller home space.
+    if frame < last || frame > 127 - last || frame % 16 != popped { return false }
     let displacement = (bytes[transfer + 1].to_u64() | bytes[transfer + 2].to_u64() << 8 |
         bytes[transfer + 3].to_u64() << 16 | bytes[transfer + 4].to_u64() << 24)
     if site.target != .Some((f.address + next).wrapping_add(gutted.ir.signed(displacement, 4).to_u64())) { return false }
-    let loaded = win64_direct_stack_wrapper_move(bytes[4..offsets[2]], width, frame + slot, true) ?? return false
-    let stored = win64_direct_stack_wrapper_move(bytes[offsets[2]..transfer], width, slot - popped, false) ?? return false
-    loaded == stored && !lens.was_limited()
+    let written: Set<i64> = Set.new()
+    for i in 0..payloads.len() {
+        let load = offsets[1 + 2 * i]
+        let store = offsets[2 + 2 * i]
+        let end = offsets[3 + 2 * i]
+        let outgoing = bytes[end - 1]
+        let slot = outgoing.to_i64() + popped.to_i64()
+        let index = payloads.find_index({ part => part.offset == slot }) ?? return false
+        if !written.insert(slot) { return false }
+        let width = payloads[index].width
+        let loaded = win64_direct_stack_wrapper_move(bytes[load..store], width, frame + slot.to_u8(), true) ?? return false
+        let stored = win64_direct_stack_wrapper_move(bytes[store..end], width, outgoing, false) ?? return false
+        if loaded != stored { return false }
+    }
+    !lens.was_limited()
 }
 
-/// Match a MOVZX load and a same-width MOV store through a volatile scratch
-/// register. The address must be RSP plus the proved positive displacement.
+/// Match a MOVZX or MOV load and a payload-width MOV store through a volatile
+/// scratch register. The address is RSP plus the proved positive displacement.
 priv fn win64_direct_stack_wrapper_move(bytes: [u8], width: u8, distance: u8, load: bool) -> Option<u8> {
     if bytes.len() < 4 || bytes.len() > 6 { return .None }
     let at = bytes.len() - 3
@@ -105,15 +129,16 @@ priv fn win64_direct_stack_wrapper_move(bytes: [u8], width: u8, distance: u8, lo
         prefix += 1
     }
     let rex = 0u8
-    if bytes[prefix] is 0x40 | 0x44 { rex = bytes[prefix]; prefix += 1 }
-    if load {
+    if bytes[prefix] is 0x40 | 0x44 | 0x48 | 0x4c { rex = bytes[prefix]; prefix += 1 }
+    if (rex & 8 != 0) != (width == 8) { return .None }
+    if load && width is 1 | 2 {
         let opcode: u8 = if width == 1 { 0xb6 } else { 0xb7 }
         if at != prefix + 2 || bytes[prefix] != 0x0f || bytes[prefix + 1] != opcode { return .None }
     } else {
-        let opcode: u8 = if width == 1 { 0x88 } else { 0x89 }
+        let opcode: u8 = if load { 0x8b } else if width == 1 { 0x88 } else { 0x89 }
         if at != prefix + 1 || bytes[prefix] != opcode { return .None }
     }
-    let register = ((modrm >> 3) & 7) + if rex == 0x44 { 8 } else { 0 }
+    let register = ((modrm >> 3) & 7) + if rex & 4 != 0 { 8 } else { 0 }
     // RAX, R10 and R11 are volatile and are outside the four argument slots.
     if register is 0 | 10 | 11 { .Some(register) } else { .None }
 }

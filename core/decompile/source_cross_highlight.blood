@@ -7,7 +7,7 @@ pub struct SourceHighlightSelection { priv render: SourceRenderId, priv from: u6
 @derive(Eq)
 pub struct SourceHighlightedStatement {
     pub selection: SourceHighlightSelection
-    /// The code token window, or a verified header or footer of a compound statement.
+    /// A code token window, compound header or footer, or switch clause label.
     pub bytes: SourceWindow
     /// Sorted, distinct decoded origins carried by code tokens in the window.
     pub instructions: Vec<gutted.model.Address>
@@ -28,8 +28,12 @@ priv const MOST_HIGHLIGHT_LINKS: u64 = 16_384
 /// Select the statement containing this code token, including verified headers.
 pub fn SourceRender.select_highlight_statement(render: SourceRender, offset: u64) -> Option<SourceHighlightSelection> {
     let text = render.text()
-    let span = text.span_at(offset)?
-    if span.ink is .Comment | .Warning | .Label { return .None }
+    let hit = text.span_at(offset)
+    if hit is .Some(token) && token.ink is .Comment | .Warning | .Label { return .None }
+    if highlight_switch_clause_at(render, offset) is .Some(clause) {
+        return .Some(.{ render: render.id(), from: clause.from })
+    }
+    let span = hit?
     let marks = render.output.blank_line_sites.view_of()
     let next = marks.partition_point { mark => mark.bytes.from <= span.from }
     if next > 0 && highlight_printed_site(render, marks[next - 1]) {
@@ -55,6 +59,8 @@ pub fn SourceRender.highlight_statement(
     let bytes = if index < marks.len() && marks[index].bytes.from == selected.from {
         if !highlight_printed_site(render, marks[index]) { return .None }
         highlight_statement_window(render, index, mut steps)?
+    } else if highlight_switch_clause_at(render, selected.from) is .Some(clause) && clause.from == selected.from {
+        clause
     } else {
         let footer = highlight_footer_at(render, selected.from)?
         if footer.from != selected.from { return .None }
@@ -70,7 +76,14 @@ pub fn SourceRender.highlight_statement(
 pub fn SourceRender.highlight_instruction(
     render: SourceRender, instruction: gutted.model.Address, limit: u64 = MOST_HIGHLIGHT_STATEMENTS,
 ) -> Option<SourceInstructionHighlight> {
-    if instruction.space != gutted.model.Space.main() { return .None }
+    render.highlight_instruction_until(instruction, limit, { => false })
+}
+
+/// Stop without returning a partial page when interrupted.
+pub fn SourceRender.highlight_instruction_until(
+    render: SourceRender, instruction: gutted.model.Address, limit: u64, interrupted: () -> bool,
+) -> Option<SourceInstructionHighlight> {
+    if interrupted() || instruction.space != gutted.model.Space.main() { return .None }
     let decoded = highlight_decoded(render)?
     if !decoded.contains(instruction.offset()) { return .None }
     let revision = render.id()
@@ -82,12 +95,19 @@ pub fn SourceRender.highlight_instruction(
     let incomplete = false
     let truncated = false
     let marks = render.output.blank_line_sites
-    let footers = highlight_do_footers(render)
-    let (mark, footer) = (0u64, 0u64)
-    while mark < marks.len() || footer < footers.len() {
-        let bytes = if footer < footers.len() && (mark == marks.len() || footers[footer].from < marks[mark].bytes.from) {
-            let bytes = footers[footer]
-            footer += 1
+    let extra = highlight_do_footers(render, interrupted)?
+    let text = render.output.text
+    for site in render.output.switches {
+        if interrupted() { return .None }
+        if highlight_is_switch_clause(text, site.bytes) { extra.push(site.bytes) }
+    }
+    extra.sort_by { a, b => a.from.cmp(b.from) }
+    let (mark, supplemental) = (0u64, 0u64)
+    while mark < marks.len() || supplemental < extra.len() {
+        if interrupted() { return .None }
+        let bytes = if supplemental < extra.len() && (mark == marks.len() || extra[supplemental].from < marks[mark].bytes.from) {
+            let bytes = extra[supplemental]
+            supplemental += 1
             bytes
         } else {
             let i = mark
@@ -95,13 +115,14 @@ pub fn SourceRender.highlight_instruction(
             if !highlight_printed_site(render, marks[i]) { continue }
             highlight_statement_window(render, i, mut steps)?
         }
+        if bytes.from < from { return .None }
         if !incomplete && from < bytes.from {
-            let outside = highlight_links(render, .{ from, to: bytes.from }, decoded, mut steps)?
+            let outside = highlight_links_until(render, .{ from, to: bytes.from }, decoded, mut steps, interrupted)?
             incomplete = outside.contains(instruction)
         }
         from = bytes.to
         if truncated { continue }
-        let instructions = highlight_links(render, bytes, decoded, mut steps)?
+        let instructions = highlight_links_until(render, bytes, decoded, mut steps, interrupted)?
         if !instructions.contains(instruction) { continue }
         if statements.len() == maximum || instructions.len() > outstanding {
             truncated = true
@@ -113,9 +134,10 @@ pub fn SourceRender.highlight_instruction(
     }
     let end = render.output.text.text.len()
     if !incomplete && from < end {
-        let outside = highlight_links(render, .{ from, to: end }, decoded, mut steps)?
+        let outside = highlight_links_until(render, .{ from, to: end }, decoded, mut steps, interrupted)?
         incomplete = outside.contains(instruction)
     }
+    if interrupted() { return .None }
     .Some(.{ render: revision, instruction, statements: move statements, incomplete, truncated })
 }
 
@@ -151,7 +173,15 @@ priv fn highlight_statement_window(render: SourceRender, index: u64, mut steps: 
         last -= 1
     }
     if last > 0 && spans[last - 1].to >= mark.bytes.from {
-        return .Some(.{ from: mark.bytes.from, to: spans[last - 1].to })
+        // The writer can leave closing delimiters outside the final styled span.
+        let token_end = spans[last - 1].to
+        let end = token_end
+        while end < text.text.len() && text.text.byte(end) is ')' | ']' {
+            spend_render(mut steps, 1)?
+            end += 1
+        }
+        let to = if end < text.text.len() && text.text.byte(end) == ';' { end } else { token_end }
+        return .Some(.{ from: mark.bytes.from, to })
     }
     .Some(mark.bytes)
 }
@@ -189,15 +219,28 @@ priv fn highlight_header_window(
     .Some(opening)
 }
 
+/// The verified switch marks include the colon only on case and default labels.
+priv fn highlight_is_switch_clause(text: gutted.model.Text, bytes: SourceWindow) -> bool {
+    text.text.byte(bytes.to - 1) == ':'
+}
+
+priv fn highlight_switch_clause_at(render: SourceRender, offset: u64) -> Option<SourceWindow> {
+    let marks = render.output.switches.view_of()
+    let i = marks.partition_point { mark => mark.bytes.to <= offset }
+    if i >= marks.len() || marks[i].bytes.from > offset { return .None }
+    let bytes = marks[i].bytes
+    if highlight_is_switch_clause(render.output.text, bytes) { .Some(bytes) } else { .None }
+}
+
 priv fn highlight_footer_at(render: SourceRender, offset: u64) -> Option<SourceWindow> {
-    let footers = highlight_do_footers(render)
+    let footers = highlight_do_footers(render, { => false })?
     let i = footers.view_of().partition_point { footer => footer.to <= offset }
     if i < footers.len() && footers[i].from <= offset { .Some(footers[i]) } else { .None }
 }
 
 /// The writer always braces a do body. Start at its verified statement mark
 /// and pair the actual body braces. Closing order is also footer source order.
-priv fn highlight_do_footers(render: SourceRender) -> Vec<SourceWindow> {
+priv fn highlight_do_footers(render: SourceRender, interrupted: () -> bool) -> Option<Vec<SourceWindow>> {
     let text = render.text()
     let spans = text.spans.view_of()
     let source = text.text
@@ -206,11 +249,12 @@ priv fn highlight_do_footers(render: SourceRender) -> Vec<SourceWindow> {
     let openings: Vec<u64> = []
     let steps = 1_000_000u64
     for mark in marks {
+        if interrupted() { return .None }
         if !(tree.statements[mark.statement.index] is .DoWhile { .. }) ||
             source[mark.bytes.from..mark.bytes.to] != "do" { continue }
         let brace = mark.bytes.to
         while brace < source.len() && source.byte(brace) is ' ' | '\t' | '\r' | '\n' {
-            if spend_render(mut steps, 1).is_none() { return [] }
+            if spend_render(mut steps, 1).is_none() { return .Some([]) }
             brace += 1
         }
         if brace < source.len() && source.byte(brace) == '{' && text.span_at(brace).is_none() { openings.push(brace) }
@@ -220,6 +264,7 @@ priv fn highlight_do_footers(render: SourceRender) -> Vec<SourceWindow> {
     let owners: Vec<u64> = []
     let (next, cursor, span, depth) = (0u64, 0u64, 0u64, 0u64)
     while next < openings.len() || !owners.is_empty() {
+        if steps & 63 == 0 && interrupted() { return .None }
         if owners.is_empty() {
             cursor = openings[next]
             span = spans.partition_point { token => token.to <= cursor }
@@ -249,7 +294,8 @@ priv fn highlight_do_footers(render: SourceRender) -> Vec<SourceWindow> {
         }
         cursor += 1
     }
-    move footers
+    if interrupted() { return .None }
+    .Some(move footers)
 }
 
 priv fn highlight_do_footer(render: SourceRender, close: u64, mut steps: u64) -> Option<SourceWindow> {
@@ -271,6 +317,12 @@ priv fn highlight_do_footer(render: SourceRender, close: u64, mut steps: u64) ->
 priv fn highlight_links(
     render: SourceRender, bounds: SourceWindow, decoded: Set<u64>, mut steps: u64,
 ) -> Option<Vec<gutted.model.Address>> {
+    highlight_links_until(render, bounds, decoded, mut steps, { => false })
+}
+
+priv fn highlight_links_until(
+    render: SourceRender, bounds: SourceWindow, decoded: Set<u64>, mut steps: u64, interrupted: () -> bool,
+) -> Option<Vec<gutted.model.Address>> {
     let spans = render.output.text.spans.view_of()
     let tokens = render.output.tokens.view_of()
     let first = spans.partition_point { span => span.to <= bounds.from }
@@ -279,6 +331,7 @@ priv fn highlight_links(
     for i in first..spans.len() {
         let span = spans[i]
         if span.from >= bounds.to { break }
+        if (i - first) & 63 == 0 && interrupted() { return .None }
         spend_render(mut steps, 1)?
         if span.from < bounds.from || span.to > bounds.to || span.ink is .Comment | .Warning { continue }
         if span.at is .Some(at) && at.space == gutted.model.Space.main() && decoded.contains(at.offset()) {
@@ -295,5 +348,6 @@ priv fn highlight_links(
     }
     let instructions = [gutted.model.Address.new(at) for at in found.items_view()]
     instructions.sort()
+    if interrupted() { return .None }
     .Some(move instructions)
 }

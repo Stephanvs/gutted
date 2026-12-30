@@ -1,0 +1,98 @@
+namespace gutted
+
+test "IR slice follows both loop stores without inventing operand numbers" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let before = session.program.revision()
+        let cmd = cli.parse<Request>(["ir-slice", "gcd", "v17", "--stack-links", "--depth", "1"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(cmd))?, asker("linked read"))?
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .IrSlice(page) = reply.answer else { fail NotFound {} }
+        let stack = page.stack.clone() ?? fail NotFound {}
+        assert stack.links == [
+            IrStackTransfer { store: 13, load: 17, offset: -16, width: 4 },
+            IrStackTransfer { store: 181, load: 17, offset: -16, width: 4 },
+        ]
+        assert stack.computed_accesses == 0 && stack.unresolved_stack_reads == 0
+        assert page.edges == [IrSliceEdge { definition: 16, user: 17, index: 0, predecessor: .None }]
+        assert [(node.definition.id, node.distance) for node in page.nodes] == [(17, 0), (16, 1), (13, 1), (181, 1)]
+        assert reply.answer.to_text().contains("v181 -> v17, stack -16, 4 B")
+        let view = session.ir_snapshot("gcd")?
+        let selected = view.listing().select_value(.{ index: 17 }) ?? fail NotFound {}
+        assert view.slice(selected, false, 1, true)? == page
+        let plain = view.slice(selected, false, 1)?
+        assert plain.stack.is_none() && plain.nodes.len() == 2 && plain.edges == page.edges
+        assert !std.json.encode(plain).contains("\"stack\"")
+        let from = view.listing().select_value(.{ index: 181 }) ?? fail NotFound {}
+        let forward = view.slice(from, true, 1, true)?
+        let links = forward.stack.clone() ?? fail NotFound {}
+        assert [edge.load for edge in links.links] == [17, 104, 150]
+        assert links.links.contains(stack.links[1]) && forward.edges.is_empty() && forward.nodes.len() == 4
+        let foreign = session.ir_snapshot("gcd")?
+        assert (try foreign.slice(from, true, 1, true)).err() is .Some(why) && why.reason == .BadInput
+        assert session.saved == Saved {} && session.program.revision() == before && reply.additions == Saved {}
+        provide { Monitor.Stopping } {
+            assert (try view.slice(selected, false, 1, true)).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "IR slice counts stack links toward depth and retains a narrower read range" {
+    provide { gutted.analysis.Monitor.Silent } {
+        let f = gutted.ir.Function.new(0)
+        let sp = f.input(.StackPointer, 8)
+        let input = f.input(.Parameter(0), 4)
+        let store = f.push(.Store, 0, [sp, input], 0, f.one_origin(0x20))
+        let two = f.literal(8, 2, f.one_origin(0x24))
+        let pointer = f.push(.Add, 8, [sp, two], 0, f.one_origin(0x24))
+        let read = f.push(.Load, 2, [pointer], 0, f.one_origin(0x28))
+        f.blocks.push(.{ effects: [store, read], end: .Return { value: .Some(read) }, end_origin: f.one_origin(0x2c) })
+        assert f.faults() == []
+        let zero = ir_slice_page(at(0), f, read, false, 0, [], .Lift, true)?
+        assert zero.nodes.len() == 1 && zero.stack is .Some(summary) && summary.links.is_empty()
+        let first = ir_slice_page(at(0), f, input, true, 1, [], .Lift, true)?
+        assert first.nodes.len() == 2 && first.nodes[1].definition.id == store.index && first.stack is .Some(s) && s.links.is_empty()
+        let second = ir_slice_page(at(0), f, input, true, 2, [], .Lift, true)?
+        assert second.nodes.len() == 3 && second.nodes[2].definition.id == read.index && second.nodes[2].distance == 2
+        let edge = IrStackTransfer { store: store.index, load: read.index, offset: 2, width: 2 }
+        assert second.stack is .Some(s) && s.links == [edge] && second.exits.is_empty()
+        let full = ir_slice_page(at(0), f, input, true, 3, [], .Lift, true)?
+        assert full.nodes == second.nodes && full.stack == second.stack
+        assert full.exits == [IrSliceExit { input: read.index, kind: "return", at: .Some(at(0x2c)), block: 0 }]
+        let back = ir_slice_page(at(0), f, read, false, 2, [], .Lift, true)?
+        assert back.stack == full.stack && back.nodes.any({ node => node.definition.id == input.index && node.distance == 2 })
+        let live = f.data_slice_live() ?? fail NotFound {}
+        assert f.slice_live_values(live, input, true, 2, 4, [(store, read)]).is_none()
+        assert f.slice_live_values(live, input, true, 2, 5, [(store, read)]) is .Some(slice) && slice.nodes.len() == 3
+        assert f.slice_live_values(live, input, true, 2, 5, [(read, store)]).is_none()
+    }
+}
+
+test "IR slice leaves stack links unresolved across calls and unknown writes" {
+    provide { gutted.analysis.Monitor.Silent } {
+        for barrier in ["call", "alias", "volatile"] {
+            let f = gutted.ir.Function.new(0)
+            let sp = f.input(.StackPointer, 8)
+            let input = f.input(.Parameter(0), 4)
+            let store = f.push(.Store, 0, [sp, input], 0, f.one_origin(0x40))
+            let effects: Vec<gutted.ir.ValueId> = [store]
+            if barrier == "call" {
+                f.calls.push(.{ target: .Some(0x400), instruction: 0x44 })
+                effects.push(f.push(.Call, 0, [], 0, f.one_origin(0x44)))
+            } else if barrier == "alias" {
+                let other = f.input(.Register(8), 8)
+                effects.push(f.push(.Store, 0, [other, input], 0, f.one_origin(0x44)))
+            } else { f.values[store.index].access = .Volatile }
+            let read = f.push(.Load, 4, [sp], 0, f.one_origin(0x48))
+            effects.push(read)
+            f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(read) } })
+            let page = ir_slice_page(at(0), f, read, false, 64, [], .Lift, true)?
+            let stack = page.stack.clone() ?? fail NotFound {}
+            assert page.nodes.len() == 2 && page.nodes[1].definition.id == sp.index
+            assert stack.links.is_empty() && stack.unresolved_stack_reads == 1
+            assert stack.computed_accesses == (if barrier == "alias" { 1u64 } else { 0u64 })
+            let forward = ir_slice_page(at(0), f, store, true, 64, [], .Lift, true)?
+            assert forward.nodes.len() == 1 && forward.stack == page.stack
+        }
+    }
+}
