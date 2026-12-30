@@ -287,8 +287,9 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `ir-type-users PLACE`, `ir-type-users --record NAME` | Find functions that depend on a declaration, call, instruction or stored record. |
 | `ir-unreachable PLACE [--listing]` | [Inspect removed code](decompiler/README.md#inspect-removed-code) alongside reachable C and see which branch or switch excluded each path. |
 | `ir-structure FUNCTION [--step N] [--format FORMAT]` | [Replay the grouping of blocks](decompiler/README.md#replay-control-flow-structuring) into branches, switches and loops or save a graph at any recorded step. |
-| `ir-uses FUNCTION VALUE` | [Follow a live value](decompiler/README.md#follow-an-ir-value) to its definition, ordered inputs and direct users |
-| `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Use the same `--stage` on all three commands. |
+| `ir-uses FUNCTION VALUE` | [Follow a live value](decompiler/README.md#follow-an-ir-value) to its definition, ordered inputs and direct users. |
+| `ir-storage FUNCTION [--accesses]` | [Trace a stack read to its writes](decompiler/README.md#trace-a-stack-read-to-its-writes) or inspect a value, register, parameter or memory byte. |
+| `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Keep the same `--stage` when following a value or block ID. |
 | `discovery` | Review [accepted and rejected function entries](analysis/README.md#review-function-entry-decisions) from the leftover code pass |
 | `entry-evidence FUNCTION` | [Explain a function entry](analysis/README.md#explain-a-function-entry) with calls, pointers and recorded decisions |
 | `calls`, `diagnose`, `metrics` | Read [call expressions and recovery diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) or [measure control flow](graphs/README.md#measure-functions) |

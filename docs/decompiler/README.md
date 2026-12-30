@@ -693,7 +693,7 @@ An unoptimized Windows x64 leaf can leave a pointer in `RAX` after reading throu
 
 Use `gut decompile NAME --keep-unused-reads` to see ordinary memory reads whose results the program discards. For example, a discarded load through a pointer can appear as `(void)*p;`. The flag also keeps stack reads visible and can change which locals survive. A return instruction and a proven restore of a saved register still appear as part of the function exit.
 
-The option works on `decompile`, `ir`, `ir-comment`, `ir-uses`, `ir-slice`, `ir-block`, `export c`, `export html` and `export ir`. Pass it consistently when following value or block IDs. It applies to one request and leaves the project unchanged. A compiler can still remove an ordinary read when recompiling the C.
+The option works on `decompile`, `ir`, `ir-comment`, `ir-uses`, `ir-storage`, `ir-slice`, `ir-block`, `export c`, `export html` and `export ir`. Pass it consistently when following value or block IDs. It applies to one request and leaves the project unchanged. A compiler can still remove an ordinary read when recompiling the C.
 
 A declared volatile object has different semantics. Gutted keeps each recognized read and write in instruction order even with the default settings. A global data declaration can cover any byte of the transfer. A declared `volatile unsigned *p` also protects direct accesses and supported integer offsets through that parameter. A qualifier on the pointer variable alone does not qualify its target. A pointer can also survive a complete store and reload through a private stack slot across blocks. At a join, every incoming path must agree on the slot and the kind of value it contains. An overlapping write, an escaped slot, a call, an unresolved loop edge or an unsupported address calculation can defeat that proof. Use the IR listing to check the `volatile` marker or inspect `is_volatile` on a JSON value.
 
@@ -779,6 +779,27 @@ gut ir-block gcd 1 --stage optimized
 In the Linux x86-64 `control_flow-O0` sample, the lifted `v5` stores a value. After optimization `v5` computes the remainder using the two phi results from block 1. Treat the function, stage and ID together as the lookup key. JSON reports the chosen stage in `Ir.stage`, `IrUses.stage` or `IrBlock.page.stage`.
 
 The stages in order are `lift`, `simplify`, `stack`, `cases`, `calls`, `narrow`, `choices`, `loops`, `counters`, `signs` and `optimized`. The first three include any extra recovery rounds needed to discover jump targets and stack arguments. Inspection ends at the selected rewrite and skips C formatting.
+
+## Trace a stack read to its writes
+
+Use `ir-storage` to see where a live value comes from and which memory cell an operation reads or writes. In the Linux x86-64 `control_flow-O0` sample, the second argument of `gcd` starts in a register. The function saves it on the stack and updates it on each trip through the loop.
+
+```sh
+gut ir-storage gcd --accesses
+gut ir-storage gcd --stack sp-16
+gut --json ir-storage gcd --value v17
+gut ir-storage gcd --value v181
+gut ir-uses gcd v17
+gut ir-storage gcd --stage optimized --accesses
+```
+
+In the lifted function, `v17` reads four bytes at offset −16 from the entry stack pointer. Two stores can supply the read. The first, `v13`, saves the incoming argument. The second, `v181`, writes the next remainder. Each store lists `v17`, `v104` and `v150` as readers. The optimized function keeps the loop values in the IR and has no remaining memory accesses.
+
+Choose at most one filter. `--value` selects a live ID. `--register EDI` finds incoming register bytes, including overlaps with smaller aliases. `--parameter 0` selects a synthetic parameter. `--accesses` selects loads and stores. `--stack sp-15` and `--memory ADDRESS` find accesses covering one byte in their respective address spaces. The stack filter also includes incoming stack values. A pointer to a slot is different from a read of the slot.
+
+In `IrStorage.page.rows`, `storage.result` classifies the definition. A load produces a temporary and has a separate `memory` operand. A store has no result. A computed address retains its pointer ID. `writers` lists the covering stores only when every path supplies one. A missing write, unknown alias, partial overwrite, intervening call without a preservation guarantee or volatile access can prevent a proof. A null list leaves the question open. The reverse links in `readers` include only proved reads.
+
+The page counts unresolved stack reads and computed accesses across the whole function. Use `--limit` from 1 to 256 and pass `next_after` as `--after` with the same function, filter, stage and effect settings. The command leaves the project unchanged.
 
 ## Inspect an IR block
 
