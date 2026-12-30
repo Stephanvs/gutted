@@ -1,0 +1,139 @@
+namespace gutted.decompile
+
+priv fn paired_pointer_loop(step: u64 = 1, inclusive: bool = false) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x20)
+    let base = f.input(.Parameter(0), 8)
+    let limit = f.input(.Parameter(1), 4)
+    let zero = f.literal(4, 0, f.one_origin(0x20))
+    let scale = f.literal(8, 4, f.one_origin(0x24))
+    let stride = f.literal(4, step, f.one_origin(0x28))
+    let marker = f.literal(1, 7, f.one_origin(0x2c))
+    let index = f.push(.Phi, 4, [], 0, f.one_origin(0x20))
+    let pointer = f.push(.Phi, 8, [], 0, f.one_origin(0x20))
+    let next_index = f.push(.Add, 4, [index, stride], 0, f.one_origin(0x28))
+    let next_pointer = f.push(.Add, 8, [pointer, scale], 0, f.one_origin(0x24))
+    let condition = f.push(if inclusive { .LessEqual } else { .Ne }, 1, [index, limit], 0, f.one_origin(0x30))
+    let item = f.push(.Load, 1, [pointer], 0, f.one_origin(0x34))
+    let found = f.push(.Eq, 1, [item, marker], 0, f.one_origin(0x38))
+    f.mark_volatile(item)
+
+    let head = gutted.ir.BlockId { index: 1 }
+    let body = gutted.ir.BlockId { index: 2 }
+    let latch = gutted.ir.BlockId { index: 3 }
+    let done = gutted.ir.BlockId { index: 4 }
+    f.set_args(index, [zero, next_index])
+    f.set_args(pointer, [base, next_pointer])
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, latch], phis: [pointer, index], end: .Branch { condition, yes: body, no: done } })
+    f.blocks.push(.{ before: [head], effects: [item], end: .Branch { condition: found, yes: done, no: latch } })
+    f.blocks.push(.{ before: [body], end: .Jump(head) })
+    f.blocks.push(.{ before: [head, body], end: .Return { value: .Some(pointer) } })
+    f
+}
+
+test "paired pointer induction keeps one word index through address wrap and early exit" {
+    let rules = gutted.ir.Rules.new(true)?
+    let original = paired_pointer_loop()
+    let b = gutted.ir.Builder.adopt(original.clone(), rules)
+    join_counters(mut b)
+    let joined = move b.f
+    let recovered = joined.simplify(rules)
+    assert original.faults() == [] && recovered.faults() == []
+    assert recovered.blocks.any({ block => block.phis.any({ phi => recovered.width(phi) == 4 }) })
+    assert !recovered.blocks.any({ block => block.phis.any({ phi => recovered.width(phi) == 8 }) })
+
+    let base = std.u64.MAX - 1
+    let runs: Vec<(u64, bool, u64, Vec<u64>)> = [
+        (0u64, false, base, []),
+        (3u64, false, 10u64, [base, 2u64, 6u64]),
+        (3u64, true, 2u64, [base, 2u64]),
+    ]
+    for (limit, matches, returned, addresses) in runs {
+        let before = gutted.ir.World.new()
+        if matches { before.store(2, 1, 7) }
+        before.trace_limit = 8
+        let after = before.clone()
+        assert original.run([base, limit], mut before, 16) == .Returned(.Some(returned))
+        assert recovered.run([base, limit], mut after, 16) == .Returned(.Some(returned))
+        assert before.trace == after.trace && [event.address for event in after.trace] == addresses
+        assert after.trace.all({ event => event.op == .Load && event.access == .Volatile })
+    }
+}
+
+test "paired pointer induction retains wide rounds when the word test admits wrap" {
+    let rules = gutted.ir.Rules.new(true)?
+    // The stride case observes index zero twice. An inclusive word bound can
+    // also admit wrap when the bound is the maximum word.
+    for inclusive in [false, true] {
+        let original = paired_pointer_loop(if inclusive { 1u64 } else { 0x8000_0000u64 }, inclusive)
+        let b = gutted.ir.Builder.adopt(original.clone(), rules)
+        join_counters(mut b)
+        let joined = move b.f
+        let recovered = joined.simplify(rules)
+        assert original.faults() == [] && recovered.faults() == []
+        assert recovered.blocks.any({ block => block.phis.any({ phi => recovered.width(phi) == 8 }) })
+        let before = gutted.ir.World.new()
+        before.store(0x4008, 1, 7)
+        before.trace_limit = 8
+        let after = before.clone()
+        assert original.run([0x4000, if inclusive { 2u64 } else { 1u64 }], mut before, 16) == .Returned(.Some(0x4008))
+        assert recovered.run([0x4000, if inclusive { 2u64 } else { 1u64 }], mut after, 16) == .Returned(.Some(0x4008))
+        assert before.trace == after.trace && [event.address for event in after.trace] == [0x4000u64, 0x4004u64, 0x4008u64]
+    }
+}
+
+test "paired pointer induction renders one indexed loop from x86" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let bytes: Vec<u8> = [
+            0x31, 0xc0,                     // xor eax,eax
+            0x39, 0xf8, 0x73, 0x0b,         // head: cmp eax,edi; jae done
+            0x89, 0x06,                     // mov [rsi],eax
+            0x48, 0x83, 0xc6, 4,            // add rsi,4
+            0x83, 0xc0, 1, 0xeb, 0xf1,      // add eax,1; jmp head
+            0xc3,                           // done: ret
+        ]
+        let size = bytes.len()
+        let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+        says(mut program, "file", 0x1000, [
+            .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(at(0x1000)),
+        ])
+        let word = gutted.model.Type.Integer { signed: false, size: 4 }
+        says(mut program, "person", 0x1000, [
+            .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "count", of: word.clone() }, .{ name: "items", of: .Pointer(.Volatile(move word)) },
+            ] } },
+        ])
+        for stage in [IrStage.Lift, .Counters] {
+            let issues: Vec<Trouble> = []
+            let lens = gutted.model.Lens.new(program)
+            let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults() == []
+            if stage is .Counters {
+                assert f.blocks.any({ block => block.phis.any({ phi => f.width(phi) == 4 }) })
+                assert !f.blocks.any({ block => block.phis.any({ phi => f.width(phi) == 8 }) })
+            }
+            for count in [0u64, 3u64] {
+                let inputs: Vec<u64> = [match input {
+                    .Parameter(0) => count, .Parameter(1) => 0x4000u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => count,
+                    .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                    .StackPointer => 0x8000u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.trace_limit = 8
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(count))
+                let expected = [(0x4000u64 + i * 4, i) for i in 0u64..count]
+                assert [(event.address, event.value.low) for event in world.trace if event.op is .Store] == expected
+            }
+        }
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        assert source.text.text.contains("for (") || source.text.text.contains("while (")
+        assert source.text.text.contains("items[") || source.text.text.contains("items +")
+    }
+}

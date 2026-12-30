@@ -1,0 +1,135 @@
+namespace gutted.decompile
+
+/// The executable IR keeps the saves. Rendering can omit a private saved
+/// register slot once the decoded returns are proved to restore it.
+priv fn hide_win64_realigned_frame_saves(d: Decompiler, mut lens: gutted.model.Lens, mut f: gutted.ir.Function) {
+    if f.instructions.is_empty() || f.instructions.len() > 64 || !f.unmodeled.is_empty() ||
+        !f.values.any({ v => v.op == .And && v.width == 8 }) || !lens.begin_best_effort(16_384, 16_384) { return }
+    let hidden = win64_realigned_frame_saves(d, mut lens, f)
+    if !lens.end_best_effort() { return }
+    if move hidden is .Some(effects) {
+        f.blocks[gutted.ir.ENTRY.index].effects.retain({ id => !effects.contains(id) })
+    }
+}
+
+priv fn win64_realigned_frame_saves(
+    d: Decompiler, mut lens: gutted.model.Lens, f: gutted.ir.Function,
+) -> Option<Set<gutted.ir.ValueId>> {
+    let abi = d.convention
+    let listing = list_code(mut lens, d.processor, f.address, Map.new(), Map.new(), .Discover(64))
+    if !listing.troubles.is_empty() || listing.instructions.len() != f.instructions.len() { return .None }
+    let end = f.address
+    for ins in listing.instructions {
+        if !ins.decoded || ins.length == 0 || !f.instructions.contains(ins.address) || ins.address < f.address ||
+            ins.address - f.address >= 4096 || ins.address > std.u64.MAX - ins.length.to_u64() ||
+            !lens.mode_agrees(gutted.model.Address.new(ins.address), "longMode", 1) { return .None }
+        end = std.num.max(end, ins.address + ins.length.to_u64())
+    }
+    let start = gutted.model.Address.new(f.address)
+    if !unused_leaf_executable(mut lens, d.processor, start, end - f.address, start, true) { return .None }
+    let issues: Vec<Trouble> = []
+    let (l, _, order, exits) = lift_registers(mut lens, d.processor, abi, f.address, move listing, Map.new(), .None, mut issues)?
+    if !issues.is_empty() || !l.listing.troubles.is_empty() || !exits.is_empty() || !l.f.calls.is_empty() ||
+        !l.f.unmodeled.is_empty() || !l.f.faults().is_empty() { return .None }
+    let .Jump(entry) = l.f.blocks[gutted.ir.ENTRY.index].end else { return .None }
+    let offsets = lift_stack_addresses(l.f, 8, true)
+    let used = register_restore_data_uses(l.f, order)
+    let returns: Vec<gutted.ir.BlockId> = []
+    for block in order {
+        match l.f.blocks[block.index].end {
+            .Return { .. } => returns.push(block),
+            .Jump(_) | .Branch { .. } => {},
+            _ => return .None,
+        }
+    }
+    if returns.is_empty() { return .None }
+
+    // Keep even unused decoded loads in the proof, then settle the common
+    // stack addresses that the register lift can express through phis.
+    let checked = l.f.clone()
+    checked.preserve_reads()
+    checked = checked.simplify(d.rules)
+    let checked_order = checked.order()
+    let masks = address_masks(checked, checked_order, 8)
+    let entry_points = lift_stack_addresses(checked, 8)
+    let roots = [id for id in masks if checked.width(id) == 8 &&
+        checked.args(id).any({ arg => entry_points[arg.index] is .At(_) })]
+    if roots.len() != 1 { return .None }
+    let root = roots[0]
+    let (a, b) = (checked.arg(root, 0), checked.arg(root, 1))
+    let (base, mask) = if entry_points[a.index] is .At(_) { (a, b) } else { (b, a) }
+    let .At(displacement) = entry_points[base.index] else { return .None }
+    if displacement > -8 || displacement < LOWEST_REALIGNED_OFFSET { return .None }
+    let (frame, exact) = x64_realigned_geometry(root, displacement, checked.constant(mask)?)?
+    if exact { return .None }
+    let addresses = realigned_addresses(checked, checked_order, frame)?
+    let transfers: Vec<(gutted.ir.ValueId, i64, i64)> = []
+    for block in checked_order {
+        for id in checked.blocks[block.index].effects {
+            let width = memory_access_width(checked, id)?.to_i64()
+            let (lo, hi) = match addresses[checked.settled(checked.arg(id, 0)).index] {
+                .Entry(offset) => (offset, offset),
+                .Aligned(offset) if offset >= LOWEST_REALIGNED_OFFSET && offset <= MOST_REALIGNED_DISTANCE =>
+                    (frame.earliest + offset, frame.latest + offset),
+                _ => return .None,
+            }
+            if width == 0 || lo < -2 * MOST_REALIGNED_DISTANCE || hi > MOST_REALIGNED_DISTANCE ||
+                transfers.len() >= MOST_REALIGNED_ACCESSES { return .None }
+            transfers.push((id, lo, hi + width))
+        }
+    }
+
+    let hidden: Set<gutted.ir.ValueId> = Set.new()
+    for id in f.blocks[gutted.ir.ENTRY.index].effects {
+        let register = win64_save_register(f, abi, id) ?? continue
+        let slot = frame_offset(f, f.arg(id, 0)) ?? continue
+        if slot < -128 || slot > -8 || slot % 8 != 0 { continue }
+        let origin = f.first_address(f.values[id.index].source_origin()) ?? continue
+        if !l.f.blocks[entry.index].effects.any({ save => win64_save_register(l.f, abi, save) == .Some(register) &&
+            offsets[l.f.arg(save, 0).index] == .At(slot) && l.f.first_address(l.f.values[save.index].source_origin()) == .Some(origin) }) { continue }
+        let restores = win64_realigned_restore_sites(l, returns, offsets, used, slot, register) ?? continue
+        let sound = true
+        let saved = false
+        for (effect, lo, hi) in transfers {
+            if lo >= slot + 8 || hi <= slot { continue }
+            let at = checked.first_address(checked.values[effect.index].source_origin())
+            if lo == slot && hi == slot + 8 {
+                if !saved && at == .Some(origin) && win64_save_register(checked, abi, effect) == .Some(register) {
+                    saved = true
+                    continue
+                }
+                if checked.op(effect) == .Load && at is .Some(site) && restores.contains(site) { continue }
+            }
+            sound = false
+            break
+        }
+        if sound && saved { let _ = hidden.insert(id) }
+    }
+    .Some(move hidden)
+}
+
+priv fn win64_save_register(f: gutted.ir.Function, abi: Convention, id: gutted.ir.ValueId) -> Option<u64> {
+    if f.op(id) != .Store || retains_memory_access(f, id) { return .None }
+    let value = f.arg(id, 1)
+    if f.width(value) != 8 || f.op(value) != .Input { return .None }
+    let .Register(register) = f.inputs[f.values[value.index].number] else { return .None }
+    if register == abi.stack_pointer || !abi.kept.contains(register) { return .None }
+    .Some(register)
+}
+
+priv fn win64_realigned_restore_sites(
+    l: Lifter, returns: [gutted.ir.BlockId], offsets: [StackAddress], used: [bool], slot: i64, register: u64,
+) -> Option<Set<u64>> {
+    let sites: Set<u64> = Set.new()
+    for block in returns {
+        let sp = sysv_exit_register(l, block, l.convention.stack_pointer)?
+        let restored = sysv_exit_register(l, block, register)?
+        if offsets[sp.index] != .At(8) || used[restored.index] || l.f.op(restored) != .Load || l.f.width(restored) != 8 ||
+            offsets[l.f.arg(restored, 0).index] != .At(slot) { return .None }
+        let site = l.f.first_address(l.f.values[restored.index].source_origin())?
+        let ins = l.listing.instructions[l.listing.by_address.lookup(site)?]
+        if stack_restore_target(l, ins)?.offset != register { return .None }
+        let _ = sites.insert(site)
+    }
+    .Some(move sites)
+}

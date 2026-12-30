@@ -107,7 +107,7 @@ priv fn x86_vector_register(p: gutted.processors.Processor, value: gutted.pcode.
     name.starts_with(prefix) && p.register_named(name) == .Some(value)
 }
 
-/// Select four elements from each VEX shuffle group. VPERMQ uses the whole YMM register.
+/// Lower immediate VEX shuffles and blends using their complete decoded vector operands.
 priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64) {
     let end = code.ops.len()
     if first >= end || end - first < 2 { return }
@@ -116,8 +116,10 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
     let extension = code.ops[at + 1]
     if shuffle.opcode != .CallOther || extension.opcode != .IntZeroExtend || shuffle.address != extension.address { return }
     let args = code.inputs(shuffle)
-    if args.len() != 3 || args[0].space != gutted.pcode.CONSTANT || args[0].size != 4 { return }
+    if !(args.len() is 3 | 4) || args[0].space != gutted.pcode.CONSTANT || args[0].size != 4 { return }
     let name = p.user_operation(args[0].offset) ?? return
+    let blend = name is "vpblendw_avx" | "vpblendw_avx2" | "vpblendd_avx2"
+    if args.len() != (if blend { 4u64 } else { 3u64 }) { return }
     let (width, element, base): (u32, u64, u64) = match name {
         "vpshufd_avx" => (16u32, 4u64, 0u64),
         "vpshuflw_avx" => (16, 2, 0),
@@ -126,10 +128,14 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
         "vpshuflw_avx2" => (32, 2, 0),
         "vpshufhw_avx2" => (32, 2, 8),
         "vpermq_avx2" => (32, 8, 0),
+        "vpblendw_avx" => (16, 2, 0),
+        "vpblendw_avx2" => (32, 2, 0),
+        "vpblendd_avx2" if args[1].size is 16 | 32 => (args[1].size, 4, 0),
         _ => return,
     }
-    let source = args[1]
-    let control = args[2]
+    let left = args[1]
+    let source = if blend { args[2] } else { left }
+    let control = args[args.len() - 1]
     let temporary = shuffle.output ?? return
     let out = extension.output ?? return
     let spaces = p.spaces()
@@ -139,27 +145,24 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
         temporary.space.index >= spaces.len() || spaces[temporary.space.index].kind != .Unique || code.inputs(extension) != [temporary] ||
         out.size != 64 || !x86_vector_register(p, out, "ZMM") || source.offset > std.u64.MAX - last_byte ||
         temporary.offset > std.u64.MAX - last_byte || shuffle.index.to_u64() != at - first ||
-        shuffle.index > std.u32.MAX - 15 || extension.index != shuffle.index + 1 { return }
+        shuffle.index > std.u32.MAX - 20 || extension.index != shuffle.index + 1 { return }
+    let prefix = if width == 16 { "XMM" } else { "YMM" }
+    if blend && (left.size != width || left.space != out.space || !x86_vector_register(p, left, prefix)) { return }
     let kind = spaces[source.space.index].kind
     if kind == .Register {
-        let prefix = if width == 16 { "XMM" } else { "YMM" }
         if at != first || source.space != out.space || !x86_vector_register(p, source, prefix) { return }
     } else if width != 16 {
         // A 32-byte memory operand exceeds the maximum IR access width.
         return
     } else if kind == .Unique {
         if source.offset % 16 != 0 || at == first { return }
-        let load = code.ops[at - 1]
-        let inputs = code.inputs(load)
-        if load.opcode != .Load || load.output != .Some(source) || inputs.len() != 2 ||
-            inputs[0].space != gutted.pcode.CONSTANT || inputs[0].offset != spaces[p.code_space().index].code ||
-            inputs[1].size != 8 { return }
+        let _ = x86_packed_load_pointer(p, code, code.ops[at - 1], source) ?? return
     } else if kind != .Memory || at != first || source.space != p.code_space() { return }
     if !x86_vector_straight_line(code, first, at, shuffle.address) { return }
 
     code.truncate(at)
     let index = shuffle.index
-    let snapshot = kind == .Memory || source.space == out.space && source.offset == out.offset
+    let snapshot = kind == .Memory || !blend && source.space == out.space && source.offset == out.offset
     let group_width = if element == 8 { 32u64 } else { 16u64 }
     for group in 0u64..width.to_u64() / group_width {
         let offset = group_width * group
@@ -176,6 +179,24 @@ priv fn lower_x86_immediate_shuffle(p: gutted.processors.Processor, mut code: gu
             saved
         } else { from_lane }
         let dest = out.offset + offset
+        if blend {
+            let lanes = group_width / element
+            for i in 0u64..lanes {
+                // Word masks repeat per 128-bit half. Dword masks cover the full destination.
+                let bit = if element == 2 { i } else { group * lanes + i }
+                let byte = element * i
+                let from = if control.offset >> bit & 1 != 0 {
+                    gutted.pcode.Varnode { offset: input.offset + byte, size: element.to_u32(), ..input }
+                } else {
+                    gutted.pcode.Varnode { offset: left.offset + offset + byte, size: element.to_u32(), ..left }
+                }
+                let to = gutted.pcode.Varnode { offset: dest + byte, size: element.to_u32(), ..out }
+                // A blend only reads the lane it writes, even when either source aliases the output.
+                code.push(.Copy, shuffle.address, index, .Some(to), [from])
+                index += 1
+            }
+            continue
+        }
         for i in 0u64..4 {
             let selected = x86_immediate_shuffle_lane(control.offset, i)
             let from = gutted.pcode.Varnode { offset: input.offset + base + element * selected, size: element.to_u32(), ..input }

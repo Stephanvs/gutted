@@ -94,6 +94,45 @@ priv fn x87_sign_operation(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Opti
     .Some(operation)
 }
 
+@derive(Copy)
+priv struct X87IntegerOperand {
+    input: gutted.ir.ValueId
+    least: i64
+    greatest: i64
+}
+
+priv const X87_INTEGER_LIMIT: i64 = 0x0100_0000
+
+priv fn x87_integer_operand(f: gutted.ir.Function, conversion: gutted.ir.ValueId) -> Option<X87IntegerOperand> {
+    if f.extended_float(conversion) != .Some(.FloatFromInt) { return .None }
+    let widths = f.float_widths.get_view(f.values[conversion.index].number)?
+    if widths.output != 10 { return .None }
+    let input = f.settled(f.arg(conversion, 0))
+    let (_, _, least, greatest) = f.integer_limits(input)?
+    if least < -X87_INTEGER_LIMIT || greatest > X87_INTEGER_LIMIT { return .None }
+    .Some(.{ input, least, greatest })
+}
+
+priv fn x87_exact_integer_arithmetic(operation: gutted.ir.Op, left: X87IntegerOperand, right: X87IntegerOperand) -> bool {
+    // The conversions are exact and the operand bounds keep even a product within i64.
+    let limit = X87_INTEGER_LIMIT
+    let (a_low, a_high) = (left.least, left.greatest)
+    let (b_low, b_high) = (right.least, right.greatest)
+    match operation {
+        .FloatAdd => a_low + b_low >= -limit && a_high + b_high <= limit,
+        .FloatSub => a_low - b_high >= -limit && a_high - b_low <= limit,
+        .FloatMult => {
+            let a = std.num.max(a_low.unsigned_abs(), a_high.unsigned_abs())
+            let b = std.num.max(b_low.unsigned_abs(), b_high.unsigned_abs())
+            a * b <= limit.to_u64()
+        },
+        // A nonzero power of two only moves the exponent. The operand bounds keep
+        // every nonzero quotient between 2^-24 and 2^24 in magnitude.
+        .FloatDiv => b_low == b_high && b_low.unsigned_abs().popcount() == 1,
+        _ => false,
+    }
+}
+
 /// Keep floating arithmetic on integer operands whose exact result fits even the 24-bit x87 precision setting.
 priv fn nominal_x87_arithmetic(
     f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, index: u64,
@@ -108,44 +147,15 @@ priv fn nominal_x87_arithmetic(
     let left = if x87_exact_storage(f, lhs, conversions[0]) { 0u64 }
         else if x87_exact_storage(f, lhs, conversions[1]) { 1u64 } else { return .None }
     if !x87_exact_storage(f, f.arg(wide, 1), conversions[1 - left]) { return .None }
-    let inputs: Vec<gutted.ir.ValueId> = []
-    let ranges: [(i64, i64); 2] = [(0, 0), (0, 0)]
-    let limit: i64 = 0x0100_0000
-    for i in 0..2u64 {
-        let conversion = conversions[i]
-        if f.extended_float(conversion) != .Some(.FloatFromInt) { return .None }
-        let widths = f.float_widths.get_view(f.values[conversion.index].number)?
-        if widths.output != 10 { return .None }
-        let input = f.settled(f.arg(conversion, 0))
-        let (_, _, least, greatest) = f.integer_limits(input)?
-        if least < -limit || greatest > limit { return .None }
-        ranges[i] = (least, greatest)
-        inputs.push(input)
-    }
-    // Both conversions are exact. With these bounds even the largest product fits in i64.
-    let (a_low, a_high) = ranges[left]
-    let (b_low, b_high) = ranges[1 - left]
-    let exact = match operation {
-        .FloatAdd => a_low + b_low >= -limit && a_high + b_high <= limit,
-        .FloatSub => a_low - b_high >= -limit && a_high - b_low <= limit,
-        .FloatMult => {
-            let a = std.num.max(a_low.unsigned_abs(), a_high.unsigned_abs())
-            let b = std.num.max(b_low.unsigned_abs(), b_high.unsigned_abs())
-            a * b <= limit.to_u64()
-        },
-        // A nonzero power of two only moves the exponent. The operand bounds keep
-        // every nonzero quotient between 2^-24 and 2^24 in magnitude.
-        .FloatDiv => b_low == b_high && b_low.unsigned_abs().popcount() == 1,
-        _ => false,
-    }
-    if !exact { return .None }
+    let operands = [x87_integer_operand(f, conversions[0])?, x87_integer_operand(f, conversions[1])?]
+    if !x87_exact_integer_arithmetic(operation, operands[left], operands[1 - left]) { return .None }
     view.blocks[at.index].effects.truncate(index - 2)
     let values: Vec<gutted.ir.ValueId> = []
     let origin = origin
     for i in 0..2u64 {
         let part = f.values[conversions[i].index].origin
         origin = view.join_origins(origin, part)
-        values.push(ordered_effect(mut view, at, .FloatFromInt, size, [inputs[i]], 0, part))
+        values.push(ordered_effect(mut view, at, .FloatFromInt, size, [operands[i].input], 0, part))
     }
     let value = ordered_effect(mut view, at, operation, size, [values[left], values[1 - left]], 0, origin)
     .Some((value, origin))
@@ -277,19 +287,49 @@ priv fn nominal_x87_edge(
 priv enum X87JoinTail {
     Return
     Sign { index: u64, operation: gutted.ir.Op }
+    Arithmetic {
+        index: u64, operation: gutted.ir.Op, conversion: u64, local_arg: u32, local: X87IntegerOperand
+    }
 }
 
 /// Keep memory effects in their original slots. The projected view's
 /// availability check rejects any of them that still consume a removed value.
 priv fn x87_join_tail(f: gutted.ir.Function, effects: [gutted.ir.ValueId]) -> Option<X87JoinTail> {
     let tail = X87JoinTail.Return
+    let conversion: Option<u64> = .None
     for i in 0..effects.len() {
         let effect = effects[i]
         if f.op(effect) is .Load | .Store { continue }
-        if tail is .Sign { .. } { return .None }
-        tail = .Sign { index: i, operation: x87_sign_operation(f, effect)? }
+        if !(tail is .Return) { return .None }
+        if conversion is .Some(at) {
+            let operation = f.extended_float(effect)?
+            if !(operation is .FloatAdd | .FloatSub) ||
+                f.float_widths.lookup(f.values[effect.index].number) != .Some(.{ inputs: [10, 10], output: 10 }) { return .None }
+            let cast = effects[at]
+            let local = x87_integer_operand(f, cast)?
+            let local_arg = if x87_exact_storage(f, f.arg(effect, 0), cast) { 0u32 }
+                else if x87_exact_storage(f, f.arg(effect, 1), cast) { 1u32 } else { return .None }
+            tail = .Arithmetic { index: i, operation, conversion: at, local_arg, local }
+        } else if f.extended_float(effect) == .Some(.FloatFromInt) {
+            conversion = .Some(i)
+        } else {
+            tail = .Sign { index: i, operation: x87_sign_operation(f, effect)? }
+        }
     }
+    if conversion.is_some() && tail is .Return { return .None }
     .Some(tail)
+}
+
+priv fn replace_x87_join_effect(
+    mut view: gutted.ir.Function, at: gutted.ir.BlockId, index: u64, operation: gutted.ir.Op,
+    size: u8, args: [gutted.ir.ValueId], origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let old = view.values[view.blocks[at.index].effects[index].index]
+    let origin = view.join_origins(origin, old.origin)
+    let value = view.push(operation, size, args, 0, origin)
+    view.values[value.index].effect_origin = old.effect_origin
+    view.blocks[at.index].effects[index] = value
+    value
 }
 
 /// Each predecessor must supply all ten bytes of the joined value.
@@ -298,10 +338,15 @@ priv fn nominal_x87_join(
     tail: X87JoinTail,
 ) -> Option<gutted.ir.ValueId> {
     let finish = f.blocks[at.index]
-    let joined = if tail is .Sign { index, .. } {
+    let shared: Option<(u64, u32)> = match tail {
+        .Return => .None,
+        .Sign { index, .. } => .Some((index, 0)),
+        .Arithmetic { index, local_arg, .. } => .Some((index, 1 - local_arg)),
+    }
+    let joined = if shared is .Some((index, arg)) {
         let wide = finish.effects[index]
         if !x87_exact_storage(f, returned, wide) { return .None }
-        f.arg(wide, 0)
+        f.arg(wide, arg)
     } else { returned }
     if finish.phis.is_empty() || finish.before.len() < 2 || f.width(joined) != 16 { return .None }
     let direct = finish.phis.contains(joined)
@@ -313,6 +358,14 @@ priv fn nominal_x87_join(
         if from == at || f.blocks[from.index].end != .Jump(at) { return .None }
         let edge = X87ReturnEdge { join: at, index: i.to_u32() }
         let value = if direct { f.arg(joined, edge.index) } else { joined }
+        if tail is .Arithmetic { operation, local_arg, local, .. } {
+            let incoming = f.blocks[from.index].effects
+            if incoming.is_empty() { return .None }
+            let remote = x87_integer_operand(f, incoming[incoming.len() - 1])?
+            let exact = if local_arg == 0 { x87_exact_integer_arithmetic(operation, local, remote) }
+                else { x87_exact_integer_arithmetic(operation, remote, local) }
+            if !exact { return .None }
+        }
         let (input, part) = nominal_x87_edge(f, mut view, from, value, size, .Some(edge))?
         values.push(input)
         origin = view.join_origins(origin, part)
@@ -320,16 +373,17 @@ priv fn nominal_x87_join(
     }
     let nominal = view.push(.Phi, size, values, 0, origin)
     view.blocks[at.index].phis.push(nominal)
-    if tail is .Sign { index, operation } {
-        let wide = finish.effects[index]
-        let origin = view.join_origins(origin, f.values[returned.index].origin)
-        origin = view.join_origins(origin, f.values[wide.index].origin)
-        let value = view.push(operation, size, [nominal], 0, origin)
-        view.values[value.index].effect_origin = f.values[wide.index].effect_origin
-        view.blocks[at.index].effects[index] = value
-        return .Some(value)
+    let origin = view.join_origins(origin, f.values[returned.index].origin)
+    match tail {
+        .Return => .Some(nominal),
+        .Sign { index, operation } =>
+            .Some(replace_x87_join_effect(mut view, at, index, operation, size, [nominal], origin)),
+        .Arithmetic { index, operation, conversion, local_arg, local } => {
+            let cast = replace_x87_join_effect(mut view, at, conversion, .FloatFromInt, size, [local.input], gutted.ir.NOWHERE)
+            let args = if local_arg == 0 { [cast, nominal] } else { [nominal, cast] }
+            .Some(replace_x87_join_effect(mut view, at, index, operation, size, args, origin))
+        },
     }
-    .Some(nominal)
 }
 
 /// Only the C view uses the nominal precision. A single unproved exit

@@ -1,0 +1,116 @@
+namespace gutted.decompile
+
+priv fn shared_enum_ident_byte(c: u8) -> bool {
+    c >= 128 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95
+}
+
+/// The member must already be declared by this exact C rendering. All other
+/// occurrences must be linked to the same enum, including across nested scopes.
+priv fn shared_enum_in_scope(render: SourceRender, symbol: EnumSymbol) -> bool {
+    let source = render.text()
+    if source.text.len() > 1_048_576 || source.spans.len() > 65_536 { return false }
+    let prefix = "enum { "
+    let suffix = " = ${number_text(symbol.value.to_u64(), CType.integer(4, true), .Natural)} };"
+    let found = false
+    for span in source.spans {
+        if span.ink != .Name || span.at.is_some() || span.about != .Some(.Type(symbol.tag)) ||
+            span.from < prefix.len() || span.to > source.text.len() || suffix.len() > source.text.len() - span.to { continue }
+        if !source.text.is_char_boundary(span.from - prefix.len()) || !source.text.is_char_boundary(span.to + suffix.len()) { continue }
+        if source.text[span.from..span.to] == symbol.name && source.text[span.from - prefix.len()..span.from] == prefix &&
+            source.text[span.to..span.to + suffix.len()] == suffix {
+            if found { return false }
+            found = true
+        }
+    }
+    if !found { return false }
+    let cursor = 0u64
+    while cursor < source.text.len() {
+        let relative = source.text[cursor..].find(symbol.name) ?? break
+        let start = cursor + relative
+        let end = start + symbol.name.len()
+        let before = start > 0 && shared_enum_ident_byte(source.text.byte(start - 1))
+        let after = end < source.text.len() && shared_enum_ident_byte(source.text.byte(end))
+        if !before && !after {
+            let span = source.span_at(start) ?? return false
+            if span.from != start || span.to != end || span.ink != .Name || span.about != .Some(.Type(symbol.tag)) { return false }
+        }
+        cursor = end
+    }
+    true
+}
+
+/// Preserve every other span; name tokens link to the enum declaration in
+/// both views. The C cast preserves the type of the original printed token.
+priv fn shared_enum_replace(
+    original: gutted.model.Text, selected: SourceWindow, symbol: EnumSymbol, of: CType, c_source: bool,
+) -> Option<gutted.model.Text> {
+    let index = original.spans.find_index({ span => span.from == selected.from && span.to == selected.to && span.ink == .Number })?
+    let cast_name = match (of.size(), of.is_signed()) {
+        (4, true) => "int", (4, false) => "unsigned",
+        _ => return .None,
+    }
+    let extra = symbol.name.len() + (if c_source { cast_name.len() + 4 } else { 0u64 })
+    if selected.from >= selected.to || selected.to > original.text.len() || extra > MOST_SOURCE_BYTES - (original.text.len() - (selected.to - selected.from)) { return .None }
+    let part = original.spans[index]
+    let out = gutted.model.Text { spans: original.spans[..index].to_vec() }
+    out.plain(original.text[..selected.from])
+    if c_source { out.plain("(("); out.write(cast_name, .Type, part.at, .None); out.plain(")") }
+    out.write(symbol.name, .Name, part.at, .Some(.Type(symbol.tag)))
+    if c_source { out.plain(")") }
+    let end = out.text.len()
+    out.plain(original.text[selected.to..])
+    for next in original.spans[index + 1..] {
+        out.spans.push(.{ from: end + (next.from - selected.to), to: end + (next.to - selected.to), ..next })
+    }
+    .Some(move out)
+}
+
+/// Apply an exact declared enum member to both views. This is intentionally
+/// limited to an enum member whose declaration is already present in the C
+/// capture, so the resulting source does not depend on an undeclared name.
+/// None clears the named choice and restores the original numeric views.
+pub fn SharedNumberPresentation.set_enum(
+    mut presentation: SharedNumberPresentation, render: SourceRender, listing: gutted.model.Text,
+    program: gutted.model.Program, processor: gutted.processors.Processor, context: gutted.processors.Context,
+    enum_id: Option<gutted.model.TypeId>,
+) -> Result<bool, SharedNumberPresentationError> {
+    let .Some(id) = enum_id else { return presentation.set_format(render, listing, program, processor, context, .None) }
+    // The existing numeric action validates render identity, listing, exact
+    // operand, context, live bytes and the original source token.
+    let checked = presentation.clone()
+    if checked.set_format(render, listing, program, processor, context, .None) is .Err(why) { return .Err(why) }
+    let site_value = checked.site.value
+    let site_width = checked.site.width
+    let source_window = checked.site.source
+    if site_value > 2_147_483_647 { return .Err(.Unavailable) }
+    let token = source_token_at(render, checked.source_offset) ?? return .Err(.Unavailable)
+    let expression = token.expression ?? return .Err(.Unavailable)
+    let shown = render.presentation.tree.type_of(expression)
+    let lens = gutted.model.Lens.new(program, 4096)
+    let target = enum_type(mut lens, .Named(id)) ?? return .Err(.Unavailable)
+    if target.width != 4 || target.width != site_width || shown != CType.integer(target.width, target.signed) { return .Err(.Unavailable) }
+    let symbol = enum_member(mut lens, target, target.width, site_value) ?? return .Err(.Unavailable)
+    if lens.was_limited() || symbol.value.to_u64() != site_value { return .Err(.Unavailable) }
+    let occurrences = 0u64
+    for existing in render.presentation.tree.enum_symbols {
+        if existing.name != symbol.name { continue }
+        if existing.tag != symbol.tag || existing.value != symbol.value { return .Err(.Unavailable) }
+        occurrences += 1
+    }
+    if occurrences != 1 || !shared_enum_in_scope(render, symbol) { return .Err(.Unavailable) }
+    if presentation.named_enum == .Some((symbol.tag, symbol.name.clone())) { return .Ok(false) }
+    // A small unsigned IR constant can print as an unsuffixed C int. Use the
+    // actual token's suffix to retain its C type in mixed-sign expressions.
+    let unsigned_token = {
+        let spelling = presentation.original_source.text[source_window.from..source_window.to]
+        !shown.is_signed() && spelling.ends_with("u")
+    }
+    let cast = CType.integer(4, !unsigned_token)
+    let source = shared_enum_replace(presentation.original_source, source_window, symbol, cast, true) ?? return .Err(.Limit)
+    let disassembly = shared_enum_replace(presentation.original_listing, presentation.listing_number, symbol, cast, false) ?? return .Err(.Limit)
+    presentation.source = move source
+    presentation.listing = move disassembly
+    presentation.mode = .None
+    presentation.named_enum = .Some((symbol.tag, symbol.name.clone()))
+    .Ok(true)
+}

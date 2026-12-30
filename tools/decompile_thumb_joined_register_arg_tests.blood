@@ -1,0 +1,133 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_JOINED_ARG_CALL: u64 = 0x100a
+priv const THUMB_JOINED_ARG_NEXT: u64 = 0x100e
+priv const THUMB_JOINED_ARG_EXIT: u64 = 0x1010
+
+@derive(Copy)
+priv enum ThumbJoinedArgCase { Complete, WrongSign, MissingExtension, Interior, ConflictingMode }
+
+priv fn thumb_joined_arg_fixture(size: u8, signed: bool, example: ThumbJoinedArgCase) -> (gutted.model.Program, Vec<u8>) {
+    let extension = match (size, signed) {
+        (1, true) => 0xb240u16, // sxtb r0,r0
+        (2, true) => 0xb200,    // sxth r0,r0
+        (1, false) => 0xb2c0,   // uxtb r0,r0
+        _ => 0xb280,            // uxth r0,r0
+    }
+    let alternate = match example {
+        .WrongSign => (extension ^ 0x0080) | 8,
+        .MissingExtension => 0x4608, // mov r0,r1
+        _ => extension | 8,          // extend r1 into r0 instead
+    }
+    let code = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        if example is .Interior { 0xb11a } else { 0xb10a }, // cbz r2,0x100c or 0x1008
+        extension,
+        0xe000, // b 0x100a
+        alternate,
+        0xf000, 0xf81a, // bl 0x1042
+        0x3007, // adds r0,#7
+        0xbd10, // pop {r4,pc}
+    ])
+    while code.len() < THUMB_NARROW_RESULT_TARGET - ARM_CALL_BOUND_ENTRY { code.push(0) }
+    code.append_copy(arm_call_bound_thumb_bytes([0x3003, 0x4770])) // adds r0,#3; bx lr
+    let callee = arm_call_bound_prototype(1)
+    callee.parameters[0].of = .Integer { size, signed }
+    let program = a32_mode_program(code.clone(), [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1),
+        a32_mode_fact(THUMB_NARROW_RESULT_TARGET, if example is .ConflictingMode { 0 } else { 1 }),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, code.len(), .Thumb),
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: arm_call_bound_prototype(3) },
+        .Prototype { at: gutted.model.Address.new(THUMB_NARROW_RESULT_TARGET), prototype: move callee },
+    ])
+    (move program, move code)
+}
+
+priv fn thumb_joined_arg_machine(p: gutted.processors.Processor, code: [u8], words: [u64], physical: u64)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_CALL_BOUND_ENTRY)
+    context.set(variables[mode], 1)
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let flags = ["NG", "ZR", "CY", "OV"]
+    e.state.write(.{ space, offset: ARM_CALL_BOUND_ENTRY, size: code.len().to_u32() }, code)?
+    for i in 0u64..3 { e.state.set(p.register_named("r$i") ?? fail NotFound {}, words[i])? }
+    for i in 0u64..4 { e.state.set(p.register_named(flags[i]) ?? fail NotFound {}, i & 1)? }
+    e.state.set(p.register_named("r4") ?? fail NotFound {}, 0)?
+    e.state.set(sp, ARM_CALL_BOUND_STACK)?
+    e.state.set(lr, ARM_CALL_BOUND_LINK)?
+    e.jump_with(p, ARM_CALL_BOUND_ENTRY, context)
+    e.finish_at(THUMB_NARROW_RESULT_TARGET)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(r0) == .Some(physical) && e.state.get(lr) == .Some(THUMB_JOINED_ARG_NEXT | 1)
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - 8)
+    for i in 0u64..4 { assert e.state.get(p.register_named(flags[i]) ?? fail NotFound {}) == .Some(i & 1) }
+    e.finish_at(THUMB_JOINED_ARG_NEXT)
+    assert e.run(p, 32) == .Finished && e.state.get(r0) == .Some((physical + 3) & 0xffff_ffff)
+    e.finish_at(ARM_CALL_BOUND_LINK & 0xffff_fffe)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK) && e.state.get(r0) == .Some((physical + 10) & 0xffff_ffff)
+}
+
+test "Thumb BL recovers a narrow register argument from two forward paths" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for (size, signed) in [(1u8, true), (2, true), (1, false), (2, false)] {
+            let (program, code) = thumb_joined_arg_fixture(size, signed, .Complete)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_NARROW_RESULT_TARGET, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty() && f.calls.len() == 1
+                let call = register_call_instruction(f, THUMB_JOINED_ARG_CALL) ?? fail NotFound {}
+                assert f.calls[0].target == .Some(THUMB_NARROW_RESULT_TARGET) && f.calls[0].preserved_frame_from == .Some(-8)
+                assert [f.width(arg) for arg in f.args(call)] == [size] && f.width(call) == 4
+                for selector in [0u64, 1] {
+                    let words = [0x1234_807fu64, 0xabcd_8081, selector]
+                    let value = if selector == 0 { words[1] } else { words[0] }
+                    let logical = value & gutted.ir.mask_of(size)
+                    let physical = a32_narrow_result_word(value, size, signed)
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(THUMB_NARROW_RESULT_TARGET, [size])
+                    let inputs = thumb_capture_inputs(d, f, words, ARM_CALL_BOUND_STACK, lr.offset, ARM_CALL_BOUND_LINK, mut world)
+                    let outcome = f.run(inputs, mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == [logical]
+                    assert outcome == .Returned(.Some((world.calls[0].answer + 7) & 0xffff_ffff))
+                    let leaf_world = gutted.ir.World.new()
+                    let leaf_inputs = thumb_capture_inputs(d, leaf, [logical], ARM_CALL_BOUND_STACK - 8, lr.offset,
+                        THUMB_JOINED_ARG_NEXT | 1, mut leaf_world)
+                    assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some((physical + 3) & 0xffff_ffff))
+                    if stage is .Lift { thumb_joined_arg_machine(p, code, words, physical)? }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb BL requires extension on both register paths and valid target boundaries" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbJoinedArgCase.WrongSign, .MissingExtension] {
+            let (program, code) = thumb_joined_arg_fixture(1, true, example)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_JOINED_ARG_EXIT, what: "the ARM transfer does not have a proved return destination",
+            }]
+            let physical = if example is .WrongSign { 0x81u64 } else { 0xabcd_8081u64 }
+            thumb_joined_arg_machine(p, code, [0x1234_807fu64, 0xabcd_8081, 0], physical)?
+        }
+        let (interior, _) = thumb_joined_arg_fixture(1, true, .Interior)
+        assert_a32_mode_refused(d, interior, ARM_CALL_BOUND_ENTRY, THUMB_JOINED_ARG_CALL + 2)
+        let (conflicting, _) = thumb_joined_arg_fixture(1, true, .ConflictingMode)
+        assert_a32_mode_refused(d, conflicting, ARM_CALL_BOUND_ENTRY, THUMB_JOINED_ARG_CALL)
+    } }
+}
