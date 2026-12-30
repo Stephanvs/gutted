@@ -90,7 +90,7 @@ def main():
     if not args.gut.is_file():
         parser.error(f"Cannot find {args.gut}")
     for case in [
-        ("linux-x86_64", "main", "gcd", "v2", "0x1001f40", "0x1002267", "0x1002262"),
+        ("linux-x86_64", "main", "gcd", "v1", "0x1001f40", "0x1002267", "0x1002262"),
         ("macos-aarch64", "_main", "_gcd", "v1", "0x100001940", "0x100001dac", "0x100001da8"),
     ]:
         with TemporaryDirectory(prefix="gutted-arguments-") as temp:

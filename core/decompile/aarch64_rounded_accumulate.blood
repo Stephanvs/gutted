@@ -1,0 +1,99 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct Aarch64RoundedAccumulate {
+    output: gutted.pcode.Varnode
+    source: gutted.pcode.Varnode
+    size: u8
+    shift: u64
+    direction: gutted.ir.Op
+    end: u32
+}
+
+/// Check the shared shift counts and complete per-lane updates of SRSRA and URSRA.
+priv fn aarch64_rounded_accumulate(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
+) -> Option<Aarch64RoundedAccumulate> {
+    if bytes.len() < 4 || first >= code.ops.len() || p.is_big_endian() { return .None }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    if word & 0x9f80_fc00 != 0x0f00_3400 { return .None }
+    let immediate = (word >> 16 & 127).to_u64()
+    if immediate < 8 { return .None }
+    let size: u32 = if immediate >= 64 { 8 } else if immediate >= 32 { 4 } else if immediate >= 16 { 2 } else { 1 }
+    let full = word & 0x4000_0000 != 0
+    if size == 8 && !full { return .None }
+    let shift = 16 * size.to_u64() - immediate
+    let signed = word & 0x2000_0000 == 0
+    let opcode: gutted.pcode.Opcode = if signed { .IntSignedRight } else { .IntRight }
+    let direction: gutted.ir.Op = if signed { .Sar } else { .Shr }
+    let width: u32 = if full { 16 } else { 8 }
+    let prefix = if full { "q" } else { "d" }
+    let rd = word & 31
+    let rn = word >> 5 & 31
+    let output = p.register_named("$prefix$rd")?
+    let source = p.register_named("$prefix$rn")?
+    for register in [output, source] {
+        if register.size != width || register.space != output.space || register.offset % 32 != 0 { return .None }
+    }
+
+    let lanes = (width / size).to_u64()
+    let end = 2 + 5 * lanes
+    let tail = gutted.pcode.Varnode { size: 8, offset: output.offset + width.to_u64() - 8, ..output }
+    if !aarch64_narrow_register_clears(code, first, end, (32 - width.to_u64()) / 8, tail) { return .None }
+    let spaces = p.spaces()
+    let count = code.ops[first].output?
+    let preceding = code.ops[first + 1].output?
+    let immediate_count = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: shift }
+    let one = gutted.pcode.Varnode { size: 4, offset: 1, ..immediate_count }
+    if !aarch64_lane_compare_unique(spaces, count, 4) || !aarch64_lane_compare_unique(spaces, preceding, 4) ||
+        aarch64_compare_overlap(count, preceding) ||
+        !matches_aarch64_lane_op(code, first, 0, .Copy, count, [immediate_count]) ||
+        !matches_aarch64_lane_op(code, first, 1, .IntSub, preceding, [count, one]) { return .None }
+    let low_bit = gutted.pcode.Varnode { size, ..one }
+    for i in 0u64..lanes {
+        let start = 2 + 5 * i
+        let byte = i * size.to_u64()
+        let input = gutted.pcode.Varnode { size, offset: source.offset + byte, ..source }
+        let dest = gutted.pcode.Varnode { size, offset: output.offset + byte, ..output }
+        let quotient = code.ops[first + start].output?
+        let sum = code.ops[first + start + 1].output?
+        let before_round = code.ops[first + start + 2].output?
+        let round = code.ops[first + start + 3].output?
+        for temporary in [quotient, sum, before_round, round] {
+            if !aarch64_lane_compare_unique(spaces, temporary, size) ||
+                aarch64_compare_overlap(temporary, count) || aarch64_compare_overlap(temporary, preceding) { return .None }
+        }
+        if aarch64_compare_overlap(sum, before_round) || aarch64_compare_overlap(sum, round) ||
+            !matches_aarch64_lane_op(code, first, start, opcode, quotient, [input, count]) ||
+            !matches_aarch64_lane_op(code, first, start + 1, .IntAdd, sum, [dest, quotient]) ||
+            !matches_aarch64_lane_op(code, first, start + 2, .IntRight, before_round, [input, preceding]) ||
+            !matches_aarch64_lane_op(code, first, start + 3, .IntAnd, round, [before_round, low_bit]) ||
+            !matches_aarch64_lane_op(code, first, start + 4, .IntAdd, dest, [sum, round]) { return .None }
+    }
+    .Some(Aarch64RoundedAccumulate { output, source, size: size.to_u8(), shift, direction, end: (first + end).to_u32() })
+}
+
+priv fn aarch64_rounded_accumulate_word(
+    mut f: gutted.ir.Function, previous: gutted.ir.ValueId, source: gutted.ir.ValueId,
+    size: u8, shift: u64, direction: gutted.ir.Op, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let count = f.push(.Constant, size, [], shift - 1, origin)
+    let one = f.push(.Constant, size, [], 1, origin)
+    if size == 8 {
+        let rounded = aarch64_rounded_shift_lane(mut f, source, count, one, direction, origin)
+        return f.push(.Add, 8, [previous, rounded], 0, origin)
+    }
+    let packed = f.push(.Constant, 8, [], 0, origin)
+    let bytes = size.to_u64()
+    for i in 0u64..8 / bytes {
+        let byte = i * bytes
+        let lane = aarch64_lane_slice(mut f, source, byte, size, origin)
+        let old = aarch64_lane_slice(mut f, previous, byte, size, origin)
+        let rounded = aarch64_rounded_shift_lane(mut f, lane, count, one, direction, origin)
+        let sum = f.push(.Add, size, [old, rounded], 0, origin)
+        let position = f.push(.Constant, 8, [], 8 * byte, origin)
+        let part = f.push(.Shl, 8, [resized(mut f, sum, 8, origin), position], 0, origin)
+        packed = f.push(.Or, 8, [packed, part], 0, origin)
+    }
+    packed
+}

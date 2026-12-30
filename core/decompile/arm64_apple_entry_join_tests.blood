@@ -1,0 +1,144 @@
+namespace gutted.decompile
+
+priv const APPLE_ENTRY_JOIN: u64 = 0x5e00
+priv const APPLE_ENTRY_JOIN_BL: u64 = APPLE_ENTRY_JOIN + 0x20
+priv const APPLE_ENTRY_JOIN_TARGET: u64 = APPLE_ENTRY_JOIN + 0x34
+priv const APPLE_ENTRY_JOIN_SP: u64 = 0x8000 - 32
+
+priv fn apple_entry_join_code(overlap: bool) -> Vec<u8> {
+    [
+        0xff, 0x83, 0x00, 0xd1, // sub sp, sp, #32
+        0xfe, 0x0f, 0x00, 0xf9, // str x30, [sp, #24]
+        0x42, 0x00, 0x00, 0x34, // cbz w2, joined
+        0xe4, if overlap { 0x8f } else { 0x83 }, 0x00, 0x39, // strb w4, [sp, #35 or #32]
+        0xe9, 0x47, 0x40, 0x79, // joined: ldrh w9, [sp, #34]
+        0xe6, 0x47, 0x00, 0x79, // strh w6, [sp, #34]
+        0xe9, 0x03, 0x00, 0x79, // strh w9, [sp]
+        0xe0, 0x03, 0x00, 0x91, // mov x0, sp
+        0x05, 0x00, 0x00, 0x94, // bl worker
+        0x00, 0x04, 0x00, 0x11, // add w0, w0, #1
+        0xfe, 0x0f, 0x40, 0xf9, // ldr x30, [sp, #24]
+        0xff, 0x83, 0x00, 0x91, // add sp, sp, #32
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0xe0, 0x03, 0xc0, 0x79, // worker: ldrsh x0, [sp]
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ]
+}
+
+priv fn apple_entry_join_program(code: [u8]) -> gutted.model.Program {
+    let entry = at(APPLE_ENTRY_JOIN)
+    let target = at(APPLE_ENTRY_JOIN_TARGET)
+    let caller = apple_packed_call_signature()
+    let worker = caller.clone()
+    caller.parameters.push(.{ name: "tag", of: .Integer { signed: false, size: 1 } })
+    caller.parameters.push(.{ name: "delta", of: .Integer { signed: true, size: 2 } })
+    worker.parameters.push(.{ name: "delta", of: .Integer { signed: true, size: 2 } })
+    let program = gutted.model.Program.new(code.to_vec(), [("macho", .Loaded)])
+    says(mut program, "macho", APPLE_ENTRY_JOIN, [
+        .Region { at: entry, mapped: .{ name: "code", size: code.len(), file_offset: 0,
+            file_size: code.len(), access: .{ execute: true } } },
+        .Function(entry), .Function(target),
+        .Name { at: target, name: .{ text: "consume_join", role: .Function } },
+        .Prototype { at: entry, prototype: move caller },
+        .Prototype { at: target, prototype: move worker },
+    ])
+    move program
+}
+
+priv fn check_apple_entry_join(overlap: bool) needs { gutted.model.Library }
+fails { gutted.library.NoProcessor, NoConvention, gutted.ir.BadRule, NotFound, gutted.emulate.MemoryFull } {
+    let p = gutted.library.open_processor("AARCH64:LE:64:AppleSilicon")?
+    let d = apple_packed_frame_decompiler(p)?
+    let code = apple_entry_join_code(overlap)
+    let program = apple_entry_join_program(code)
+    let lens = gutted.model.Lens.new(program)
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let space = p.code_space()
+    let entry_sp: u64 = 0x8000
+    let link_value: u64 = 0x9000
+    let seed: u64 = 0x1122_3344_8feb_a57d
+    let widths: Vec<u8> = [8, 8, 4, 4, 4, 4, 4, 4, 2]
+
+    for gate in [0u64, 1] {
+        let registers: Vec<u64> = [0, 11, gate, 13, 0x80, 15, 0x7654, 17]
+        let half: u64 = if overlap && gate != 0 { 0x80eb } else { 0x8feb }
+        let memory: u64 = if !overlap && gate != 0 { 0x1122_3344_7654_a580 } else { 0x1122_3344_7654_a57d }
+        let machine = gutted.emulate.Emulator.new(p, .{})
+        machine.state.write(.{ space, offset: APPLE_ENTRY_JOIN, size: code.len().to_u32() }, code)?
+        machine.state.set(sp, entry_sp)?
+        machine.state.set(link, link_value)?
+        machine.state.set(.{ space, offset: entry_sp, size: 8 }, seed)?
+        for i in 0u64..8 { machine.state.set(p.register_named("x$i") ?? fail NotFound {}, registers[i])? }
+        machine.jump(p, APPLE_ENTRY_JOIN)
+        machine.finish_at(APPLE_ENTRY_JOIN_TARGET)
+        assert machine.run(p, 32) == .Finished && machine.state.get(sp) == .Some(APPLE_ENTRY_JOIN_SP)
+        assert machine.state.get(link) == .Some(APPLE_ENTRY_JOIN_BL + 4)
+        let expected = registers.clone()
+        expected[0] = machine.state.get(x0) ?? fail NotFound {}
+        expected.push(machine.state.get(.{ space, offset: APPLE_ENTRY_JOIN_SP, size: 2 }) ?? fail NotFound {})
+        assert expected[0] == APPLE_ENTRY_JOIN_SP && expected[8] == half
+        assert machine.state.get(.{ space, offset: entry_sp, size: 8 }) == .Some(memory)
+        machine.finish_at(link_value)
+        assert machine.run(p, 32) == .Finished && machine.state.get(sp) == .Some(entry_sp)
+        assert machine.state.get(x0) == .Some(gutted.ir.signed(half, 2).to_u32().wrapping_add(1).to_u64())
+
+        for stage in [IrStage.Lift, .Stack, .Optimized] {
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut lens, APPLE_ENTRY_JOIN, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+            assert f.calls[0].target == .Some(APPLE_ENTRY_JOIN_TARGET) && f.calls[0].instruction == APPLE_ENTRY_JOIN_BL
+            let index = f.values.find_index({ value => value.op == .Call }) ?? fail NotFound {}
+            let call = gutted.ir.ValueId { index: index.to_u32() }
+            assert [f.width(arg) for arg in f.args(call)] == widths
+            let delta = f.arg(call, 8)
+            assert (f.op(delta) == .Load) == (stage == .Lift || overlap)
+            if stage != .Lift {
+                if overlap {
+                    assert f.first_address(f.values[delta.index].effect_origin) == .Some(APPLE_ENTRY_JOIN + 0x10)
+                } else {
+                    let (live, _) = f.live_values(f.order())
+                    assert live.any({ id => f.op(id) == .Input && f.width(id) == 2 &&
+                        f.inputs[f.values[id.index].number] == .Stack(2) })
+                    let origins = f.addresses(f.values[delta.index].origin)
+                    assert origins.any({ location => location == APPLE_ENTRY_JOIN + 0x10 })
+                }
+            }
+            let inputs = apple_align_inputs(f, d.convention, registers)
+            for i in 0..f.inputs.len() {
+                if f.inputs[i] == .Register(link.offset) { inputs[i] = link_value }
+                if f.inputs[i] == .Stack(2) { inputs[i] = 0x8feb }
+            }
+            let world = gutted.ir.World.new()
+            world.counted.insert(APPLE_ENTRY_JOIN_TARGET, widths.clone())
+            world.store(entry_sp, 8, seed)
+            world.trace_limit = 32
+            let returned = f.run(inputs, mut world, 32)
+            assert world.calls.len() == 1 && world.calls[0].arguments == expected
+            assert returned == .Returned(.Some(world.calls[0].answer.to_u32().wrapping_add(1).to_u64()))
+            assert !world.trace_overflow && world.load(entry_sp, 8) == memory
+            let stores = [(event.address - entry_sp, event.width, event.value.low) for event in world.trace
+                if event.op == .Store && event.address >= entry_sp && event.address < entry_sp + 8]
+            if gate == 0 { assert stores == [(2u64, 2u8, 0x7654u64)] }
+            else { assert stores == [(if overlap { 3u64 } else { 0u64 }, 1u8, 0x80u64), (2, 2, 0x7654)] }
+        }
+    }
+    if !overlap {
+        d.argument_names = true
+        let source = d.pseudocode(mut lens, APPLE_ENTRY_JOIN)
+        assert source.text.text.contains("consume_join(") && source.text.text.contains("/* delta */")
+    }
+}
+
+test "Darwin packed wrapper recovers an unchanged incoming halfword after a branch join" {
+    provide { std.sys.SystemFs } { provide { ApplePackedFrameFiles } {
+        check_apple_entry_join(false)?
+    } }
+}
+
+test "Darwin packed wrapper keeps the joined read when one edge overwrites its bytes" {
+    provide { std.sys.SystemFs } { provide { ApplePackedFrameFiles } {
+        check_apple_entry_join(true)?
+    } }
+}

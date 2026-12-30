@@ -5,7 +5,7 @@ namespace gutted.decompile
 priv fn win64_direct_stack_wrapper_inputs(
     mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention,
 ) -> Option<InputLayout> {
-    if !win64_scalar_alias_layout(abi) || f.instructions.len() < 4 || f.instructions.len() > 18 || f.calls.len() != 1 ||
+    if !win64_scalar_alias_layout(abi) || f.instructions.len() < 4 || f.instructions.len() > 20 || f.calls.len() != 1 ||
         !f.unmodeled.is_empty() || !f.faults().is_empty() { return .None }
     let site = f.calls[0]
     let target = site.target?
@@ -42,7 +42,7 @@ priv fn win64_direct_stack_wrapper_inputs(
     let call = f.settled(result)
     if f.op(call) != .Call || f.values[call.index].number != 0 || f.width(call) != bound.width || body.effects.is_empty() ||
         body.effects[body.effects.len() - 1] != call { return .None }
-    if body.effects.len() != 1 && (body.effects.len() != 2 || !win64_direct_entry_save(f, abi, body.effects[0])) { return .None }
+    if body.effects.len() > 3 || body.effects[..body.effects.len() - 1].any({ id => !win64_direct_entry_save(f, abi, id) }) { return .None }
     let args = f.args(call)
     if args.len() != bound.arguments.len() { return .None }
     let layout = InputLayout {}
@@ -73,9 +73,12 @@ priv fn win64_direct_stack_wrapper_inputs(
 /// A retained save is an entry push of the caller's full register value.
 /// The decoded frame proof independently requires its matching pop.
 priv fn win64_direct_entry_save(f: gutted.ir.Function, abi: Convention, store: gutted.ir.ValueId) -> bool {
-    if f.op(store) != .Store || retains_memory_access(f, store) ||
-        f.first_address(f.values[store.index].source_origin()) != .Some(f.address) ||
-        frame_offset(f, f.arg(store, 0)) != .Some(-8i64) { return false }
+    if f.op(store) != .Store || retains_memory_access(f, store) { return false }
+    let offset = frame_offset(f, f.arg(store, 0)) ?? return false
+    let word = abi.word_size.to_i64()
+    if offset != -word && offset != -2 * word { return false }
+    let index = (-offset / word - 1).to_u64()
+    if f.first_address(f.values[store.index].source_origin()) != .Some(f.instructions[index]) { return false }
     let value = f.settled(f.arg(store, 1))
     if f.op(value) != .Input || f.width(value) != 8 { return false }
     let .Register(reg) = f.inputs[f.values[value.index].number] else { return false }
@@ -93,7 +96,9 @@ priv fn win64_direct_stack_wrapper_frame(
         instructions.any({ address => address < f.address || address - f.address >= 96 }) { return false }
     let offsets = [address - f.address for address in instructions]
     for i in 1..offsets.len() { if offsets[i] <= offsets[i - 1] { return false } }
-    let reserve = if offsets[1] == 4 { 0u64 } else { 1u64 }
+    let reserve = 0u64
+    while reserve < 2 && (offsets[reserve + 1] - offsets[reserve] is 1 | 2) { reserve += 1 }
+    if instructions.len() < 4 + 2 * reserve { return false }
     let call_index = instructions.len() - 3 - reserve
     if call_index <= reserve || instructions[call_index] != site.instruction || offsets[reserve + 1] != offsets[reserve] + 4 { return false }
     let transfer = offsets[call_index]
@@ -122,13 +127,15 @@ priv fn win64_direct_stack_wrapper_frame(
     if lens.read(start, mut bytes[..length]) != length || bytes[reserve_at..reserve_at + 3] != b"\x48\x83\xec" ||
         bytes[next..next + 3] != b"\x48\x83\xc4" || bytes[next + 3] != bytes[reserve_at + 3] || bytes[ret] != 0xc3 ||
         bytes[transfer] != 0xe8 { return false }
-    let saved: Option<u8> = if reserve != 0 {
-        let register = win64_direct_push_pop(bytes[..reserve_at], 0x50) ?? return false
-        if win64_direct_push_pop(bytes[next + 4..ret], 0x58) != .Some(register) { return false }
-        .Some(register)
-    } else { .None }
+    let saved: Set<u8> = Set.new()
+    for i in 0..reserve {
+        let register = win64_direct_push_pop(bytes[offsets[i]..offsets[i + 1]], 0x50) ?? return false
+        let restore = call_index + 1 + reserve - i
+        if !saved.insert(register) ||
+            win64_direct_push_pop(bytes[offsets[restore]..offsets[restore + 1]], 0x58) != .Some(register) { return false }
+    }
     let frame = bytes[reserve_at + 3]
-    let save_bytes: u8 = if saved.is_some() { popped } else { 0 }
+    let save_bytes = reserve.to_u8() * popped
     let last = if payloads.is_empty() { 0u8 } else { payloads[payloads.len() - 1].offset.to_u8() }
     let reserved = std.num.max(4 * popped, last)
     // Outgoing slots and spills lie below any save. Incoming reads cross it.
@@ -178,7 +185,7 @@ priv fn win64_direct_stack_wrapper_frame(
     written.len() == payloads.len() && !lens.was_limited()
 }
 
-/// Only one full nonvolatile GPR push and its matching pop are admitted.
+/// A full nonvolatile GPR push or pop, with its x86 register number.
 priv fn win64_direct_push_pop(bytes: [u8], base: u8) -> Option<u8> {
     if !(bytes.len() == 1 || bytes.len() == 2 && bytes[0] == 0x41) { return .None }
     let opcode = bytes[bytes.len() - 1]
@@ -189,7 +196,7 @@ priv fn win64_direct_push_pop(bytes: [u8], base: u8) -> Option<u8> {
 
 /// Register copies can stage an argument in a volatile or saved lane. The final IR
 /// still has to read exactly the original value at every outgoing position.
-priv fn win64_direct_register_copy(bytes: [u8], saved: Option<u8>) -> bool {
+priv fn win64_direct_register_copy(bytes: [u8], saved: Set<u8>) -> bool {
     if bytes.len() < 2 || bytes.len() > 4 { return false }
     let op = bytes.len() - 2
     let modrm = bytes[op + 1]
@@ -207,8 +214,8 @@ priv fn win64_direct_register_copy(bytes: [u8], saved: Option<u8>) -> bool {
     if rex < 0x40 || rex > 0x4f { return false }
     let first = reg + if rex & 4 != 0 { 8 } else { 0 }
     let second = rm + if rex & 1 != 0 { 8 } else { 0 }
-    (win64_sibling_volatile_gpr(first) || saved == .Some(first)) &&
-        (win64_sibling_volatile_gpr(second) || saved == .Some(second))
+    (win64_sibling_volatile_gpr(first) || saved.contains(first)) &&
+        (win64_sibling_volatile_gpr(second) || saved.contains(second))
 }
 
 /// Legacy MOVSS/MOVSD uses an exact low scalar lane without requiring
@@ -223,7 +230,7 @@ priv fn win64_direct_scalar_transfer(bytes: [u8]) -> Option<(u8, u8, bool, u8)> 
 /// Match a load with the proved extension and a payload-width MOV store.
 /// The address is RSP plus the proved positive displacement.
 priv fn win64_direct_stack_wrapper_move(
-    bytes: [u8], width: u8, distance: u8, load: bool, saved: Option<u8>, signed: bool = false,
+    bytes: [u8], width: u8, distance: u8, load: bool, saved: Set<u8>, signed: bool = false,
 ) -> Option<u8> {
     if bytes.len() < 4 || bytes.len() > 6 { return .None }
     let at = bytes.len() - 3
@@ -246,5 +253,5 @@ priv fn win64_direct_stack_wrapper_move(
     }
     let register = ((modrm >> 3) & 7) + if rex & 4 != 0 { 8 } else { 0 }
     // Scratch copies can use a saved GPR or a volatile GPR outside the argument slots.
-    if register is 0 | 10 | 11 || saved == .Some(register) { .Some(register) } else { .None }
+    if register is 0 | 10 | 11 || saved.contains(register) { .Some(register) } else { .None }
 }

@@ -103,7 +103,13 @@ def verify(folder, executable, sample, name, at, declaration, result, parameters
         check.assertEqual(gut("prototype", name + "+1")["Prototype"]["preview"], preview)
         gut("prototype", "0x10023c0", refused="BadInput")  # puts stub
         gut("prototype", "0x10023b0", refused="NotFound")  # outside a function
-        gut("prototype", "main", refused="CannotDecompile")  # decompilation has warnings
+        # The ELF thread base has a known meaning, while _start still has unexplained inputs.
+        caller = gut("decompile", "main")["Pseudocode"]
+        check.assertEqual(caller["warnings"], [])
+        check.assertEqual(caller["text"]["text"].count("__builtin_thread_pointer()"), 2)
+        preview_main = gut("prototype", "main")["Prototype"]["preview"]
+        check.assertEqual(preview_main["declaration"], "int32_t main(int32_t a, char **b)")
+        gut("prototype", "_start", refused="CannotDecompile")
     if sample == "macos-aarch64/control_flow-O0":
         gut("prototype", "0x100001ff0", refused="BadInput")  # incomplete flow
     check_caller(False)

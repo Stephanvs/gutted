@@ -1,0 +1,109 @@
+namespace gutted.decompile
+
+test "legacy SSE2 byte distance listing links operands and qword sums" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let address = X86_RIGHT_ENTRY
+        let origin = gutted.model.Address.new(address)
+        let cases: [([u8], str, i64, bool); 4] = [
+            (b"\x66\x0f\xf6\xc1", "XMM0 = _mm_sad_epu8(XMM0, XMM1);", 0i64, false),
+            (b"\x66\x0f\xf6\xc0", "XMM0 = _mm_sad_epu8(XMM0, XMM0);", 0i64, false),
+            (b"\x66\x0f\xf6\x06", "XMM0 = _mm_sad_epu8(XMM0, _mm_load_si128((const __m128i *)RSI));", 0i64, true),
+            (b"\x66\x0f\xf6\x46\x10", "XMM0 = _mm_sad_epu8(XMM0, _mm_load_si128((const __m128i *)((uintptr_t)RSI + 16)));", 16i64, true),
+        ]
+        for (opcode, expected, displacement, memory) in cases {
+            let view = x86_sse2_saturating_intrinsic(p, opcode, address) ?? fail NotFound {}
+            assert view.text.text == expected && view.destination.register == view.left.register
+            assert view.left.lane == CType.integer(1, false) && view.left.lanes == 16
+            assert view.destination.lane == CType.integer(8, false) && view.destination.lanes == 2
+            let spans = view.text.spans_for(origin)
+            assert spans.len() == if displacement != 0 { 6 } else if memory { 5 } else { 4 }
+            assert spans[1].ink == .Name && view.text.text[spans[1].from..spans[1].to] == "_mm_sad_epu8"
+            match view.right {
+                .Memory(source) => {
+                    assert memory && source.width == 16 && source.displacement == displacement
+                    assert source.lane == CType.integer(1, false) && source.lanes == 16
+                    assert source.base == (p.register_named("RSI") ?? fail NotFound {})
+                    let span = view.text.span_at(source.bytes.from) ?? fail NotFound {}
+                    assert span.at == .Some(origin) && span.to == source.bytes.to
+                },
+                .Register(source) => {
+                    assert !memory && source.lane == CType.integer(1, false) && source.lanes == 16
+                    if opcode[3] == 0xc0 { assert source.register == view.left.register }
+                    let span = view.text.span_at(source.bytes.from) ?? fail NotFound {}
+                    assert span.at == .Some(origin) && span.to == source.bytes.to
+                },
+            }
+        }
+    }
+}
+
+test "legacy SSE2 byte distance listing refuses other operations and addresses" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let rejected: [[u8]; 7] = [
+            b"\x0f\xf6\xc1", b"\xc5\xf9\xf6\xc1", b"\x66\x0f\xf6\x44\x8e\x10",
+            b"\x66\x0f\xf6\x05\x10\x00\x00\x00", b"\x66\x0f\xe0\xc1", b"\x66\x0f\xf6", b"\x66\x0f\xf6\xc1\x90",
+        ]
+        for opcode in rejected { assert x86_sse2_saturating_intrinsic(p, opcode, X86_RIGHT_ENTRY).is_none() }
+    }
+}
+
+test "legacy SSE2 byte distance preserves both sums and an aliased memory read" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let cases: [([u8], u64, u64, u64, bool); 3] = [
+            (b"\x66\x0f\xf6\x06", 0x8000u64, 0x7f8u64, 28u64, true),
+            (b"\x66\x0f\xf6\x46\x10", 0x8010u64, 0x7f8u64, 28u64, true),
+            (b"\x66\x0f\xf6\xc0", 0x8000u64, 0u64, 0u64, false),
+        ]
+        for (opcode, output, expected_low, expected_high, memory) in cases {
+            assert x86_sse2_saturating_intrinsic(p, opcode, X86_RIGHT_ENTRY + X86_UNSIGNED_PACK_PREFIX.len()).is_some()
+            let program = x86_unsigned_pack_fixture(opcode, opcode)
+            for stage in [IrStage.Lift, .Optimized] {
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, stage) ?? fail NotFound {}
+                assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => 0xff00_ff00_ff00_ff00u64, .Parameter(1) => 0x8000u64,
+                    .Parameter(2) => output, .Parameter(3) => 0x0102_0304_0506_0708u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => 0xff00_ff00_ff00_ff00u64,
+                    .Register(offset) if offset == d.convention.arguments[1] => 0x8000u64,
+                    .Register(offset) if offset == d.convention.arguments[2] => output,
+                    .Register(offset) if offset == d.convention.arguments[3] => 0x0102_0304_0506_0708u64,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(output, 8, 0x00ff_00ff_00ff_00ff)
+                world.store(output + 8, 8, 0x0101_0101_0101_0101)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected_low))
+                assert world.load(output, 8) == expected_low && world.load(output + 8, 8) == expected_high
+                assert !world.trace_overflow
+                let effects = [event for event in world.trace if event.address == output]
+                assert effects.len() == if memory { 2 } else { 1 }
+                if memory { assert effects[0].op is .Load && effects[0].width == 16 }
+                let written = effects[effects.len() - 1]
+                assert written.op is .Store && written.width == 16
+            }
+        }
+    }
+}
+
+test "legacy SSE2 byte distance lift produces linked ordinary C" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let opcode = b"\x66\x0f\xf6\x06"
+        let program = x86_unsigned_pack_fixture(opcode, opcode)
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), d.convention, false, [], move f)
+        let text = tree.write_c(source)
+        assert !text.text.contains("psadbw") && !text.text.is_empty()
+        let origin = gutted.model.Address.new(X86_RIGHT_ENTRY + X86_UNSIGNED_PACK_PREFIX.len())
+        assert !text.spans_for(origin).is_empty()
+    }
+}

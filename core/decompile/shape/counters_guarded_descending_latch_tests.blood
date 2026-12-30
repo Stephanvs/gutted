@@ -1,0 +1,143 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum DescendingLatchGuard { Signed, Unsigned, Unaligned, Inclusive }
+
+priv struct DescendingLatchRun {
+    start: u64
+    bound: u64
+    stop: u64 = 99
+    returned: u64
+    stores: Vec<(u64, u64)>
+}
+
+priv fn guarded_descending_latch_program(guard: DescendingLatchGuard) -> gutted.model.Program {
+    let mask: [u8; 3] = if guard is .Unaligned { [0x90, 0x90, 0x90] } else { [0x83, 0xe2, 0xfc] }
+    let skip: u8 = match guard { .Unsigned => 0x76, .Inclusive => 0x7c, _ => 0x7e }
+    let bytes: Vec<u8> = [
+        0x83, 0xe7, 0xfc,               // and edi, -4
+        mask[0], mask[1], mask[2],      // and edx, -4 or nops
+        0x89, 0xf8,                     // mov eax, edi
+        0x39, 0xd0, skip, 0x12,         // cmp eax, edx; jle, jbe or jl done
+        0x4c, 0x63, 0xc0,               // body: movsxd r8, eax
+        0x42, 0x89, 0x04, 0x86,         // mov [rsi+r8*4], eax
+        0x39, 0xc8, 0x74, 7,            // cmp eax, ecx; je done
+        0x83, 0xe8, 4,                  // sub eax, 4
+        0x39, 0xd0, 0x75, 0xee,         // cmp eax, edx; jne body
+        0xc3,                           // done: ret
+    ]
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+    says(mut program, "file", 0x1000, [
+        .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(0x1000)),
+    ])
+    let word = gutted.model.Type.Integer { signed: !(guard is .Unsigned), size: 4 }
+    says(mut program, "person", 0x1000, [
+        .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "start", of: word.clone() }, .{ name: "items", of: .Pointer(.Volatile(word.clone())) },
+            .{ name: "bound", of: word.clone() }, .{ name: "stop", of: move word },
+        ] } },
+    ])
+    move program
+}
+
+priv fn check_guarded_descending_latch(
+    d: Decompiler, program: gutted.model.Program, guard: DescendingLatchGuard, runs: [DescendingLatchRun],
+) fails { NotFound } {
+    for stage in [IrStage.Lift, .Loops, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let lens = gutted.model.Lens.new(program)
+        let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults() == []
+        if stage is .Loops {
+            let loops = simple_loops(f)
+            assert loops.len() == 1
+            let l = loops[0]
+            if guard is .Signed | .Unsigned {
+                let .Branch { condition, .. } = f.blocks[l.head.index].end else { fail NotFound {} }
+                let op = f.op(condition)
+                if guard is .Signed { assert op is .SignedLess | .SignedLessEqual }
+                else { assert op is .Less | .LessEqual }
+                assert f.args(condition).all({ arg => f.width(arg) == 4 }) &&
+                    f.args(condition).any({ arg => f.blocks[l.head.index].phis.any({ phi => phi == arg }) })
+                assert f.addresses(f.values[condition.index].origin).contains(0x101a)
+                // The early stop now branches directly out of the store block.
+                let .Branch { condition: stop, yes: done, no: again } = f.blocks[l.latch.index].end else { fail NotFound {} }
+                assert again == l.head && done != again && f.op(stop) == .Eq
+                assert f.args(stop).any({ arg => f.blocks[l.head.index].phis.any({ phi => phi == arg }) })
+                assert f.addresses(f.values[stop.index].origin).contains(0x1013)
+            } else {
+                let .Branch { condition, .. } = f.blocks[l.latch.index].end else { fail NotFound {} }
+                assert f.op(condition) is .Eq | .Ne
+            }
+        }
+        for sample in runs {
+            let inputs: Vec<u64> = [match input {
+                .Parameter(0) => sample.start, .Parameter(1) => 0x4000u64, .Parameter(2) => sample.bound, .Parameter(3) => sample.stop,
+                .Register(offset) if offset == d.convention.arguments[0] => sample.start,
+                .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                .Register(offset) if offset == d.convention.arguments[2] => sample.bound,
+                .Register(offset) if offset == d.convention.arguments[3] => sample.stop,
+                .StackPointer => 0x8000u64,
+                _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 8
+            assert f.run(inputs, mut world, 32) == .Returned(.Some(sample.returned)) && !world.trace_overflow
+            assert [(event.address, event.value.low) for event in world.trace if event.op is .Store] == sample.stores
+            assert world.trace.all({ event => event.op != .Store || (event.width == 4 && event.instruction == .Some(0x100f)) })
+        }
+    }
+}
+
+test "signed x64 aligned descending latches recover a pretested loop across zero" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = guarded_descending_latch_program(.Signed)
+        let runs: Vec<DescendingLatchRun> = [
+            .{ start: 7, bound: 7, returned: 4, stores: [] },
+            .{ start: 0, bound: 8, returned: 0, stores: [] },
+            .{ start: 7, bound: 0xffff_ffff, returned: 0xffff_fffc, stores: [(0x4010u64, 4u64), (0x4000u64, 0u64)] },
+            .{ start: 7, bound: 0xffff_ffff, stop: 0, returned: 0, stores: [(0x4010u64, 4u64), (0x4000u64, 0u64)] },
+        ]
+        check_guarded_descending_latch(d, program, .Signed, runs)?
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        let text = source.text.text
+        assert (text.contains("for (") || text.contains("while (")) && !text.contains("do {")
+    }
+}
+
+test "unsigned x64 aligned descending latches keep the unsigned entry order" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = guarded_descending_latch_program(.Unsigned)
+        let runs: Vec<DescendingLatchRun> = [
+            .{ start: 7, bound: 0xffff_ffff, returned: 4, stores: [] },
+            .{ start: 15, bound: 7, returned: 4, stores: [(0x4030u64, 12u64), (0x4020u64, 8u64)] },
+        ]
+        check_guarded_descending_latch(d, program, .Unsigned, runs)?
+    }
+}
+
+test "x64 descending latches keep equality with unaligned bounds or inclusive entry" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let unaligned = guarded_descending_latch_program(.Unaligned)
+        let skipped: Vec<DescendingLatchRun> = [
+            .{ start: 7, bound: 0xffff_ffff, stop: 0xffff_fffc, returned: 0xffff_fffc,
+                stores: [(0x4010u64, 4u64), (0x4000u64, 0u64), (0x3ff0u64, 0xffff_fffcu64)] },
+        ]
+        check_guarded_descending_latch(d, unaligned, .Unaligned, skipped)?
+        let inclusive = guarded_descending_latch_program(.Inclusive)
+        let equal: Vec<DescendingLatchRun> = [
+            .{ start: 7, bound: 7, stop: 0, returned: 0, stores: [(0x4010u64, 4u64), (0x4000u64, 0u64)] },
+        ]
+        check_guarded_descending_latch(d, inclusive, .Inclusive, equal)?
+    }
+}

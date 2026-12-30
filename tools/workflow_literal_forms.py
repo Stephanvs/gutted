@@ -32,7 +32,7 @@ def spans(source):
 
 
 def second_argument(text, function):
-    call = re.search(rf"\b{re.escape(function)}\(v2,\s*", text)
+    call = re.search(rf"\b{re.escape(function)}\(v\d+,\s*", text)
     check.assertIsNotNone(call, (function, text))
     start = call.end()
     depth = 0
@@ -70,7 +70,7 @@ def verify(folder, executable):
     check.assertEqual(len(decimal), 1)
     number = decimal[0]
     check.assertIsNotNone(number[2])
-    check.assertIn("gcd(v2, 84)", original["text"])
+    check.assertEqual(second_argument(original["text"], "gcd"), "84")
     number_count = sum(token[1] == "Number" for token in original_tokens)
     ordinal = sum(token[1] == "Number" for token in original_tokens[:original_tokens.index(number) + 1])
 
