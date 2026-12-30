@@ -1,0 +1,119 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum BoundedTableKind { SignedTruncate, SignedMask, BiasedChain, AliasedMask }
+
+priv fn bounded_table_fixture(kind: BoundedTableKind) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x40)
+    let biased = kind == .BiasedChain
+    let input = f.input(.Register(0), if kind == .AliasedMask { 2 } else { 1 })
+    let extension: gutted.ir.Op = if biased { .ZeroExtend } else { .SignExtend }
+    let extended = f.push(extension, 4, [input], 0, gutted.ir.NOWHERE)
+    let selector = extended
+    if biased {
+        let bias = f.literal(4, 0x100, gutted.ir.NOWHERE)
+        selector = f.push(.Add, 4, [extended, bias], 0, gutted.ir.NOWHERE)
+    }
+    let limit = f.literal(4, if biased { 0x180 } else { 0 }, gutted.ir.NOWHERE)
+    let compare: gutted.ir.Op = if biased { .Less } else { .SignedLess }
+    let split = f.push(compare, 1, [selector, limit], 0, f.one_origin(0x40))
+    let selected = f.literal(4, if biased { 0x1ff } else { 1 }, gutted.ir.NOWHERE)
+    let equal = f.push(.Eq, 1, [selector, selected], 0, f.one_origin(0x50))
+
+    let width: u8 = if biased { 2 } else if kind == .SignedTruncate { 1 } else { 4 }
+    let low = selector
+    if width < 4 { low = f.push(.Truncate, width, [low], 0, f.one_origin(0x44)) }
+    if kind != .SignedTruncate {
+        let mask = f.literal(width, 0xff, f.one_origin(0x45))
+        low = f.push(.And, width, [low, mask], 0, f.one_origin(0x46))
+    }
+    let offset = f.literal(width, 7, f.one_origin(0x48))
+    let index = f.push(.Add, width, [low, offset], 0, f.one_origin(0x4a))
+
+    let lookup = gutted.ir.BlockId { index: 1 }
+    let check = gutted.ir.BlockId { index: 2 }
+    let shared = gutted.ir.BlockId { index: 3 }
+    let single = gutted.ir.BlockId { index: 4 }
+    let other = gutted.ir.BlockId { index: 5 }
+    let first: u64 = if biased { 7 } else { 135 }
+    f.tables.push(.{ values: [first, first + 1], targets: [shared, shared] })
+    f.blocks.push(.{ end: .Branch { condition: split, yes: lookup, no: check }, end_origin: f.one_origin(0x42) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Switch { index, table: 0, other }, end_origin: f.one_origin(0x4c) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: equal, yes: single, no: other }, end_origin: f.one_origin(0x52) })
+    let hit = f.literal(4, 17, f.one_origin(0x54))
+    let rest = f.literal(4, 29, f.one_origin(0x58))
+    let miss = f.literal(4, 41, f.one_origin(0x5c))
+    f.blocks.push(.{ before: [lookup], end: .Return { value: .Some(hit) } })
+    f.blocks.push(.{ before: [check], end: .Return { value: .Some(rest) } })
+    f.blocks.push(.{ before: [lookup, check], end: .Return { value: .Some(miss) } })
+    f
+}
+
+priv fn check_bounded_table_run(f: gutted.ir.Function, byte: u64, expected: u64) {
+    let world = gutted.ir.World.new()
+    assert f.run([byte], mut world, 5) == .Returned(.Some(expected))
+}
+
+test "signed switch recovers grouped labels through bounded truncation and masks" {
+    for kind in [BoundedTableKind.SignedTruncate, .SignedMask] {
+        let original = bounded_table_fixture(kind)
+        assert original.faults() == []
+        let f = original.clone()
+        comparison_switches(mut f)
+        assert f.faults() == []
+        let .Switch { index, table, other } = f.blocks[0].end else { fail NotFound {} }
+        assert f.op(index) == .SignExtend && f.width(index) == 4 && other.index == 5
+        assert f.tables[table].values == [0xffff_ff80, 0xffff_ff81, 1]
+        assert [target.index for target in f.tables[table].targets] == [3, 3, 4]
+        let origins: Vec<u64> = if kind == .SignedTruncate { [0x40, 0x42, 0x44, 0x48, 0x4a, 0x4c, 0x50, 0x52] }
+            else { [0x40, 0x42, 0x45, 0x46, 0x48, 0x4a, 0x4c, 0x50, 0x52] }
+        assert f.addresses(f.blocks[0].end_origin) == origins
+        for n in 0u64..256 {
+            let expected: u64 = match n { 128 | 129 => 17, 1 => 29, _ => 41 }
+            check_bounded_table_run(original, n, expected)
+            check_bounded_table_run(f, n, expected)
+        }
+        let program = gutted.model.Program.new([], [("debug", .Debug)])
+        says(mut program, "debug", 0, [
+            .Prototype { at: at(0x40), prototype: .{ result: .Integer { signed: true, size: 4 }, parameters: [
+                .{ name: "x", of: .Integer { signed: true, size: 1 } },
+            ] } },
+        ])
+        let text = scalar_body(move f, program)
+        let shared = text.find("case -128: case -127:") ?? fail NotFound {}
+        let single = text.find("case 1:") ?? fail NotFound {}
+        let other_at = text.find("default:") ?? fail NotFound {}
+        assert text.count("switch (") == 1 && shared < single && single < other_at
+    }
+}
+
+test "switch reverses a low mask and truncation of a biased unsigned interval" {
+    let original = bounded_table_fixture(.BiasedChain)
+    assert original.faults() == []
+    let f = original.clone()
+    comparison_switches(mut f)
+    assert f.faults() == []
+    let .Switch { index, table, other } = f.blocks[0].end else { fail NotFound {} }
+    assert f.op(index) == .Add && f.width(index) == 4 && other.index == 5
+    assert f.tables[table].values == [0x100, 0x101, 0x1ff]
+    assert [target.index for target in f.tables[table].targets] == [3, 3, 4]
+    assert f.addresses(f.blocks[0].end_origin) == [0x40, 0x42, 0x44, 0x45, 0x46, 0x48, 0x4a, 0x4c, 0x50, 0x52]
+    for n in 0u64..256 {
+        let expected: u64 = match n { 0 | 1 => 17, 255 => 29, _ => 41 }
+        check_bounded_table_run(original, n, expected)
+        check_bounded_table_run(f, n, expected)
+    }
+}
+
+test "switch keeps the child lookup when two negative selectors share masked bits" {
+    let original = bounded_table_fixture(.AliasedMask)
+    assert original.faults() == []
+    let f = original.clone()
+    comparison_switches(mut f)
+    assert f.faults() == [] && f.blocks == original.blocks && f.tables.len() == 1
+    assert f.tables[0].values == original.tables[0].values && f.tables[0].targets == original.tables[0].targets
+    for (n, expected) in [(0xff80u64, 17u64), (0xfe80, 17), (0xfe82, 41), (0x80, 41), (1, 29)] {
+        check_bounded_table_run(original, n, expected)
+        check_bounded_table_run(f, n, expected)
+    }
+}

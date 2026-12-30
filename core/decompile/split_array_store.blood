@@ -1,10 +1,13 @@
 namespace gutted.decompile
 
 @derive(Copy)
+priv enum SplitArrayValue { Bits(gutted.ir.Word), Repeated(gutted.ir.ValueId) }
+
+@derive(Copy)
 priv struct SplitArrayElements {
     span: CombinedSpan
     element: CType
-    bits: gutted.ir.Word
+    value: SplitArrayValue
     big_endian: bool
 }
 
@@ -13,13 +16,31 @@ priv fn split_array_bits(plan: Plan, value: gutted.ir.ValueId) -> Option<gutted.
     let width = f.width(value)
     if plan.is_named[value.index] { return .None }
     if width == 16 {
-        let (high, low) = vector_halves(plan, value)?
+        let (high, low) = vector_halves(f, value, plan.is_named.view_of())?
         return .Some(.{ high, low })
     }
     if !(width is 2 | 4 | 8) { return .None }
     let low = f.constant(value)?
     if low > gutted.ir.mask_of(width) { return .None }
     .Some(.{ low })
+}
+
+/// A zero-extended element multiplied by a one in each lane has no cross-lane carries.
+priv fn repeated_array_value(plan: Plan, value: gutted.ir.ValueId) -> Option<gutted.ir.ValueId> {
+    let f = plan.f
+    let width = f.width(value)
+    if !(width is 2 | 4 | 8) || f.op(value) != .Mul || plan.is_named[value.index] { return .None }
+    for i in 0u32..2 {
+        let widened = f.arg(value, i)
+        let factor = f.arg(value, 1 - i)
+        if f.width(widened) != width || f.width(factor) != width || f.op(widened) != .ZeroExtend ||
+            plan.is_named[widened.index] { continue }
+        let source = f.arg(widened, 0)
+        let stride = f.width(source)
+        if !(stride is 1 | 2 | 4) || stride >= width || width % stride != 0 { continue }
+        if f.constant(factor) == .Some(gutted.ir.mask_of(width) / gutted.ir.mask_of(stride)) { return .Some(source) }
+    }
+    .None
 }
 
 /// A formal plus a literal displacement can be referenced by each assignment.
@@ -35,8 +56,12 @@ priv fn split_array_access(plan: Plan, access: MemoryUse, span: CombinedSpan, el
     if access.is_load { return .None }
     let f = plan.f
     if !direct_combined_array_address(f, f.arg(access.effect, 0), span) { return .None }
-    let bits = split_array_bits(plan, access.value)?
-    .Some(.{ span, element, bits, big_endian })
+    let value: SplitArrayValue = if split_array_bits(plan, access.value) is .Some(bits) { .Bits(bits) } else {
+        let source = repeated_array_value(plan, access.value)?
+        if element.is_signed() || f.width(source) != element.size() { return .None }
+        .Repeated(source)
+    }
+    .Some(.{ span, element, value, big_endian })
 }
 
 priv fn combined_array_element(
@@ -51,21 +76,33 @@ priv fn split_array_store(mut e: Expresser, id: gutted.ir.ValueId, split: SplitA
     let base = combined_base(mut e, split.span, true)?
     if !(e.tree.expressions[base.index].form is .Variable(_)) { return .None }
     let rhs = e.plan.f.arg(id, 1)
-    let width = e.plan.f.width(rhs).to_u64()
+    let width = e.plan.f.width(rhs)
     let write = e.plan.f.values[id.index].effect_origin
     let value = e.plan.f.values[rhs.index].source_origin()
     let element = split.element
     let stride = element.size().to_u64()
     let pointer = element.pointer_with_size(e.typing.pointer_size)
     let array = e.tree.express(.Field { base, offset: split.span.first }, pointer, write)
+    // Evaluate the source before any element is written, including when it reads this array.
+    let repeated: Option<ExpressionId> = if split.value is .Repeated(source) {
+        let input = e.read(source)
+        let of = e.tree.type_of(input)
+        if of.stars != 0 || !(of.base is .Integer { .. }) || of.size() != element.size() { return .None }
+        let variable = VariableId { index: e.tree.variables.len().to_u32() }
+        e.tree.variables.push(Variable { name: WAITING.clone(), of: element })
+        let local = e.tree.express(.Variable(variable), element, value)
+        let converted = e.convert_silently(input, element)
+        out.push(e.tree.state(.Assign { to: local, value: converted }))
+        .Some(local)
+    } else { .None }
     for at in first..(last + 1) {
-        let offset = (at - first) * stride
-        let byte = if split.big_endian { width - stride - offset } else { offset }
-        let limb = if byte < 8 { split.bits.low } else { split.bits.high }
-        let bits = (limb >> (8 * (byte % 8))) & gutted.ir.mask_of(element.size())
+        let stored = repeated ?? {
+            let .Bits(bits) = split.value else { return .None }
+            let item = scalar_field_bits(bits, (at - first) * stride, element.size(), width, split.big_endian)
+            e.tree.express(.Number(item), element, value)
+        }
         let to = combined_array_element(mut e, array, at, element, write)
-        let literal = e.tree.express(.Number(bits), element, value)
-        out.push(e.tree.state(.Assign { to, value: literal }))
+        out.push(e.tree.state(.Assign { to, value: stored }))
     }
     .Some(())
 }

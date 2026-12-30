@@ -849,3 +849,163 @@ test "Windows ARM64 printf refuses narrow strings without pointer provenance or 
         }
     }
 }
+
+priv const WINDOWS_PRINTF_SIGNED_WIDTH: [u8; 4] = [0x01, 0x1c, 0x00, 0x13] // sxtb w1, w0
+
+priv fn windows_printf_promoted_fields_program(
+    format: str, width_setup: [u8; 4] = WINDOWS_PRINTF_SIGNED_WIDTH,
+    signed_precision: bool = false, strength: gutted.model.Strength = .Stated,
+) -> gutted.model.Program fails { NotFound } {
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "field", of: .Integer { size: 1, signed: true } }]
+    for i in 1u64..8 { parameters.push(.{ name: "unused$i", of: .Integer { size: 8, signed: false } }) }
+    parameters.push(.{ name: "precision", of: .Integer { size: 2, signed: signed_precision } })
+    windows_printf_program(format, .{
+        entry_authority: strength, prefix_parameters: move parameters, entry_type: .Some(.Float(4)),
+        before_payload: .Some(WINDOWS_PRINTF_STACK_SHORT), payload: .Some(width_setup),
+        double_payload: .Some(WINDOWS_PRINTF_PROMOTE_SINGLE),
+        after_double: [0x03, 0x00, 0x66, 0x9e], // fmov x3, d0
+    })?
+}
+
+test "Windows ARM64 printf promotes register bytes and stacked shorts for signed int slots" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/data_types-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let field = 0xdead_beef_0123_8081u64
+        let precision = 0x1234_5678_aaaa_8321u64
+        let single = 0xface_feed_bfc0_0000u64
+        let link = d.convention.link_register ?? fail NotFound {}
+        for format in ["%*.*f", "%d %i %.2f"] {
+            let program = windows_printf_promoted_fields_program(format)?
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY)
+            assert source.troubles.is_empty() && source.text.text.contains("printf(\"$format\", ")
+            let (machine, result) = windows_printf_machine_registers(p, program,
+                [("x0", field), ("d0", single)], ["x0", "w1", "w2", "x3"], .Some(precision), true)?
+            assert machine == [WINDOWS_PRINTF_TEXT, 0xffff_ff81u64, 0x8321u64, 0xbff8_0000_0000_0000u64]
+            assert result == WINDOWS_PRINTF_TEXT
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let issues: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY, mut issues, stage) ?? fail NotFound {}
+                let call = register_call_instruction(f, WINDOWS_PRINTF_FIELDS_CALL) ?? fail NotFound {}
+                let site = f.calls[f.values[call.index].number]
+                assert issues.is_empty() && f.faults().is_empty() && site.target == .Some(WINDOWS_PRINTF_TARGET)
+                assert [f.width(arg) for arg in f.args(call)] == [8u8, 4, 4, 8] && site.double_arguments == 8
+                assert f.addresses(f.values[call.index].source_origin()) == [WINDOWS_PRINTF_FIELDS_CALL]
+                let inputs = [match input {
+                    .StackPointer => WINDOWS_PRINTF_SP,
+                    .Register(offset) if offset == d.convention.arguments[0] => field,
+                    .Register(offset) if offset == d.convention.float_arguments[0] => single,
+                    .Register(offset) if offset == link => 0x2000u64,
+                    .Parameter(0) => field,
+                    .Stack(0) | .Parameter(8) => precision,
+                    .Parameter(9) => single,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(WINDOWS_PRINTF_SP, 8, precision)
+                world.counted.insert(WINDOWS_PRINTF_TARGET, [8u8, 4, 4, 8])
+                let returned = f.run(inputs, mut world, 128)
+                assert world.calls.len() == 1 && world.calls[0].target == WINDOWS_PRINTF_TARGET
+                assert world.calls[0].arguments == machine
+                assert returned == .Returned(.Some(world.calls[0].answer.to_u32().to_u64()))
+            }
+        }
+    }
+}
+
+test "Windows ARM64 printf refuses default int promotions without exact narrow provenance" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/data_types-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        // S1 has no bearing on the integer field in W1.
+        let other: [u8; 4] = [0x21, 0x00, 0x26, 0x1e] // fmov w1, s1
+        let unsigned: [u8; 4] = [0x01, 0x1c, 0x00, 0x53] // uxtb w1, w0
+        for (setup, signed_precision, strength) in [
+            (other, false, gutted.model.Strength.Stated),
+            (unsigned, false, .Stated),
+            (WINDOWS_PRINTF_SIGNED_WIDTH, true, .Stated),
+            (WINDOWS_PRINTF_SIGNED_WIDTH, false, .Suggested),
+        ] {
+            let program = windows_printf_promoted_fields_program("%*.*f", setup, signed_precision, strength)?
+            let stages: Vec<str> = []
+            let source = d.decompile(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY, { name, _ => stages.push(name.clone()) })
+            assert source.text.text.is_empty() && stages.is_empty()
+            assert source.troubles.any({ issue => issue.at == WINDOWS_PRINTF_FIELDS_CALL &&
+                issue.what.contains("immutable supported format and witnessed register arguments") })
+        }
+    }
+}
+
+priv const WINDOWS_PRINTF_POINTER_STACK: [u8; 4] = [0xe2, 0x0b, 0x40, 0xf9] // ldr x2, [sp, #16]
+
+test "Windows ARM64 printf forwards declared void pointers from register and stack inputs" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/data_types-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let pointer = 0x1_0000_1170u64
+        let link = d.convention.link_register ?? fail NotFound {}
+        for stacked in [false, true] {
+            let payload = if stacked { WINDOWS_PRINTF_POINTER_STACK } else { WINDOWS_PRINTF_FORWARD_X0 }
+            let program = windows_printf_program("%.2f %p", .{
+                entry_type: .Some(.Pointer(.Void)), leading_integers: if stacked { 8 } else { 0 }, payload: .Some(payload),
+            })?
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY)
+            assert source.troubles.is_empty() && source.text.text.contains("printf(\"%.2f %p\", 1.5, value)")
+            let stack: Option<u64> = if stacked { .Some(pointer) } else { .None }
+            let (machine, result) = windows_printf_machine_capture(p, program, pointer, "x0", "x2", stack, true)?
+            assert machine == [WINDOWS_PRINTF_TEXT, 0x3ff8_0000_0000_0000u64, pointer] && result == WINDOWS_PRINTF_TEXT
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let issues: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY, mut issues, stage) ?? fail NotFound {}
+                let call = register_call_instruction(f, WINDOWS_PRINTF_CALL) ?? fail NotFound {}
+                let site = f.calls[f.values[call.index].number]
+                assert issues.is_empty() && f.faults().is_empty() && site.target == .Some(WINDOWS_PRINTF_TARGET)
+                assert [f.width(arg) for arg in f.args(call)] == [8u8, 8, 8] && site.double_arguments == 2
+                assert f.addresses(f.values[call.index].source_origin()) == [WINDOWS_PRINTF_CALL]
+                let inputs = [match input {
+                    .StackPointer => WINDOWS_PRINTF_SP,
+                    .Register(offset) if offset == d.convention.arguments[0] && !stacked => pointer,
+                    .Register(offset) if offset == link => 0x2000u64,
+                    .Parameter(0) if !stacked => pointer,
+                    .Stack(0) | .Parameter(8) if stacked => pointer,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                if stacked { world.store(WINDOWS_PRINTF_SP, 8, pointer) }
+                world.counted.insert(WINDOWS_PRINTF_TARGET, [8u8, 8, 8])
+                let returned = f.run(inputs, mut world, 128)
+                assert world.calls.len() == 1 && world.calls[0].target == WINDOWS_PRINTF_TARGET
+                assert world.calls[0].arguments == machine
+                assert returned == .Returned(.Some(world.calls[0].answer.to_u32().to_u64()))
+            }
+        }
+    }
+}
+
+test "Windows ARM64 printf refuses pointer formatting without exact void pointer evidence" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/data_types-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let mapped: [u8; 4] = [0x02, 0x10, 0x82, 0xd2] // movz x2, #0x1080
+        let cases: Vec<(Option<gutted.model.Type>, [u8; 4], gutted.model.Strength)> = [
+            (.None, WINDOWS_PRINTF_FORWARD_X0, .Stated),
+            (.Some(.Integer { size: 8, signed: false }), WINDOWS_PRINTF_FORWARD_X0, .Stated),
+            (.Some(.Pointer(.Array { of: .Character(1), count: 8 })), WINDOWS_PRINTF_FORWARD_X0, .Stated),
+            (.Some(.Pointer(.Void)), WINDOWS_PRINTF_FORWARD_W0, .Stated),
+            (.Some(.Pointer(.Void)), WINDOWS_PRINTF_FORWARD_X0, .Suggested),
+            (.None, mapped, .Stated),
+        ]
+        for (of, payload, strength) in cases {
+            let program = windows_printf_program("%.2f %p", .{
+                entry_type: of.clone(), entry_authority: strength, payload: .Some(payload),
+            })?
+            let stages: Vec<str> = []
+            let source = d.decompile(mut gutted.model.Lens.new(program), WINDOWS_PRINTF_ENTRY, { name, _ => stages.push(name.clone()) })
+            assert source.text.text.is_empty() && stages.is_empty()
+            assert source.troubles.any({ issue => issue.at == WINDOWS_PRINTF_CALL &&
+                issue.what.contains("immutable supported format and witnessed register arguments") })
+        }
+    }
+}

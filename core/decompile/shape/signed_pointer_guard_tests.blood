@@ -1,0 +1,128 @@
+namespace gutted.decompile
+
+priv fn signed_pointer_guard_fixture(stride: u64, count_width: u8) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x20)
+    let count = f.input(.Parameter(0), count_width)
+    let base = f.input(.Parameter(1), 4)
+    let zero = f.literal(count_width, 0, f.one_origin(0x20))
+    let scale = f.literal(4, stride, gutted.ir.NOWHERE)
+    let length = if count_width == 4 { count } else { f.push(.SignExtend, 4, [count], 0, gutted.ir.NOWHERE) }
+    let bytes = f.push(.Mul, 4, [length, scale], 0, f.one_origin(0x24))
+    let limit = f.push(.Add, 4, [base, bytes], 0, f.one_origin(0x24))
+    let cursor = f.push(.Phi, 4, [], 0, gutted.ir.NOWHERE)
+    let next = f.push(.Add, 4, [cursor, scale], 0, f.one_origin(0x30))
+    let enters = f.push(.SignedLess, 1, [zero, count], 0, f.one_origin(0x20))
+    let stays = f.push(.Ne, 1, [next, limit], 0, f.one_origin(0x34))
+    let marker = f.literal(1, 23, f.one_origin(0x2c))
+    let write = f.push(.Store, 0, [cursor, marker], 0, f.one_origin(0x2c))
+    f.mark_volatile(write)
+
+    let body = gutted.ir.BlockId { index: 1 }
+    let done = gutted.ir.BlockId { index: 2 }
+    let result = f.push(.Phi, 4, [base, next], 0, gutted.ir.NOWHERE)
+    f.set_args(cursor, [base, next])
+    f.blocks.push(.{ end: .Branch { condition: enters, yes: body, no: done } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, body], phis: [cursor], effects: [write],
+        end: .Branch { condition: stays, yes: body, no: done }, end_origin: f.one_origin(0x34) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, body], phis: [result], end: .Return { value: .Some(result) } })
+    f
+}
+
+test "signed pointer guards preserve the negative bypass and the wrapped address order" {
+    let rules = gutted.ir.Rules.new(true)?
+    let original = signed_pointer_guard_fixture(4, 2)
+    let b = gutted.ir.Builder.adopt(original.clone(), rules)
+    assert unrotate(mut b)
+    assert original.faults() == [] && b.f.faults() == []
+    let .Branch { condition, yes, no } = b.f.blocks[0].end else { fail NotFound {} }
+    assert original.blocks[0].end.reads() == .Some(condition) && yes.index == 3 && no.index == 2
+    assert b.f.blocks[3].end is .Branch { .. } && b.f.blocks[1].end is .Jump(_)
+    let base = 0xffff_fffeu64
+    let runs: Vec<(u64, u64, Vec<u64>)> = [
+        (0xffffu64, base, []), (0u64, base, []), (3u64, 10u64, [base, 2u64, 6u64]),
+    ]
+    for (count, returned, addresses) in runs {
+        let before = gutted.ir.World.new()
+        let after = gutted.ir.World.new()
+        before.trace_limit = 8
+        after.trace_limit = 8
+        assert original.run([count, base], mut before, 16) == .Returned(.Some(returned))
+        assert b.f.run([count, base], mut after, 16) == .Returned(.Some(returned))
+        assert before.trace == after.trace && [event.address for event in after.trace] == addresses
+        assert after.trace.all({ event => event.op == .Store && event.access == .Volatile && event.value.low == 23 })
+    }
+}
+
+test "signed pointer guards refuse positive counts with a zero wrapped displacement" {
+    let rules = gutted.ir.Rules.new(true)?
+    let original = signed_pointer_guard_fixture(0x2000_0000, 4)
+    let b = gutted.ir.Builder.adopt(original.clone(), rules)
+    assert !unrotate(mut b)
+    assert original.faults() == [] && original.blocks == b.f.blocks
+    let before = gutted.ir.World.new()
+    let after = gutted.ir.World.new()
+    before.trace_limit = 10
+    after.trace_limit = 10
+    assert original.run([8, 0x80], mut before, 16) == .Returned(.Some(0x80))
+    assert b.f.run([8, 0x80], mut after, 16) == .Returned(.Some(0x80))
+    assert before.trace == after.trace
+    assert [event.address for event in after.trace] == [0x80u64 + i * 0x2000_0000 for i in 0u64..8]
+}
+
+test "signed pointer guards recover an x86 fill under the original positivity check" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let bytes: Vec<u8> = [
+            0x48, 0x63, 0xc7, 0x48, 0x8d, 0x14, 0x86, // movsxd rax,edi; lea rdx,[rsi+rax*4]
+            0x85, 0xff, 0x7e, 0x0f,                   // test edi,edi; jle done
+            0xc7, 0x06, 7, 0, 0, 0,                   // body: mov dword [rsi],7
+            0x48, 0x83, 0xc6, 4, 0x48, 0x39, 0xd6,   // add rsi,4; cmp rsi,rdx
+            0x75, 0xf1, 0x48, 0x89, 0xf0, 0xc3,       // jne body; done: mov rax,rsi; ret
+        ]
+        let size = bytes.len()
+        let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+        says(mut program, "file", 0x1000, [
+            .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(at(0x1000)),
+        ])
+        let element = gutted.model.Type.Volatile(.Integer { signed: false, size: 4 })
+        says(mut program, "person", 0x1000, [
+            .Prototype { at: at(0x1000), prototype: .{ result: .Pointer(element.clone()), parameters: [
+                .{ name: "count", of: .Integer { signed: true, size: 4 } }, .{ name: "items", of: .Pointer(move element) },
+            ] } },
+        ])
+        for stage in [IrStage.Lift, .Loops] {
+            let issues: Vec<Trouble> = []
+            let lens = gutted.model.Lens.new(program)
+            let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults() == []
+            if stage is .Loops {
+                assert f.blocks[0].end is .Branch { .. }
+                let loops = simple_loops(f)
+                assert loops.any({ l => f.blocks[l.head.index].end is .Branch { .. } && f.blocks[l.latch.index].end is .Jump(_) })
+            }
+            for (count, writes) in [(0xffff_ffffu64, 0u64), (0u64, 0u64), (3u64, 3u64)] {
+                let inputs: Vec<u64> = [match input {
+                    .Parameter(0) => count, .Parameter(1) => 0x4000u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => count,
+                    .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                    .StackPointer => 0x8000u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.trace_limit = 8
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(0x4000 + 4 * writes))
+                let expected = [(0x4000u64 + i * 4, 7u64) for i in 0u64..writes]
+                assert [(event.address, event.value.low) for event in world.trace if event.op is .Store] == expected
+                assert world.trace.all({ event => event.op != .Store || event.instruction == .Some(0x100b) })
+            }
+        }
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        assert source_find_token(source.text, "if", .Keyword).is_some()
+        assert source.text.text.contains("for (") || source.text.text.contains("while (")
+        assert source_find_token(source.text, "do", .Keyword).is_none()
+    }
+}

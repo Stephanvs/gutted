@@ -1,0 +1,142 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum ThumbAddFlagCase { Complete, IncomingFlags, ModeConflict }
+
+priv fn thumb_add_flag_fixture(condition: u16, wide: bool, example: ThumbAddFlagCase) -> (gutted.model.Program, Vec<u8>) {
+    let code = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0xbf00, 0xbf00, 0xbf00, // nop
+        0xf000, 0xf81b, // bl 0x1042
+        0x3007, // adds r0,#7
+        0xbd10, // pop {r4,pc}
+    ])
+    while code.len() < THUMB_NARROW_RESULT_TARGET - ARM_CALL_BOUND_ENTRY { code.push(0) }
+    code.append_copy(arm_call_bound_thumb_bytes([if example is .IncomingFlags { 0xbf00 } else { 0x1840 }])) // nop or adds r0,r0,r1
+    if wide {
+        code.append_copy(arm_call_bound_thumb_bytes([0xf000 | condition << 6, 0x8002])) // b<c>.w 0x104c
+    } else {
+        code.append_copy(arm_call_bound_thumb_bytes([0xd001 | condition << 8])) // b<c> 0x104a
+    }
+    code.append_copy(arm_call_bound_thumb_bytes([
+        0xf241, 0x2034, // movw r0,#0x1234
+        if wide { 0xb280 } else { 0xb2c0 }, // uxth or uxtb r0,r0
+        0x4770, // bx lr
+    ]))
+    let callee = arm_call_bound_prototype(2)
+    callee.result = .Integer { size: if wide { 2u8 } else { 1u8 }, signed: false }
+    let target = gutted.model.Address.new(THUMB_NARROW_RESULT_TARGET)
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1), a32_mode_fact(THUMB_NARROW_RESULT_TARGET, 1),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, code.len(), .Thumb),
+        .Name { at: target, name: .{ text: "select_sum", role: .Function } },
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: arm_call_bound_prototype(2) },
+        .Prototype { at: target, prototype: move callee },
+    ]
+    if example is .ModeConflict { facts.push(a32_mode_fact(THUMB_NARROW_RESULT_TARGET + (if wide { 10u64 } else { 8u64 }), 0)) }
+    let program = a32_mode_program(code.clone(), move facts)
+    (move program, move code)
+}
+
+priv fn thumb_add_flag_machine(
+    p: gutted.processors.Processor, code: [u8], words: [u64], expected: u64,
+    flags: [u64], link: u64, local_flags: bool = true,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_CALL_BOUND_ENTRY)
+    context.set(variables[mode], 1)
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r1 = p.register_named("r1") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let negative = p.register_named("NG") ?? fail NotFound {}
+    let overflow = p.register_named("OV") ?? fail NotFound {}
+    let opposite = if local_flags { 1u64 } else { 0u64 }
+    e.state.write(.{ space, offset: ARM_CALL_BOUND_ENTRY, size: code.len().to_u32() }, code)?
+    for (reg, value) in [(r0, words[0]), (r1, words[1]), (sp, ARM_CALL_BOUND_STACK), (lr, link),
+        (negative, flags[0] ^ opposite), (overflow, flags[1] ^ opposite)] { e.state.set(reg, value)? }
+    e.state.set(p.register_named("r4") ?? fail NotFound {}, 0)?
+    e.state.set(p.register_named("CY") ?? fail NotFound {}, 0)?
+    e.jump_with(p, ARM_CALL_BOUND_ENTRY, context)
+    e.finish_at(THUMB_NARROW_RESULT_NEXT)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(r0) == .Some(expected) && e.state.get(lr) == .Some(THUMB_NARROW_RESULT_NEXT | 1)
+    assert e.state.get(negative) == .Some(flags[0]) && e.state.get(overflow) == .Some(flags[1])
+    e.finish_at(link & 0xffff_fffe)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(r0) == .Some(expected + 7) && e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK)
+}
+
+test "Thumb BL recovers a narrow add result across sign and overflow branches" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for wide in [false, true] {
+            let size = if wide { 2u8 } else { 1u8 }
+            let mask = gutted.ir.mask_of(size)
+            for condition in [4u16, 5, 6, 7] {
+                let (program, code) = thumb_add_flag_fixture(condition, wide, .Complete)
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let caller = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                    let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_NARROW_RESULT_TARGET, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && caller.faults().is_empty() && leaf.faults().is_empty()
+                    let call = register_call_instruction(caller, THUMB_NARROW_RESULT_CALL) ?? fail NotFound {}
+                    assert caller.width(call) == size && arm_call_bound_site(caller, THUMB_NARROW_RESULT_CALL, THUMB_NARROW_RESULT_TARGET, 2, -8)
+                    for (a, b) in [(0x7fff_fffeu64, 3u64), (0x8000_0081, 0), (0x8000_0000, 0xffff_ffe1), (1, 2)] {
+                        let sum = (a + b) & 0xffff_ffff
+                        let widened = gutted.ir.signed(a, 4) + gutted.ir.signed(b, 4)
+                        let overflow = widened < -0x8000_0000i64 || widened > 0x7fff_ffffi64
+                        let negative = sum >> 31 != 0
+                        let predicate = match condition { 4 => negative, 5 => !negative, 6 => overflow, _ => !overflow }
+                        let expected = (if predicate { sum } else { 0x1234u64 }) & mask
+                        let link = if negative { ARM_CALL_BOUND_LINK & 0xffff_fffe } else { ARM_CALL_BOUND_LINK }
+                        let world = gutted.ir.World.new()
+                        world.counted.insert(THUMB_NARROW_RESULT_TARGET, [4u8, 4])
+                        let inputs = thumb_capture_inputs(d, caller, [a, b], ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                        let outcome = caller.run(inputs, mut world, 32)
+                        assert world.calls.len() == 1 && world.calls[0].arguments == [a, b]
+                        assert outcome == .Returned(.Some((world.calls[0].answer & mask) + 7))
+                        let leaf_world = gutted.ir.World.new()
+                        let leaf_inputs = thumb_capture_inputs(d, leaf, [a, b], ARM_CALL_BOUND_STACK - 8,
+                            lr.offset, THUMB_NARROW_RESULT_NEXT | 1, mut leaf_world)
+                        assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(expected))
+                        if stage is .Lift {
+                            thumb_add_flag_machine(p, code, [a, b], expected,
+                                [sum >> 31, if overflow { 1u64 } else { 0u64 }], link)?
+                        }
+                    }
+                }
+            }
+        }
+        let (program, _) = thumb_add_flag_fixture(7, true, .Complete)
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY)
+        assert source.troubles.is_empty() && source.text.text.contains("select_sum(")
+    } }
+}
+
+test "Thumb BL rejects sign and overflow branches with inherited flags or a conflicting mode" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [ThumbAddFlagCase.IncomingFlags, .ModeConflict] {
+            let (program, code) = thumb_add_flag_fixture(7, true, example)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+            assert troubles == [gutted.decompile.Trouble {
+                at: THUMB_NARROW_RESULT_EXIT, what: "the ARM transfer does not have a proved return destination",
+            }]
+            if example is .IncomingFlags {
+                let words = [0x8000_0081u64, 1]
+                thumb_add_flag_machine(p, code, words, 0x81, [1u64, 0], ARM_CALL_BOUND_LINK, false)?
+                thumb_add_flag_machine(p, code, words, 0x1234, [1u64, 1], ARM_CALL_BOUND_LINK, false)?
+            } else {
+                assert_a32_mode_refused(d, program, THUMB_NARROW_RESULT_TARGET, THUMB_NARROW_RESULT_TARGET + 10)
+            }
+        }
+    } }
+}

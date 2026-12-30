@@ -1,0 +1,181 @@
+namespace gutted.decompile
+
+/// Rebuild a decoded WZR comparison with an extra, disjoint zero temporary.
+priv fn aarch64_chained_zero_fixture(raw: gutted.pcode.Code) -> gutted.pcode.Code fails { NotFound } {
+    let branch = raw.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+    if raw.ops.len() < 9 || raw.ops.len() - 9 != branch + 2 { fail NotFound {} }
+    let prepare = raw.ops[branch + 1]
+    let output = prepare.output ?? fail NotFound {}
+    if !(prepare.opcode is .Copy | .IntZeroExtend) || raw.inputs(prepare).len() != 1 { fail NotFound {} }
+    let last = 0u64
+    for op in raw.ops {
+        if op.output is .Some(value) && value.space == output.space {
+            if value.offset > std.u64.MAX - value.size.to_u64() { fail NotFound {} }
+            last = std.num.max(last, value.offset + value.size.to_u64())
+        }
+        for value in raw.inputs(op) {
+            if value.space == output.space {
+                if value.offset > std.u64.MAX - value.size.to_u64() { fail NotFound {} }
+                last = std.num.max(last, value.offset + value.size.to_u64())
+            }
+        }
+    }
+    if last > std.u64.MAX - output.size.to_u64() { fail NotFound {} }
+    let temporary = gutted.pcode.Varnode { offset: last, ..output }
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: output.size }
+    let code = gutted.pcode.Code.new()
+    for i in 0..raw.ops.len() {
+        let op = raw.ops[i]
+        if i == branch + 1 {
+            code.push(.Copy, op.address, code.ops.len().to_u32(), .Some(temporary), [zero])
+            code.push(.Copy, op.address, code.ops.len().to_u32(), .Some(output), [temporary])
+        } else {
+            code.push(op.opcode, op.address, code.ops.len().to_u32(), op.output, raw.inputs(op))
+        }
+    }
+    move code
+}
+
+test "AArch64 conditional compares lower chained zero-register preparations" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let address = 0x1000u64
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let flags: Vec<gutted.pcode.Varnode> = []
+        for name in ["NG", "ZR", "CY", "OV"] { flags.push(p.register_named(name) ?? fail NotFound {}) }
+        for (hex, both_zero, subtract) in [
+            // ccmp wzr,wzr,#1,eq; ccmn wzr,wzr,#1,eq; ccmn w0,wzr,#1,eq.
+            ("e1035f7a", true, true), ("e1035f3a", true, false), ("01005f3a", false, false),
+        ] {
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, address, p.default_context(address), mut instruction)?
+            let raw = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut raw)
+            let branch = raw.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+            let math = raw.ops.len() - 9
+            assert branch < math
+            let lowered = raw.clone()
+            lower_aarch64_cond_compare(p, mut lowered, 0, bytes)
+            assert !lowered.ops.any({ op => op.opcode == .BranchIf })
+            for i in 0..lowered.ops.len() {
+                assert lowered.ops[i].address.offset == address && lowered.ops[i].index.to_u64() == i
+            }
+            let bodies = [move raw, move lowered]
+            let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+            for incoming in 0u64..16 {
+                for input in [0u64, 1, 0x7fff_ffff, 0x8000_0000, 0x1_0000_0000, std.u64.MAX] {
+                    let bits = if both_zero { 0u64 } else { input & 0xffff_ffff }
+                    let calculated = (if bits & 0x8000_0000 != 0 { 8u64 } else { 0 }) |
+                        (if bits == 0 { 4u64 } else { 0 }) | (if subtract { 2u64 } else { 0 })
+                    let expected = if incoming & 4 != 0 { calculated } else { 1u64 }
+                    for body in bodies {
+                        e.state.set(x0, input)?
+                        for i in 0u64..4 { e.state.set(flags[i], (incoming >> (3 - i).to_u32()) & 1)? }
+                        e.jump(p, address)
+                        assert e.run_code(p, body, 1).is_none() && e.state.get(x0) == .Some(input)
+                        for i in 0u64..4 { assert e.state.get(flags[i]) == .Some((expected >> (3 - i).to_u32()) & 1) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 conditional compare rejects a nonzero preparation" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let bytes = std.text.from_hex("01005f3a") ?? fail NotFound {}
+        let instruction = gutted.processors.Instruction.new()
+        p.decode(bytes, 0x1000, p.default_context(0x1000), mut instruction)?
+        let decoded = gutted.pcode.Code.new()
+        p.write_pcode(mut instruction, mut decoded)
+        let code = aarch64_chained_zero_fixture(decoded)?
+        let branch = code.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+        assert code.ops.len() - 9 > branch + 2
+        // The zero source becomes all ones; skipping or moving it cannot be assumed harmless.
+        code.ops[branch + 1].opcode = .IntNot
+        let before = code.clone()
+        lower_aarch64_cond_compare(p, mut code, 0, bytes)
+        assert code.ops == before.ops
+        for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+        let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let zero = p.register_named("ZR") ?? fail NotFound {}
+        let carry = p.register_named("CY") ?? fail NotFound {}
+        e.state.set(x0, 1)?
+        e.state.set(zero, 1)?
+        e.jump(p, 0x1000)
+        assert e.run_code(p, code, 1).is_none()
+        assert e.state.get(zero) == .Some(1u64) && e.state.get(carry) == .Some(1u64)
+    }
+}
+
+test "AArch64 decoded zero compare with a synthesized chain preserves all flags" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let address = 0x1000u64
+        let bytes = std.text.from_hex("01005f3a") ?? fail NotFound {}
+        let instruction = gutted.processors.Instruction.new()
+        p.decode(bytes, address, p.default_context(address), mut instruction)?
+        let raw = gutted.pcode.Code.new()
+        p.write_pcode(mut instruction, mut raw)
+        let chained = aarch64_chained_zero_fixture(raw)?
+        let branch = chained.ops.find_index({ op => op.opcode == .BranchIf }) ?? fail NotFound {}
+        assert chained.ops.len() - 9 > branch + 2
+        let lowered = chained.clone()
+        lower_aarch64_cond_compare(p, mut lowered, 0, bytes)
+        assert !lowered.ops.any({ op => op.opcode == .BranchIf })
+        for i in 0..lowered.ops.len() {
+            assert lowered.ops[i].address.offset == address && lowered.ops[i].index.to_u64() == i
+        }
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let flags: Vec<gutted.pcode.Varnode> = []
+        for name in ["NG", "ZR", "CY", "OV"] { flags.push(p.register_named(name) ?? fail NotFound {}) }
+        let bodies = [move raw, move chained, move lowered]
+        let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+        for incoming in 0u64..16 {
+            for input in [0u64, 1, 0x7fff_ffff, 0x8000_0000, 0x1_0000_0000, std.u64.MAX] {
+                let bits = input & 0xffff_ffff
+                let calculated = (if bits & 0x8000_0000 != 0 { 8u64 } else { 0 }) |
+                    (if bits == 0 { 4u64 } else { 0 })
+                let expected = if incoming & 4 != 0 { calculated } else { 1u64 }
+                for body in bodies {
+                    e.state.set(x0, input)?
+                    for i in 0u64..4 { e.state.set(flags[i], (incoming >> (3 - i).to_u32()) & 1)? }
+                    e.jump(p, address)
+                    assert e.run_code(p, body, 1).is_none() && e.state.get(x0) == .Some(input)
+                    for i in 0u64..4 { assert e.state.get(flags[i]) == .Some((expected >> (3 - i).to_u32()) & 1) }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 zero conditional compare retains its gated overflow behavior" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let offsets = aarch64_cond_compare_args(p)?
+        // cmp w1,#0; ccmn w0,wzr,#1,eq; cset w0,vs; ret.
+        let hex = "3f00007101005f3ae0779f1ac0035fd6"
+        let (raw, emulator) = aarch64_masked_negation_fixture(p, hex)?
+        let f = choose_values(raw.clone(), gutted.ir.Rules.new(false)?)
+        assert !f.blocks.any({ block => block.end is .Branch { .. } })
+        let (tree, source) = aarch64_projected_extreme_tree(p, f.clone())?
+        let linked = false
+        for expression in tree.expressions {
+            if expression.form is .Binary { operator: .Equal | .NotEqual, .. } {
+                let origins = source.addresses(expression.origin)
+                if origins.contains(0x1000) && origins.contains(0x1004) { linked = true }
+            }
+        }
+        assert linked
+        for input in [0u64, 1, 0x7fff_ffff, 0x8000_0000, std.u64.MAX] {
+            for gate in [0u64, 1, 0x1_0000_0000] {
+                let expected = if gate & 0xffff_ffff == 0 { 0u64 } else { 1u64 }
+                check_aarch64_masked_negation(p, mut emulator, f, [input, gate], expected, expected != 0)?
+                aarch64_cond_compare_run(raw, offsets, [input, gate, 0, 0], expected)
+            }
+        }
+    }
+}

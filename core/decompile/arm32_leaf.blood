@@ -21,8 +21,7 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         return move limits
     }
     let offsets = lift_stack_addresses(l.f, 4, true)
-    // Each successful leaf occupies [entry, exclusive end).
-    let leaves: Map<u64, Option<u64>> = Map.new()
+    let leaves: Map<u64, Option<Arm32PrivateBody>> = Map.new()
     for i in 0..l.f.calls.len() {
         if !lens.step() { break }
         let stack = l.call_stacks.lookup(i) ?? continue
@@ -59,8 +58,10 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         let body = leaves.lookup(target) ?? {
             if leaves.len() >= 8 { break }
             let callee_thumb = if exchange { !thumb } else { thumb }
-            let checked = arm32_private_leaf(mut lens, p, l.convention, target, bound, callee_thumb, !exchange)
-            if checked is .Some(end) && !arm32_callee_disjoint(caller, leaves, target, end) {
+            let checked = arm32_private_leaf(mut lens, p, l.convention, target, bound, callee_thumb, !exchange, true)
+            if checked is .Some(body) && (!arm32_callee_disjoint(caller, leaves, target, body.end) ||
+                body.worker is .Some((worker, end)) && (target < end && worker < body.end ||
+                    !arm32_callee_disjoint(caller, leaves, worker, end))) {
                 let _ = lens.end_best_effort()
                 return Map.new()
             }
@@ -224,14 +225,22 @@ priv fn arm32_caller_halfwords(mut lens: gutted.model.Lens, instructions: [Decod
     .Some(move occupied)
 }
 
-/// The leaf checker establishes a contiguous body of at most 96 instructions.
-priv fn arm32_callee_disjoint(caller: Set<u64>, leaves: Map<u64, Option<u64>>, entry: u64, end: u64) -> bool {
+@derive(Copy)
+priv struct Arm32PrivateBody {
+    end: u64
+    worker: Option<(u64, u64)> = .None
+}
+
+/// A successful check covers one contiguous body and optionally its worker.
+priv fn arm32_callee_disjoint(caller: Set<u64>, leaves: Map<u64, Option<Arm32PrivateBody>>, entry: u64, end: u64) -> bool {
     for halfword in 0..(end - entry) / 2 {
         if caller.contains(entry + halfword * 2) { return false }
     }
     for other in leaves.keys_view() {
-        if other != entry && leaves.lookup(other) is .Some(.Some(other_end)) &&
-            entry < other_end && other < end { return false }
+        let .Some(.Some(body)) = leaves.lookup(other) else { continue }
+        if (other != entry || body.end != end) && entry < body.end && other < end { return false }
+        if body.worker is .Some((worker, worker_end)) && (worker != entry || worker_end != end) &&
+            entry < worker_end && worker < end { return false }
     }
     true
 }
@@ -335,8 +344,8 @@ priv fn arm32_register_pair_result(bound: BoundSignature) -> bool {
 
 priv fn arm32_private_leaf(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, target: u64, bound: BoundSignature, thumb: bool,
-    same_mode: bool,
-) -> Option<u64> {
+    same_mode: bool, allow_wrapper: bool,
+) -> Option<Arm32PrivateBody> {
     let prototype = bound.arm32_direct_prototype?
     let same_mode_thumb = thumb && same_mode
     let entry = if thumb { thumb_leaf_context(mut lens, p, target, true) }
@@ -367,6 +376,10 @@ priv fn arm32_private_leaf(
     if final_instruction.first >= final_instruction.end { return .None }
     let end = final_instruction.end - 1
     let terminal = listing.code.ops[end]
+    if allow_wrapper && !thumb && same_mode && terminal.opcode == .Branch {
+        let worker = arm_a32_leaf_tail_worker(mut lens, p, abi, target, bound, move listing, final_index)?
+        return .Some(Arm32PrivateBody { end: next, worker: .Some(worker) })
+    }
     if !(terminal.opcode is .Return | .BranchIndirect) { return .None }
     let exchange = arm_exchange(p, listing.code, end)?
     let pointer = prototype is .Pointer { .. }
@@ -379,6 +392,10 @@ priv fn arm32_private_leaf(
     let separate_a32_returns = guarded && guarded_a32_scalar && bound.result_extension.is_some()
     if guarded && !(prototype is .Integer || thumb && bound.result_extension.is_some() ||
         guarded_a32_scalar || guarded_pair || pointer_choice) { return .None }
+    let frame: Option<(u32, Map<u64, (u32, gutted.pcode.Varnode)>)> = if a32_forward_jumps {
+        arm_a32_leaf_saved_frame(mut lens, p, listing, target, final_instruction.address)
+    } else { .None }
+    let (saved, frame_returns) = frame ?? (0u32, Map.new())
     let literals: Map<u64, (u64, u8)> = Map.new()
     if !thumb && !guarded && prototype is .Integer {
         for item in listing.instructions {
@@ -391,7 +408,7 @@ priv fn arm32_private_leaf(
         }
     }
     let early_end = 0u32
-    let a32_exit_count = 1u64
+    let a32_exit_count = std.num.max(1u64, frame_returns.len())
     for i in 0..listing.code.ops.len().to_u32() {
         if i < early_end { continue }
         let op = listing.code.ops[i]
@@ -400,14 +417,18 @@ priv fn arm32_private_leaf(
             early_end = after
             continue
         }
-        if separate_a32_returns && i != exchange.first && op.opcode == .IntAnd &&
+        if saved == 0 && separate_a32_returns && i != exchange.first && op.opcode == .IntAnd &&
             arm_a32_leaf_early_link_end(mut lens, p, listing, i) is .Some(after) {
             early_end = after
             a32_exit_count += 1
             continue
         }
-        // The memory proof tracks local saves in instruction order.
-        if guarded && (op.opcode is .Load | .Store) || pointer && op.opcode == .Store { return .None }
+        let frame_save = saved != 0 && op.address.offset == target
+        let frame_return = frame_returns.lookup(op.address.offset)
+        let terminal = if frame_return is .Some((last, _)) { last } else { end }
+        // Every admitted guarded load reads the frame built by the entry push.
+        if op.opcode == .Store && (pointer || guarded && !frame_save) ||
+            op.opcode == .Load && guarded && frame_return.is_none() { return .None }
         if op.opcode == .BranchIf {
             // A decoded IT slot already proved its single skip-to-next branch.
             let valid = if thumb {
@@ -423,10 +444,13 @@ priv fn arm32_private_leaf(
             if !valid { return .None }
             continue
         }
-        if !arm32_leaf_opcode(op.opcode, i == exchange.first + 2, i == end) { return .None }
+        if !arm32_leaf_opcode(op.opcode, i == terminal - 2, i == terminal) { return .None }
         if op.output is .Some(output) {
             if !arm32_leaf_varnode(p, output) { return .None }
-            if guarded && i != end - 1 && output.space == abi.registers && !arm32_predicated_leaf_register(output) { return .None }
+            let raw_return = op.opcode == .Load && frame_return is .Some((_, source)) && output == source
+            if guarded && !raw_return && i != terminal - 1 && output.space == abi.registers &&
+                !arm32_predicated_leaf_register(output) &&
+                !arm_a32_leaf_frame_register(abi, output, saved, frame_save, frame_return.is_some()) { return .None }
         }
         for input in listing.code.inputs(op) {
             // The decoder can copy or zero-extend an absolute memory operand.
@@ -435,8 +459,9 @@ priv fn arm32_private_leaf(
                 if input.space != p.code_space() || input.offset != address || input.size != width.to_u32() ||
                     !(op.opcode == .Copy || width == 1 && op.opcode == .IntZeroExtend) { return .None }
             }
-            if guarded && (i < exchange.first || i > end) && input.space == abi.registers &&
-                !arm32_predicated_leaf_register(input) { return .None }
+            if guarded && (i < terminal - 4 || i > terminal) && input.space == abi.registers &&
+                !arm32_predicated_leaf_register(input) &&
+                !arm_a32_leaf_frame_register(abi, input, saved, frame_save, frame_return.is_some()) { return .None }
         }
     }
     let issues: Vec<Trouble> = []
@@ -481,7 +506,85 @@ priv fn arm32_private_leaf(
         let mask = if pointer_choice { compatible } else { arguments }
         if !arm32_leaf_pointer_result(leaf.f, bound, offsets, exits[0].block, mask, pointer_choice) { return .None }
     }
-    .Some(next)
+    .Some(Arm32PrivateBody { end: next })
+}
+
+priv fn arm_a32_leaf_tail_signature(bound: BoundSignature) -> bool {
+    let prototype = bound.arm32_direct_prototype ?? return false
+    (prototype is .Integer | .NarrowInteger) &&
+        (bound.width is 1 | 2 | 4) && bound.result_high.is_none() &&
+        bound.arguments.all({ arg => arg.0 is .Register(_) && (arg.1 is 1 | 2 | 4) })
+}
+
+/// Check an A32 wrapper whose only transfer out is an unconditional B to a
+/// declared local worker. A register-only prefix cannot expose SP or LR.
+priv fn arm_a32_leaf_tail_worker(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, entry: u64, bound: BoundSignature,
+    move listing: Listing, final_index: u32,
+) -> Option<(u64, u64)> {
+    if !arm_a32_leaf_tail_signature(bound) { return .None }
+    let item = listing.instructions[final_index]
+    if item.next.is_some() || item.end != item.first + 1 { return .None }
+    let jump = listing.code.ops[item.first]
+    let space = p.code_space()
+    let bytes: [u8; 4] = [0; 4]
+    if jump.address.space != space || jump.address.offset != item.address || jump.output.is_some() ||
+        lens.read(gutted.model.Address.new(item.address), mut bytes) != 4 { return .None }
+    let word = arm_a32_word(bytes)
+    if word >> 24 != 0xea { return .None }
+    let target = arm_a32_branch_target(item.address, word)?
+    let at = gutted.model.Address.new(target)
+    let destination = gutted.pcode.Varnode { space, offset: target, size: 4 }
+    if listing.by_address.contains(target) || listing.code.inputs(jump) != [destination] ||
+        !lens.given_function_at(at) || lens.import_at(at).is_some() || lens.thunk_at(at).is_some() { return .None }
+    for i in 0..listing.code.ops.len().to_u32() {
+        if i == item.first { continue }
+        let op = listing.code.ops[i]
+        if op.opcode == .BranchIf && arm32_leaf_guard(p, listing, i) { continue }
+        if op.opcode is .Branch | .BranchIf {
+            if !arm_a32_leaf_forward_branch(mut lens, p, listing, i) { return .None }
+            continue
+        }
+        if op.opcode is .Load | .Store || !arm32_leaf_opcode(op.opcode, false, false) { return .None }
+        if op.output is .Some(output) && !arm_a32_leaf_tail_value(p, abi, output) { return .None }
+        for input in listing.code.inputs(op) {
+            if !arm_a32_leaf_tail_value(p, abi, input) { return .None }
+        }
+    }
+    let issues: Vec<Trouble> = []
+    let (wrapper, _, order, exits) = lift_registers(mut lens, p, abi, entry, move listing, Map.new(),
+        .Some(bound.clone()), mut issues)?
+    if !issues.is_empty() || !wrapper.listing.troubles.is_empty() || !exits.is_empty() ||
+        wrapper.f.calls.len() != 1 || wrapper.f.values.len() > 8192 || wrapper.f.blocks.len() > 1024 { return .None }
+    let site = wrapper.f.calls[0]
+    if !site.is_jump || site.target != .Some(target) { return .None }
+    let worker_bound = wrapper.callees.get_view(target)?
+    if !arm_a32_leaf_tail_signature(worker_bound) || worker_bound.width != bound.width ||
+        worker_bound.result != bound.result ||
+        (worker_bound.result_extension is .Some(.Sign)) != (bound.result_extension is .Some(.Sign)) ||
+        !arm32_call_arguments_proved(wrapper.f, [], abi, worker_bound, 0, 0, true) { return .None }
+    let returns = 0u64
+    for block in order {
+        match wrapper.f.blocks[block.index].end {
+            .Return { value: .Some(value) } if wrapper.f.width(value) == bound.width => returns += 1,
+            .Stop | .Return { .. } => return .None,
+            _ => {},
+        }
+    }
+    if returns != 1 { return .None }
+    let inputs = bound_input_places(bound)
+    let (live, _) = wrapper.f.live_values(order)
+    for id in live {
+        let value = wrapper.f.values[id.index]
+        if value.op is .Unknown | .Named | .Load | .Store { return .None }
+        if value.op == .Input && !inputs.contains(wrapper.f.inputs[value.number]) { return .None }
+    }
+    let worker = arm32_private_leaf(mut lens, p, abi, target, worker_bound, false, true, false)?
+    .Some((target, worker.end))
+}
+
+priv fn arm_a32_leaf_tail_value(p: gutted.processors.Processor, abi: Convention, value: gutted.pcode.Varnode) -> bool {
+    arm32_leaf_varnode(p, value) && (value.space != abi.registers || arm32_predicated_leaf_register(value))
 }
 
 /// Match an unconditional pre-indexed LDR or LDRB literal with no writeback.
@@ -623,6 +726,62 @@ priv fn arm_a32_leaf_early_link_end(
     .Some(item.end)
 }
 
+/// The entry push dominates every matching pop. With all other stores
+/// excluded, the existing ordered stack scan sees the same saves on each path.
+priv fn arm_a32_leaf_saved_frame(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, entry: u64, final_at: u64,
+) -> Option<(u32, Map<u64, (u32, gutted.pcode.Varnode)>)> {
+    let bytes: [u8; 4] = [0; 4]
+    if lens.read(gutted.model.Address.new(entry), mut bytes) != 4 { return .None }
+    let push = arm_a32_word(bytes)
+    let saved = push & 0x0ff0
+    // An unconditional STMDB sp!, with LR and at least one of r4 through r11.
+    if saved == 0 || push & 0xffff_f00f != 0xe92d_4000 { return .None }
+    let first = listing.by_address.lookup(entry)?
+    let save = listing.instructions[first]
+    if save.next != .Some(entry + 4) { return .None }
+    for i in save.first..save.end {
+        if listing.code.ops[i].opcode is .Branch | .BranchIf { return .None }
+    }
+    let returns: Map<u64, (u32, gutted.pcode.Varnode)> = Map.new()
+    for item in listing.instructions {
+        if item.first >= item.end { continue }
+        let last = item.end - 1
+        if !(listing.code.ops[last].opcode is .Return | .BranchIndirect) { continue }
+        if lens.read(gutted.model.Address.new(item.address), mut bytes) != 4 { return .None }
+        let pop = arm_a32_word(bytes)
+        let condition = pop >> 28
+        // LDMIA sp!, restoring the same words with PC in the saved LR slot.
+        if condition == 15 || item.address == final_at && condition != 14 ||
+            pop & 0x0fff_ffff != (0x08bd_8000 | saved) { return .None }
+        let exchange = arm_exchange(p, listing.code, last)?
+        if exchange.first < item.first { return .None }
+        let skip = false
+        for i in item.first..exchange.first {
+            let op = listing.code.ops[i]
+            if op.opcode == .BranchIf {
+                if skip || !arm32_leaf_guard(p, listing, i) { return .None }
+                skip = true
+            } else if condition != 14 && !skip && (op.opcode == .Load ||
+                op.output is .Some(output) && p.spaces()[output.space.index].kind != .Unique) { return .None }
+        }
+        if skip != (condition != 14) { return .None }
+        returns.insert(item.address, (last, exchange.source))
+    }
+    if !returns.contains(final_at) || lens.was_limited() { return .None }
+    .Some((saved, move returns))
+}
+
+priv fn arm_a32_leaf_frame_register(
+    abi: Convention, register: gutted.pcode.Varnode, saved: u32, at_save: bool, at_return: bool,
+) -> bool {
+    if saved == 0 || register.size != 4 { return false }
+    if (at_save || at_return) && register.offset == abi.stack_pointer ||
+        at_save && abi.link_register == .Some(register.offset) { return true }
+    if register.offset < 0x30 || register.offset >= 0x50 || register.offset % 4 != 0 { return false }
+    saved & (1u32 << ((register.offset - 0x20) / 4).to_u32()) != 0
+}
+
 /// A decoded A32 B may only lead forward to another instruction in this leaf.
 priv fn arm_a32_leaf_forward_branch(mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, i: u32) -> bool {
     let branch = listing.code.ops[i]
@@ -731,7 +890,12 @@ priv fn arm32_leaf_varnode(p: gutted.processors.Processor, v: gutted.pcode.Varno
 /// The A32 PC used by BL is two words ahead. The link still points to the
 /// next word. Reject a wrapped destination or a wrapped return address.
 priv fn arm_a32_bl_target(at: u64, word: u32) -> Option<u64> {
-    if !arm_a32_address(at) || at > 0xffff_fff8 || word >> 24 != 0xeb { return .None }
+    if word >> 24 != 0xeb { return .None }
+    arm_a32_branch_target(at, word)
+}
+
+priv fn arm_a32_branch_target(at: u64, word: u32) -> Option<u64> {
+    if !arm_a32_address(at) || at > 0xffff_fff8 { return .None }
     let displacement = ((word & 0x00ff_ffff) << 2).to_i64() - ((word >> 23 & 1) << 26).to_i64()
     let target = at.to_i64() + 8 + displacement
     if target < 0 || !arm_a32_address(target.to_u64()) { .None } else { .Some(target.to_u64()) }

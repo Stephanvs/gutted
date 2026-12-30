@@ -1,0 +1,103 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum X64SavedBase { Private, Alias, Escape, Observed, ScratchFirst }
+
+priv fn x64_saved_base_bytes(case: X64SavedBase) -> Vec<u8> {
+    let push: u8 = if case is .ScratchFirst { 0x51 } else { 0x53 }
+    let pop: u8 = if case is .ScratchFirst { 0x59 } else { 0x5b }
+    let code: Vec<u8> = [
+        push, 0x55,                          // push rcx or rbx; push rbp
+        0x48, 0x89, 0xe5,                    // mov rbp, rsp
+        0x48, 0x83, 0xe4, 0xc0,              // and rsp, -64
+        0x48, 0x81, 0xec, 160, 0, 0, 0,      // sub rsp, 160
+        0x4c, 0x8b, 0x5d, 24,               // mov r11, [rbp+24] (seventh argument)
+        0x4c, 0x89, 0x5c, 0x24, 16,         // 0x1014: mov [rsp+16], r11
+    ]
+    match case {
+        .Alias => code.append_copy([0x48, 0x89, 0xb5, 0x58, 0xff, 0xff, 0xff]), // 0x1019: mov [rbp-168], rsi
+        .Escape => code.append_copy([0x48, 0x89, 0x22, 0x90, 0x90, 0x90, 0x90]), // mov [rdx], rsp
+        _ => code.append_copy([0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90]),
+    }
+    code.append_copy([
+        0x48, 0x8b, 0x44, 0x24, 16,   // 0x1020: mov rax, [rsp+16]
+        0x48, 0x89, 0xec, 0x5d, pop, 0xc3, // mov rsp, rbp; pop rbp; pop rcx or rbx; ret
+    ])
+    move code
+}
+
+priv fn x64_saved_base_ir(
+    f: gutted.ir.Function, case: X64SavedBase, sp: u64, arguments: [u64], expected: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Stack(8) => arguments[6],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.store(sp + 8, 8, arguments[6])
+    world.trace_limit = 16
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && !world.trace_overflow
+    assert world.load(sp, 8) == 0x2000
+    let root = (sp - 16) & (std.u64.MAX ^ 63u64)
+    let slot = root - 144
+    let events: Vec<(gutted.ir.Op, u64, u64, u64)> = []
+    if !promoted {
+        events.push((.Store, slot, arguments[6], 0x1014u64))
+        if case is .Alias { events.push((.Store, sp - 184, arguments[1], 0x1019u64)) }
+        if case is .Escape { events.push((.Store, arguments[2], root - 160, 0x1019u64)) }
+        events.push((.Load, slot, expected, 0x1020u64))
+    }
+    let sites: Vec<u64> = [0x1014, 0x1019, 0x1020]
+    assert [(event.op, event.address, event.value.low, event.instruction ?? 0) for event in world.trace
+        if sites.contains(event.instruction ?? 0)] == events
+    if case is .Observed {
+        assert world.trace.any({ event => event.instruction == .Some(0x1020) && event.access == .PreserveRead })
+    }
+}
+
+priv fn x64_saved_base_check(cases: [X64SavedBase]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word: gutted.model.Type = .Integer { signed: false, size: 8 }
+    for case in cases {
+        d.keep_unused_reads = case is .Observed
+        let code = x64_saved_base_bytes(case)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "unused", of: word.clone() }, .{ name: "replacement", of: word.clone() },
+                .{ name: "destination", of: .Pointer(word.clone()) }, .{ name: "fourth", of: word.clone() },
+                .{ name: "fifth", of: word.clone() }, .{ name: "sixth", of: word.clone() },
+                .{ name: "payload", of: word.clone() },
+            ] } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        if case is .Private {
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.is_empty() && source.text.text.contains("return payload;")
+        }
+        let arguments = [0u64, 0x1122_3344_5566_7788, 0x8000, 0, 0, 0, 0x1234_5678_aabb_ccdd, 0]
+        for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+            let expected = if case is .Alias && (sp & 63) == 40 { arguments[1] } else { arguments[6] }
+            assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+            x64_saved_base_ir(before, case, sp, arguments, expected, false)
+            x64_saved_base_ir(after, case, sp, arguments, expected, case is .Private)
+        }
+    }
+}
+
+test "System V x64 recovers a deep realigned spill when RBX is saved before RBP" {
+    provide { std.sys.Host } { x64_saved_base_check([.Private])? }
+}
+
+test "System V x64 keeps realigned memory for overlaps, escapes, reads and unproved saves" {
+    provide { std.sys.Host } { x64_saved_base_check([.Alias, .Escape, .Observed, .ScratchFirst])? }
+}

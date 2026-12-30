@@ -1,0 +1,178 @@
+namespace gutted
+
+priv const CASE_TYPE_DEPTH: u64 = 64
+priv const CASE_TYPE_STEPS: u64 = 65_536
+// Match the layout reader's object-size bound, leaving room for bit offsets.
+priv const CASE_TYPE_BYTES: u64 = 0x0FFF_FFFF_FFFF_FFFF
+// The decompiler's declared-parameter limit.
+priv const CASE_TYPE_PARAMETERS: u64 = 64
+
+@derive(Copy, Eq)
+priv enum CaseTypeKind { Object, Integral, Array, Void, Function, Opaque }
+
+@derive(Copy)
+priv struct CaseTypeLayout {
+    kind: CaseTypeKind = .Object
+    bytes: u64 = 0
+    record: Option<u64> = .None
+}
+
+priv struct CaseTypeCheck {
+    word: u64
+    declarations: Map<gutted.model.TypeId, u64> = Map.new()
+    remaining: u64 = CASE_TYPE_STEPS
+}
+
+priv fn case_type_prototype(
+    facts: [gutted.model.Fact], mut check: CaseTypeCheck, prototype: gutted.model.Prototype, depth: u64,
+) -> bool {
+    if prototype.parameters.len() > CASE_TYPE_PARAMETERS { return false }
+    let result = case_type_layout(facts, mut check, prototype.result, depth) ?? return false
+    if result.kind != .Void && (result.bytes == 0 || result.kind == .Array) { return false }
+    for parameter in prototype.parameters {
+        let item = case_type_layout(facts, mut check, parameter.of, depth) ?? return false
+        if item.bytes == 0 { return false }
+    }
+    true
+}
+
+priv fn case_type_layout(
+    facts: [gutted.model.Fact], mut check: CaseTypeCheck, of: gutted.model.Type, depth: u64 = 0,
+) -> Option<CaseTypeLayout> {
+    if depth > CASE_TYPE_DEPTH || check.remaining == 0 { return .None }
+    check.remaining -= 1
+    let next = depth + 1
+    match of {
+        .Integer { size, .. } if size >= 1 && size <= 8 || size == 16 => .Some(.{ kind: .Integral, bytes: size.to_u64() }),
+        .Character(size) if size is 1 | 2 | 4 => .Some(.{ kind: .Integral, bytes: size.to_u64() }),
+        .Bool => .Some(.{ kind: .Integral, bytes: 1 }),
+        .Float(size) if size is 2 | 4 | 8 | 10 | 12 | 16 => .Some(.{ bytes: size.to_u64() }),
+        .Unknown(0) => .Some(.{ kind: .Opaque }),
+        .Unknown(size) => .Some(.{ bytes: size.to_u64() }),
+        .Void => .Some(.{ kind: .Void }),
+        .Const(inner) | .Volatile(inner) => case_type_layout(facts, mut check, inner, next),
+        .Pointer(inner) => {
+            let _ = case_type_layout(facts, mut check, inner, next)?
+            .Some(.{ bytes: check.word })
+        },
+        .Array { of: element, count } => {
+            let item = case_type_layout(facts, mut check, element, next)?
+            if item.bytes == 0 || count > CASE_TYPE_BYTES / item.bytes { return .None }
+            .Some(.{ kind: .Array, bytes: item.bytes * count, record: item.record })
+        },
+        .Function(prototype) => if case_type_prototype(facts, mut check, prototype, next) {
+            .Some(.{ kind: .Function })
+        } else { .None },
+        .Named(id) => {
+            let index = check.declarations.lookup(id) ?? return .Some(.{ kind: .Opaque })
+            let .Type(declaration) = facts[index] else { return .None }
+            match declaration.shape {
+                .Alias(inner) => case_type_layout(facts, mut check, inner, next),
+                .Enum { size, .. } if size >= 1 && size <= 8 => .Some(.{ kind: .Integral, bytes: size.to_u64() }),
+                .Struct { size, .. } | .Union { size, .. } if size <= CASE_TYPE_BYTES => .Some(.{ bytes: size, record: .Some(index) }),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn case_type_members(
+    facts: [gutted.model.Fact], mut check: CaseTypeCheck, size: u64, fields: [gutted.model.Field], union: bool,
+) -> Option<Vec<u64>> {
+    if size > CASE_TYPE_BYTES || fields.len() > MAX_RECORD_FIELDS { return .None }
+    let records: Vec<u64> = []
+    for index in 0..fields.len() {
+        let field = fields[index]
+        if field.offset > size || (union && field.offset != 0) { return .None }
+        let item = case_type_layout(facts, mut check, field.of)?
+        let remaining = size - field.offset
+        if field.bits is .Some(bits) {
+            if item.kind != .Integral { return .None }
+            let first = bits.first.to_u64()
+            let count = bits.count.to_u64()
+            if count == 0 {
+                if first != 0 || !field.name.is_empty() { return .None }
+                continue
+            }
+            let high = (first + count + 7) / 8
+            // The case checker has the address width. Require a fit in either byte order.
+            if high > item.bytes || high > remaining || item.bytes - first / 8 > remaining { return .None }
+        } else if item.bytes > remaining || (item.bytes == 0 &&
+            !(item.kind == .Array && !union && index + 1 == fields.len())) {
+            return .None
+        }
+        if item.record is .Some(record) { records.push(record) }
+    }
+    .Some(move records)
+}
+
+/// Measure by-value record paths independently of alias expansion. Pointer
+/// and callback types have already been checked and add no containment edge.
+priv fn case_record_height(edges: [Vec<u64>], mut heights: Vec<u64>, index: u64, depth: u64 = 0) -> Option<u64> {
+    let previous = heights[index]
+    if depth >= CASE_TYPE_DEPTH || previous == std.u64.MAX { return .None }
+    if previous != 0 { return .Some(previous) }
+    heights[index] = std.u64.MAX
+    let height = 1u64
+    for child in edges[index] {
+        let child_height = case_record_height(edges, mut heights, child, depth + 1)?
+        height = std.num.max(height, child_height + 1)
+    }
+    if height > CASE_TYPE_DEPTH { return .None }
+    heights[index] = height
+    .Some(height)
+}
+
+priv fn valid_case_types(facts: [gutted.model.Fact], word: u64) -> bool {
+    if !(word is 4 | 8) || facts.len() > 2048 { return false }
+    let check = CaseTypeCheck { word }
+    for index in 0..facts.len() {
+        if facts[index] is .Type(declaration) {
+            let id = gutted.model.TypeId.of(declaration.name)
+            if declaration.name.is_empty() || check.declarations.contains(id) { return false }
+            check.declarations.insert(id, index)
+        }
+    }
+
+    let edges: Vec<Vec<u64>> = []
+    for fact in facts {
+        let records: Vec<u64> = []
+        match fact {
+            .Type(declaration) => match declaration.shape {
+                .Struct { size, fields } | .Union { size, fields } => {
+                    let union = declaration.shape is .Union { .. }
+                    records = case_type_members(facts, mut check, size, fields, union) ?? return false
+                },
+                .Alias(of) => if case_type_layout(facts, mut check, of).is_none() { return false },
+                .Enum { size, members, .. } => {
+                    if size == 0 || size > 8 || members.len() > MAX_ENUM_MEMBERS || members.len() > check.remaining { return false }
+                    check.remaining -= members.len()
+                    let mask = gutted.ir.mask_of(size)
+                    for member in members { if member.value > mask { return false } }
+                },
+            },
+            .Prototype { prototype, .. } => {
+                if !case_type_prototype(facts, mut check, prototype, 0) { return false }
+            },
+            .CallType { override, .. } => {
+                if !case_type_prototype(facts, mut check, override.prototype, 0) { return false }
+            },
+            .LocalType { of, .. } => {
+                let item = case_type_layout(facts, mut check, of) ?? return false
+                if item.bytes == 0 { return false }
+            },
+            .Cover { cover: .Data { size, of }, .. } => {
+                let item = case_type_layout(facts, mut check, of) ?? return false
+                if item.bytes == 0 || item.bytes > size { return false }
+            },
+            _ => (),
+        }
+        edges.push(move records)
+    }
+    let heights: Vec<u64> = Vec.filled(edges.len(), 0)
+    for index in 0..edges.len() {
+        if case_record_height(edges.view_of(), mut heights, index).is_none() { return false }
+    }
+    true
+}

@@ -1,0 +1,100 @@
+namespace gutted
+
+priv const WINDOWS_STDCALL_LOCAL_TARGET: u64 = WINDOWS_I386_ADD + 0x20
+
+priv fn windows_stdcall_local_reserve_session(caller: [u8], callee: [u8], convention: str = "__stdcall") -> Session
+needs { std.sys.Fs, gutted.model.Library } fails { Refusal, std.sys.IoError } {
+    assert caller.len() <= 0x20
+    let bytes = caller.to_vec()
+    while bytes.len() < 0x20 { bytes.push(0xcc) }
+    bytes.push_bytes(callee)
+    let session = windows_i386_leaf_session(.None, .Some((0, move bytes)))?
+    let source = at(WINDOWS_I386_ADD)
+    let target = at(WINDOWS_STDCALL_LOCAL_TARGET)
+    let facts = session.journal.draft()
+    facts.say(.Function(source))
+    facts.say(.Function(target))
+    facts.say(.Prototype { at: source, prototype: windows_i386_stdcall_prototype(1) })
+    facts.say(.Prototype { at: target, prototype: windows_i386_stdcall_prototype(1, convention) })
+    tell(mut session, PERSON, move facts)
+    session
+}
+
+priv fn windows_stdcall_local_reserve_run(f: gutted.ir.Function, word: u64) {
+    let stack = WINDOWS_I386_MACHINE_STACK
+    let inputs = [match input {
+        .Stack(4) | .Parameter(0) => word,
+        .StackPointer => stack,
+        .Register(12) => 0x1111u64,
+        .Register(20) => 0x2222u64,
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(stack, 4, WINDOWS_I386_MACHINE_RETURN)
+    world.store(stack + 4, 4, word)
+    world.counted.insert(WINDOWS_STDCALL_LOCAL_TARGET, [4u8])
+    let outcome = f.run(inputs, mut world, 100)
+    assert world.calls.len() == 1 && world.calls[0].target == WINDOWS_STDCALL_LOCAL_TARGET
+    assert world.calls[0].arguments == [word]
+    assert outcome == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+}
+
+test "Windows i386 stdcall wrappers preserve aligned local reserves across verified calls" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let callee = b"\x8b\x44\x24\x04\x83\xc0\x07\xc2\x04\x00"
+        for (caller, call_offset, boundary) in [
+            // sub esp,8; push [esp+12]; call; add esp,8; ret 4.
+            (b"\x83\xec\x08\xff\x74\x24\x0c\xe8\x14\x00\x00\x00\x83\xc4\x08\xc2\x04\x00".to_vec(), 7u64, -12i64),
+            // push ebp; mov ebp,esp; sub esp,8; push [ebp+8]; call; leave; ret 4.
+            (b"\x55\x89\xe5\x83\xec\x08\xff\x75\x08\xe8\x12\x00\x00\x00\xc9\xc2\x04\x00".to_vec(), 9u64, -16i64),
+            // The saved EBX sits below the local reserve and is popped before LEAVE.
+            (b"\x55\x89\xe5\x83\xec\x08\x53\xff\x75\x08\xe8\x11\x00\x00\x00\x5b\xc9\xc2\x04\x00".to_vec(), 10u64, -20i64),
+            // The moving ESP-relative argument accounts for both reserve and EBX.
+            (b"\x83\xec\x08\x53\xff\x74\x24\x10\xe8\x13\x00\x00\x00\x5b\x83\xc4\x08\xc2\x04\x00".to_vec(), 8u64, -16i64),
+        ] {
+            let session = windows_stdcall_local_reserve_session(caller, callee)?
+            let target = at(WINDOWS_STDCALL_LOCAL_TARGET)
+            let reply = session.ask(windows_i386_leaf_request(caller.len()), asker("local reserve and call"))?
+            let .Pseudocode { text, warnings, .. } = reply.answer else { fail NotFound {} }
+            assert warnings.is_empty()
+            assert text.spans.any({ span => span.at == .Some(at(WINDOWS_I386_ADD + call_offset)) && span.about == .Some(.Name(target)) })
+            let (_, lifted, lift_warnings) = inspect_ir(session, "0x401530", .Lift)?
+            let (_, optimized, optimized_warnings) = inspect_ir(session, "0x401530", .Optimized)?
+            let (_, leaf, leaf_warnings) = inspect_ir(session, "0x401550", .Optimized)?
+            assert lift_warnings.is_empty() && optimized_warnings.is_empty() && leaf_warnings.is_empty()
+            assert lifted.calls.len() == 1 && lifted.calls[0].preserved_frame_from == .Some(boundary)
+            for (word, result) in [(7u64, 14u64), (0xffff_fffcu64, 3u64)] {
+                assert windows_i386_machine_run(session, 0x20 + callee.len(), false, [word])? == (result, 8)
+                assert windows_i386_machine_ir_run(leaf, false, [word]) == .Returned(.Some(result))
+                windows_stdcall_local_reserve_run(lifted, word)
+                windows_stdcall_local_reserve_run(optimized, word)
+            }
+        }
+    } }
+}
+
+test "Windows i386 stdcall wrapper rejects unbalanced local reserves and cleanup" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let callee = b"\x8b\x44\x24\x04\xc2\x04\x00"
+        for caller in [
+            b"\x83\xec\x06\xff\x74\x24\x0a\xe8\x14\x00\x00\x00\x83\xc4\x06\xc2\x04\x00".to_vec(), // Unaligned reserve.
+            b"\x83\xec\x08\xff\x74\x24\x08\xe8\x14\x00\x00\x00\x83\xc4\x08\xc2\x04\x00".to_vec(), // Loads the return address.
+            b"\x83\xec\x08\xff\x74\x24\x0c\xe8\x14\x00\x00\x00\x83\xc4\x04\xc2\x04\x00".to_vec(), // Releases only half the reserve.
+            b"\x83\xec\x08\xff\x74\x24\x0c\xe8\x14\x00\x00\x00\xc2\x04\x00".to_vec(), // Never restores the reserve.
+            b"\x55\x89\xe5\x83\xec\x08\x53\xff\x75\x08\xe8\x11\x00\x00\x00\xc9\xc2\x04\x00".to_vec(), // LEAVE skips saved EBX.
+        ] {
+            let session = windows_stdcall_local_reserve_session(caller, callee)?
+            windows_i386_leaf_refusal(mut session, "supported stdcall integer leaf instructions", caller.len())?
+        }
+        let wrong_pop = b"\x83\xec\x08\xff\x74\x24\x0c\xe8\x14\x00\x00\x00\x83\xc4\x08\xc2\x08\x00"
+        let session = windows_stdcall_local_reserve_session(wrong_pop, callee)?
+        assert windows_i386_machine_run(session, 0x20 + callee.len(), false, [17])? == (17, 12)
+        windows_i386_leaf_refusal(mut session, "supported stdcall integer leaf instructions", wrong_pop.len())?
+        let caller = b"\x83\xec\x08\xff\x74\x24\x0c\xe8\x14\x00\x00\x00\x83\xc4\x08\xc2\x04\x00"
+        let bad_callee = b"\x8b\x44\x24\x04\xc2\x08\x00"
+        let session = windows_stdcall_local_reserve_session(caller, bad_callee)?
+        windows_i386_leaf_refusal(mut session, "supported stdcall integer leaf instructions", caller.len())?
+        let session = windows_stdcall_local_reserve_session(caller, callee, "__cdecl")?
+        windows_i386_leaf_refusal(mut session, "supported stdcall integer leaf instructions", caller.len())?
+    } }
+}

@@ -1,0 +1,241 @@
+namespace gutted
+
+/// Includes a trailing newline when the file is written by the CLI.
+pub const MOST_CASE_BYTES: u64 = 1 << 20
+priv const CASE_INPUT_BYTES: u64 = 65_536
+priv const CASE_PIECES: u64 = 256
+priv const CASE_FACTS: u64 = 2048
+
+@derive(Eq, std.Json)
+priv struct CaseBytes {
+    at: gutted.model.Address
+    access: gutted.model.Access
+    strength: gutted.model.Strength
+    hex: str
+}
+
+@derive(Eq, std.Json)
+priv struct CaseFact {
+    strength: gutted.model.Strength
+    fact: gutted.model.Fact
+}
+
+/// The file carries the inputs and a checksum, never a saved answer.
+/// The checksum includes all links and warnings, or the exact refusal.
+@derive(std.Json)
+priv struct FunctionCase {
+    version: u64
+    machine: gutted.library.Machine
+    processor: str
+    entry: gutted.model.Address
+    settings: DecompilerSettings
+    pieces: Vec<CaseBytes>
+    facts: Vec<CaseFact>
+    result: str
+}
+
+@derive(Eq, std.Json)
+priv enum CaseOutcome { Rendered(Answer), Refused(Refusal) }
+
+/// Bind the effective inputs even when a changed value happens to produce
+/// identical C. Formatting the surrounding JSON does not change the checksum.
+priv fn case_checksum(document: FunctionCase, outcome: CaseOutcome) -> str {
+    let inputs = document.clone()
+    inputs.result = ""
+    let hash = std.hash.Blake3.new()
+    hash.update(std.json.encode(inputs))
+    hash.update(std.json.encode(outcome))
+    std.enc.hex_str(hash.finish())
+}
+
+priv fn invalid_case() -> Refusal {
+    Refusal.bad_input("Invalid function reproduction.", "Use a bounded version 1 document written by 'gut export case'.")
+}
+
+priv fn case_limit() -> Refusal {
+    Refusal { reason: .CannotDecompile, message: "The function needs more inputs than a reproduction can hold.",
+        hint: "Choose a function using at most 65536 input bytes, 256 ranges and 2048 facts." }
+}
+
+priv fn case_mismatch() -> Refusal {
+    Refusal { reason: .CannotDecompile, message: "The captured inputs did not reproduce the same source or diagnostic.",
+        hint: "Check that the program, processor library and decompiler version match the original." }
+}
+
+priv fn case_settings(original: DecompilerSettings) -> DecompilerSettings fails { Refusal } {
+    check_decompiler_settings(original)?
+    check_request_limits(original.output_limit, original.instruction_limit, original.code_byte_limit)?
+    let profile = original.clone()
+    // Never let an imported file choose unbounded work. A stricter limit
+    // remains in effect for the original run and for the replay.
+    profile.output_limit = lower_allowance(profile.output_limit, .Some(262_144))
+    profile.instruction_limit = lower_allowance(profile.instruction_limit, .Some(8192))
+    profile.code_byte_limit = lower_allowance(profile.code_byte_limit, .Some(CASE_INPUT_BYTES))
+    profile.timeout_ms = lower_allowance(profile.timeout_ms, .Some(10_000))
+    profile
+}
+
+priv fn case_answer(
+    engine: gutted.decompile.Decompiler, mut lens: gutted.model.Lens, entry: gutted.model.Address,
+    target: gutted.types.Target, settings: DecompilerSettings,
+) -> CaseOutcome needs { gutted.analysis.Monitor } fails { Refusal } {
+    let source = engine.pseudocode_until(mut lens, entry.offset(), { => source_stop() }, .Some(target), settings.timeout_ms)
+    // Only completed runs are reproducible. Propagate timeout and cancellation
+    // using the normal error path, even if a timeout has reason CannotDecompile.
+    let completed = source is .Ok(_)
+    match try checked_c_recovery(entry, move source) {
+        .Err(refusal) => {
+            if !completed || refusal.reason != .CannotDecompile { fail refusal }
+            .Refused(move refusal)
+        },
+        .Ok(result) => {
+            check_source_literal(settings.style.literal, result.text)?
+            .Rendered(.Pseudocode { at: entry, text: move result.text, warnings: move result.troubles })
+        },
+    }
+}
+
+/// Copy only consumed bytes. Cut a run where the mapping changes and
+/// rebuild file offsets locally. The original path and section names stay out.
+priv fn case_bytes(program: gutted.model.Program, reads: [gutted.model.Extent]) -> Vec<CaseBytes> fails { Refusal } {
+    let pieces: Vec<CaseBytes> = []
+    let left = CASE_INPUT_BYTES
+    for span in reads {
+        let start = span.start
+        if start.space != gutted.model.Space.main() { fail invalid_case() }
+        while true {
+            if pieces.len() >= CASE_PIECES { fail case_limit() }
+            let mapping = program.region_at(start) ?? fail case_mismatch()
+            let last = std.num.min(span.last().offset(), mapping.extent.last().offset())
+            if last - start.offset() >= left { fail case_limit() }
+            let count = last - start.offset() + 1
+            let bytes = Vec.filled(count, 0u8)
+            if program.read(start, mut bytes[..]) != count { fail case_mismatch() }
+            pieces.push(.{ at: start, access: mapping.value.access, strength: program.layer(mapping.by).strength,
+                hex: std.enc.hex_str(bytes) })
+            left -= count
+            if last == span.last().offset() { break }
+            start = gutted.model.Address.new(last + 1)
+        }
+    }
+    move pieces
+}
+
+priv fn case_facts(
+    program: gutted.model.Program, slots: [gutted.model.Slot], style: gutted.decompile.Style,
+) -> Vec<CaseFact> fails { Refusal } {
+    let facts: Vec<CaseFact> = []
+    let remaining = MOST_CASE_BYTES
+    for slot in slots {
+        if slot is .Comment(remark) {
+            let include = match remark.place {
+                .Function => style.show_header, .Before => style.show_before,
+                .Beside => style.show_beside, .After => style.show_after,
+            }
+            if !include { continue }
+        }
+        let .Some((fact, strength)) = program.source_fact(slot) else { continue }
+        if facts.len() >= CASE_FACTS { fail case_limit() }
+        let size = std.json.encode(fact).len()
+        if size > remaining { fail case_limit() }
+        remaining -= size
+        facts.push(.{ strength, fact: move fact })
+    }
+    move facts
+}
+
+/// Record and verify one function without storing the project or its journals.
+/// The file contains machine bytes, names, declarations and visible comments.
+pub fn Session.capture_function(
+    session: Session, place: str, settings: DecompilerSettings = .{},
+) -> str needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_source_render_cancelled()?
+    let profile = case_settings(settings)?
+    let entry = function_containing(session, session.place(place)?)?
+    let machine = session.machine ?? fail no_processor()
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_with_settings(processor, session, entry, profile)?
+    let lens = gutted.model.Lens.recording(session.program)
+    let source = case_answer(engine, mut lens, entry, session.target, profile)?
+    check_source_render_cancelled()?
+    let (reads, slots) = lens.recorded_inputs() ?? fail case_limit()
+    let pieces = case_bytes(session.program, reads)?
+    let facts = case_facts(session.program, slots, profile.style)?
+    let document = FunctionCase {
+        version: 1, entry, machine, processor: processor.id.clone(), settings: move profile,
+        pieces: move pieces, facts: move facts, result: "",
+    }
+    if document.pieces.is_empty() {
+        fail Refusal { reason: .CannotDecompile, message: "No decoded function bytes to capture." }
+    }
+    document.result = case_checksum(document, source)
+    let text = std.json.encode(document)
+    if text.len() >= MOST_CASE_BYTES || !bounded_json_depth(text, 48) { fail case_limit() }
+    check_source_render_cancelled()?
+    let restored = read_case(text)?
+    let program = case_program(restored)?
+    let replayed = replay_case(restored, program, session.knowledge, session.target)?
+    if replayed != source { fail case_mismatch() }
+    move text
+}
+
+priv fn read_case(text: str) -> FunctionCase fails { Refusal } {
+    if text.len() > MOST_CASE_BYTES || !bounded_json_depth(text, 48) { fail invalid_case() }
+    let document = std.json.decode<FunctionCase>(text) catch { _ => fail invalid_case() }
+    if document.version != 1 || document.pieces.is_empty() || document.pieces.len() > CASE_PIECES ||
+        document.facts.len() > CASE_FACTS || document.processor.is_empty() || document.processor.len() > 256 ||
+        !(document.machine.bits is 32 | 64) || document.entry.space != gutted.model.Space.main() ||
+        document.result.len() != 64 || (try std.text.from_hex(document.result)).is_err() { fail invalid_case() }
+    if case_settings(document.settings)? != document.settings { fail invalid_case() }
+    move document
+}
+
+priv fn replay_case(
+    document: FunctionCase, program: gutted.model.Program, knowledge: gutted.analysis.Knowledge, target: gutted.types.Target,
+) -> CaseOutcome needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Some(processor) = knowledge.processor else { fail no_processor() }
+    if processor.id != document.processor { fail case_mismatch() }
+    let settings = document.settings
+    let engine = engine_for_program(processor, knowledge, .Some(document.machine), program, document.entry,
+        settings.argument_names, settings.style, false, settings.keep_unused_reads, settings.keep_unused_divisions)?
+    apply_recovery_settings(mut engine, settings)
+    let lens = gutted.model.Lens.recording(program)
+    let answer = case_answer(engine, mut lens, document.entry, target, settings)?
+    if case_checksum(document, answer) != document.result { fail case_mismatch() }
+    // A replay must account for the entire supplied program. Reject unused
+    // data even if the author recalculated a checksum for the extra inputs.
+    let (reads, slots) = lens.recorded_inputs() ?? fail case_limit()
+    if case_bytes(program, reads)? != document.pieces ||
+        case_facts(program, slots, settings.style)? != document.facts { fail invalid_case() }
+    check_source_render_cancelled()?
+    move answer
+}
+
+/// Reconstruct an isolated program using the installed processor library.
+/// No project lookup, analysis cache or journal is involved.
+pub fn replay_function(text: str) -> Answer needs { gutted.model.Library, gutted.analysis.Monitor } fails { Refusal } {
+    check_source_render_cancelled()?
+    let document = read_case(text)?
+    let program = case_program(document)?
+    let opened = open_knowledge(.Some(document.machine), false)
+    match replay_case(document, program, opened.knowledge, opened.target)? {
+        .Rendered(answer) => move answer,
+        .Refused(refusal) => fail refusal,
+    }
+}
+
+priv fn export_function_case(
+    session: Session, request: Request, sources: [gutted.types.Source],
+) -> Answer needs { gutted.analysis.Monitor } fails { Refusal } {
+    let .Export {
+        kind: .Case, functions, callees, jobs, limit, after, bookmark_group, globals, bookmarks,
+        coverage, types, syntax, no_bytes, no_source, byte_width, comment_column, marker, ..
+    } = request else { fail invalid_case() }
+    if functions.len() != 1 || callees || jobs.is_some() || limit.is_some() || after.is_some() || bookmark_group.is_some() ||
+        globals || bookmarks || coverage || types || syntax || no_bytes || no_source || byte_width.is_some() ||
+        comment_column.is_some() || marker.is_some() {
+        fail Refusal.bad_input("A case needs one function and its decompiler settings.", "Use 'gut --output NEW export case FUNCTION'.")
+    }
+    let profile = request_settings(request, sources)?
+    .Page(cell(session.capture_function(functions[0], profile)?, .Text, .None))
+}

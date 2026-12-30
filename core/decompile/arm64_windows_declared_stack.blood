@@ -8,11 +8,15 @@ priv struct WindowsDeclaredStackSlice {
     width: u8
 }
 
+priv enum WindowsDeclaredStackWrites {
+    Single(Vec<WindowsDeclaredStackSlice>),
+    Joined { edges: Vec<Vec<WindowsDeclaredStackSlice>>, prefix: Vec<WindowsDeclaredStackSlice> },
+}
+
 priv struct WindowsDeclaredStackCopy {
     argument: u64
     read: gutted.ir.ValueId
-    write: Vec<WindowsDeclaredStackSlice>
-    alternate: Option<Vec<WindowsDeclaredStackSlice>> = .None
+    writes: WindowsDeclaredStackWrites
 }
 
 /// Forward checked outgoing values even when the frame remains addressable by the callee.
@@ -47,13 +51,26 @@ priv fn windows_declared_stack_slice(
 priv fn windows_declared_stack_value(
     mut f: gutted.ir.Function, block: gutted.ir.BlockId, copy: WindowsDeclaredStackCopy,
 ) -> gutted.ir.ValueId {
-    let first = windows_declared_stack_written_value(mut f, copy.read, copy.write)
-    let .Some(alternate) = copy.alternate else { return first }
-    let second = windows_declared_stack_written_value(mut f, copy.read, alternate)
-    let origin = f.join_origins(f.values[first.index].origin, f.values[second.index].origin)
-    let phi = f.push(.Phi, f.width(copy.read), [first, second], 0, origin)
-    f.blocks[block.index].phis.push(phi)
-    phi
+    match copy.writes {
+        .Single(write) => windows_declared_stack_written_value(mut f, copy.read, write),
+        .Joined { edges, prefix } => {
+            let values: Vec<gutted.ir.ValueId> = []
+            let origin = f.values[copy.read.index].effect_origin
+            for write in edges {
+                let value = windows_declared_stack_written_value(mut f, copy.read, write)
+                origin = f.join_origins(origin, f.values[value.index].origin)
+                values.push(value)
+            }
+            let width = f.width(copy.read)
+            let phi = f.push(.Phi, width, values, 0, origin)
+            f.blocks[block.index].phis.push(phi)
+            if prefix.is_empty() { return phi }
+            // These stores can depend on values computed inside the join block.
+            let local = windows_declared_stack_written_value(mut f, copy.read, prefix)
+            origin = f.join_origins(origin, f.values[local.index].origin)
+            f.push(.Or, width, [phi, local], 0, origin)
+        },
+    }
 }
 
 priv fn windows_declared_stack_written_value(
@@ -140,14 +157,15 @@ priv fn windows_declared_stack_copies(
         if slot > -width.to_i64() || offsets[f.arg(read, 0).index] != .At(slot) { return .None }
         let shared = windows_declared_stack_write(f, offsets, block, before, slot, width, caller_sp, saved, mut budget, containing, minimum)
         if move shared is .Some(write) {
-            copies.push(.{ argument: i, read, write: move write })
+            copies.push(.{ argument: i, read, writes: .Single(move write) })
             continue
         }
 
-        // The join prefix must leave the payload alone. Each edge needs a single
-        // reaching store per slice, which can come from an earlier block.
+        // The join prefix may replace known bytes. Prove those bytes in this
+        // block and the remaining bytes independently on each incoming edge.
         let edges = f.blocks[block.index].before
-        if !win64 || edges.len() != 2 || edges[0] == edges[1] { return .None }
+        if !win64 || edges.len() < 2 { return .None }
+        let overwritten = 0u64
         for id in effects[..before] {
             if budget == 0 || retains_memory_access(f, id) { return .None }
             budget -= 1
@@ -155,38 +173,52 @@ priv fn windows_declared_stack_copies(
             if f.op(id) != .Store { return .None }
             let .At(start) = offsets[f.arg(id, 0).index] else { return .None }
             let size = f.width(f.arg(id, 1)).to_i64()
-            if start > std.i64.MAX - size || start < slot + width.to_i64() && start + size > slot { return .None }
+            if start > std.i64.MAX - size { return .None }
+            let first = std.num.max(slot, start)
+            let last = std.num.min(slot + width.to_i64(), start + size)
+            if first < last {
+                overwritten |= ((1u64 << (last - first).to_u64()) - 1) << (first - slot).to_u64()
+            }
         }
+        let prefix: Vec<WindowsDeclaredStackSlice> = if overwritten != 0 {
+            windows_declared_stack_write(f, offsets, block, before, slot, width, caller_sp, saved, mut budget, true, minimum, overwritten)?
+        } else { [] }
+        let inherited = ((1u64 << width.to_u64()) - 1) ^ overwritten
+        if inherited == 0 { return .None }
+        let seen: Set<gutted.ir.BlockId> = Set.new()
         let writes: Vec<Vec<WindowsDeclaredStackSlice>> = []
         for edge in edges {
+            if budget == 0 || edge == block || !seen.insert(edge) { return .None }
             let body = f.blocks[edge.index]
             let enters = match body.end {
                 .Jump(target) => target == block,
                 .Branch { yes, no, .. } => (yes == block) != (no == block),
                 _ => false,
             }
-            if edge == block || !enters { return .None }
-            let write = windows_declared_stack_write(f, offsets, edge, body.effects.len(), slot, width, caller_sp, saved, mut budget, true, minimum)?
+            if !enters { return .None }
+            let write = windows_declared_stack_write(f, offsets, edge, body.effects.len(), slot, width,
+                caller_sp, saved, mut budget, true, minimum, inherited)?
             writes.push(move write)
         }
-        let alternate = writes.try_pop()?
-        let write = writes.try_pop()?
-        copies.push(.{ argument: i, read, write: move write, alternate: .Some(move alternate) })
+        copies.push(.{ argument: i, read, writes: .Joined { edges: move writes, prefix: move prefix } })
     }
     if copies.len() == payloads.len() { .Some(move copies) } else { .None }
 }
 
 priv fn windows_declared_stack_write(
     f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64, slot: i64, width: u8,
-    caller_sp: i64, saved: [u64], mut budget: u64, containing: bool, minimum: u8,
+    caller_sp: i64, saved: [u64], mut budget: u64, containing: bool, minimum: u8, selected: u64 = 0xff,
 ) -> Option<Vec<WindowsDeclaredStackSlice>> {
     let outside: Set<gutted.ir.ValueId> = Set.new()
     let pending: Vec<(i64, u8)> = [(slot, width)]
     let slices: Vec<WindowsDeclaredStackSlice> = []
     // The partition never extends into home space or a neighboring argument.
     while pending.try_pop() is .Some((start, size)) {
+        let range = ((1u64 << size.to_u64()) - 1) << (start - slot).to_u64()
+        if range & selected == 0 { continue }
         if budget == 0 { return .None }
-        if reaching_stack_store(f, offsets, block, before, start, size, mut budget, outside, containing) is .Some(store) {
+        if range & selected == range &&
+            reaching_stack_store(f, offsets, block, before, start, size, mut budget, outside, containing) is .Some(store) {
             if !outgoing_argument_stores(f, [store], saved) || !outgoing_stores_fit_frame(f, offsets, [store], caller_sp) { return .None }
             let store_byte = windows_declared_stack_byte(f, offsets, store, start, size)?
             slices.push(.{ store, store_byte, argument_byte: (start - slot).to_u8(), width: size })

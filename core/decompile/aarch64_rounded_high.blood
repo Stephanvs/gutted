@@ -10,13 +10,15 @@ priv struct Aarch64HighNarrow {
     end: u32
 }
 
-/// Check the wide lane arithmetic, high-half copies and trailing register clears.
+/// Check the lane selections or arithmetic, destination copies and trailing register clears.
 priv fn aarch64_high_narrow(
     p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
 ) -> Option<Aarch64HighNarrow> {
     if bytes.len() < 4 || first >= code.ops.len() { return .None }
     let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    let truncate = word & 0xbf3f_fc00 == 0x0e21_2800
     let (opcode, arithmetic): (gutted.pcode.Opcode, gutted.ir.Op) = match word & 0xbf20_fc00 {
+        0x0e20_2800 if truncate => (.Copy, .Truncate),
         0x0e20_4000 => (.IntAdd, .Add),
         0x0e20_6000 => (.IntSub, .Sub),
         _ => return .None,
@@ -29,27 +31,33 @@ priv fn aarch64_high_narrow(
     let rm = word >> 16 & 31
     let register = p.register_named("q$dest")?
     let left = p.register_named("q$rn")?
-    let right = p.register_named("q$rm")?
+    let right = if truncate { left } else { p.register_named("q$rm")? }
     if register.size != 16 || left.size != 16 || right.size != 16 ||
         left.space != register.space || right.space != register.space { return .None }
 
     let result_offset = if upper { 8u64 } else { 0u64 }
     let output = gutted.pcode.Varnode { size: 8, offset: register.offset + result_offset, ..register }
     let narrow = wide / 2
+    let lane_size = if truncate { narrow } else { wide }
+    let scratch = p.register_named(if truncate { "TMPD1" } else { "TMPQ1" })?
+    if scratch.space != register.space || scratch.size != (if truncate { 8 } else { 16 }) { return .None }
     let lanes = 16 / wide.to_u64()
     let end = 2 * lanes
     let clears = if upper { 2u64 } else { 3u64 }
     if code.ops.len() - first != end + clears { return .None }
     for i in 0u64..lanes {
         let byte = i * wide.to_u64()
-        let a = gutted.pcode.Varnode { size: wide, offset: left.offset + byte, ..left }
-        let b = gutted.pcode.Varnode { size: wide, offset: right.offset + byte, ..right }
-        // TMPQ1 is the decoder's scratch register for the complete wide result.
-        let temporary = gutted.pcode.Varnode { size: wide, offset: 0x4800 + byte, ..register }
-        if !matches_aarch64_lane_op(code, first, i, opcode, temporary, [a, b]) { return .None }
-        let high = gutted.pcode.Varnode { size: narrow, offset: temporary.offset + narrow.to_u64(), ..temporary }
+        let a = gutted.pcode.Varnode { size: lane_size, offset: left.offset + byte, ..left }
+        let temporary = gutted.pcode.Varnode { size: lane_size, offset: scratch.offset + i * lane_size.to_u64(), ..scratch }
+        if truncate {
+            if !matches_aarch64_lane_op(code, first, i, .Copy, temporary, [a]) { return .None }
+        } else {
+            let b = gutted.pcode.Varnode { size: wide, offset: right.offset + byte, ..right }
+            if !matches_aarch64_lane_op(code, first, i, opcode, temporary, [a, b]) { return .None }
+        }
+        let selected = gutted.pcode.Varnode { size: narrow, offset: temporary.offset + (lane_size - narrow).to_u64(), ..temporary }
         let result = gutted.pcode.Varnode { size: narrow, offset: output.offset + i * narrow.to_u64(), ..output }
-        if !matches_aarch64_lane_op(code, first, lanes + i, .Copy, result, [high]) { return .None }
+        if !matches_aarch64_lane_op(code, first, lanes + i, .Copy, result, [selected]) { return .None }
     }
     let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
     for i in 0u64..clears {
@@ -59,7 +67,7 @@ priv fn aarch64_high_narrow(
     .Some(Aarch64HighNarrow { left, right, output, wide: wide.to_u8(), arithmetic, end: (first + end).to_u32() })
 }
 
-/// Pack the high halves of the independent, optionally rounded wide lane results.
+/// Pack independent lane truncations or the high halves of wide arithmetic results.
 priv fn aarch64_high_narrow_word(
     mut f: gutted.ir.Function, left: gutted.ir.ValueId, right: gutted.ir.ValueId, wide: u8,
     arithmetic: gutted.ir.Op, rounded: bool, origin: gutted.ir.OriginId,
@@ -67,16 +75,20 @@ priv fn aarch64_high_narrow_word(
     let size = wide / 2
     let bits = 8 * size.to_u64()
     let bias: Option<gutted.ir.ValueId> = if rounded { .Some(f.push(.Constant, wide, [], 1u64 << (bits - 1), origin)) } else { .None }
-    let distance = f.push(.Constant, wide, [], bits, origin)
+    let distance: Option<gutted.ir.ValueId> = if arithmetic is .Truncate { .None } else {
+        .Some(f.push(.Constant, wide, [], bits, origin))
+    }
     let packed = f.push(.Constant, 4, [], 0, origin)
     for i in 0u64..8 / wide.to_u64() {
         let start = i * wide.to_u64()
-        let x = aarch64_lane_slice(mut f, left, start, wide, origin)
-        let y = aarch64_lane_slice(mut f, right, start, wide, origin)
-        let combined = f.push(arithmetic, wide, [x, y], 0, origin)
-        let adjusted = if bias is .Some(value) { f.push(.Add, wide, [combined, value], 0, origin) } else { combined }
-        let high = f.push(.Shr, wide, [adjusted, distance], 0, origin)
-        let lane = resized(mut f, high, size, origin)
+        let lane = if distance is .Some(count) {
+            let x = aarch64_lane_slice(mut f, left, start, wide, origin)
+            let y = aarch64_lane_slice(mut f, right, start, wide, origin)
+            let combined = f.push(arithmetic, wide, [x, y], 0, origin)
+            let adjusted = if bias is .Some(value) { f.push(.Add, wide, [combined, value], 0, origin) } else { combined }
+            let high = f.push(.Shr, wide, [adjusted, count], 0, origin)
+            resized(mut f, high, size, origin)
+        } else { aarch64_lane_slice(mut f, left, start, size, origin) }
         let shift = f.push(.Constant, 4, [], i * bits, origin)
         let part = f.push(.Shl, 4, [resized(mut f, lane, 4, origin), shift], 0, origin)
         packed = f.push(.Or, 4, [packed, part], 0, origin)

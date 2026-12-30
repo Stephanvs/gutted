@@ -1,0 +1,119 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_IT_FRAME_POP: u64 = 0x1008
+
+@derive(Copy)
+priv enum ThumbItFrameCase { Complete, LostLink, NotLast, ConflictingMode }
+
+priv fn thumb_it_frame_fixture(wide: bool, example: ThumbItFrameCase) -> (gutted.model.Program, Vec<u8>) {
+    let code = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        if example is .LostLink { 0x9001 } else { 0x4604 }, // str r0,[sp,#4] or mov r4,r0
+        0x2800, // cmp r0,#0
+        if example is .NotLast { 0xbf0c } else { 0xbf08 }, // ite eq or it eq
+    ])
+    if wide {
+        code.append_copy(arm_call_bound_thumb_bytes([0xe8bd, 0x8010])) // popeq.w {r4,pc}
+    } else {
+        code.append_copy(arm_call_bound_thumb_bytes([0xbd10])) // popeq {r4,pc}
+    }
+    code.append_copy(arm_call_bound_thumb_bytes([0x3007, 0xbd10])) // adds r0,#7; pop {r4,pc}
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, code.len(), .Thumb),
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: arm_call_bound_prototype(1) },
+    ]
+    if example is .ConflictingMode { facts.push(a32_mode_fact(THUMB_IT_FRAME_POP, 0)) }
+    let program = a32_mode_program(code.clone(), move facts)
+    (move program, move code)
+}
+
+priv fn thumb_it_frame_machine(
+    p: gutted.processors.Processor, code: [u8], value: u64, expected: u64, link: u64, lost: bool = false,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let condition = variables.find_index({ variable => variable.name == "condit" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_CALL_BOUND_ENTRY)
+    context.set(variables[mode], 1)
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let zero = p.register_named("ZR") ?? fail NotFound {}
+    let saved = gutted.pcode.Varnode { space, offset: ARM_CALL_BOUND_STACK - 4, size: 4 }
+    let kept = 0x1357_9bdfu64
+    e.state.write(.{ space, offset: ARM_CALL_BOUND_ENTRY, size: code.len().to_u32() }, code)?
+    for (reg, input) in [(r0, value), (r4, kept), (sp, ARM_CALL_BOUND_STACK), (lr, link)] {
+        e.state.set(reg, input)?
+    }
+    for flag in ["CY", "OV"] { e.state.set(p.register_named(flag) ?? fail NotFound {}, 0)? }
+    e.state.set(zero, if value == 0 { 0u64 } else { 1u64 })?
+    e.jump_with(p, ARM_CALL_BOUND_ENTRY, context)
+    e.finish_at(THUMB_IT_FRAME_POP)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.context().get(variables[condition]) == 8
+    assert e.state.get(zero) == .Some(if value == 0 { 1u64 } else { 0u64 })
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - 8)
+    if lost {
+        assert e.state.get(saved) == .Some(value)
+        return
+    }
+    assert e.state.get(saved) == .Some(link) && e.state.get(r4) == .Some(value)
+    e.finish_at(link & 0xffff_fffe)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(r0) == .Some(expected) && e.state.get(r4) == .Some(kept)
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK) && e.state.get(saved) == .Some(link)
+}
+
+test "Thumb IT final POP returns through the saved link on either path" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let r4 = p.register_named("r4") ?? fail NotFound {}
+        for wide in [false, true] {
+            let (program, code) = thumb_it_frame_fixture(wide, .Complete)
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY)
+            assert source.troubles.is_empty() && source.text.text.contains("return ")
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                if stage is .Lift {
+                    let later = THUMB_IT_FRAME_POP + (if wide { 6u64 } else { 4u64 })
+                    for at in [THUMB_IT_FRAME_POP, later] {
+                        assert f.blocks.any({ block => block.end is .Return { .. } && f.first_address(block.end_origin) == .Some(at) })
+                    }
+                }
+                for (value, expected, link) in [(0u64, 0u64, ARM_CALL_BOUND_LINK), (0xffff_fffdu64, 4u64, ARM_CALL_BOUND_LINK & 0xffff_fffe)] {
+                    let world = gutted.ir.World.new()
+                    let inputs = thumb_capture_inputs(d, f, [value], ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    for i in 0..f.inputs.len() {
+                        if f.inputs[i] == .Register(r4.offset) { inputs[i] = 0x1357_9bdf }
+                    }
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                    if stage is .Lift { thumb_it_frame_machine(p, code, value, expected, link)? }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb IT POP refuses an overwritten link or a nonfinal slot" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let (program, bytes) = thumb_it_frame_fixture(true, .LostLink)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+        assert troubles.any({ trouble => trouble.at == THUMB_IT_FRAME_POP && trouble.what.contains("proved return destination") })
+        thumb_it_frame_machine(p, bytes, 0, 0, ARM_CALL_BOUND_LINK, true)?
+        for example in [ThumbItFrameCase.NotLast, .ConflictingMode] {
+            let (program, _) = thumb_it_frame_fixture(true, example)
+            assert_a32_mode_refused(d, program, ARM_CALL_BOUND_ENTRY, THUMB_IT_FRAME_POP)
+        }
+    } }
+}

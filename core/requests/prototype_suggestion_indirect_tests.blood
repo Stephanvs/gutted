@@ -1,0 +1,107 @@
+namespace gutted
+
+@derive(Copy)
+priv enum IndirectPrototypeFixture { DeclaredThunk, UntypedThunk, Recursive }
+
+priv fn prototype_indirect_fixture(which: IndirectPrototypeFixture, recorded: bool = false) -> Session
+    needs { gutted.model.Library } fails { Refusal } {
+    let file = tiny()
+    let caller = at(0x1000)
+    let stub = at(0x1040)
+    let reader = at(0x1060)
+    let low: u8 = if which is .Recursive { 0 } else { 0x40 }
+    // sub rsp,8; mov eax, target; call rax; add rsp,8; ret
+    let code: Vec<u8> = [0x48, 0x83, 0xec, 8, 0xb8, low, 0x10, 0, 0, 0xff, 0xd0, 0x48, 0x83, 0xc4, 8, 0xc3]
+    let jump: Vec<u8> = [0xe9, 0x1b, 0, 0, 0] // jmp reader
+    let leaf: Vec<u8> = [0x8b, 0x07, 0xc3] // mov eax,[rdi]; ret
+    file.append_copy(code)
+    file.append_copy(Vec.filled(0x40 - code.len(), 0xccu8))
+    file.append_copy(jump)
+    file.append_copy(Vec.filled(0x20 - jump.len(), 0xccu8))
+    file.append_copy(leaf)
+    let size = file.len() - 64
+    let edits: Vec<gutted.model.Edit> = [
+        .Say(.Region { at: caller, mapped: .{ name: ".text", access: .{ execute: true }, size, file_offset: 64, file_size: size } }),
+        .Say(.Function(caller)), .Say(.Body { part: .{ at: caller, function: caller }, size: code.len().to_u32() }),
+        .Say(.Function(stub)), .Say(.Body { part: .{ at: stub, function: stub }, size: jump.len().to_u32() }),
+        .Say(.Function(reader)), .Say(.Body { part: .{ at: reader, function: reader }, size: leaf.len().to_u32() }),
+        .Say(.Thunk { at: stub, to: reader }),
+    ]
+    if which is .DeclaredThunk {
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        edits.push(.Say(.Prototype { at: reader, prototype: .{
+            result: word.clone(), parameters: [.{ name: "input", of: .Pointer(move word) }]
+        } }))
+    }
+    if recorded { edits.push(.Say(.Link { link: .{ from: at(0x1009), to: stub }, kind: .Call })) }
+    Session.open(move file, Saved { journal: journal_with(edits) })?
+}
+
+test "prototype review follows a resolved indirect call through a local thunk to its declaration" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_indirect_fixture(.DeclaredThunk)?
+        let caller = at(0x1000)
+        let stub = at(0x1040)
+        let reader = at(0x1060)
+        assert session.program.links_to(stub).is_empty() && session.program.prototype_at(stub).is_none()
+        let (_, lifted, warnings) = inspect_ir(session, "0x1000", .Calls)?
+        let call = lifted.values.find_index({ value => value.op == .Call }) ?? fail NotFound {}
+        let value = lifted.values[call]
+        assert warnings.is_empty() && value.width == 4 && value.count == 1 &&
+            lifted.calls[value.number].instruction == 0x1009 && lifted.calls[value.number].target == .Some(0x1040)
+        let (pass, step) = session.begin_prototype_suggestion_pass(["0x1000"], [caller])?
+        let edits = step.edits()
+        let .Say(.Prototype { prototype, .. }) = edits[0] else { fail NotFound {} }
+        let declared = session.program.prototype_at(reader) ?? fail NotFound {}
+        assert step.at() == caller && prototype.result == declared.value.result && prototype.parameters.len() == 1 &&
+            prototype.parameters[0].of == declared.value.parameters[0].of && session.program.prototype_at(caller).is_none()
+        let before = session.saved.clone()
+        let offset = session.program.file_address(at(0x1005)) ?? fail NotFound {}
+        let version = session.program.version()
+        session.program.file[offset.offset()] = 0 // Retarget the indirect call to the caller.
+        let refused = try session.apply_prototype_suggestion_step(mut pass, step, prototype_pass_stamp("reject retargeted indirect call"))
+        assert refused.err() is .Some(why) && why.reason == .BadInput && why.message.contains("earlier program state")
+        assert session.program.version() == version && session.saved == before
+    } }
+}
+
+test "prototype program review uses the inherited declaration when the indirect link is recorded" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_indirect_fixture(.DeclaredThunk, true)?
+        let caller = at(0x1000)
+        let before = session.saved.clone()
+        let report = session.explain_prototype_dependencies("0x1000")?
+        assert report.root.disposition == .Candidate && report.pending.is_empty() && report.blocked.is_empty()
+        let review = session.begin_program_prototype_suggestion_pass()?
+        assert program_prototype_disposition(review, caller)? == .Candidate
+        let .Some(steps) = move review.steps else { fail NotFound {} }
+        assert steps.first.at() == caller && session.saved == before && session.program.prototype_at(at(0x1040)).is_none()
+    } }
+}
+
+test "prototype review reports the exact indirect call site when its resolved thunk has no prototype" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_indirect_fixture(.UntypedThunk)?
+        let before = session.saved.clone()
+        let report = session.explain_prototype_dependencies("0x1000")?
+        assert report.root.disposition is .Refused { refusal } && refusal.reason == .CannotDecompile &&
+            refusal.message.contains("0x1009") && refusal.message.contains("0x1040")
+        assert report.pending.is_empty() && report.blocked.is_empty()
+        let failed = try session.begin_prototype_suggestion_pass(["0x1000"], [at(0x1000)])
+        assert failed.err() is .Some(why) && report.root.disposition == .Refused { refusal: why.clone() }
+        assert session.saved == before && session.program.prototype_at(at(0x1000)).is_none()
+    } }
+}
+
+test "prototype review identifies a recursive indirect call missing from the recorded graph" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_indirect_fixture(.Recursive)?
+        let caller = at(0x1000)
+        let before = session.saved.clone()
+        assert session.program.links_to(caller).is_empty()
+        let failed = try session.begin_prototype_suggestion_pass(["0x1000"], [caller])
+        assert failed.err() is .Some(why) && why.reason == .BadInput && why.message.contains("Recursive call at 0x1009") &&
+            why.message.contains("0x1000")
+        assert session.saved == before && session.program.prototype_at(caller).is_none()
+    } }
+}

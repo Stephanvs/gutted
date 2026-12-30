@@ -1,0 +1,105 @@
+namespace gutted.tools.decompile
+
+priv fn a32_guarded_frame_fixture(width: u8, early_mask: u32 = 0x8010, overwrite: bool = false) -> Arm32LocalLeafCallFixture {
+    let code = a32_real_fp_bytes([
+        0xe92d_4020, 0xeb00_000d, 0xe8bd_8020, // push {r5,lr}; bl 0x1040; pop {r5,pc}
+    ])
+    while code.len() < ARM32_LEAF_CALL_TARGET - ARM32_LEAF_CALL_ENTRY { code.push(0) }
+    code.append_copy(a32_real_fp_bytes([
+        0xe92d_4010, 0xe1a0_4000, 0xe352_0000, // push {r4,lr}; mov r4,r0; cmp r2,#0
+        if overwrite { 0x058d_0000 } else { 0xe284_0003 }, // streq r0,[sp] or add r0,r4,#3
+        0x08bd_0000 | early_mask, // popeq {r4,pc}, or a different preserved register
+        0xe224_0080, 0xe281_1001, // eor r0,r4,#0x80; add r1,r1,#1
+        0xe8bd_8010, // pop {r4,pc}
+    ]))
+    let caller = a32_link_certificate_signature(3)
+    caller.result = .Integer { size: width, signed: false }
+    let target = gutted.model.Address.new(ARM32_LEAF_CALL_TARGET)
+    let program = a32_mode_program(code.clone(), [
+        a32_mode_fact(ARM32_LEAF_CALL_ENTRY, 0), a32_mode_fact(ARM32_LEAF_CALL_TARGET, 0),
+        .Name { at: target, name: .{ text: "framed_choose", role: .Function } },
+        .Prototype { at: gutted.model.Address.new(ARM32_LEAF_CALL_ENTRY), prototype: caller.clone() },
+        .Prototype { at: target, prototype: move caller },
+    ])
+    Arm32LocalLeafCallFixture { code: move code, program: move program, call_at: 0x1004, return_at: 0x1008 }
+}
+
+priv fn a32_guarded_frame_machine(
+    p: gutted.processors.Processor, fixture: Arm32LocalLeafCallFixture, words: [u64], expected: u64, preserved: u64,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r1 = p.register_named("r1") ?? fail NotFound {}
+    let context = p.default_context(ARM32_LEAF_CALL_ENTRY)
+    e.state.write(.{ space, offset: ARM32_LEAF_CALL_ENTRY, size: fixture.code.len().to_u32() }, fixture.code)?
+    for i in 0u64..words.len() { e.state.set(p.register_named("r$i") ?? fail NotFound {}, words[i])? }
+    e.state.set(sp, ARM32_LEAF_CALL_SP)?
+    e.state.set(lr, ARM32_LEAF_CALL_STOP)?
+    e.state.set(r4, 0x1234_5678)?
+    e.set_filling(.Some(.{ seed: 0x157, registers: true, regions: [] }))
+    e.jump_with(p, ARM32_LEAF_CALL_ENTRY, context)
+    e.finish_at(fixture.return_at)
+    assert e.run(p, 32) == .Finished && e.state.get(sp) == .Some(ARM32_LEAF_CALL_SP - 8)
+    assert e.state.get(lr) == .Some(fixture.return_at) && e.state.get(r4) == .Some(preserved)
+    assert e.state.get(r0) == .Some(expected & 0xffff_ffff) && e.state.get(r1) == .Some(expected >> 32)
+    let flags = [words[2] >> 31, if words[2] == 0 { 1u64 } else { 0u64 }, 1, 0]
+    let names = ["NG", "ZR", "CY", "OV"]
+    for i in 0u64..4 { assert e.state.get(p.register_named(names[i]) ?? fail NotFound {}) == .Some(flags[i]) }
+    e.finish_at(ARM32_LEAF_CALL_STOP)
+    assert e.run(p, 32) == .Finished && e.state.get(sp) == .Some(ARM32_LEAF_CALL_SP)
+    assert e.state.get(.{ space, offset: ARM32_LEAF_CALL_SP - 4, size: 4 }) == .Some(ARM32_LEAF_CALL_STOP)
+}
+
+test "A32 conditional pop certifies framed scalar and pair return paths" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for width in [4u8, 8] {
+            let fixture = a32_guarded_frame_fixture(width)
+            let rendered = d.pseudocode(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_ENTRY)
+            let at = gutted.model.Address.new(fixture.call_at)
+            let target = gutted.model.Address.new(ARM32_LEAF_CALL_TARGET)
+            assert rendered.troubles.is_empty() && rendered.text.spans.any({ span => span.at == .Some(at) &&
+                span.about == .Some(.Name(target)) && rendered.text.text[span.from..span.to] == "framed_choose" })
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_TARGET, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty()
+                assert arm_call_bound_site(f, fixture.call_at, ARM32_LEAF_CALL_TARGET, 3, -8)
+                let call = register_call_instruction(f, fixture.call_at) ?? fail NotFound {}
+                assert f.width(call) == width
+                for (selector, expected) in [(0u64, 0x8000_0042_0000_0002u64), (0x8000_0000u64, 0x8000_0043_ffff_ff7fu64)] {
+                    let words = [0xffff_ffffu64, 0x8000_0042, selector]
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(ARM32_LEAF_CALL_TARGET, [4u8, 4, 4])
+                    let outcome = arm_call_bound_run(d, f, words, mut world)
+                    assert world.calls.len() == 1 && world.calls[0].target == ARM32_LEAF_CALL_TARGET && world.calls[0].arguments == words
+                    assert outcome == .Returned(.Some(world.calls[0].answer & gutted.ir.mask_of(width)))
+                    let leaf_world = gutted.ir.World.new()
+                    let lr = d.convention.link_register ?? fail NotFound {}
+                    let inputs = thumb_capture_inputs(d, leaf, words, ARM32_LEAF_CALL_SP - 8, lr, fixture.return_at, mut leaf_world)
+                    assert leaf.run(inputs, mut leaf_world, 32) == .Returned(.Some(expected & gutted.ir.mask_of(width)))
+                    if stage is .Lift { a32_guarded_frame_machine(p, fixture, words, expected, 0x1234_5678)? }
+                }
+            }
+        }
+    } }
+}
+
+test "A32 conditional pop refuses an unmatched restore or an overwritten save" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for (mask, overwrite, low) in [(0x8020u32, false, 0x8765_4324u64), (0x8010u32, true, 0x8765_4321u64)] {
+            let fixture = a32_guarded_frame_fixture(4, mask, overwrite)
+            assert_a32_pointer_choice_leaf_refused(d, fixture)?
+            let words = [0x8765_4321u64, 0x8000_0042, 0]
+            a32_guarded_frame_machine(p, fixture, words, words[1] << 32 | low, words[0])?
+        }
+    } }
+}

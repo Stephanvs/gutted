@@ -67,6 +67,7 @@ priv enum TableTransform {
     Swap,
     PromotedSwap { from: u8 },
     Extend { signed: bool, from: u8 },
+    LowBits { kept: u64, first: u64, span: u64, from: u8 },
 }
 
 @derive(Copy)
@@ -209,7 +210,22 @@ priv fn table_zero_lane_swap(
     .Some((word?, .PromotedSwap { from }))
 }
 
-/// Walk back to the selector through at most two transforms and one extension.
+/// A contiguous low mask repeats every `kept + 1` input values. Either
+/// interval proves uniqueness if its span is smaller than that period.
+priv fn bounded_table_low_bits(f: gutted.ir.Function, input: gutted.ir.ValueId, kept: u64) -> Option<TableTransform> {
+    let from = f.width(input)
+    if !(from is 1 | 2 | 4 | 8) { return .None }
+    let mask = gutted.ir.mask_of(from)
+    if kept == 0 || kept >= mask || kept & (kept + 1) != 0 { return .None }
+    let (low, high, least, greatest) = f.integer_limits(input)?
+    let unsigned_span = high - low
+    if unsigned_span <= kept { return .Some(.LowBits { kept, first: low, span: unsigned_span, from }) }
+    let signed_span = greatest.to_u64().wrapping_sub(least.to_u64())
+    if signed_span > kept { return .None }
+    .Some(.LowBits { kept, first: least.to_u64() & mask, span: signed_span, from })
+}
+
+/// Walk back to the selector through at most two transforms and one width change.
 /// The outermost operation comes first, which is the order for undoing them.
 priv fn table_steps(
     f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId,
@@ -218,24 +234,38 @@ priv fn table_steps(
     let value = index
     let steps: [Option<TableStep>; 3] = [.None; 3]
     let operations = 0u8
-    let extended = false
+    let resized = false
     for i in 0..steps.len() {
         if value == selector { break }
         let op = f.op(value)
         let width = f.width(value)
-        if op is .ZeroExtend | .SignExtend {
+        if op is .ZeroExtend | .SignExtend | .Truncate {
             let next = f.arg(value, 0)
             let from = f.width(next)
-            if extended || from >= width { return .None }
-            steps[i] = .Some(TableStep { value, width, transform: .Extend { signed: op is .SignExtend, from } })
-            extended = true
+            if resized || !(width is 1 | 2 | 4 | 8) { return .None }
+            let transform: TableTransform = if op is .Truncate {
+                bounded_table_low_bits(f, next, gutted.ir.mask_of(width))?
+            } else {
+                if from >= width { return .None }
+                .Extend { signed: op is .SignExtend, from }
+            }
+            steps[i] = .Some(TableStep { value, width, transform })
+            resized = true
             value = next
             continue
         }
-        if operations == 2 || width > 8 || !(op is .Add | .Sub | .Xor | .Mul | .Or | .Shl) { return .None }
+        if operations == 2 || width > 8 || !(op is .Add | .Sub | .Xor | .Mul | .Or | .Shl | .And) { return .None }
         let left = f.arg(value, 0)
         let right = f.arg(value, 1)
         if f.width(left) != width || f.width(right) != width { return .None }
+        if op is .And {
+            let (next, literal) = if f.op(left) is .Constant { (right, left) } else { (left, right) }
+            let transform = bounded_table_low_bits(f, next, f.constant(literal)?)?
+            steps[i] = .Some(TableStep { value, width, literal: .Some(literal), transform })
+            operations += 1
+            value = next
+            continue
+        }
         let rotation: Option<(gutted.ir.ValueId, TableTransform)> = if (op is .Or | .Xor) && width >= f.width(selector) {
             table_rotation(f, left, right, width)
         } else { .None }
@@ -309,6 +339,12 @@ priv fn TableStep.undo(step: TableStep, key: u64) -> Option<u64> {
             let narrow = key & gutted.ir.mask_of(from)
             let widened = if signed { gutted.ir.fold(.SignExtend, step.width, from, narrow, 0, 0)? } else { narrow }
             if widened == key { .Some(narrow) } else { .None }
+        },
+        .LowBits { kept, first, span, from } => {
+            if key & kept != key { return .None }
+            let distance = key.wrapping_sub(first) & kept
+            if distance > span { return .None }
+            .Some(first.wrapping_add(distance) & gutted.ir.mask_of(from))
         },
     }
 }
@@ -453,10 +489,10 @@ priv fn grouped_comparison_dispatch(
     if !valid || d.labels.len() > MAX_SWITCH_TABLE_ENTRIES { return .None }
     let other = d.other?
     if group_targets.contains(other) { return .None }
-    // Keep a single interval as a comparison unless an equality test adds
-    // a distinct case. Two range tests already describe a dispatch.
+    // Keep a single interval as a comparison unless the remaining tests or
+    // table add a distinct case. Two ranges already describe a dispatch.
     if groups == 1 && !d.labels[first_tail_label..].any({ label =>
-        label.to != group_targets[0] && label.to != other && f.blocks[label.from.index].end is .Branch { .. }
+        label.to != group_targets[0] && label.to != other
     }) { return .None }
     .Some(move d)
 }

@@ -15,9 +15,9 @@ priv fn windows_arm64_printf_at(mut lens: gutted.model.Lens, abi: Convention, at
     name.text == "printf" && (name.role is .Function | .Import | .Export) && authoritative_declaration(strength)
 }
 
-/// Validate the supported CRT subset and record the declared integer types in argument order.
-priv fn windows_arm64_printf_int_types(text: str) -> Option<Vec<Option<gutted.model.Type>>> {
-    let integers: Vec<Option<gutted.model.Type>> = []
+/// Validate the supported CRT subset and record types for exact scalar forwarding.
+priv fn windows_arm64_printf_forwarded_types(text: str) -> Option<Vec<Option<gutted.model.Type>>> {
+    let types: Vec<Option<gutted.model.Type>> = []
     let at = 0u64
     while at < text.len() {
         let c = text.byte(at)
@@ -33,7 +33,7 @@ priv fn windows_arm64_printf_int_types(text: str) -> Option<Vec<Option<gutted.mo
             }
             if at < text.len() && text.byte(at) == '*' {
                 // Both width and precision consume a signed int before the conversion.
-                integers.push(.Some(.Integer { size: 4, signed: true }))
+                types.push(.Some(.Integer { size: 4, signed: true }))
                 at += 1
             } else {
                 let first = at
@@ -45,7 +45,7 @@ priv fn windows_arm64_printf_int_types(text: str) -> Option<Vec<Option<gutted.mo
         if at == text.len() || !(length is .Plain | .Char | .Short | .Long | .LongLong) { return .None }
         let kind = text.byte(at)
         let integer = kind is 'd' | 'i' | 'u' | 'o' | 'x' | 'X'
-        if !integer && (length != .Plain || !(kind is 's' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G')) { return .None }
+        if !integer && (length != .Plain || !(kind is 's' | 'p' | 'f' | 'F' | 'e' | 'E' | 'g' | 'G')) { return .None }
         // LLP64 int and long have the same size, so a declaration cannot prove a forwarded long.
         let size: u8 = match length {
             .Char => 1,
@@ -54,13 +54,13 @@ priv fn windows_arm64_printf_int_types(text: str) -> Option<Vec<Option<gutted.mo
             .LongLong => 8,
             _ => 0,
         }
-        let stated: Option<gutted.model.Type> = if integer && size != 0 {
-            .Some(.Integer { size, signed: kind is 'd' | 'i' })
-        } else { .None }
-        integers.push(move stated)
+        let stated: Option<gutted.model.Type> = if kind == 'p' { .Some(.Pointer(.Void)) }
+            else if integer && size != 0 { .Some(.Integer { size, signed: kind is 'd' | 'i' }) }
+            else { .None }
+        types.push(move stated)
         at += 1
     }
-    .Some(move integers)
+    .Some(move types)
 }
 
 /// Find the value that supplied the low bytes consumed at the call.
@@ -82,6 +82,7 @@ priv fn windows_arm64_printf_payload_bits(
 /// the call to reach a declared fixed input through lossless casts.
 priv fn windows_arm64_printf_forwarded_type(
     mut lens: gutted.model.Lens, abi: Convention, f: gutted.ir.Function, input: gutted.ir.ValueId, width: u8,
+    require_void_pointer: bool = false,
 ) -> Option<gutted.model.Type> {
     let value = windows_arm64_printf_payload_bits(f, input, width)?
     if f.op(value) != .Input { return .None }
@@ -89,10 +90,15 @@ priv fn windows_arm64_printf_forwarded_type(
     if !(place is .Register(_) | .Stack(_)) { return .None }
     let entry = gutted.model.Address.new(f.address)
     let (known, strength) = lens.prototype_declaration_at(entry) ?? return .None
-    if !authoritative_declaration(strength) || known.variadic { return .None }
+    if !authoritative_declaration(strength) || known.variadic || known.parameters.len() > MOST_PARAMETERS { return .None }
+    // ABI binding can erase opaque pointees. Keep the written void pointer evidence.
+    let void_pointers: Vec<bool> = if require_void_pointer {
+        [parameter.of is .Pointer(.Void) for parameter in known.parameters]
+    } else { [] }
     let known = resolve_prototype(mut lens, move known, true)
     let .Ok(bound) = bind_signature(abi, known) else { return .None }
     let at = bound.arguments.find_index({ item => item == (place, width) })?
+    if require_void_pointer && !void_pointers[at] { return .None }
     if place is .Stack(offset) {
         // Stack promotion supplies an input only when the load can leave memory.
         // Match the exact, nonvolatile entry payload rather than slot padding.
@@ -102,17 +108,19 @@ priv fn windows_arm64_printf_forwarded_type(
     .Some(known.parameters[at].of.clone())
 }
 
-/// Casts above the consumed word can hide the integer's actual default promotion.
-priv fn windows_arm64_printf_narrow_payload(
+/// Identify the declared byte or short whose executed extension supplies a C int.
+priv fn windows_arm64_printf_promoted_integer(
     mut lens: gutted.model.Lens, abi: Convention, f: gutted.ir.Function, input: gutted.ir.ValueId,
-    size: u8, signed: bool,
-) -> bool {
-    let value = windows_arm64_printf_payload_bits(f, input, 4) ?? return false
-    let promotion = if signed { gutted.ir.Op.SignExtend } else { gutted.ir.Op.ZeroExtend }
-    if f.op(value) != promotion { return false }
+) -> Option<(u8, bool)> {
+    let value = windows_arm64_printf_payload_bits(f, input, 4)?
+    let op = f.op(value)
+    if !(op is .SignExtend | .ZeroExtend) { return .None }
     let source = f.settled(f.arg(value, 0))
-    f.width(source) == size &&
-        windows_arm64_printf_forwarded_type(mut lens, abi, f, source, size) == .Some(.Integer { size, signed })
+    let size = f.width(source)
+    let signed = op == .SignExtend
+    if !(size is 1 | 2) ||
+        windows_arm64_printf_forwarded_type(mut lens, abi, f, source, size) != .Some(.Integer { size, signed }) { return .None }
+    .Some((size, signed))
 }
 
 /// Require the executed binary32-to-binary64 promotion of a declared input.
@@ -148,9 +156,9 @@ priv fn windows_arm64_printf_layout(
     if args.is_empty() { return .None }
     let address = f.constant(args[0])?
     let text = text_at(mut lens, address)?
-    let int_types = windows_arm64_printf_int_types(text)?
+    let forwarded_types = windows_arm64_printf_forwarded_types(text)?
     let format = conversions(text, abi.long_size)
-    if !format.understood || format.widths.len() != int_types.len() ||
+    if !format.understood || format.widths.len() != forwarded_types.len() ||
         format.widths.len() >= abi.arguments.len() || args.len() <= format.widths.len() { return .None }
     let layout = VariadicLayout {}
     for i in 0..format.widths.len() {
@@ -161,12 +169,19 @@ priv fn windows_arm64_printf_layout(
         let double = format.doubles.contains(i)
         if format.strings.contains(i) {
             if width != abi.word_size || !windows_arm64_printf_string(mut lens, abi, f, value) { return .None }
+        } else if forwarded_types[i] is .Some(.Pointer(.Void)) {
+            if width != abi.word_size ||
+                windows_arm64_printf_forwarded_type(mut lens, abi, f, value, width, true) != .Some(.Pointer(.Void)) { return .None }
         } else if f.constant(value).is_none() {
-            let expected: gutted.model.Type = if double { .Float(8) } else { int_types[i].clone()? }
+            let expected: gutted.model.Type = if double { .Float(8) } else { forwarded_types[i].clone()? }
             if expected is .Integer { size, signed } && size < 4 {
-                if width != 4 || !windows_arm64_printf_narrow_payload(mut lens, abi, f, value, size, signed) { return .None }
-            } else if windows_arm64_printf_forwarded_type(mut lens, abi, f, value, width) != .Some(expected) &&
-                (!double || !windows_arm64_printf_promoted_double(mut lens, abi, f, value)) { return .None }
+                if width != 4 || windows_arm64_printf_promoted_integer(mut lens, abi, f, value) != .Some((size, signed)) { return .None }
+            } else if windows_arm64_printf_forwarded_type(mut lens, abi, f, value, width) != .Some(expected.clone()) {
+                let promoted = if double { windows_arm64_printf_promoted_double(mut lens, abi, f, value) }
+                    else { width == 4 && expected is .Integer { size: 4, signed: true } &&
+                        windows_arm64_printf_promoted_integer(mut lens, abi, f, value).is_some() }
+                if !promoted { return .None }
+            }
         }
         layout.arguments.push((.Register(abi.arguments[at]), width))
         if double { layout.double_arguments |= 1u64 << at }

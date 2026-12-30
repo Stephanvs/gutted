@@ -1,15 +1,20 @@
 namespace gutted.tools.decompile_check
 
-priv fn x87_spilled_return_program(spill: u8, returned: u8, observe: bool) -> gutted.model.Program fails { NotFound } {
+priv fn x87_spilled_return_program(
+    spill: u8, returned: u8, observe: bool, memory_before_sign: bool = false,
+) -> gutted.model.Program fails { NotFound } {
     let move_real = if spill == 4 { 0xD9u8 } else { 0xDDu8 }
     let code: Vec<u8> = [
         0xDF, 0x6C, 0x24, 4            // 1000 fild qword ptr [esp+4]
         move_real, 0x1D, 0, 0x30, 0, 0 // 1004 fstp [3000]
         move_real, 0x05, 0, 0x30, 0, 0 // 100A fld [3000]
-        0xD9, 0xE0                     // 1010 fchs
     ]
+    let negate: Vec<u8> = [0xD9, 0xE0] // fchs
+    if !memory_before_sign { code.append_copy(negate) }
     if observe { code.append_copy([0xD9, 0xC0, 0xDB, 0x3D, 0, 0x40, 0, 0]) } // fld st(0); fstp tbyte ptr [4000]
-    code.append_copy([0xC7, 0x05, 0x20, 0x30, 0, 0, 68, 0, 0, 0, 0xC3]) // mov [3020],68; ret
+    code.append_copy([0xC7, 0x05, 0x20, 0x30, 0, 0, 68, 0, 0, 0]) // mov [3020],68
+    if memory_before_sign { code.append_copy(negate) }
+    code.push(0xC3)
     let size = code.len()
     let program = gutted.model.Program.new(move code, [("file", .Loaded)])
     let draft = gutted.model.Draft.new()
@@ -31,7 +36,7 @@ priv struct X87SpillValue {
 
 priv fn check_x87_spilled_return(
     p: gutted.processors.Processor, d: gutted.decompile.Decompiler, program: gutted.model.Program,
-    spill: u8, returned: u8, observe: bool, cases: [X87SpillValue],
+    spill: u8, returned: u8, observe: bool, cases: [X87SpillValue], observe_before_sign: bool = false,
 ) fails { NotFound, gutted.emulate.MemoryFull } {
     let image = image_of(program)?
     let machine = Machine.new(p, d.convention.clone(), image)?
@@ -45,20 +50,21 @@ priv fn check_x87_spilled_return(
     let parameters = [gutted.decompile.CType.integer(8, true)]
     for case in cases {
         let inputs = [case.input]
+        let observed_high = if observe_before_sign { case.returned.high ^ 0x8000 } else { case.returned.high }
         let raw = gutted.ir.World.new()
         assert run_machine_value(mut machine, p, 0x1000, inputs, mut raw, parameters, returned, true)? == .Some(case.returned)
         assert machine.e.state.get(in_memory(p, 0x3000, spill.to_u32())) == .Some(case.bits)
         assert machine.e.state.get(in_memory(p, 0x3020, 4)) == .Some(68)
         if observe {
             assert machine.e.state.get(in_memory(p, 0x4000, 8)) == .Some(case.returned.low)
-            assert machine.e.state.get(in_memory(p, 0x4008, 2)) == .Some(case.returned.high)
+            assert machine.e.state.get(in_memory(p, 0x4008, 2)) == .Some(observed_high)
         }
         for f in stages {
             let world = gutted.ir.World.new()
             assert same_x87(run_stage_x87(f, p, d.convention, inputs, mut world, parameters), case.returned)
             assert world.load(0x3000, spill) == case.bits && world.load(0x3020, 4) == 68
             if observe {
-                assert world.load(0x4000, 8) == case.returned.low && world.load(0x4008, 2) == case.returned.high
+                assert world.load(0x4000, 8) == case.returned.low && world.load(0x4008, 2) == observed_high
             }
         }
     }
@@ -104,5 +110,42 @@ test "i386 x87 reload retains a wider spill result and a store observing extende
             assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
             check_x87_spilled_return(p, d, program, spill, 4, observe, [finite])?
         }
+    } }
+}
+
+test "i386 x87 rounded reloads project across a store before negation" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        for (size, finite) in [
+            (4u8, X87SpillValue { input: 0x0100_0001, bits: 0x4B80_0000, returned: .{ low: 0x8000_0000_0000_0000, high: 0xC017 } }),
+            (8, .{ input: 0x0020_0000_0000_0001, bits: 0x4340_0000_0000_0000, returned: .{ low: 0x8000_0000_0000_0000, high: 0xC034 } }),
+        ] {
+            let program = x87_spilled_return_program(size, size, false, true)?
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            let of = gutted.decompile.CType.floating(size)
+            assert source.troubles.is_empty() && source.tree.result == of
+            assert source.tree.expressions.any({ expression => expression.of == of && expression.form is .Negate(_) })
+            let marker = source.text.text.find("*(int *)0x3020 = 68;")?
+            assert source.text.span_at(marker) is .Some(span) && span.at == .Some(gutted.model.Address.new(0x1010))
+            check_x87_spilled_return(p, d, program, size, size, false, [finite, .{ input: 0, bits: 0, returned: .{ high: 0x8000 } }])?
+        }
+    } }
+}
+
+test "i386 x87 interposed store retains the extended value before the sign change" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let program = x87_spilled_return_program(4, 4, true, true)?
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.text.text.contains("float80")
+        assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
+        let value = X87SpillValue { input: 0x0100_0001, bits: 0x4B80_0000, returned: .{ low: 0x8000_0000_0000_0000, high: 0xC017 } }
+        check_x87_spilled_return(p, d, program, 4, 4, true, [value], true)?
     } }
 }

@@ -1,0 +1,102 @@
+namespace gutted.tools.decompile
+
+test "x86 VPAND VPANDN and VPOR preserve register aliases and ordered m128 reads" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let e = gutted.emulate.Emulator.new(p, .{})
+        let ram = p.code_space()
+        let ymm0 = p.register_named("YMM0") ?? fail NotFound {}
+        let ymm1 = p.register_named("YMM1") ?? fail NotFound {}
+        let rsi = p.register_named("RSI") ?? fail NotFound {}
+        let at = 0x1000u64
+        let source = 0x3008u64
+        e.state.set(rsi, source - 8)?
+        let a = [0x0000_ffff_ffff_0000u64, 0xf0f0_0f0f_ffff_0000, 0x8000_0000_ffff_ffff, 0x0123_4567_89ab_cdef]
+        let b = [0x00ff_00ff_00ff_00ffu64, 0x5a5a_f0f0_abcd_1234, 0xffff_ffff_8080_8080, 0xfedc_ba98_0123_4567]
+        let operations: [(u8, [u64; 4]); 3] = [
+            (0xdbu8, [0x0000_00ff_00ff_0000u64, 0x5050_0000_abcd_0000, 0x8000_0000_8080_8080, 0x0000_0000_0123_4567]),
+            (0xdfu8, [0x00ff_0000_0000_00ffu64, 0x0a0a_f0f0_0000_1234, 0x7fff_ffff_0000_0000, 0xfedc_ba98_0000_0000]),
+            (0xebu8, [0x00ff_ffff_ffff_00ffu64, 0xfafa_ffff_ffff_1234, 0xffff_ffff_ffff_ffff, 0xffff_ffff_89ab_cdef]),
+        ]
+        let forms: [(u8, u8, u64, bool); 4] = [
+            (0xf1u8, 0xc0u8, 2u64, false), // xmm0,xmm1,xmm0
+            (0xf5u8, 0xc0u8, 4u64, false), // ymm0,ymm1,ymm0
+            (0xfdu8, 0xc1u8, 4u64, false), // ymm0,ymm0,ymm1
+            (0xf9u8, 0x46u8, 2u64, true),  // xmm0,xmm0,[rsi+8]
+        ]
+        for (opcode, expected) in operations {
+            for (prefix, rm, words, memory) in forms {
+                let (left, right) = if rm == 0xc0 { (ymm1, ymm0) } else { (ymm0, ymm1) }
+                let registers: Vec<(u64, u64)> = []
+                for i in 0u64..8 { e.state.set(.{ offset: ymm0.offset + 8 * i, size: 8, ..ymm0 }, std.u64.MAX)? }
+                for i in 0u64..4 {
+                    registers.push((left.offset + 8 * i, a[i]))
+                    if !memory { registers.push((right.offset + 8 * i, b[i])) }
+                }
+                for (offset, value) in registers { e.state.set(.{ offset, size: 8, ..ymm0 }, value)? }
+                if memory { for i in 0u64..2 { e.state.set(.{ space: ram, offset: source + 8 * i, size: 8 }, b[i])? } }
+                let bytes: Vec<u8> = [0xc5, prefix, opcode, rm]
+                if memory { bytes.push(8) }
+                e.state.write(.{ space: ram, offset: at, size: bytes.len().to_u32() }, bytes)?
+                e.jump(p, at)
+                assert e.run(p, 1) == .Limit
+                for i in 0u64..8 {
+                    let value = if i < words { expected[i] } else { 0u64 }
+                    assert e.state.get(.{ offset: ymm0.offset + 8 * i, size: 8, ..ymm0 }) == .Some(value)
+                }
+
+                bytes.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x07,                    // movdqu [rdi],xmm0
+                    0xc4, 0xe3, 0x7d, 0x19, 0x47, 0x10, 0x01,  // vextractf128 [rdi+16],ymm0,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,        // movq rax,xmm0 and ret
+                ])
+                let byte = gutted.model.Type.Integer { signed: false, size: 1 }
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [.{ name: "out", of: .Pointer(byte.clone()) }, .{ name: "source", of: .Pointer(.Volatile(move byte)) }],
+                })
+                let out = if memory { source + 8 } else { 0x4000u64 }
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), at, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 8
+                    for i in 0u64..4 { world.store(out + 8 * i, 8, std.u64.MAX) }
+                    if memory { for i in 0u64..2 { world.store(source + 8 * i, 8, b[i]) } }
+                    let inputs = x86_vector_fixture_inputs(f, d.convention, [out, source - 8], registers)
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                    for i in 0u64..4 { assert world.load(out + 8 * i, 8) == (if i < words { expected[i] } else { 0u64 }) }
+                    let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(at)]
+                    assert !world.trace_overflow
+                    if memory {
+                        assert reads.len() == 1 && reads[0].address == source && reads[0].width == 16 && reads[0].access == .Volatile
+                        assert reads[0].value == gutted.ir.Word { low: b[0], high: b[1] }
+                        assert world.trace.len() > 1 && world.trace[0] == reads[0] && world.trace[1].op == .Store
+                    } else { assert reads.is_empty() }
+                }
+            }
+        }
+    }
+}
+
+test "x86 VPANDN renders a complemented mask and bitwise AND" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let word = gutted.model.Type.Integer { signed: false, size: 8 }
+        let program = wide_x86_fragment([
+            0x66, 0x48, 0x0f, 0x6e, 0xc7,        // movq xmm0,rdi
+            0x66, 0x48, 0x0f, 0x6e, 0xce,        // movq xmm1,rsi
+            0xc5, 0xf9, 0xdf, 0xc1,              // vpandn xmm0,xmm0,xmm1
+            0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,  // movq rax,xmm0 and ret
+        ], .{
+            result: word.clone(),
+            parameters: [.{ name: "mask", of: word.clone() }, .{ name: "value", of: move word }],
+        })
+        let got = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert got.troubles.is_empty() && got.text.text.contains("~mask") && got.text.text.contains(" & ")
+    }
+}
