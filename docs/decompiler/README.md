@@ -105,6 +105,14 @@ To save the names the decompiler gave ordinary locals, call [`review_recovered_l
 
 To find all the matches for a rename first, use [`begin_project_local_renames`](../../core/requests/project_local_rename.blood) and read each page with `next_project_local_renames`. Pass the reviewed slots in page order to `rename_project_locals`. An unresolved function, an incomplete scan or a collision prevents the edit. To withdraw one author's local names in one function while keeping its types, use [`review_local_name_reset`](../../core/requests/local_name_reset.blood) and `reset_local_names`.
 
+### Reopen a saved result
+
+Run `gut decompile gcd` again to reuse its C and instruction links. The [host](../../host/stored_pseudocode_tests.blood) keeps up to 64 complete results in its private session cache for this build. The 4 MiB budget counts text and an allowance for each link. Older insertions leave first. Nothing is added to the project directory or edit history.
+
+The entire request must match, including the spelling of the function name or address and all formatting options. Gutted checks input bytes, analysis facts, symbols, library files and both edit journals before reuse. An old or damaged session falls back to fresh analysis. A refusal, a cancelled render, or a result with warnings stays out of the cache.
+
+Call [`Session.stored_pseudocode`](../../core/requests/stored_pseudocode.blood) to look up an exact request without rendering on a miss. Use `Session.clear_stored_pseudocode()` to drop all saved results. A host that embeds Gutted can persist this change by packing the session again.
+
 For repeated requests, construct a [`CRenderCache`](../../core/decompile/render_cache.blood) with one decompiler and target layout. Call `render` with a program and function address. A complete result reports whether it came from the cache and whether the cache retained it. The default limits are 32 functions and 4 MiB, including a copy of the input bytes. A full cache still returns fresh results without retaining them. A project revision or a change to the input bytes invalidates cached output. Call `clear` to release all entries. Incomplete results and refusals stay out of the cache.
 
 Use [`preload`](../../core/decompile/cache_preload.blood) to fill the cache without exporting source. It visits 20 visible function starts by default and accepts a page size from 1 to 128. Pass `more` as `after` for the next page. Check each row to see which entries fit. If a page is cancelled, retry it to reuse completed entries. Use `cached` to read a retained result without running the decompiler on a miss.
@@ -1005,9 +1013,11 @@ Use `gut export c` to write the project's functions in address order. To choose 
 gut export c gcd classify > selected.c
 gut export c main --callees > from-main.c
 gut export c --bookmark-group review --globals > review.c
-gut export c > program.c
+gut export c --jobs 4 > program.c
 gut --json export c --limit 50 > page.json
 ```
+
+Use `--jobs 4` to recover up to four functions at once. C export accepts 1 to 16 jobs and defaults to one. Each page keeps the same function order, cursor, links and global declarations regardless of which worker finishes first. On 32-bit Windows, adjacent functions can use different calling conventions. Gutted starts a new group when the convention changes.
 
 Use `--bookmark-group review` to select functions whose **entry** has a bookmark in the exact group `review`. Interior bookmarks do not count. The filter applies before paging, so `--limit` counts matching functions. With `--callees`, traversal stops at an unmatched callee.
 

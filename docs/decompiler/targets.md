@@ -8,7 +8,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 92 | 121 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 93 | 126 |
 | [x86-64 instructions](#x86-64-instructions) | 21 | 31 |
 | [Linux x86-64](#linux-x86-64) | 27 | 31 |
 | [Windows x64](#windows-x64) | 12 | 25 |
@@ -18,7 +18,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Linux ARM64](#linux-arm64) | 14 | 21 |
 | [Windows ARM64](#windows-arm64) | 7 | 19 |
 | [Linux i386](#linux-i386) | 14 | 29 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 5 | 17 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 6 | 17 |
 | [Linux ARM32](#linux-arm32) | 13 | 40 |
 
 ## Shared analysis and rendering
@@ -328,6 +328,16 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [program-slices](features.tsv#L280) | **Refused** [Rejects stale or over-budget instruction hits](../../core/decompile/source_slice_instruction_matches_tests.blood#L49) | Ignores unrelated tokens |
 | [array-access](features.tsv#L130) | [Keeps the unsigned volatile element type of a shared scaled address](../../core/decompile/indexed_scalar_pointer_inference_tests.blood#L39) | Direct matching element loads |
 | [array-access](features.tsv#L130) | **Refused** [Rejects wrapping address arithmetic and mismatched uses](../../core/decompile/indexed_scalar_pointer_inference_tests.blood#L76) | Requires complete pointer bits |
+| [stored-results](features.tsv#L303) | [Distinguishes unchanged facts from replacements during replay](../../core/model/program_change_tests.blood#L3) | Treats forgotten history as a change |
+| [parallel-decompile](features.tsv#L301) | [Preserves call order and linked UTF-8 output at one, three and sixteen jobs](../../core/requests/parallel_export_tests.blood#L3) | C export with named arguments and callees |
+| [parallel-decompile](features.tsv#L301) | [Keeps individual warnings and refusals in place alongside recovered C](../../core/requests/parallel_export_tests.blood#L28) | Also checks duplicate choices and page cursors |
+| [parallel-decompile](features.tsv#L301) | **Refused** [Rejects invalid job counts and other export kinds before rendering](../../core/requests/parallel_export_tests.blood#L49) | Checks shared global declarations and cancellation followed by a retry |
+| [stored-results](features.tsv#L303) | **Refused** [Drops a stored comment when restoring the journals changes the visible facts](../../core/requests/stored_pseudocode_restore_tests.blood#L3) | Identical journal bytes alone do not guarantee reuse |
+| [stored-results](features.tsv#L303) | [Reopens exact requests with distinct styles and byte links and clears both together](../../core/requests/stored_pseudocode_tests.blood#L3) | Up to 64 clean decompilations per packed session |
+| [stored-results](features.tsv#L303) | **Refused** [Discards stale C after input changes, user or assistant edits and undo](../../core/requests/stored_pseudocode_tests.blood#L37) | Includes changes without a new program version |
+| [cancel](features.tsv#L308) | **Refused** [Refuses interrupted requests and leaves unfinished results out of storage](../../core/requests/stored_pseudocode_tests.blood#L68) | Checks ordinary rendering, explicit extents and cache hits |
+| [stored-results](features.tsv#L303) | [Evicts older insertions when text and links fill the budget](../../core/requests/stored_pseudocode_tests.blood#L103) | Four MiB including per-span allowances |
+| [stored-results](features.tsv#L303) | **Refused** [Rejects damaged and obsolete sessions and invalid UTF-8 link boundaries](../../core/requests/stored_pseudocode_tests.blood#L129) | The original project remains readable |
 
 ## x86-64 instructions
 
@@ -1024,6 +1034,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [detect-convention](features.tsv#L170) | **Refused** [Rejects a caller declaration requiring contradictory stack cleanup](../../core/requests/windows_i386_cleanup_caller_prototype_tests.blood#L37) | Does not change the stored declaration |
 | [parameter-recovery](features.tsv#L150) | [Recognizes and executes a zero-argument local stdcall wrapper](../../core/requests/windows_i386_stdcall_zero_call_tests.blood#L21) | Verified Windows i386 call |
 | [detect-convention](features.tsv#L170) | **Refused** [Rejects a zero-argument wrapper with conflicting cleanup or declarations](../../core/requests/windows_i386_stdcall_zero_call_tests.blood#L52) | Requires an exact local callee |
+| [parallel-decompile](features.tsv#L301) | [Switches calling conventions across ordered groups of PE32 functions](../../core/requests/parallel_export_pe32_tests.blood#L3) | Checks caller and callee cleanup in both orders |
 
 ## Linux ARM32
 
