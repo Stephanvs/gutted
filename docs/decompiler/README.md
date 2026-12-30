@@ -34,6 +34,26 @@ On [Windows x64](../../tools/decompile_win64_stack_payload_names_tests.blood), t
 
 Some functions save `RBP` and align `RSP` to a wider boundary. On [Windows x64](../../tools/decompile_win64_realigned_input_tests.blood) and [Intel macOS](../../tools/decompile_intel_realigned_incoming_tests.blood), Gutted can still recover incoming arguments through the saved frame pointer. If a spill can overwrite an argument at any valid entry alignment, the read stays in memory. A [Windows x64 home slot](../../tools/decompile_win64_realigned_home_tests.blood) can supply a value after control flow rejoins when one exact store reaches the load along every path.
 
+### Inspect and edit a reconstruction in Blood
+
+When a pointer parameter refers to a named structure with a gap, [`Decompiler.fill_structure_action`](../../core/decompile/fill_structure.blood) can propose an unsigned field for that space. Supply the parameter index, byte offset, width and name. The decompiler checks the existing layout and returns the address of an instruction that reads or writes exactly those bytes. Call `action_if_current` just before recording the edit. If the project has changed, request a new proposal.
+
+A retained render supports two reversible edits. Select one pointer read with [`select_pointer_cast`](../../core/decompile/source_pointer_cast.blood) and give `set_pointer_cast` a compatible pointer type, or `.None` to remove it. Select a reassignment with [`select_variable_split`](../../core/decompile/source_split_variable.blood) and call `set_variable_split` with `true` to give the later value a separate name. This requires a unique definition followed by straight-line uses. After an edit, select the new definition and pass `false` to join the values again. Both edits affect only the current presentation.
+
+For a private stack local in a single returning block, [`stack_lifetimes`](../../core/decompile/source_stack_lifetimes.blood) reports the instruction that wrote each value, its last read and the write that replaced it. A write with no read still appears. An overlapping access or an escaped address can make the answer unavailable.
+
+Two optional [style settings](../../core/decompile/style.blood) affect readability. `short_call_names` prints the last component of a qualified direct call when it is unambiguous. `packed_variables` gives the two independent unsigned halves of one parameter their own names. Both default to `false`.
+
+To see why code disappeared, use [`Decompiler.pseudocode_with_unreachable`](../../core/decompile/shape/unreachable_code.blood). Its optional snapshot shows the first proved branch removals, the blocks they cut off and the original effects in those blocks. Use the snapshot's own listing to look up its block and value numbers. The C output still describes only reachable behavior.
+
+For an indirect call, [`assume_indirect_target`](../../core/decompile/assumed_indirect_target.blood) annotates a checked System V x64 register call with a target you supply. It leaves the actual call indirect. On Windows x64, [`member_call_target`](../../core/decompile/windows_x64_member_call_targets.blood) can instead report evidence for a callback read from an initialized, read-only record field.
+
+### Review functions in batches
+
+[`Session.prototype_proposals`](../../core/requests/prototype_proposals.blood) lists up to 100 functions per page in address order. Each row gives the stored declaration with its strength, an inferred signature to review, or a reason inference failed. Pass the page's `more` value as `after` to continue. Reviewing these rows leaves the project unchanged.
+
+For repeated requests, construct a [`CRenderCache`](../../core/decompile/render_cache.blood) with one decompiler and target layout. Call `render` with a program and function address. A complete result reports whether it came from the cache and whether the cache retained it. The default limits are 32 functions and 4 MiB, including a copy of the input bytes. A full cache still returns fresh results without retaining them. A project revision or a change to the input bytes invalidates cached output. Call `clear` to release all entries. Incomplete results and refusals stay out of the cache.
+
 ### ARM64 on Windows, Linux and Apple Silicon
 
 In the [Windows ARM64 example](../../samples/bin/windows-aarch64/control_flow-O2.exe), run `gut decompile 0x14000118c --entry` to see the loop in `gcd`. The [stage comparison](../../tools/decompile_check_tests.blood) checks this function and seven others against the original instructions.
