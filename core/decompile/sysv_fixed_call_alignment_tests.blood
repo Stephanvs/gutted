@@ -1,0 +1,163 @@
+namespace gutted.decompile
+
+priv const SYSV_FIXED_FRAME_CALL: u64 = SYSV_QWORD_ENTRY + 25
+priv const SYSV_FIXED_FRAME_TARGET: u64 = SYSV_QWORD_ENTRY + 0x50
+priv const SYSV_FIXED_FRAME_SPILL: u64 = 0x7654_3210_ffff_8123
+priv const SYSV_FIXED_FRAME_PAD: u64 = 0xa5a5_a5a5_5566_7788
+priv const SYSV_FIXED_FRAME_KEEP: u64 = 0x1020_3040_5060_7080
+priv const SYSV_FIXED_FRAME_WIDTHS: [u8; 8] = [8, 8, 8, 8, 8, 8, 8, 4]
+
+@derive(Copy, Eq)
+priv enum SysvFixedCallFrame { Fixed, Variable, Escaped }
+
+priv fn sysv_fixed_frame_program(form: SysvFixedCallFrame) -> gutted.model.Program {
+    let code: Vec<u8> = [
+        0x41, 0x54, 0x49, 0x89, 0xe4,                    // push r12; mov r12,rsp
+        0x48, 0x83, 0xec, 0x18,                          // sub rsp,24
+        0x48, 0x83, 0xe4, if form == .Variable { 0xe0u8 } else { 0xf0 },
+        0x41, 0x0f, 0xbf, 0x44, 0x24, 0x10,             // movsx eax,word [r12+16]
+        0x89, 0x04, 0x24,                                // mov [rsp],eax
+    ]
+    if form == .Escaped { code.append_copy([0x49u8, 0x89, 0xe1]) } // mov r9,rsp
+    else { code.append_copy([0x90u8, 0x90, 0x90]) }
+    code.append_copy([
+        0xe8u8, 0x32, 0, 0, 0,                          // call check_slice
+        0x48, 0x83, 0xf0, 0x55,                         // xor rax,0x55
+        0x4c, 0x89, 0xe4, 0x41, 0x5c, 0xc3,             // mov rsp,r12; pop r12; ret
+    ])
+    code.resize_u8(SYSV_FIXED_FRAME_TARGET - SYSV_QWORD_ENTRY, 0x90)
+    code.append_copy([0x48u8, 0x63, 0x44, 0x24, 8, 0x48, 0x31, 0xd0, 0xc3]) // movsxd rax,[rsp+8]; xor rax,rdx; ret
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    let entry = at(SYSV_QWORD_ENTRY)
+    let worker = at(SYSV_FIXED_FRAME_TARGET)
+    let known = sysv_stack_sign_signature()
+    if form == .Escaped { known.parameters[6].of = .Pointer(.Void) }
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: ".text", size, file_size: size, file_offset: 0, access: .{ execute: true } } },
+        .Function(entry), .Function(worker),
+        .Name { at: worker, name: .{ text: "check_slice", role: .Function } },
+        .Prototype { at: worker, prototype: move known },
+    ])
+    move program
+}
+
+priv fn sysv_fixed_frame_native(
+    p: gutted.processors.Processor, code: [u8], form: SysvFixedCallFrame, sp: u64,
+) -> (Vec<u64>, u64) fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let r12 = p.register_named("R12") ?? fail NotFound {}
+    let saved = gutted.pcode.Varnode { space, offset: sp, size: 8 }
+    let mask: u64 = if form == .Variable { 31 } else { 15 }
+    let outgoing = (sp - 32) & ~mask
+    let slot = gutted.pcode.Varnode { offset: outgoing, ..saved }
+    let registers = [p.register_named(name) ?? fail NotFound {} for name in SYSV_QWORD_REGS]
+    let inputs = sysv_qword_registers()
+    machine.state.write(.{ space, offset: SYSV_QWORD_ENTRY, size: code.len().to_u32() }, code)?
+    machine.state.set(rsp, sp)?
+    machine.state.set(r12, SYSV_FIXED_FRAME_KEEP)?
+    machine.state.set(saved, SYSV_QWORD_EXIT)?
+    machine.state.set(slot, SYSV_FIXED_FRAME_PAD)?
+    machine.state.set(.{ offset: sp + 8, ..saved }, SYSV_FIXED_FRAME_SPILL)?
+    for i in 0..registers.len() { machine.state.set(registers[i], inputs[i])? }
+    machine.jump(p, SYSV_QWORD_ENTRY)
+    machine.finish_at(SYSV_FIXED_FRAME_TARGET)
+    assert machine.run(p, 32) == .Finished && machine.state.get(rsp) == .Some(outgoing - 8)
+    assert machine.state.get(.{ offset: outgoing - 8, ..saved }) == .Some(SYSV_FIXED_FRAME_CALL + 5)
+    let args = [machine.state.get(reg) ?? fail NotFound {} for reg in registers]
+    if form == .Escaped { inputs[6] = outgoing }
+    assert args == inputs
+    let word = machine.state.get(slot) ?? fail NotFound {}
+    assert word == 0xa5a5_a5a5_ffff_8123
+    args.push(word & 0xffff_ffff)
+    machine.finish_at(SYSV_QWORD_EXIT)
+    assert machine.run(p, 32) == .Finished && machine.state.get(rsp) == .Some(sp + 8)
+    assert machine.state.get(r12) == .Some(SYSV_FIXED_FRAME_KEEP)
+    let answer = 0xffff_ffff_ffff_8123u64 ^ inputs[3]
+    assert machine.state.get(p.register_named("RAX") ?? fail NotFound {}) == .Some(answer ^ 0x55)
+    (move args, answer)
+}
+
+priv fn check_sysv_fixed_frame(d: Decompiler, form: SysvFixedCallFrame)
+    fails { NotFound, gutted.emulate.MemoryFull, SourceSelectionError } {
+    let program = sysv_fixed_frame_program(form)
+    let registers = [(d.processor.register_named(name) ?? fail NotFound {}).offset for name in SYSV_QWORD_REGS]
+    let r12 = (d.processor.register_named("R12") ?? fail NotFound {}).offset
+    let lanes = sysv_qword_registers()
+    for stage in [IrStage.Lift, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), SYSV_QWORD_ENTRY, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+        let call = mixed_call_effect(f, SYSV_FIXED_FRAME_CALL)?
+        assert [f.width(arg) for arg in f.args(call)] == SYSV_FIXED_FRAME_WIDTHS.to_vec()
+        if stage == .Optimized {
+            assert recover_float_inputs(mut gutted.model.Lens.new(program), f, d.convention).is_some() == (form == .Fixed)
+        }
+        for sp in [0x8008u64, 0x8018] {
+            let (observed, answer) = sysv_fixed_frame_native(d.processor, program.file, form, sp)?
+            let inputs = [match input {
+                .StackPointer => sp,
+                .Stack(8) => SYSV_FIXED_FRAME_SPILL,
+                .Register(reg) if reg == r12 => SYSV_FIXED_FRAME_KEEP,
+                .Register(reg) => if registers.find_index({ lane => lane == reg }) is .Some(i) { lanes[i] } else { 0u64 },
+                _ => 0u64,
+            } for input in f.inputs]
+            let mask: u64 = if form == .Variable { 31 } else { 15 }
+            let outgoing = (sp - 32) & ~mask
+            let world = gutted.ir.World.new()
+            world.counted.insert(SYSV_FIXED_FRAME_TARGET, SYSV_FIXED_FRAME_WIDTHS.to_vec())
+            world.store(sp, 8, SYSV_QWORD_EXIT)
+            world.store(sp + 8, 8, SYSV_FIXED_FRAME_SPILL)
+            world.store(outgoing, 8, SYSV_FIXED_FRAME_PAD)
+            world.trace_limit = 16
+            let result = f.run(inputs, mut world, 32)
+            assert world.calls.len() == 1 && world.calls[0].target == SYSV_FIXED_FRAME_TARGET && world.calls[0].arguments == observed
+            assert result == .Returned(.Some(world.calls[0].answer ^ 0x55))
+            assert world.load(sp + 8, 8) == SYSV_FIXED_FRAME_SPILL && !world.trace_overflow
+            let retained = stage == .Lift || form != .Fixed
+            assert world.trace.any({ event => event.op == .Store && event.address == outgoing && event.width == 4 }) == retained
+            let reference = gutted.ir.World.new()
+            reference.seed = (answer ^ (answer >> 29) ^ (answer >> 58)).wrapping_sub(SYSV_FIXED_FRAME_TARGET)
+            reference.store(sp, 8, SYSV_QWORD_EXIT)
+            reference.store(sp + 8, 8, SYSV_FIXED_FRAME_SPILL)
+            reference.store(outgoing, 8, SYSV_FIXED_FRAME_PAD)
+            assert f.run(inputs, mut reference, 32) == .Returned(.Some(answer ^ 0x55))
+        }
+    }
+    if form != .Fixed { return }
+    let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), SYSV_QWORD_ENTRY) else { fail NotFound {} }
+    let known = view.presentation.tree.recovered_prototype().ok() ?? fail NotFound {}
+    assert warnings.is_empty() && known.parameters.len() == 8 && known.parameters[2].of == .Float(8)
+    assert known.parameters[7].of == .Integer { signed: true, size: 2 }
+    let selected = view.select_call(at(SYSV_FIXED_FRAME_CALL)) ?? fail NotFound {}
+    assert view.call_site(selected)? == .Some(SourceCallSite {
+        key: call_type_key(SYSV_QWORD_ENTRY, SYSV_FIXED_FRAME_CALL), target: at(SYSV_FIXED_FRAME_TARGET),
+    })
+}
+
+test "System V mixed direct call recovers a signed stack input through fixed frame rounding" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let spec = std.sys.Fs.read("library/Processors/x86/data/languages/x86-64-gcc.cspec")?
+        for darwin in [false, true] {
+            let abi = sysv_format_choice_abi(p, spec, darwin)?
+            let d = Decompiler.for_convention(p, abi)?
+            check_sysv_fixed_frame(d, .Fixed)?
+        }
+    }
+}
+
+test "System V mixed direct call retains variable rounding and escaped frame storage" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let spec = std.sys.Fs.read("library/Processors/x86/data/languages/x86-64-gcc.cspec")?
+        for darwin in [false, true] {
+            let abi = sysv_format_choice_abi(p, spec, darwin)?
+            let d = Decompiler.for_convention(p, abi)?
+            check_sysv_fixed_frame(d, .Variable)?
+            check_sysv_fixed_frame(d, .Escaped)?
+        }
+    }
+}

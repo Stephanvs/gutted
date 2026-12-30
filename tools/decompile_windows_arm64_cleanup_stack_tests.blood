@@ -1,0 +1,200 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum WindowsStackCleanup { Integer, Floating, Padding, WrongRestore, WeakCleanup }
+
+priv const WINDOWS_STACK_CLEANUP_WORKER: u64 = WINDOWS_SAVED_ENTRY + 20
+priv const WINDOWS_STACK_CLEANUP_HELPER: u64 = WINDOWS_SAVED_ENTRY + 28
+priv const WINDOWS_STACK_CLEANUP_INPUT: u64 = 0x8000_0000_7fc0_1234
+
+priv fn windows_stack_cleanup_code(form: WindowsStackCleanup) -> Vec<u8> {
+    let incoming: u8 = if form == .Integer { 0x1b } else if form == .Padding { 0x37 } else { 0x33 }
+    let access: u8 = if form == .Integer { 0xf9 } else { 0xb9 }
+    let code: Vec<u8> = [
+        0xff, 0xc3, 0x00, 0xd1, // sub sp, sp, #48
+        0xfd, 0x7b, 0x02, 0xa9, // stp x29, x30, [sp, #32]
+        0xfd, 0x83, 0x00, 0x91, // add x29, sp, #32
+        0xe9, incoming, 0x40, access, // ldr x9/w9, [sp, #48 or #52]
+        0xe9, 0x03, 0x00, access, // str x9/w9, [sp]
+        0x0b, 0x00, 0x00, 0x94, // bl worker
+        0xe0, 0x0b, 0x00, 0xf9, // str x0, [sp, #16]
+        0x11, 0x00, 0x00, 0x94, // bl cleanup
+        0xe0, 0x0b, 0x40, 0xf9, // ldr x0, [sp, #16]
+        if form == .WrongRestore { 0xfc } else { 0xfd }, 0x7b, 0x42, 0xa9, // ldp x28 or x29, x30, [sp, #32]
+        0xff, 0xc3, 0x00, 0x91, // add sp, sp, #48
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ]
+    code.resize_u8(WINDOWS_SAVED_WORKER - WINDOWS_SAVED_ENTRY, 0)
+    let worker: Vec<u8> = [
+        0x01, 0x00, 0x66, 0x9e, // fmov x1, d0
+        0xe9, 0x03, 0x40, access, // ldr x9/w9, [sp]
+        0x00, 0x00, 0x01, 0xca, // eor x0, x0, x1
+        0x00, 0x00, 0x09, 0xca, // eor x0, x0, x9
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ]
+    code.append_copy(worker)
+    code.resize_u8(WINDOWS_SAVED_SETUP - WINDOWS_SAVED_ENTRY, 0)
+    let original = windows_saved_forwarder_code(.Exact)
+    for byte in original[WINDOWS_SAVED_SETUP - WINDOWS_SAVED_ENTRY..] { code.push(byte) }
+    move code
+}
+
+priv fn windows_stack_cleanup_machine(
+    p: gutted.processors.Processor, code: [u8], form: WindowsStackCleanup, registers: [(str, u64)],
+) -> (Vec<u64>, u64) fails { NotFound, gutted.emulate.MemoryFull } {
+    let emu = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let frame = WINDOWS_SAVED_SP - 48
+    emu.state.write(.{ space, offset: WINDOWS_SAVED_ENTRY, size: code.len().to_u32() }, code)?
+    emu.state.set(.{ space, offset: WINDOWS_SAVED_SP, size: 8 }, WINDOWS_STACK_CLEANUP_INPUT)?
+    emu.state.set(.{ space, offset: frame, size: 8 }, 0xdeca_fbad_8877_6655)?
+    for (reg, value) in [(sp, WINDOWS_SAVED_SP), (fp, WINDOWS_FRAME_SPILL_FP), (link, WINDOWS_SAVED_EXIT)] { emu.state.set(reg, value)? }
+    for (name, bits) in registers { emu.state.set(p.register_named(name) ?? fail NotFound {}, bits)? }
+    emu.jump(p, WINDOWS_SAVED_ENTRY)
+    emu.finish_at(WINDOWS_SAVED_WORKER)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(WINDOWS_STACK_CLEANUP_WORKER + 4)
+    assert emu.state.get(sp) == .Some(frame) && emu.state.get(fp) == .Some(frame + 32)
+    let args: Vec<u64> = []
+    for (name, expected) in registers {
+        let bits = emu.state.get(p.register_named(name) ?? fail NotFound {}) ?? fail NotFound {}
+        assert bits == expected
+        args.push(bits)
+    }
+    let payload = if form == .Integer { WINDOWS_STACK_CLEANUP_INPUT }
+        else if form == .Padding { WINDOWS_STACK_CLEANUP_INPUT >> 32 } else { WINDOWS_STACK_CLEANUP_INPUT & 0xffff_ffff }
+    let stored = if form == .Integer { payload } else { 0xdeca_fbad_0000_0000 | payload }
+    assert emu.state.get(.{ space, offset: frame, size: 8 }) == .Some(stored)
+    args.push(payload)
+    let expected = args[0] ^ args[1] ^ payload
+    emu.finish_at(WINDOWS_SAVED_SETUP)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(WINDOWS_STACK_CLEANUP_HELPER + 4)
+    assert emu.state.get(.{ space, offset: frame + 16, size: 8 }) == .Some(expected)
+    emu.finish_at(WINDOWS_STACK_CLEANUP_HELPER + 4)
+    assert emu.run(p, 32) == .Finished && emu.state.get(x0) == .Some(42) && emu.state.get(d0) == .Some(0)
+    emu.finish_at(WINDOWS_SAVED_EXIT)
+    assert emu.run(p, 32) == .Finished && emu.state.get(sp) == .Some(WINDOWS_SAVED_SP)
+    assert emu.state.get(link) == .Some(WINDOWS_SAVED_EXIT)
+    assert emu.state.get(fp) == .Some(if form == .WrongRestore { frame + 32 } else { WINDOWS_FRAME_SPILL_FP })
+    let result = emu.state.get(x0) ?? fail NotFound {}
+    assert result == expected
+    (move args, result)
+}
+
+priv fn check_windows_stack_cleanup(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, form: WindowsStackCleanup,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    assert d.convention.arm64 == .Some(.Windows) && d.convention.native_arm64_spec
+    let floating = form == .Floating
+    let accepts = form is .Integer | .Floating
+    let signature = gutted.model.Prototype { result: .Integer { signed: false, size: 8 }, parameters: [
+        .{ name: "sample", of: .Float(8) }, .{ name: "word", of: .Integer { signed: false, size: 8 } },
+    ] }
+    let registers: Vec<(str, u64)> = [("d0", 0x8000_0000_0000_0000), ("x0", 0x1234_5678_89ab_cdef)]
+    for i in 1u64..8 {
+        if floating {
+            signature.parameters.push(.{ name: "lane$i", of: .Float(8) })
+            registers.push(("d$i", 0x3ff0_0000_0000_0000 | i))
+        } else {
+            signature.parameters.push(.{ name: "word$i", of: .Integer { signed: false, size: 8 } })
+            registers.push(("x$i", 0xabcd_0000_0000_0000 | i))
+        }
+    }
+    let payload_width: u8 = if form == .Integer { 8 } else { 4 }
+    let payload_type: gutted.model.Type = if floating { .Float(payload_width) } else { .Integer { signed: false, size: payload_width } }
+    signature.parameters.push(.{ name: "spilled", of: move payload_type })
+    let code = windows_stack_cleanup_code(form)
+    let declaration: WindowsCleanupFrame = if form == .WeakCleanup { .WeakCleanup } else { .Exact }
+    let program = windows_cleanup_frame_program(code, declaration, signature.clone())?
+    let (observed, result) = windows_stack_cleanup_machine(p, code, form, registers)?
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY)
+    let expected = [parameter.of.clone() for parameter in signature.parameters]
+    assert source.text.text.contains("compute_cleanup_sample(") && source.text.text.contains("cleanup_sample();")
+    if accepts {
+        let recovered = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.troubles.is_empty() && recovered.result == signature.result
+        assert [parameter.of.clone() for parameter in recovered.parameters] == expected
+    } else if source.tree.recovered_prototype().ok() is .Some(recovered) {
+        assert [parameter.of.clone() for parameter in recovered.parameters] != expected
+    }
+    let places: Map<u64, u64> = Map.new()
+    for (name, bits) in registers { places.insert((p.register_named(name) ?? fail NotFound {}).offset, bits) }
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    places.insert(fp.offset, WINDOWS_FRAME_SPILL_FP)
+    places.insert(link.offset, WINDOWS_SAVED_EXIT)
+    let widths = Vec.filled(registers.len(), 8u8)
+    widths.push(payload_width)
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let issues: Vec<gutted.decompile.Trouble> = []
+        let wrapper = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY, mut issues, stage) ?? fail NotFound {}
+        let worker = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_WORKER, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && wrapper.faults().is_empty() && worker.faults().is_empty()
+        let call = register_call_instruction(wrapper, WINDOWS_STACK_CLEANUP_WORKER) ?? fail NotFound {}
+        let helper = register_call_instruction(wrapper, WINDOWS_STACK_CLEANUP_HELPER) ?? fail NotFound {}
+        let origin = wrapper.values[call.index].source_origin()
+        let helper_origin = wrapper.values[helper.index].source_origin()
+        assert wrapper.addresses(origin) == [WINDOWS_STACK_CLEANUP_WORKER]
+        assert wrapper.addresses(helper_origin) == [WINDOWS_STACK_CLEANUP_HELPER]
+        assert [wrapper.width(arg) for arg in wrapper.args(call)] == widths
+        if stage == .Optimized && accepts {
+            assert source.tree.expressions.any({ exp => exp.origin == origin &&
+                exp.form is .Call { at: .Some(target), .. } && target == WINDOWS_SAVED_WORKER })
+            assert source.tree.expressions.any({ exp => exp.origin == helper_origin &&
+                exp.form is .Call { at: .Some(target), .. } && target == WINDOWS_SAVED_SETUP })
+        }
+        let inputs = [match input {
+            .StackPointer => WINDOWS_SAVED_SP,
+            .Stack(0) => WINDOWS_STACK_CLEANUP_INPUT,
+            .Stack(offset) if offset == 4 => WINDOWS_STACK_CLEANUP_INPUT >> 32,
+            .Register(reg) => places.lookup(reg) ?? 0u64,
+            _ => 0u64,
+        } for input in wrapper.inputs]
+        let world = gutted.ir.World.new()
+        world.store(WINDOWS_SAVED_SP, 8, WINDOWS_STACK_CLEANUP_INPUT)
+        world.counted.insert(WINDOWS_SAVED_WORKER, widths.clone())
+        let outcome = wrapper.run(inputs, mut world, 32)
+        assert [item.target for item in world.calls] == [WINDOWS_SAVED_WORKER, WINDOWS_SAVED_SETUP]
+        assert world.calls[0].arguments == observed && outcome == .Returned(.Some(world.calls[0].answer))
+        let worker_inputs = [match input {
+            .StackPointer => WINDOWS_SAVED_SP,
+            .Stack(0) => observed[9],
+            .Register(reg) => places.lookup(reg) ?? 0u64,
+            _ => 0u64,
+        } for input in worker.inputs]
+        let worker_world = gutted.ir.World.new()
+        worker_world.store(WINDOWS_SAVED_SP, payload_width, observed[9])
+        assert worker.run(worker_inputs, mut worker_world, 16) == .Returned(.Some(result))
+    }
+}
+
+test "Windows ARM64 recovers mixed wrapper inputs when a stack scalar is copied before cleanup" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        for form in [WindowsStackCleanup.Integer, .Floating] { check_windows_stack_cleanup(p, d, form)? }
+    }
+}
+
+test "Windows ARM64 refuses mixed stack cleanup forwarding when the copy reads padding" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        check_windows_stack_cleanup(p, d, .Padding)?
+    }
+}
+
+test "Windows ARM64 refuses mixed stack cleanup forwarding without a matching restore and exact helper declaration" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        for form in [WindowsStackCleanup.WrongRestore, .WeakCleanup] { check_windows_stack_cleanup(p, d, form)? }
+    }
+}

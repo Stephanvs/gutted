@@ -1,0 +1,143 @@
+namespace gutted.decompile
+
+priv const WIN64_PROMOTED_STACK_SINGLE: u64 = 0x1122_3344_bfc0_0000
+priv const WIN64_PROMOTED_STACK_DOUBLE: u64 = 0xbff8_0000_0000_0000
+
+priv fn win64_promoted_stack_float_machine(p: gutted.processors.Processor, code: [u8], case: Win64XmmStackCopy) -> Vec<u64>
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let sp = WIN64_DIRECT_STACK_SP
+    let callee_sp = sp - if case is .HomeAlias { 32u64 } else { 64u64 }
+    e.state.write(.{ space, offset: WIN64_DIRECT_STACK_ENTRY, size: code.len().to_u32() }, code)?
+    for (name, bits) in [("RSP", sp), ("RCX", WIN64_DIRECT_STACK_GP), ("R8", WIN64_DIRECT_STACK_INTEGER),
+        ("XMM0_Qa", 0u64), ("XMM0_Qb", WIN64_DIRECT_STACK_CANARY), ("XMM1_Qa", WIN64_DIRECT_STACK_DOUBLE),
+        ("XMM1_Qb", WIN64_DIRECT_STACK_CANARY), ("XMM3_Qa", WIN64_DIRECT_STACK_SINGLE),
+        ("XMM3_Qb", WIN64_DIRECT_STACK_CANARY), ("XMM4_Qb", WIN64_DIRECT_STACK_CANARY)] {
+        e.state.set(p.register_named(name) ?? fail NotFound {}, bits)?
+    }
+    for (offset, bits) in [(0u64, WIN64_DIRECT_STACK_EXIT), (40, WIN64_DIRECT_STACK_VALUE), (48, WIN64_PROMOTED_STACK_SINGLE)] {
+        e.state.set(.{ space, offset: sp + offset, size: 8 }, bits)?
+    }
+    for offset in [8u64, 16, 24, 32] {
+        e.state.set(.{ space, offset: sp + offset, size: 8 }, WIN64_DIRECT_STACK_CANARY + offset)?
+        if callee_sp + offset < sp { e.state.set(.{ space, offset: callee_sp + offset, size: 8 }, WIN64_DIRECT_STACK_CANARY + offset)? }
+    }
+    if !(case is .HomeAlias) {
+        for offset in [40u64, 48] { e.state.set(.{ space, offset: callee_sp + offset, size: 8 }, WIN64_DIRECT_STACK_CANARY)? }
+    }
+    e.jump(p, WIN64_DIRECT_STACK_ENTRY)
+    e.finish_at(WIN64_DIRECT_STACK_TARGET)
+    assert e.run(p, 32) == .Finished && e.state.get(rsp) == .Some(callee_sp)
+    let arguments: Vec<u64> = []
+    for (name, size) in [("RCX", 4u32), ("XMM1_Qa", 8), ("R8", 8), ("XMM3_Qa", 4)] {
+        let lane = p.register_named(name) ?? fail NotFound {}
+        arguments.push(e.state.get(.{ size, ..lane }) ?? fail NotFound {})
+    }
+    arguments.push(e.state.get(.{ space, offset: callee_sp + 40, size: 2 }) ?? fail NotFound {})
+    arguments.push(e.state.get(.{ space, offset: callee_sp + 48, size: 8 }) ?? fail NotFound {})
+    e.finish_at(WIN64_DIRECT_STACK_EXIT)
+    assert e.run(p, 32) == .Finished && e.state.get(rsp) == .Some(sp + 8)
+    assert e.state.get(.{ space, offset: sp, size: 8 }) == .Some(WIN64_DIRECT_STACK_EXIT)
+    assert e.state.get(.{ space, offset: sp + 48, size: 8 }) == .Some(WIN64_PROMOTED_STACK_SINGLE)
+    assert e.state.get(p.register_named("XMM0_Qa") ?? fail NotFound {}) == .Some(arguments[5])
+    for offset in [8u64, 16, 24, 32] {
+        let canary = WIN64_DIRECT_STACK_CANARY + offset
+        let expected = if case is .HomeAlias && offset == 8 { (canary & ~0xffffu64) | 0xfedc }
+            else if case is .HomeAlias && offset == 16 { WIN64_PROMOTED_STACK_DOUBLE } else { canary }
+        assert e.state.get(.{ space, offset: sp + offset, size: 8 }) == .Some(expected)
+        if callee_sp + offset < sp { assert e.state.get(.{ space, offset: callee_sp + offset, size: 8 }) == .Some(canary) }
+    }
+    move arguments
+}
+
+priv fn check_win64_promoted_stack_float(d: Decompiler, p: gutted.processors.Processor, case: Win64XmmStackCopy)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let code = win64_xmm_stack_copy_bytes(case)
+    code[4] = 0xf3
+    code[6] = 0x5a // cvtss2sd xmm4,[rsp+frame+48] in place of movsd
+    let frame: Win64ContiguousWrapper = if case is .HomeAlias { .HomeAlias } else { .Pair }
+    let widths: Vec<u8> = [4, 8, 8, 4, 2, 8]
+    let machine = win64_promoted_stack_float_machine(p, code, case)?
+    let sixth = if case is .Clipped { WIN64_DIRECT_STACK_CANARY & 0xffff_ffff_0000_0000 } else { WIN64_PROMOTED_STACK_DOUBLE }
+    assert machine == [0xffff_ffd6u64, WIN64_DIRECT_STACK_DOUBLE, WIN64_DIRECT_STACK_INTEGER, 0x3fc0_0000, 0xfedc, sixth]
+    let program = win64_contiguous_wrapper_program(move code, frame)
+    let abi = d.convention
+    let recovered = case is .Complete
+    for stage in [IrStage.Lift, .Optimized] {
+        let troubles: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1 && !f.calls[0].is_jump
+        let index = f.values.find_index({ v => v.op == .Call && v.number == 0 }) ?? fail NotFound {}
+        let call = gutted.ir.ValueId { index: index.to_u32() }
+        assert [f.width(arg) for arg in f.args(call)] == widths
+        if stage == .Optimized {
+            let known = win64_contiguous_wrapper_signature(frame)
+            let bound = bind_call_type(abi, known, true).ok() ?? fail NotFound {}
+            let payloads = declared_stack_payloads(mut gutted.model.Lens.new(program), abi, known, bound)
+            let floating_widening: Set<i64> = Set.new()
+            let _ = floating_widening.insert(48)
+            assert win64_direct_stack_wrapper_frame(mut gutted.model.Lens.new(program), f, f.calls[0], payloads,
+                abi.popped.to_u8(), Map.new(), floating_widening) == recovered
+            assert win64_direct_stack_wrapper_inputs(mut gutted.model.Lens.new(program), f, abi).is_some() == recovered
+            if recovered {
+                let conversion = f.settled(f.arg(call, 5))
+                assert f.op(conversion) == .FloatFromFloat && f.width(f.arg(conversion, 0)) == 4
+                assert f.addresses(f.values[conversion.index].source_origin()).any({ at => at == WIN64_DIRECT_STACK_ENTRY + 4 })
+            }
+        }
+        let inputs = [match input {
+            .StackPointer => WIN64_DIRECT_STACK_SP,
+            .Stack(40) => WIN64_DIRECT_STACK_VALUE,
+            .Stack(48) => WIN64_PROMOTED_STACK_SINGLE,
+            .Stack(-16) => WIN64_DIRECT_STACK_CANARY,
+            .Stack(-12) => WIN64_DIRECT_STACK_CANARY >> 32,
+            .Register(offset) if offset == abi.arguments[0] => WIN64_DIRECT_STACK_GP,
+            .Register(offset) if offset == abi.float_arguments[1] => WIN64_DIRECT_STACK_DOUBLE,
+            .Register(offset) if offset == abi.arguments[2] => WIN64_DIRECT_STACK_INTEGER,
+            .Register(offset) if offset == abi.float_arguments[3] => WIN64_DIRECT_STACK_SINGLE,
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 16
+        world.counted.insert(WIN64_DIRECT_STACK_TARGET, widths.clone())
+        world.store(WIN64_DIRECT_STACK_SP, 8, WIN64_DIRECT_STACK_EXIT)
+        world.store(WIN64_DIRECT_STACK_SP + 40, 8, WIN64_DIRECT_STACK_VALUE)
+        world.store(WIN64_DIRECT_STACK_SP + 48, 8, WIN64_PROMOTED_STACK_SINGLE)
+        world.store(WIN64_DIRECT_STACK_SP - 16, 8, WIN64_DIRECT_STACK_CANARY)
+        let returned = f.run(inputs, mut world, 32)
+        assert world.calls.len() == 1 && world.calls[0].target == WIN64_DIRECT_STACK_TARGET && world.calls[0].arguments == machine
+        if recovered { assert f.float_result == .Some(8) && returned == .Returned(.Some(world.calls[0].answer)) }
+        if stage == .Lift {
+            let outgoing = if case is .HomeAlias { WIN64_DIRECT_STACK_SP + 16 } else { WIN64_DIRECT_STACK_SP - 16 }
+            let stored: u8 = if case is .Clipped { 4 } else { 8 }
+            assert world.trace.any({ event => event.op == .Load && event.address == WIN64_DIRECT_STACK_SP + 48 &&
+                event.width == 4 && event.instruction == .Some(WIN64_DIRECT_STACK_ENTRY + 4) })
+            assert world.trace.any({ event => event.op == .Store && event.address == outgoing && event.width == stored &&
+                event.instruction == .Some(WIN64_DIRECT_STACK_ENTRY + 10) })
+        }
+    }
+    if recovered {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY)
+        let known = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.text.text.contains("return count_with_base(") && known.result == .Float(8) && known.parameters.len() == 6
+        assert known.parameters[4].of == .Integer { signed: false, size: 2 } && known.parameters[5].of == .Float(4)
+    }
+}
+
+test "Windows x64 mixed direct wrappers recover a stack single widened beside a halfword" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        check_win64_promoted_stack_float(d, p, .Complete)?
+    }
+}
+
+test "Windows x64 widened floating stack arguments refuse clipped stores and caller home aliases" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64XmmStackCopy.Clipped, .HomeAlias] { check_win64_promoted_stack_float(d, p, case)? }
+    }
+}

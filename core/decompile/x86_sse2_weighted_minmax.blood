@@ -1,0 +1,111 @@
+namespace gutted.decompile
+
+/// A boolean lane factor is either the predicate itself or its zero extension.
+priv fn x86_sse2_weighted_flag(f: gutted.ir.Function, factor: gutted.ir.ValueId, width: u8) -> Option<gutted.ir.ValueId> {
+    if f.width(factor) != width { return .None }
+    if width == 1 { return .Some(factor) }
+    if f.op(factor) != .ZeroExtend || f.args(factor).len() != 1 { return .None }
+    let flag = f.arg(factor, 0)
+    if f.width(flag) != 1 { return .None }
+    .Some(flag)
+}
+
+/// Pick one source and the boolean that gates it, independent of multiply order.
+priv fn x86_sse2_weighted_term(
+    f: gutted.ir.Function, term: gutted.ir.ValueId, width: u8, comparison: gutted.ir.ValueId, invert: bool,
+) -> Option<(gutted.ir.ValueId, gutted.ir.ValueId)> {
+    if f.op(term) != .Mul || f.width(term) != width || f.args(term).len() != 2 { return .None }
+    for (factor, word) in [(f.arg(term, 0), f.arg(term, 1)), (f.arg(term, 1), f.arg(term, 0))] {
+        if f.width(word) != width { continue }
+        let flag = x86_sse2_weighted_flag(f, factor, width) ?? continue
+        if !invert {
+            if flag == comparison { return .Some((word, factor)) }
+            continue
+        }
+        if f.width(flag) != 1 || f.args(flag).len() != 2 { continue }
+        let left = f.arg(flag, 0)
+        let right = f.arg(flag, 1)
+        if f.op(flag) == .Eq && (left == comparison && f.constant(right) == .Some(0) ||
+            right == comparison && f.constant(left) == .Some(0)) { return .Some((word, factor)) }
+        // Simplification changes !(a < b) to b <= a without changing signedness.
+        let opposite: gutted.ir.Op = if f.op(comparison) == .Less { .LessEqual } else { .SignedLessEqual }
+        if f.op(flag) == opposite && sse2_same_lane(f, left, f.arg(comparison, 1)) &&
+            sse2_same_lane(f, right, f.arg(comparison, 0)) { return .Some((word, factor)) }
+    }
+    .None
+}
+
+/// A replacement call must not move or repeat an inlined effect in either argument.
+priv fn x86_sse2_weighted_argument_safe(e: Expresser, root: gutted.ir.ValueId) -> bool {
+    let pending: Vec<gutted.ir.ValueId> = [root]
+    let seen: Vec<gutted.ir.ValueId> = []
+    for _ in 0u64..64 {
+        let .Some(id) = pending.try_pop() else { break }
+        if seen.contains(id) { continue }
+        seen.push(id)
+        if e.plan.is_named[id.index] { continue }
+        if e.plan.f.values[id.index].has_effect() { return false }
+        for arg in e.plan.f.args(id) { pending.push(arg) }
+    }
+    pending.is_empty()
+}
+
+/// The decoder can extract the same lane for the predicate and its
+/// product with distinct truncations. Both must name the same SSA word
+/// and shift count, even when the source is a load.
+priv fn sse2_same_lane(f: gutted.ir.Function, a: gutted.ir.ValueId, b: gutted.ir.ValueId) -> bool {
+    if a == b { return true }
+    if f.width(a) != f.width(b) || f.op(a) != .Truncate || f.op(b) != .Truncate ||
+        f.args(a).len() != 1 || f.args(b).len() != 1 { return false }
+    let left = f.arg(a, 0)
+    let right = f.arg(b, 0)
+    if left == right { return true }
+    if f.width(left) != f.width(right) || f.op(left) != .Shr || f.op(right) != .Shr ||
+        f.args(left).len() != 2 || f.args(right).len() != 2 || f.arg(left, 0) != f.arg(right, 0) { return false }
+    let shift = f.constant(f.arg(left, 1)) ?? return false
+    shift < f.width(left).to_u64() * 8 && f.constant(f.arg(right, 1)) == .Some(shift)
+}
+
+/// The two complementary boolean products select exactly the compared lane values.
+priv fn x86_sse2_weighted_minmax(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let v = f.values[id.index]
+    if v.op != .Or || v.count != 2 || !(v.width is 1 | 2) { return .None }
+    for (yes_term, no_term) in [(f.arg(id, 0), f.arg(id, 1)), (f.arg(id, 1), f.arg(id, 0))] {
+        if f.op(yes_term) != .Mul || f.args(yes_term).len() != 2 { continue }
+        for factor in f.args(yes_term) {
+            let flag = x86_sse2_weighted_flag(f, factor, v.width) ?? continue
+            let relation = f.op(flag)
+            if !(relation is .Less | .SignedLess) || f.width(flag) != 1 || f.args(flag).len() != 2 { continue }
+            let (yes, yes_factor) = x86_sse2_weighted_term(f, yes_term, v.width, flag, false) ?? continue
+            let (no, no_factor) = x86_sse2_weighted_term(f, no_term, v.width, flag, true) ?? continue
+            let a = f.arg(flag, 0)
+            let b = f.arg(flag, 1)
+            if a == b || f.width(a) != v.width || f.width(b) != v.width { continue }
+            let minimum = if sse2_same_lane(f, yes, a) && sse2_same_lane(f, no, b) { true }
+                else if sse2_same_lane(f, yes, b) && sse2_same_lane(f, no, a) { false } else { continue }
+            if !e.scalar_slot(id, v.width, false) || !e.scalar_slot(a, v.width, false) || !e.scalar_slot(b, v.width, false) ||
+                !x86_sse2_weighted_argument_safe(e, a) || !x86_sse2_weighted_argument_safe(e, b) { continue }
+            let inverse = x86_sse2_weighted_flag(f, no_factor, v.width) ?? continue
+            let of = CType.integer(v.width, relation is .SignedLess)
+            let left = e.convert(e.read(a), of)
+            let right = e.convert(e.read(b), of)
+            // Avoid C integer promotions changing the builtin's lane type.
+            if !(e.tree.expressions[left.index].form is .Cast(_)) {
+                left = e.tree.express(.Cast(left), of, f.values[a.index].origin)
+            }
+            if !(e.tree.expressions[right.index].form is .Cast(_)) {
+                right = e.tree.express(.Cast(right), of, f.values[b.index].origin)
+            }
+            let name = if minimum { "__builtin_elementwise_min" } else { "__builtin_elementwise_max" }
+            let call = e.tree.express(.Call { name, at: .None, arguments: [left, right] }, of, v.origin)
+            e.projected_origins.push((call, [f.values[flag.index].origin, f.values[yes_term.index].origin, f.values[no_term.index].origin]))
+            e.projected_origins.push((call, [f.values[yes_factor.index].origin, f.values[no_factor.index].origin, f.values[inverse.index].origin]))
+            if yes != a && yes != b || no != a && no != b {
+                e.projected_origins.push((call, [f.values[yes.index].origin, f.values[no.index].origin, v.origin]))
+            }
+            return .Some(call)
+        }
+    }
+    .None
+}

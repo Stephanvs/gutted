@@ -1,0 +1,122 @@
+namespace gutted.decompile
+
+priv fn x86_sse2_weighted_fixture(
+    width: u8, signed: bool, maximum: bool, mismatch: u8,
+) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let a = f.input(.Register(0), width)
+    let b = f.input(.Register(1), width)
+    let relation: gutted.ir.Op = if mismatch == 2 { .Eq } else if signed { .SignedLess } else { .Less }
+    let flag = f.push(relation, 1, [a, b], 0, f.one_origin(68))
+    let zero = f.literal(1, 0, f.one_origin(69))
+    let inverse = if mismatch == 4 { f.push(.LessEqual, 1, [b, a], 0, f.one_origin(70)) }
+        else if mismatch == 5 { f.push(.SignedLessEqual, 1, [a, b], 0, f.one_origin(70)) }
+        else { f.push(.Eq, 1, [flag, zero], 0, f.one_origin(70)) }
+    let first = if width == 1 { flag } else { f.push(.ZeroExtend, width, [flag], 0, f.one_origin(71)) }
+    let second_flag = if mismatch == 3 { flag } else { inverse }
+    let second = if width == 1 { second_flag } else { f.push(.ZeroExtend, width, [second_flag], 0, f.one_origin(72)) }
+    let yes = if maximum { b } else { a }
+    let no = if maximum { a } else { b }
+    if mismatch == 1 { no = f.push(.Xor, width, [no, f.literal(width, 1, f.one_origin(73))], 0, f.one_origin(73)) }
+    let term1 = f.push(.Mul, width, [first, yes], 0, f.one_origin(74))
+    let term2 = f.push(.Mul, width, [second, no], 0, f.one_origin(75))
+    let result = f.push(.Or, width, [term1, term2], 0, f.one_origin(76))
+    (move f, result)
+}
+
+test "SSE2 complementary lane products render typed signed and unsigned extrema" {
+    for (width, a, b) in [(1u8, 0x80u64, 0x7fu64), (2u8, 0x8000u64, 0x7fffu64)] {
+        for signed in [false, true] {
+            for maximum in [false, true] {
+                let (f, result) = x86_sse2_weighted_fixture(width, signed, maximum, 0)
+                f.blocks.push(.{ end: .Return { value: .Some(result) } })
+                let expected = if signed == maximum { b } else { a }
+                let world = gutted.ir.World.new()
+                assert f.run([a, b], mut world, 1) == .Returned(.Some(expected))
+                let (source, id) = x86_sse2_weighted_fixture(width, signed, maximum, 0)
+                let text = integer_source(move source, id, width, [])
+                assert text.contains(if maximum { "__builtin_elementwise_max" } else { "__builtin_elementwise_min" })
+            }
+        }
+    }
+}
+
+test "SSE2 complementary lane proof refuses unmatched values and gates" {
+    for mismatch in [1u8, 2, 3, 4, 5] {
+        let (f, result) = x86_sse2_weighted_fixture(2, true, false, mismatch)
+        let text = integer_source(move f, result, 2, [])
+        assert !text.contains("__builtin_elementwise_min") && !text.contains("__builtin_elementwise_max")
+    }
+}
+
+test "SSE2 minimum keeps one aliased memory read and linked ordinary C" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let pointer = 0x8000u64
+        let cases: [([u8], u64, u64, bool); 2] = [
+            (b"\x66\x0f\xea\x06", 0x8000_8000_ffff_ffffu64, 0x8000_8000_ffff_ffffu64, true),
+            (b"\x66\x0f\xea\xc0", 0x8000_7fff_ffff_0001u64, 0x8000_7fff_0001_ffffu64, false),
+        ]
+        for (opcode, expected_low, expected_high, memory) in cases {
+            let program = x86_unsigned_pack_fixture(opcode, opcode)
+            for stage in [IrStage.Lift, .Optimized] {
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, stage) ?? fail NotFound {}
+                assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => 0x8000_7fff_ffff_0001u64, .Parameter(1) => pointer,
+                    .Parameter(2) => pointer, .Parameter(3) => 0x8000_7fff_0001_ffffu64,
+                    .Register(offset) if offset == d.convention.arguments[0] => 0x8000_7fff_ffff_0001u64,
+                    .Register(offset) if offset == d.convention.arguments[1] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[2] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[3] => 0x8000_7fff_0001_ffffu64,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(pointer, 8, 0x7fff_8000_0001_ffff)
+                world.store(pointer + 8, 8, 0x7fff_8000_ffff_0001)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected_low))
+                assert world.load(pointer, 8) == expected_low && world.load(pointer + 8, 8) == expected_high
+                assert !world.trace_overflow
+                let effects = [event for event in world.trace if event.address == pointer]
+                assert effects.len() == if memory { 2 } else { 1 }
+                if memory { assert effects[0].op is .Load && effects[0].width == 16 }
+                let written = effects[effects.len() - 1]
+                assert written.op is .Store && written.width == 16
+                if memory && stage is .Lift {
+                    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), d.convention, false, [], move f)
+                    let text = tree.write_c(source)
+                    assert text.text.contains("__builtin_elementwise_min") && !text.text.contains("(int16_t)(int16_t)")
+                    let origin = gutted.model.Address.new(X86_RIGHT_ENTRY + X86_UNSIGNED_PACK_PREFIX.len())
+                    assert !text.spans_for(origin).is_empty()
+                }
+            }
+            if memory {
+                let shown = d.pseudocode(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY)
+                assert shown.troubles.is_empty() && shown.text.text.contains("__builtin_elementwise_min")
+                assert !shown.text.text.contains("(int16_t)(int16_t)")
+            }
+        }
+    }
+}
+
+test "SSE2 complementary lane extrema retain effect order in source" {
+    let f = gutted.ir.Function.new(64)
+    f.calls.push(.{ target: .Some(80), instruction: 65, is_jump: false })
+    f.calls.push(.{ target: .Some(96), instruction: 66, is_jump: false })
+    let a = f.push(.Call, 2, [], 0, f.one_origin(65))
+    let b = f.push(.Call, 2, [], 1, f.one_origin(66))
+    let flag = f.push(.SignedLess, 1, [a, b], 0, f.one_origin(68))
+    let inverse = f.push(.Eq, 1, [flag, f.literal(1, 0, f.one_origin(69))], 0, f.one_origin(70))
+    let yes = f.push(.ZeroExtend, 2, [flag], 0, f.one_origin(71))
+    let no = f.push(.ZeroExtend, 2, [inverse], 0, f.one_origin(72))
+    let first = f.push(.Mul, 2, [yes, a], 0, f.one_origin(74))
+    let second = f.push(.Mul, 2, [no, b], 0, f.one_origin(75))
+    let result = f.push(.Or, 2, [first, second], 0, f.one_origin(76))
+    let text = integer_source(move f, result, 2, [a, b])
+    assert text.contains("__builtin_elementwise_min")
+    assert text.split("read_word()").len() == 2 && text.split("read_count()").len() == 2
+    assert text.find("read_word()")? < text.find("read_count()")? && text.find("read_count()")? < text.find("return ")?
+}

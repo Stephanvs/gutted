@@ -1440,6 +1440,7 @@ class Gutted(CliClient):
         keep_unused_divisions: bool = False,
         argument_names: bool = False,
         variable_locations: bool = False,
+        register_inputs: bool = False,
         suggest_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
@@ -1501,6 +1502,8 @@ class Gutted(CliClient):
             '    Label arguments at direct calls using the declared parameter names\n'
             'variable_locations\n'
             '    Annotate variables with their recovered storage locations\n'
+            'register_inputs\n'
+            '    Show possible extra register inputs in the prototype\n'
             'suggest_names\n'
             '    Suggest names for recovered variables\n'
             'indent\n'
@@ -1566,6 +1569,7 @@ class Gutted(CliClient):
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
                 ('variable_locations', 'bool', variable_locations),
+                ('register_inputs', 'bool', register_inputs),
                 ('suggest_names', 'bool', suggest_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),
@@ -2282,6 +2286,7 @@ class Gutted(CliClient):
         keep_unused_divisions: bool = False,
         argument_names: bool = False,
         variable_locations: bool = False,
+        register_inputs: bool = False,
         suggest_names: bool = False,
         indent: int | None = None,
         width: int | None = None,
@@ -2361,6 +2366,8 @@ class Gutted(CliClient):
             '    Label arguments at direct calls in C or HTML using the declared parameter names\n'
             'variable_locations\n'
             '    Annotate variables with their recovered storage locations in C or HTML\n'
+            'register_inputs\n'
+            '    Show possible extra register inputs in the prototype in C or HTML\n'
             'suggest_names\n'
             '    Suggest names for recovered variables in C or HTML\n'
             'indent\n'
@@ -2444,6 +2451,7 @@ class Gutted(CliClient):
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
                 ('variable_locations', 'bool', variable_locations),
+                ('register_inputs', 'bool', register_inputs),
                 ('suggest_names', 'bool', suggest_names),
                 ('indent', 'Option<u64>', indent),
                 ('width', 'Option<u64>', width),

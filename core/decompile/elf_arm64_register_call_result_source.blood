@@ -16,7 +16,7 @@ pub fn Decompiler.linux_arm64_register_call_result_source(
     let (symbol, symbol_slot) = linux_arm64_result_call_name(mut lens, entry)
     let (callee, callee_slot) = linux_arm64_result_call_name(mut lens, target)
     if symbol == callee || spelling == symbol || spelling == callee { return .None }
-    let consumer: Option<(str, gutted.model.Slot, gutted.model.Address)> = if proof.expression is .Consumer { .. } {
+    let consumer: Option<(str, gutted.model.Slot, gutted.model.Address)> = if proof.expression is .Consumer { .. } | .RecordConsumer {
         let address = gutted.model.Address.new(proof.f.calls[1].target?)
         let (name, slot) = linux_arm64_result_call_name(mut lens, address)
         if name == symbol || name == callee || name == spelling { return .None }
@@ -73,16 +73,19 @@ pub fn Decompiler.linux_arm64_register_call_result_source(
         text.write(right, .Name, .Some(arithmetic), .Some(.Type(proof.record)))
         text.plain(";\n")
     }
-    if proof.expression is .Consumer { first, second } && consumer is .Some((name, slot, instruction)) {
+    if consumer is .Some((name, slot, instruction)) {
         let at: Option<gutted.model.Address> = .Some(instruction)
         text.plain("    ")
         text.write("return", .Keyword, at, .None)
         text.plain(" ")
         text.write(name, .Name, at, .Some(slot))
-        text.plain("($local.")
-        text.write(first, .Name, at, .Some(.Type(proof.record)))
-        text.plain(", $local.")
-        text.write(second, .Name, at, .Some(.Type(proof.record)))
+        text.plain("(")
+        if proof.expression is .Consumer { first, second } {
+            text.plain("$local.")
+            text.write(first, .Name, at, .Some(.Type(proof.record)))
+            text.plain(", $local.")
+            text.write(second, .Name, at, .Some(.Type(proof.record)))
+        } else { text.write(local, .Name, at, .None) }
         text.plain(");\n")
     }
     text.plain("}\n")
@@ -102,6 +105,7 @@ priv enum LinuxArm64CallResultExpression {
     Forwarded { instruction: u64 }
     Arithmetic { left: str, right: str, subtract: bool, instruction: u64 }
     Consumer { first: str, second: str }
+    RecordConsumer
 }
 
 priv fn linux_arm64_result_call_proof(
@@ -150,16 +154,15 @@ priv fn linux_arm64_result_call_proof(
             let _ = linux_arm64_register_result_copy(p, abi, listing, listing.instructions[i], words[i])?
         }
     }
-    if has_consumer {
+    let consumer: Option<(u64, gutted.model.Prototype)> = if has_consumer {
         let target = linux_arm64_result_call_target(mut lens, p, listing, operation, address, length)?
         let (known, strength) = lens.prototype_declaration_at(gutted.model.Address.new(target))?
         if !authoritative_declaration(strength) || known.variadic ||
             !known.convention.trim().is_empty() && known.convention != abi.name ||
-            !(known.result is .Integer { signed: false, size: 8 }) || known.result != caller.result ||
-            known.parameters.len() != 2 || known.parameters.any({ item => !(item.of is .Integer { signed: false, size: 4 | 8 }) }) {
-            return .None
-        }
-    } else if !forwarded {
+            !(known.result is .Integer { signed: false, size: 8 }) || known.result != caller.result { return .None }
+        .Some((target, move known))
+    } else { .None }
+    if !has_consumer && !forwarded {
         let unshifted = (word & 0x7fe0_fc1f) is 0x0b00_0000 | 0x4b00_0000
         let extended_word = (word & 0xffe0_fc1f) is 0x8b20_4000 | 0xcb20_4000 // UXTW #0
         if !unshifted && !extended_word { return .None }
@@ -175,6 +178,25 @@ priv fn linux_arm64_result_call_proof(
     let .Registers { declaration, pieces, .. } = d.linux_arm64_c_result_storage(mut lens, destination)? else { return .None }
     if pieces.len() != 2 || pieces[0].register != p.register_named("x0")? ||
         pieces[1].register != p.register_named("x1")? { return .None }
+
+    let record_argument = false
+    if consumer is .Some((target, known)) {
+        if known.parameters.len() == 1 && known.parameters[0].of is .Named(id) {
+            if linux_arm64_c_record_tag(mut lens, id)? != declaration ||
+                pieces[0].size != 8 || pieces[1].size != 8 ||
+                !linux_arm64_forwardable_result(mut lens, declaration, 16)? { return .None }
+            // The first naturally aligned 16-byte integer record occupies X0 and X1.
+            let paired = known.clone()
+            paired.parameters[0].of = .Integer { signed: false, size: 16 }
+            let bound = bind_signature(abi, paired, .Callee).ok()?
+            if bound.arguments != [(gutted.ir.Input.Register(pieces[0].register.offset), 16u8)] ||
+                bound.high.lookup(0) != .Some(.Register(pieces[1].register.offset)) { return .None }
+            listing.call_type_targets.insert(operation.address, target)
+            listing.call_types.insert(operation.address, .{ bound: move bound, returns: .None, windows_split: false })
+            record_argument = true
+        } else if known.parameters.len() != 2 ||
+            known.parameters.any({ item => !(item.of is .Integer { signed: false, size: 4 | 8 }) }) { return .None }
+    }
 
     // The existing pair transport retains all bits, including unnamed bytes.
     // This local binding never becomes a project call-type edit.
@@ -213,13 +235,16 @@ priv fn linux_arm64_result_call_proof(
     } else if has_consumer {
         if returned != body.effects[2] || f.width(returned) != 8 { return .None }
         let args = f.args(returned)
-        if args.len() != 2 { return .None }
-        let first_width = f.width(args[0])
-        let second_width = f.width(args[1])
-        let left = linux_arm64_result_call_operand(f, args[0], call, first_width)?
-        let right = linux_arm64_result_call_operand(f, args[1], call, second_width)?
-        let (first, second) = linux_arm64_result_call_fields(mut lens, declaration, pieces, (left, first_width), (right, second_width))?
-        .Consumer { first: move first, second: move second }
+        if record_argument {
+            if args.len() != 1 || !linux_arm64_result_pair_forwarded(f, args[0], call) { return .None }
+            .RecordConsumer
+        } else {
+            if args.len() != 2 { return .None }
+            let left = linux_arm64_result_converted_operand(f, args[0], call, f.width(args[0]))?
+            let right = linux_arm64_result_converted_operand(f, args[1], call, f.width(args[1]))?
+            let (first, second) = linux_arm64_result_call_fields(mut lens, declaration, pieces, left, right)?
+            .Consumer { first: move first, second: move second }
+        }
     } else {
         let .Integer { size: width, .. } = caller.result else { return .None }
         linux_arm64_result_call_arithmetic(f, mut lens, operation.address, declaration, pieces, returned, call, width)?
@@ -250,15 +275,15 @@ priv fn linux_arm64_result_call_arithmetic(
     let arithmetic = if width == 4 && f.op(returned) == .ZeroExtend { f.arg(returned, 0) } else { returned }
     if f.width(arithmetic) != width || !(f.op(arithmetic) is .Add | .Sub) ||
         f.first_address(f.values[arithmetic.index].origin) != .Some(instruction) { return .None }
-    let lhs = linux_arm64_result_arithmetic_operand(f, f.arg(arithmetic, 0), call, width)?
-    let rhs = linux_arm64_result_arithmetic_operand(f, f.arg(arithmetic, 1), call, width)?
+    let lhs = linux_arm64_result_converted_operand(f, f.arg(arithmetic, 0), call, width)?
+    let rhs = linux_arm64_result_converted_operand(f, f.arg(arithmetic, 1), call, width)?
     // Two unsigned 32-bit fields would overflow at 32 bits in C.
     if std.num.max(lhs.1, rhs.1) != width { return .None }
     let (left, right) = linux_arm64_result_call_fields(mut lens, declaration, pieces, lhs, rhs)?
     .Some(.Arithmetic { left: move left, right: move right, subtract: f.op(arithmetic) == .Sub, instruction })
 }
 
-priv fn linux_arm64_result_arithmetic_operand(
+priv fn linux_arm64_result_converted_operand(
     f: gutted.ir.Function, operand: gutted.ir.ValueId, call: gutted.ir.ValueId, width: u8,
 ) -> Option<(u64, u8)> {
     if linux_arm64_result_call_operand(f, operand, call, width) is .Some(piece) { return .Some((piece, width)) }

@@ -1,0 +1,188 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum I386MatchingOffset { Add, Subtract, Different, Overlap }
+
+priv const I386_MATCHING_OFFSET_NEIGHBOR: u64 = 0x2468_1357
+
+priv fn i386_matching_offset_fixture(mode: I386MatchingOffset)
+    -> (gutted.model.Program, Vec<u8>, u64, [u64; 2]) fails { NotFound } {
+    let code: Vec<u8> = [
+        0x55, 0x89, 0xe5, 0x53, 0x83, 0xec, 8, // push ebp; mov ebp,esp; push ebx; reserve two words
+        0x8b, 0x45, 8,                         // mov eax,[ebp+8]
+    ]
+    let negative = mode == .Subtract
+    let right: Vec<u8> = if negative {
+        [0x83, 0xe8, 5, 0x89, 0x04, 0x24] // sub eax,5; mov [esp],eax
+    } else {
+        let delta: u8 = if mode == .Different { 9 } else { 5 }
+        [0x8d, 0x40, delta, 0x89, 0x04, 0x24] // lea eax,[eax+delta]; mov [esp],eax
+    }
+    if mode == .Overlap {
+        let overwrite: Vec<u8> = [0xc6, 0x44, 0x24, 1, 0x66]
+        right.append_copy(overwrite) // mov byte [esp+1],0x66
+    }
+    let addend: u8 = if negative { 0xfb } else { 5 }
+    let left: Vec<u8> = [0x83, 0xc0, addend, 0x89, 0x04, 0x24, 0xeb, right.len().to_u8()]
+    let branch: Vec<u8> = [0x83, 0x7d, 12, 1, 0x74, left.len().to_u8()] // cmp [ebp+12],1; je right
+    code.append_copy(branch)
+    let left_at = 0x1000 + code.len()
+    code.append_copy(left)
+    let right_at = 0x1000 + code.len()
+    code.append_copy(right)
+
+    let observe: Vec<u8> = [0xf3, 0x0f, 0x7e, 0x04, 0x24, 0x66, 0x0f, 0x7e, 0xc3] // movq; movd ebx,xmm0
+    let gate: Vec<u8> = [
+        0xc7, 0x44, 0x24, 4, 0x57, 0x13, 0x68, 0x24, // common neighboring word
+        0x83, 0x7d, 12, 0, 0x74, (observe.len() + 7).to_u8(), // cmp [ebp+12],0; je skip
+    ]
+    code.append_copy(gate)
+    code.append_copy(observe)
+    let site = 0x1000 + code.len()
+    let finish: Vec<u8> = [
+        0xe8, (0x1080 - site - 5).to_u8(), 0, 0, 0, 0xeb, 5, // call; jmp cleanup
+        0xbb, 0x55, 0, 0, 0,                                // skip: mov ebx,0x55
+        0x89, 0xd8, 0x83, 0xc4, 8, 0x5b, 0xc9, 0xc3,        // mov eax,ebx; add esp,8; pop ebx; leave; ret
+    ]
+    code.append_copy(finish)
+    while code.len() < 0x80 { code.push(0x90) }
+    let callee: Vec<u8> = [0x8b, 0x44, 0x24, 4, 0x8b, 0x54, 0x24, 8, 0xc3]
+    code.append_copy(callee)
+
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let value = gutted.model.Type.Integer { size: 4, signed: negative }
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    facts.say(.Name { at: target, name: .{ text: "consume_matching_offset", role: .Function } })
+    facts.say(.Prototype { at: entry, prototype: .{ result: word.clone(), parameters: [
+        .{ name: "value", of: value.clone() },
+        .{ name: "selector", of: word.clone() },
+    ] } })
+    facts.say(.Prototype { at: target, prototype: .{ result: .Void, parameters: [
+        .{ name: "adjusted", of: move value },
+        .{ name: "other", of: move word },
+    ] } })
+    (mapped_register_call(code.clone(), move facts)?, move code, site, [left_at, right_at])
+}
+
+priv fn i386_matching_offset_machine(
+    p: gutted.processors.Processor, code: [u8], value: u64, selector: u64, expected: u64,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebp = p.register_named("EBP") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, code)?
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebp, 0xcafe_babe)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (offset, bits) in [(0u64, 0x9000u64), (4u64, value), (8u64, selector)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 + offset }, bits)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    if selector != 0 {
+        machine.set_breakpoints([0x1080])
+        assert machine.run(p, 64) == .Breakpoint(0x1080)
+        let stack = machine.state.get(esp) ?? fail NotFound {}
+        assert stack == 0x7fec
+        assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 }) == .Some(expected)
+        assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 8 }) == .Some(I386_MATCHING_OFFSET_NEIGHBOR)
+        machine.set_breakpoints([])
+    }
+    assert machine.run(p, 64) == .Finished
+    let returned = if selector == 0 { 0x55u64 } else { expected }
+    assert machine.state.get(eax) == .Some(returned) && machine.state.get(esp) == .Some(0x8004)
+    assert machine.state.get(ebp) == .Some(0xcafe_babe) && machine.state.get(ebx) == .Some(0xdead_beef)
+}
+
+priv fn i386_matching_offset_check(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, mode: I386MatchingOffset,
+    value: u64, left: u64, right: u64,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let (program, machine, site, origins) = i386_matching_offset_fixture(mode)?
+    let recover = mode is .Add | .Subtract
+    let cases: Vec<(u64, u64)> = [(0u64, left), (1u64, right), (2u64, left)]
+    for (selector, expected) in cases { i386_matching_offset_machine(p, machine, value, selector, expected)? }
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+        let call = register_call_instruction(f, site) ?? fail NotFound {}
+        assert f.faults() == [] && troubles.is_empty()
+        assert [f.width(arg) for arg in f.args(call)] == [4u8, 4]
+        if stage == .Lift {
+            let argument = f.arg(call, 0)
+            if recover {
+                assert f.op(argument) == .Add && f.op(f.arg(argument, 0)) == .Load
+                assert f.addresses(f.values[f.arg(argument, 0).index].source_origin()) == [0x1007u64]
+                let bits = if mode == .Subtract { 0xffff_fffbu64 } else { 5u64 }
+                assert f.constant(f.arg(argument, 1)) == .Some(bits)
+                assert f.addresses(f.values[argument.index].origin) == [origins[0], origins[0] + 3, origins[1], origins[1] + 3, site]
+            } else {
+                assert f.op(argument) == .Load && f.addresses(f.values[argument.index].source_origin()) == [site]
+            }
+        }
+        for (selector, expected) in cases {
+            let world = gutted.ir.World.new()
+            world.counted.insert(0x1080, [4, 4])
+            world.store(0x8000, 4, 0x9000)
+            world.store(0x8004, 4, value)
+            world.store(0x8008, 4, selector)
+            world.trace_limit = 24
+            let inputs = [match input {
+                .StackPointer => 0x8000u64,
+                .Stack(4) | .Parameter(0) => value,
+                .Stack(8) | .Parameter(1) => selector,
+                _ => 0u64,
+            } for input in f.inputs]
+            let returned = if selector == 0 { 0x55u64 } else { expected }
+            assert f.run(inputs, mut world, 100) == .Returned(.Some(returned))
+            if selector == 0 {
+                assert world.calls.is_empty()
+                continue
+            }
+            assert world.calls.len() == 1 && world.calls[0].target == 0x1080
+            assert world.calls[0].arguments == [expected, I386_MATCHING_OFFSET_NEIGHBOR]
+            let observe = world.trace.find_index({ e => e.op == .Load && e.address == 0x7ff0 && e.width == 8 &&
+                e.value.low == ((I386_MATCHING_OFFSET_NEIGHBOR << 32) | expected) }) ?? fail NotFound {}
+            let write = world.trace.find_index({ e => e.op == .Store && e.address == 0x7ff0 && e.width == 4 }) ?? fail NotFound {}
+            assert write < observe
+            if mode == .Overlap && selector == 1 {
+                let overwrite = world.trace.find_index({ e => e.op == .Store && e.address == 0x7ff1 && e.width == 1 }) ?? fail NotFound {}
+                assert write < overwrite && overwrite < observe
+            }
+        }
+    }
+    if recover {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("consume_matching_offset(")
+    }
+}
+
+test "i386 cdecl recovers matching stack arithmetic across branch stores" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        i386_matching_offset_check(p, d, .Add, 0xffff_fffd, 2, 2)?
+        i386_matching_offset_check(p, d, .Subtract, 0x8000_0002, 0x7fff_fffd, 0x7fff_fffd)?
+    } }
+}
+
+test "i386 cdecl retains the post-join read for different arithmetic or an overlapping store" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        i386_matching_offset_check(p, d, .Different, 0xffff_fffd, 2, 6)?
+        i386_matching_offset_check(p, d, .Overlap, 0xffff_fffd, 2, 0x6602)?
+    } }
+}

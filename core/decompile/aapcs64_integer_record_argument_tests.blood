@@ -1,0 +1,139 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum ElfRecordArgument { Whole, Widened, NoWidening, Padded, TruncatedRecord }
+
+priv const ELF_RECORD_ARGUMENT_SP: u64 = 0x8000
+priv const ELF_RECORD_ARGUMENT_BITS: gutted.ir.Word = .{ low: 0x7654_3210_ffff_ff81, high: 0x1234_5678_fedc_ba98 }
+
+priv fn elf_record_argument_code(form: ElfRecordArgument) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0xfe, 0x0f, 0x1f, 0xf8, // str x30, [sp, #-16]!
+        0x04, 0x00, 0x00, 0x94, // bl make_arg
+    ]
+    if form is .Widened | .TruncatedRecord {
+        code[4] = 5
+        let extend: Vec<u8> = [0xe0, 0x03, 0x00, 0x2a] // mov w0, w0
+        code.append_copy(extend)
+    }
+    let rest: Vec<u8> = [
+        0x04, 0x00, 0x00, 0x94, // bl take_arg
+        0xfe, 0x07, 0x41, 0xf8, // ldr x30, [sp], #16
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0xc0, 0x03, 0x5f, 0xd6, // make_arg: ret
+        0x00, 0x00, 0x01, 0xcb, // take_arg: sub x0, x0, x1
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ]
+    code.append_copy(rest)
+    move code
+}
+
+priv fn elf_record_argument_program(code: [u8], form: ElfRecordArgument) -> gutted.model.Program {
+    let entry = at(ELF_C_RESULT_ENTRY)
+    let producer = at(ELF_C_RESULT_ENTRY + code.len() - 12)
+    let consumer = at(ELF_C_RESULT_ENTRY + code.len() - 8)
+    let program = gutted.model.Program.new(code.to_vec(), [("person", .Stated), ("elf", .Loaded)])
+    says(mut program, "elf", ELF_C_RESULT_ENTRY, [
+        .Region { at: entry, mapped: .{ name: "code", size: code.len(), file_size: code.len(), file_offset: 0, access: .{ execute: true } } },
+        .Function(entry), .Function(producer), .Function(consumer),
+        .Name { at: producer, name: .{ text: "make_arg", role: .Function } },
+        .Name { at: consumer, name: .{ text: "take_arg", role: .Function } },
+    ])
+    let limb = gutted.model.Type.Integer { size: 8, signed: false }
+    let first_width: u8 = if form is .Whole | .TruncatedRecord { 8 } else { 4 }
+    let record = gutted.model.TypeId.of("ArgumentPair")
+    let alias = gutted.model.TypeId.of("PairArgument")
+    let args: Vec<gutted.model.Parameter> = [.{ name: "a", of: limb.clone() }, .{ name: "b", of: limb.clone() }]
+    let consumer_args: Vec<gutted.model.Parameter> = if form is .Widened | .NoWidening { args.clone() }
+        else { [.{ name: "pair", of: .Named(alias) }] }
+    says(mut program, "person", 1, [
+        .Type(.{ name: "ArgumentPair", shape: .Struct { size: 16, fields: [
+            .{ name: "first", offset: 0, of: .Integer { signed: false, size: first_width } },
+            .{ name: "second", offset: 8, of: limb.clone() },
+        ] } }),
+        .Type(.{ name: "PairArgument", shape: .Alias(.Named(record)) }),
+        .Prototype { at: entry, prototype: .{ result: limb.clone(), parameters: args.clone() } },
+        .Prototype { at: producer, prototype: .{ result: .Named(record), parameters: move args } },
+        .Prototype { at: consumer, prototype: .{ result: move limb, parameters: move consumer_args } },
+    ])
+    move program
+}
+
+test "Linux AArch64 recovers a whole integer record argument and widened named fields" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x1 = p.register_named("x1") ?? fail NotFound {}
+        let lr = p.register_named("x30") ?? fail NotFound {}
+        let bits = ELF_RECORD_ARGUMENT_BITS
+        for form in [ElfRecordArgument.Whole, .Widened] {
+            let code = elf_record_argument_code(form)
+            let program = elf_record_argument_program(code, form)
+            let lens = gutted.model.Lens.new(program)
+            let proof = linux_arm64_result_call_proof(d, mut lens, ELF_C_RESULT_ENTRY) ?? fail NotFound {}
+            let f = proof.f
+            let producer = ELF_C_RESULT_ENTRY + code.len() - 12
+            let consumer = producer + 4
+            let instruction = consumer - 16
+            assert [site.target for site in f.calls] == [.Some(producer), .Some(consumer)]
+            assert f.calls[1].instruction == instruction
+            let machine = elf_c_result_machine(p, code, [("x0", bits.low), ("x1", bits.high), ("sp", ELF_RECORD_ARGUMENT_SP)])?
+            let low = if form == .Whole { bits.low } else { bits.low & 0xffff_ffff }
+            let expected = low.wrapping_sub(bits.high)
+            assert machine.state.get(x0) == .Some(expected)
+            let inputs: Vec<gutted.ir.Word> = [match input {
+                .StackPointer => .{ low: ELF_RECORD_ARGUMENT_SP },
+                .Register(reg) if reg == x0.offset => .{ low: bits.low },
+                .Register(reg) if reg == x1.offset => .{ low: bits.high },
+                .Register(reg) if reg == lr.offset => .{ low: ELF_C_RESULT_EXIT },
+                _ => .{},
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 2
+            world.set_wide_answer(producer, bits)
+            world.set_wide_answer(consumer, .{ low: expected })
+            world.counted.insert(consumer, [8, 8])
+            let returned = f.run_wide(inputs, mut world, 32)
+            assert !world.wide_calls.is_empty() && world.wide_calls[0].target == producer && world.wide_calls[0].answer == bits
+            if form == .Whole {
+                assert world.wide_calls.len() == 2 && world.wide_calls[1].arguments == [bits]
+                assert returned == .Returned(.Some(.{ low: expected }))
+            } else {
+                assert world.calls.len() == 1 && world.calls[0].arguments == [low, bits.high]
+                assert returned == .Returned(.Some(.{ low: world.calls[0].answer }))
+            }
+            assert [event.op for event in world.trace] == [gutted.ir.Op.Store, .Load]
+            assert [event.instruction for event in world.trace] == [.Some(ELF_C_RESULT_ENTRY), .Some(instruction + 4)]
+            let source = d.linux_arm64_register_call_result_source(mut lens, ELF_C_RESULT_ENTRY) ?? fail NotFound {}
+            assert source.text.contains("struct ArgumentPair result = make_arg(a, b);")
+            assert source.text.contains(if form == .Whole { "return take_arg(result);" }
+                else { "return take_arg(result.first, result.second);" })
+            let spans = source.spans_for(at(instruction))
+            assert spans.any({ span => span.about == .Some(.Name(at(consumer))) })
+            if form == .Widened {
+                assert [source.text[span.from..span.to].clone() for span in spans if span.about == .Some(.Type(proof.record))] ==
+                    ["first", "second"]
+            }
+        }
+    }
+}
+
+test "Linux AArch64 refuses record arguments with padding reads or a truncated field" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let bits = ELF_RECORD_ARGUMENT_BITS
+        for form in [ElfRecordArgument.NoWidening, .Padded, .TruncatedRecord] {
+            let code = elf_record_argument_code(form)
+            let program = elf_record_argument_program(code, form)
+            let lens = gutted.model.Lens.new(program)
+            assert d.linux_arm64_c_result_storage(mut lens, ELF_C_RESULT_ENTRY + code.len() - 12).is_some()
+            assert d.linux_arm64_register_call_result_source(mut lens, ELF_C_RESULT_ENTRY).is_none()
+            let machine = elf_c_result_machine(p, code, [("x0", bits.low), ("x1", bits.high), ("sp", ELF_RECORD_ARGUMENT_SP)])?
+            let low = if form == .TruncatedRecord { bits.low & 0xffff_ffff } else { bits.low }
+            assert machine.state.get(x0) == .Some(low.wrapping_sub(bits.high))
+        }
+    }
+}
