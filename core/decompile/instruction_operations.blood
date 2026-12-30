@@ -1,0 +1,217 @@
+namespace gutted.decompile
+
+/// Access numbers are local to the function and the indicated register.
+/// A named operand may overlap only part of that register.
+@derive(Eq, std.Json)
+pub struct OperationAccess {
+    pub register: str
+    pub id: u32
+    pub bytes: RegisterSpan
+}
+
+@derive(Eq, std.Json)
+pub struct OperationOperand {
+    /// Output when absent. Input positions count from zero, including repeated operands.
+    pub input: Option<u32>
+    pub space: str
+    pub offset: u64
+    pub size: u32
+    pub name: Option<str> = .None
+    pub access: Option<OperationAccess> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct InstructionOperation {
+    pub at: gutted.model.Address
+    pub operation: u32
+    pub opcode: str
+    /// None for a decoded operation skipped by control flow inside the instruction.
+    pub block: Option<u32> = .None
+    pub inputs: Vec<OperationOperand> = []
+    pub output: Option<OperationOperand> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct InstructionOperations {
+    pub at: gutted.model.Address
+    pub length: u32
+    pub operations: Vec<InstructionOperation> = []
+}
+
+priv fn decoded_block_order(l: Lifter, order: [gutted.ir.BlockId]) -> Vec<(u64, u32, u32)> {
+    // Present the decoded blocks in address order, independent of which
+    // successor the graph traversal happened to visit first.
+    let starts: Vec<(u64, u32, u32)> = []
+    for block in order {
+        if block == gutted.ir.ENTRY || block.index >= l.points.len() { continue }
+        let point = l.points[block.index]
+        starts.push((l.listing.instructions[point.instruction].address, point.operation, block.index))
+    }
+    starts.sort()
+    move starts
+}
+
+priv fn capture_lift(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut capture: LiftCapture,
+    mut troubles: Vec<Trouble>, interrupted: () -> bool,
+) -> Option<gutted.ir.Function> {
+    let jumps: Map<u64, Vec<u64>> = Map.new()
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    let _ = recover_stack(interrupted, d.processor, d.convention, d.rules, mut lens, address, .Decompile(.None),
+        mut jumps, mut troubles, .One(.Lift), mut shown, mut capture, d.keep_unused_reads, d.keep_unused_divisions,
+        d.switch_size_limit, .None, d.force_call_type, lift_bounds(d))?
+    let (_, lifted) = shown.try_pop()?
+    if interrupted() || !check_missing_code(lifted, mut troubles, d.missing_code_limit) { return .None }
+    .Some(move lifted)
+}
+
+priv const MAX_INSTRUCTION_ITEMS: u64 = 10_000
+
+/// Number only the registers named at this instruction, using exactly the
+/// block and operand order of register_chains. No per-register relifts.
+priv struct AccessCounter {
+    name: str
+    node: gutted.pcode.Varnode
+    next: u32 = 0
+}
+
+priv struct InstructionCounters {
+    counters: Vec<AccessCounter> = []
+    by_operand: Map<gutted.pcode.Varnode, u32> = Map.new()
+    work: u64 = REGISTER_WORK
+}
+
+priv fn operation_operand(
+    p: gutted.processors.Processor, node: gutted.pcode.Varnode, input: Option<u32>, op: gutted.pcode.Opcode,
+    registers: gutted.pcode.SpaceId, filter: Option<str>, mut counts: InstructionCounters,
+) -> Option<OperationOperand> {
+    if node.space.index >= p.spaces().len() { return .None }
+    let space = p.spaces()[node.space.index].name
+    if space.len() > 256 { return .None }
+    let item = OperationOperand { input, space: space.clone(), offset: node.offset, size: node.size }
+    if node.space == registers {
+        item.name = p.register_name(node)
+        if !counts.by_operand.contains(node) {
+            let query = if filter.is_some() { filter.clone() } else { item.name.clone() }
+            if query is .Some(name) && p.register_named(name) is .Some(reg) && reg.size > 0 && reg.size <= 64 &&
+                register_overlap(reg, node).is_some() {
+                let key = counts.counters.find_index({ c => c.node == reg }) ?? {
+                    if counts.counters.len() >= 256 { return .None }
+                    counts.counters.push(.{ name: name.clone(), node: reg })
+                    counts.counters.len() - 1
+                }
+                counts.by_operand.insert(node, key.to_u32())
+            }
+        }
+    } else if input == .Some(0) && node.space == gutted.pcode.CONSTANT {
+        if op == .CallOther { item.name = p.user_operation(node.offset) }
+        if op is .Load | .Store {
+            for target in p.spaces() {
+                if target.code == node.offset { item.name = .Some(target.name.clone()); break }
+            }
+        }
+    }
+    if item.name is .Some(name) && name.len() > 256 { return .None }
+    .Some(move item)
+}
+
+/// Return the reference before advancing all overlapping counters. A COPY
+/// from EAX to RAX, for instance, has a read and a write at the same site.
+priv fn count_operation_operand(
+    mut counts: InstructionCounters, node: gutted.pcode.Varnode, here: bool,
+) -> Option<OperationAccess> {
+    let choice: Option<u32> = if here { counts.by_operand.lookup(node) } else { .None }
+    let result: Option<OperationAccess> = .None
+    for i in 0..counts.counters.len() {
+        let bytes = register_overlap(counts.counters[i].node, node) ?? continue
+        let id = counts.counters[i].next
+        if choice == .Some(i.to_u32()) {
+            result = .Some(.{ register: counts.counters[i].name.clone(), id, bytes })
+        }
+        counts.counters[i].next = id + 1
+    }
+    move result
+}
+
+priv fn capture_instruction_operations(
+    l: Lifter, p: gutted.processors.Processor, address: u64, filter: Option<str>, order: [gutted.ir.BlockId],
+    mut lens: gutted.model.Lens, interrupted: () -> bool,
+) -> Option<InstructionOperations> {
+    if interrupted() || l.f.blocks.len() > REGISTER_ITEMS || l.listing.code.ops.len() > REGISTER_WORK { return .None }
+    let selected = l.listing.by_address.lookup(address)?
+    let decoded = l.listing.instructions[selected]
+    if !decoded.decoded || decoded.length == 0 { return .None }
+    let result = InstructionOperations { at: gutted.model.Address.new(address), length: decoded.length }
+    let counts = InstructionCounters {}
+    let remaining = MAX_INSTRUCTION_ITEMS
+    for index in decoded.first..decoded.end {
+        if interrupted() { return .None }
+        let op = l.listing.code.ops[index]
+        let inputs = l.listing.code.inputs(op)
+        if inputs.len() + 2 > remaining { return .None }
+        remaining -= inputs.len() + 2
+        let row = InstructionOperation { at: gutted.model.Address.new(op.address.offset),
+            operation: op.index, opcode: op.opcode.name() }
+        for i in 0..inputs.len() {
+            if i % 256 == 0 && interrupted() { return .None }
+            row.inputs.push(operation_operand(p, inputs[i], .Some(i.to_u32()), op.opcode, l.convention.registers, filter, mut counts)?)
+        }
+        if op.output is .Some(out) {
+            row.output = .Some(operation_operand(p, out, .None, op.opcode, l.convention.registers, filter, mut counts)?)
+        }
+        result.operations.push(move row)
+    }
+    if result.operations.is_empty() { return .Some(move result) }
+    let ops: Vec<(u32, u32)> = []
+    for (_, _, block) in decoded_block_order(l, order) {
+        if interrupted() { return .None }
+        walk_register_operations(l, .{ index: block }, mut ops, mut lens)
+        for (instruction, index) in ops {
+            if index % 256 == 0 && interrupted() { return .None }
+            let op = l.listing.code.ops[index]
+            let inputs = l.listing.code.inputs(op)
+            let cost = (inputs.len() + 1) * (counts.counters.len() + 1)
+            if cost > counts.work { return .None }
+            counts.work -= cost
+            let here = instruction == selected
+            let row = if here { index - decoded.first } else { 0u32 }
+            if here {
+                if result.operations[row].block.is_some() { return .None }
+                result.operations[row].block = .Some(block)
+            }
+            for i in 0..inputs.len() {
+                if inputs[i].space != l.convention.registers { continue }
+                let link = count_operation_operand(mut counts, inputs[i], here)
+                if here { result.operations[row].inputs[i].access = move link }
+            }
+            if op.output is .Some(out) && out.space == l.convention.registers {
+                let link = count_operation_operand(mut counts, out, here)
+                if here && link.is_some() {
+                    let dest = result.operations[row].output.clone()?
+                    dest.access = move link
+                    result.operations[row].output = .Some(move dest)
+                }
+            }
+        }
+    }
+    if counts.counters.any({ c => c.next.to_u64() > REGISTER_ITEMS }) { return .None }
+    .Some(move result)
+}
+
+/// Keep the decoded operands and lifted values from the same recovery round.
+/// A successful lift with no such instruction has no operation listing.
+pub fn Decompiler.instruction_operations(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, instruction: u64, filter: Option<str>,
+    mut troubles: Vec<Trouble>, interrupted: () -> bool,
+) -> Option<(gutted.ir.Function, Option<InstructionOperations>)> {
+    if interrupted() { return .None }
+    if filter is .Some(name) {
+        let register = d.processor.register_named(name)?
+        if register.space != d.convention.registers || register.size == 0 || register.size > 64 { return .None }
+    }
+    let capture = LiftCapture { instruction: .Some(instruction), filter: filter.clone() }
+    let f = capture_lift(d, mut lens, address, mut capture, mut troubles, interrupted)?
+    if !f.instructions.contains(instruction) { return .Some((move f, .None)) }
+    let report = move capture.operations ?? return .None
+    .Some((move f, .Some(move report)))
+}

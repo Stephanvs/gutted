@@ -1897,6 +1897,40 @@ class Gutted(CliClient):
             ),
         )
 
+    def ir_operations(
+        self,
+        place: str,
+        instruction: str,
+        *,
+        operation: int | None = None,
+        register: str | None = None,
+    ) -> JsonValue:
+        (
+            'Inspect one decoded instruction, its operands, register accesses and lifted values\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'instruction\n'
+            '    Instruction start in that function\n'
+            'operation\n'
+            '    Select one operation number within the instruction\n'
+            'register\n'
+            "    Number overlapping accesses in this register instead of each operand's own register"
+        )
+        return self._invoke(
+            'ir-operations',
+            positionals=(
+                ('place', 'str', place),
+                ('instruction', 'str', instruction),
+            ),
+            options=(
+                ('operation', 'Option<u64>', operation),
+                ('register', 'Option<str>', register),
+            ),
+        )
+
     def ir_registers(
         self,
         place: str,

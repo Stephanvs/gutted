@@ -9,6 +9,7 @@ priv enum BufferDestination {
 priv enum BufferContent {
     Text(str)
     Fill { byte: u8, count: u64 }
+    FrameCopy { from: i64, count: u64, read: gutted.ir.OriginId }
 }
 
 priv struct BufferInitializer {
@@ -303,6 +304,52 @@ priv fn interleaved_stack_text(
     .Some((move init, consumed, skipped))
 }
 
+priv fn stack_copy_pair(
+    f: gutted.ir.Function, uses: [u32], load: gutted.ir.ValueId, store: gutted.ir.ValueId,
+) -> Option<(i64, i64, i64)> {
+    if f.op(load) != .Load || f.op(store) != .Store || f.arg(store, 1) != load ||
+        uses[load.index] != 1 || retains_memory_access(f, load) || retains_memory_access(f, store) { return .None }
+    let width = f.width(load)
+    let (from, to) = (f.arg(load, 0), f.arg(store, 0))
+    if !(width is 1 | 2 | 4 | 8 | 16) || f.width(from) != 8 || f.width(to) != 8 { return .None }
+    .Some((frame_offset(f, from)?, frame_offset(f, to)?, width.to_i64()))
+}
+
+/// Consecutive load/store pairs can copy two complete, disjoint local
+/// buffers. Each load supplies just its matching write.
+priv fn local_stack_copy(
+    e: Expresser, uses: [u32], effects: [gutted.ir.ValueId],
+) -> Option<(BufferInitializer, u64)> {
+    if effects.len() < 4 { return .None }
+    let f = e.plan.f
+    let (from, to, _) = stack_copy_pair(f, uses, effects[0], effects[1])?
+    let (source, source_end, _) = e.object_at(from)?
+    let (destination, destination_end, _) = e.object_at(to)?
+    if source != from || destination != to || source < -128 || destination < -128 ||
+        source_end > 0 || destination_end > 0 || (source < destination_end && destination < source_end) { return .None }
+    let size = source_end - source
+    if destination_end - destination != size { return .None }
+
+    let read = f.values[effects[0].index].effect_origin
+    let origins: Vec<gutted.ir.OriginId> = []
+    let covered = 0i64
+    for pair in 0..std.num.min(effects.len() / 2, 8u64) {
+        let at = pair * 2
+        let (load, store) = (effects[at], effects[at + 1])
+        let (next_from, next_to, width) = stack_copy_pair(f, uses, load, store)?
+        if next_from != from + covered || next_to != to + covered || width > size - covered { return .None }
+        let last = f.values[store.index].effect_origin
+        origins.push(f.values[load.index].effect_origin)
+        origins.push(last)
+        covered += width
+        if covered != size { continue }
+        if pair == 0 || !private_spill_frame(f) { return .None }
+        return .Some((BufferInitializer { destination: .Frame(to), last,
+            content: .FrameCopy { from, count: size.to_u64(), read }, write_origins: move origins }, at + 2))
+    }
+    .None
+}
+
 /// A shared vector can disappear only when this initializer consumes all
 /// its uses. An extra use in another statement or block keeps the original.
 priv fn consumes_temporaries(
@@ -343,6 +390,7 @@ priv fn recover_buffer_initializers(
     let uses = count_uses(e.plan.f)
     let hidden: Set<gutted.ir.ValueId> = Set.new()
     let buffers: Set<i64> = Set.new()
+    let stack_copies = native_x64_frame && e.objects.len() >= 2 && e.plan.f.calls.is_empty() && e.plan.f.unmodeled.is_empty()
     for block in e.plan.order {
         let effects = e.plan.f.blocks[block.index].effects.view_of()
         let writes: Map<gutted.ir.ValueId, BufferWrite> = Map.new()
@@ -351,28 +399,31 @@ priv fn recover_buffer_initializers(
                 writes.insert(id, move write)
             }
         }
-        if writes.is_empty() { continue }
+        if writes.is_empty() && !stack_copies { continue }
         let at: u64 = 0
         while at < effects.len() {
             let first = effects[at]
-            let (init, count, kept): (BufferInitializer, u64, Option<gutted.ir.ValueId>) =
-                if buffer_initializer(e, writes, effects[at..]) is .Some((one, count)) { (move one, count, .None) }
+            let (init, count, kept, anchor): (BufferInitializer, u64, Option<gutted.ir.ValueId>, gutted.ir.ValueId) =
+                if buffer_initializer(e, writes, effects[at..]) is .Some((one, count)) { (move one, count, .None, first) }
+                else if stack_copies && e.plan.f.op(first) is .Load && local_stack_copy(e, uses, effects[at..]) is .Some((one, count)) {
+                    (move one, count, .None, effects[at + 1])
+                }
                 else {
                     if !native_x64_frame || !e.shows_texts { at += 1; continue }
-                    if padded_stack_text(e, writes, effects[at..]) is .Some((one, count)) { (move one, count, .None) }
+                    if padded_stack_text(e, writes, effects[at..]) is .Some((one, count)) { (move one, count, .None, first) }
                     else {
                         let .Some((one, count, skipped)) = interleaved_stack_text(e, writes, effects[at..]) else { at += 1; continue }
-                        (move one, count, .Some(skipped))
+                        (move one, count, .Some(skipped), first)
                     }
                 }
             if !consumes_temporaries(e, uses, effects[at..at + count], kept) { at += 1; continue }
             if init.destination is .Frame(start) && passes_text(e, start, effects[at + count - 1..]) {
                 let _ = buffers.insert(start)
             }
-            e.readable.buffer_initializers.insert(first, move init)
+            e.readable.buffer_initializers.insert(anchor, move init)
             for id in effects[at..at + count] {
                 if kept == .Some(id) { continue }
-                if id != first { let _ = hidden.insert(id) }
+                if id != anchor { let _ = hidden.insert(id) }
                 if e.plan.f.op(id) is .Store {
                     let source = e.plan.f.arg(id, 1)
                     if e.plan.is_named[source.index] || e.plan.f.op(source) is .Load { let _ = hidden.insert(source) }
@@ -418,6 +469,7 @@ pub fn Expresser.initialize_buffer(mut e: Expresser, move init: BufferInitialize
             let value = e.tree.express(.Number(byte.to_u64()), CType.integer(4, true), init.last)
             ("__builtin_memset", value, count)
         },
+        .FrameCopy { from, count, read } => ("__builtin_memcpy", e.frame_address(from, read), count),
     }
     let count = e.number(size, CType.integer(8, false))
     let origin = first

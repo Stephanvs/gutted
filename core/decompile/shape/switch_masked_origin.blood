@@ -1,0 +1,94 @@
+namespace gutted.decompile
+
+priv struct MaskedSwitchRecovery {
+    index: gutted.ir.ValueId
+    choices: gutted.ir.Table
+    origins: Vec<gutted.ir.OriginId>
+}
+
+/// Move each unsigned guard's interval back to the original selector. An
+/// interval that crosses the selector's width boundary supplies no bound.
+priv fn masked_switch_path(
+    f: gutted.ir.Function, selector: gutted.ir.ValueId, guards: [SwitchGuard], mut origins: Vec<gutted.ir.OriginId>,
+) -> Option<(u64, u64)> {
+    let mask = gutted.ir.mask_of(f.width(selector))
+    let (low, high) = (0u64, mask)
+    for guard in guards {
+        let check = guard.check
+        if !(check.op is .Less | .LessEqual) { continue }
+        let upper = guard.taken != check.reversed
+        let inclusive = (check.op == .LessEqual) == guard.taken
+        let (first, last) = branch_bound_interval(check.number, mask, 0, upper, inclusive)?
+        let span = last - first
+        let start = (if guard.subtract_index { guard.adjustment.wrapping_sub(last) }
+            else { first.wrapping_sub(guard.adjustment) }) & mask
+        if start > mask - span { continue }
+        let end = start + span
+        if low >= start && high <= end { continue }
+        low = std.num.max(low, start)
+        high = std.num.min(high, end)
+        if low > high { return .None }
+
+        if guard.block is .Some(block) {
+            origins.push(f.blocks[block.index].end_origin)
+            if f.blocks[block.index].end is .Branch { condition, .. } {
+                origins.push(f.values[condition.index].origin)
+                let literal = f.arg(condition, if check.reversed { 0 } else { 1 })
+                origins.push(f.values[literal.index].origin)
+            }
+        }
+        if check.index != selector && table_literal_step(f, check.index) is .Some((_, step)) {
+            origins.push(f.values[step.value.index].origin)
+            if step.literal is .Some(literal) { origins.push(f.values[literal.index].origin) }
+        }
+    }
+    if low == 0 && high == mask { return .None }
+    .Some((low, high))
+}
+
+/// Relabel a standalone low-mask table only when every selector reaching it
+/// belongs to an interval short enough to give each key at most one preimage.
+priv fn recover_masked_switch(
+    f: gutted.ir.Function, parents: [u32], block: gutted.ir.BlockId, index: gutted.ir.ValueId, choices: gutted.ir.Table,
+) -> Option<MaskedSwitchRecovery> {
+    let width = f.width(index)
+    if !(width is 1 | 2 | 4 | 8) || f.op(index) != .And || choices.values.is_empty() ||
+        choices.values.len() > MAX_SWITCH_TABLE_ENTRIES || choices.values.len() != choices.targets.len() { return .None }
+    let (a, b) = (f.arg(index, 0), f.arg(index, 1))
+    let (masked, mask_value) = if f.op(a) is .Constant { (b, a) } else { (a, b) }
+    if f.width(masked) != width || f.width(mask_value) != width { return .None }
+    let kept = f.constant(mask_value)?
+    let selector = masked
+    let offset: Option<TableStep> = .None
+    if f.op(masked) is .Add | .Sub {
+        let (base, step) = table_literal_step(f, masked)?
+        if !(step.transform is .Offset(_)) { return .None }
+        selector = base
+        offset = .Some(step)
+    }
+    if f.op(selector) is .Constant | .Unknown { return .None }
+    let guards = switch_guards(f, parents, block, selector)
+    let origins: Vec<gutted.ir.OriginId> = [f.values[index.index].origin, f.values[mask_value.index].origin]
+    let (low, high) = masked_switch_path(f, selector, guards, mut origins)?
+    if high - low > kept { return .None }
+    let transform = bounded_table_low_bits(f, masked, kept, selector, .Some((low, high)))?
+    let step = TableStep { value: index, width, transform }
+    if offset is .Some(bias) {
+        origins.push(f.values[bias.value.index].origin)
+        if bias.literal is .Some(literal) { origins.push(f.values[literal.index].origin) }
+    }
+    let domain = f.constant_domain(index)?
+    let keys: Set<u64> = Set.new()
+    let recovered = gutted.ir.Table { values: [], targets: [] }
+    for i in 0..choices.values.len() {
+        let key = choices.values[i]
+        if !keys.insert(key) { return .None }
+        if !domain.may_contain(key) { continue }
+        let label = undo_table_step(step, key) ?? continue
+        if offset is .Some(bias) { label = undo_table_step(bias, label)? }
+        if label < low || label > high || !switch_guard_allows(f, selector, label, guards) { continue }
+        recovered.values.push(label)
+        recovered.targets.push(choices.targets[i])
+    }
+    .Some(MaskedSwitchRecovery { index: selector, choices: move recovered, origins: move origins })
+}

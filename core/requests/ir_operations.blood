@@ -1,0 +1,136 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub struct IrInstructionExit {
+    pub block: u32
+    pub terminator: IrTerminator
+}
+
+/// Values and exits are associated with the whole instruction. A single
+/// machine operation can expand into several values or disappear entirely.
+@derive(Eq, std.Json)
+pub struct IrOperationsPage {
+    pub at: gutted.model.Address
+    pub instruction: gutted.decompile.InstructionOperations
+    pub values: Vec<IrValue> = []
+    pub exits: Vec<IrInstructionExit> = []
+    pub warnings: Vec<gutted.decompile.Trouble>
+}
+
+priv fn ir_operations_limit() -> Refusal {
+    Refusal.bad_input("Operation references exceed the work or output limit.", "Select a smaller function or inspect the disassembly.")
+}
+
+priv fn ir_instruction_origins(
+    mut page: IrOperationsPage, f: gutted.ir.Function, work_limit: u64 = MOST_IR_WORK,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_size(f, page.warnings)?
+    let order = f.order()
+    let (_, live) = f.live_values(order)
+    let owners = ir_owners(f, order)?
+    let site = page.instruction.at.offset()
+    let work = work_limit
+    let remaining = MOST_IR_EDGES
+    for index in 0..f.values.len() {
+        if index % 256 == 0 { check_ir_uses()? }
+        if !live[index] { continue }
+        let id = gutted.ir.ValueId { index: index.to_u32() }
+        let value = f.values[index]
+        if value.op == .Constant {
+            // Exclude synthetic masks and shift counts with no literal origin.
+            if f.constant_address(id) != .Some(site) { continue }
+        } else {
+            let origin = value.source_origin()
+            if origin == gutted.ir.NOWHERE { continue }
+            let sites = f.addresses_within(origin, mut work) ?? fail ir_operations_limit()
+            if !sites.contains(site) { continue }
+        }
+        if remaining == 0 { fail ir_operations_limit() }
+        remaining -= 1
+        page.values.push(ir_value(f, id, owners[index])?)
+    }
+    for id in order {
+        check_ir_uses()?
+        let block = f.blocks[id.index]
+        if block.end_origin == gutted.ir.NOWHERE { continue }
+        let sites = f.addresses_within(block.end_origin, mut work) ?? fail ir_operations_limit()
+        if !sites.contains(site) { continue }
+        let cost = if block.end is .Switch { table, .. } { 1 + f.tables[table].targets.len() } else { 1u64 }
+        if cost > remaining { fail ir_operations_limit() }
+        remaining -= cost
+        page.exits.push(.{ block: id.index, terminator: ir_terminator(f, block.end, owners)? })
+    }
+}
+
+/// Follow a decoded instruction to all of its explicit operands, the
+/// corresponding register access numbers, and the lift at the same address.
+pub fn Session.ir_operations(
+    session: Session, place: str, instruction: str, operation: Option<u64> = .None, register: Option<str> = .None,
+) -> IrOperationsPage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    let at = function_containing(session, session.place(place)?)?
+    let site = session.place(instruction)?
+    let absent = Refusal.not_found("decoded instruction $site in the function at $at")
+    if site.space != gutted.model.Space.main() { fail absent }
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let engine = decompiler_for(processor, session, at)?
+    if register is .Some(name) {
+        let reg = processor.register_named(name) ?? fail Refusal.not_found("register $name")
+        if reg.space != engine.convention.registers || reg.size == 0 || reg.size > 64 {
+            fail Refusal.bad_input("Select a register of 1 to 64 bytes in this function's register space.", "")
+        }
+    }
+    let warnings: Vec<gutted.decompile.Trouble> = []
+    let lens = gutted.model.Lens.new(session.program)
+    let result = engine.instruction_operations(mut lens, at.offset(), site.offset(), register, mut warnings,
+        { => gutted.analysis.Monitor.cancelled() })
+    check_ir_uses()?
+    let .Some((f, selected)) = move result else {
+        let why = if warnings.get_view(0) is .Some(problem) { " At ${gutted.model.Address.new(problem.at)}: ${problem.what}." } else { "" }
+        fail Refusal { reason: .CannotDecompile, message: "Could not recover operation references at $at.$why",
+            hint: "Check the disassembly or select a smaller function." }
+    }
+    let report = move selected ?? fail absent
+    if operation is .Some(number) {
+        report.operations.retain({ row => row.operation.to_u64() == number })
+        if report.operations.len() != 1 { fail Refusal.not_found("unique operation $number at $site") }
+    }
+    let page = IrOperationsPage { at, instruction: move report, warnings: move warnings }
+    ir_instruction_origins(mut page, f)?
+    check_ir_uses()?
+    if std.json.encode(page).len() > MAX_STORED_OUTPUT || ir_operations_text(page).len() > MAX_STORED_OUTPUT {
+        fail ir_operations_limit()
+    }
+    check_ir_uses()?
+    move page
+}
+
+priv fn ir_operation_operand_text(mut out: str, operand: gutted.decompile.OperationOperand) {
+    if operand.input is .Some(slot) { out.push("    input $slot") } else { out.push("    output") }
+    if operand.name is .Some(name) { out.push(" ${escape_control_characters(name)}") }
+    out.push("  ${escape_control_characters(operand.space)}:${hex_text(operand.offset)}:${operand.size}")
+    if operand.access is .Some(access) {
+        out.push("  ${escape_control_characters(access.register)} #${access.id}  ${register_bytes(access.bytes)}")
+    }
+    out.push("\n")
+}
+
+priv fn ir_operations_text(page: IrOperationsPage) -> str {
+    let out = warning_text(page.warnings)
+    out.push("Function ${page.at}, instruction ${page.instruction.at} (${page.instruction.length} B)\n")
+    for row in page.instruction.operations {
+        out.push("  ${row.at}.${row.operation} ${row.opcode}")
+        if row.block is .Some(block) { out.push("  b$block") }
+        out.push("\n")
+        for input in row.inputs { ir_operation_operand_text(mut out, input) }
+        if row.output is .Some(dest) { ir_operation_operand_text(mut out, dest) }
+    }
+    if page.instruction.operations.is_empty() { out.push("  No decoded operations.\n") }
+    out.push("Live values at this instruction (${page.values.len()})\n")
+    for value in page.values { out.push("  ${ir_value_text(value)}\n") }
+    for exit in page.exits {
+        out.push("Terminator of b${exit.block}\n")
+        ir_terminator_text(mut out, exit.terminator)
+    }
+    out
+}

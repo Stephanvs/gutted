@@ -1,0 +1,106 @@
+namespace gutted.tools.decompile_check
+
+@derive(Copy)
+priv enum X87RoundSignInput { Int32, Int64, Real64 }
+
+priv fn x87_sign_before_spill_program(input: X87RoundSignInput, opcode: u8, observe: bool = false) -> gutted.model.Program fails { NotFound } {
+    let code: Vec<u8> = [0x83, 0xEC, 12] // sub esp,12
+    let load: Vec<u8> = match input {
+        .Int32 => [0xDB, 0x44, 0x24, 16], // fild dword ptr [esp+16]
+        .Int64 => [0xDF, 0x6C, 0x24, 16], // fild qword ptr [esp+16]
+        .Real64 => [0xDD, 0x44, 0x24, 16], // fld qword ptr [esp+16]
+    }
+    code.append_copy(load)
+    let sign: Vec<u8> = [0xD9, opcode] // fchs or fabs
+    code.append_copy(sign)
+    if observe {
+        let extended: Vec<u8> = [0xD9, 0xC0, 0xDB, 0x3D, 0, 0x40, 0, 0] // fld st(0); fstp tbyte ptr [4000]
+        code.append_copy(extended)
+    }
+    let finish: Vec<u8> = [
+        0xD9, 0x1C, 0x24     // fstp dword ptr [esp]
+        0xD9, 0x04, 0x24     // fld dword ptr [esp]
+        0x83, 0xC4, 12, 0xC3 // add esp,12; ret
+    ]
+    code.append_copy(finish)
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    let draft = gutted.model.Draft.new()
+    let at = gutted.model.Address.new(0x1000)
+    let parameter: gutted.model.Type = match input {
+        .Int32 => .Integer { signed: true, size: 4 },
+        .Int64 => .Integer { signed: true, size: 8 },
+        .Real64 => .Float(8),
+    }
+    draft.say(.Region { at, mapped: .{ name: "code", size, access: .{ read: true, execute: true }, file_offset: 0, file_size: size } })
+    draft.say(.Prototype { at, prototype: .{ result: .Float(8), parameters: [.{ name: "value", of: move parameter }] } })
+    let layer = program.layer_of("file") ?? fail NotFound {}
+    let _ = program.absorb(layer, .Whole, move draft)
+    move program
+}
+
+test "i386 x87 FCHS and FABS stay before the private integer rounding spill" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let integer = gutted.decompile.CType.integer(4, true)
+        let single = gutted.decompile.CType.floating(4)
+        let double = gutted.decompile.CType.floating(8)
+        for absolute in [false, true] {
+            let program = x87_sign_before_spill_program(.Int32, if absolute { 0xE1 } else { 0xE0 })?
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.is_empty() && source.tree.result == double && !source.text.text.contains("float80")
+            let expressions = source.tree.expressions
+            let rounding = expressions.find_index({ exp => exp.of == single && exp.form is .Cast(_) }) ?? fail NotFound {}
+            let .Cast(signed) = expressions[rounding].form else { fail NotFound {} }
+            assert expressions[signed.index].of == double
+            if absolute { assert expressions[signed.index].form is .Call { name, .. } && name == "fabs" }
+            else { assert expressions[signed.index].form is .Negate(_) }
+            let input = if absolute { 0xFEFF_FFFFu64 } else { 0x0100_0001u64 }
+            let sign: u64 = if absolute { 0 } else { 0x8000 }
+            check_x87_integer_roundtrip(p, d, program, integer, input, .{ low: 0x8000_0000_0000_0000, high: 0x4017 | sign })?
+            check_x87_integer_roundtrip(p, d, program, integer, 0, .{ high: sign })?
+        }
+    } }
+}
+
+test "i386 x87 signs before a spill preserve extra integer bits and an extended observer" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let wide = x87_sign_before_spill_program(.Int64, 0xE0)?
+        let source = d.pseudocode(mut gutted.model.Lens.new(wide), 0x1000)
+        assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
+        let exact = gutted.ir.Word { low: X87_ROUNDTRIP_RESULT.low, high: X87_ROUNDTRIP_RESULT.high | 0x8000 }
+        check_x87_integer_roundtrip(p, d, wide, gutted.decompile.CType.integer(8, true), X87_ROUNDTRIP_INPUT, exact)?
+
+        let observed = x87_sign_before_spill_program(.Int32, 0xE0, true)?
+        let source = d.pseudocode(mut gutted.model.Lens.new(observed), 0x1000)
+        assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
+        let negative_zero = gutted.ir.Word { high: 0x8000 }
+        check_x87_integer_roundtrip(p, d, observed, gutted.decompile.CType.integer(4, true), 0, negative_zero, .Some(negative_zero))?
+    } }
+}
+
+test "i386 x87 signs before a spill retain NaN infinity and signed zero for real inputs" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let program = x87_sign_before_spill_program(.Real64, 0xE0)?
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
+        for (input, exact) in [
+            (0x7FF8_0000_0000_0000u64, gutted.ir.Word { low: 0xC000_0000_0000_0000, high: 0xFFFF }),
+            (0x7FF0_0000_0000_0000u64, .{ low: 0x8000_0000_0000_0000, high: 0xFFFF }),
+            (0x8000_0000_0000_0000u64, .{}),
+        ] {
+            check_x87_integer_roundtrip(p, d, program, gutted.decompile.CType.floating(8), input, exact)?
+        }
+    } }
+}

@@ -2,7 +2,16 @@ namespace gutted.decompile
 
 /// One evidenced definition or read of a local in a retained render.
 @derive(Copy, Eq)
-pub struct SourceLocalValueSelection { priv local: SourceLocalSelection, priv span: u64 }
+pub struct SourceLocalValueSelection { priv local: SourceLocalSelection, priv span: u64, priv source: SourceValue }
+
+@derive(Copy, Eq)
+pub enum SourceLocalValuePart { Read, Write }
+
+priv struct LocalValueUses {
+    read: Option<SourceValue> = .None
+    write: Option<SourceValue> = .None
+    compound: bool = false
+}
 
 pub struct SourceLocalValueReferences {
     pub render: SourceRenderId
@@ -19,12 +28,32 @@ pub struct SourceLocalValueReferences {
 
 priv const MOST_LOCAL_VALUE_MARKS: u64 = 4096
 
-/// Bind an evidenced name to both its local identity and its SSA occurrence.
+/// Bind an evidenced name to its SSA occurrence. A compound assignment
+/// selects the write when both sides have evidence.
 pub fn SourceRender.select_local_value(render: SourceRender, offset: u64) -> Option<SourceLocalValueSelection> {
-    let token = source_token_at(render, offset)?
-    if !local_value_role(token.source.role) { return .None }
+    choose_local_value_part(render, offset, .None)
+}
+
+/// Select the old-value read or the new-value write at a local name.
+pub fn SourceRender.select_local_value_part(
+    render: SourceRender, offset: u64, part: SourceLocalValuePart,
+) -> Option<SourceLocalValueSelection> {
+    choose_local_value_part(render, offset, .Some(part))
+}
+
+priv fn choose_local_value_part(render: SourceRender, offset: u64, part: Option<SourceLocalValuePart>) -> Option<SourceLocalValueSelection> {
     let local = render.select_local(offset)?
-    .Some(.{ local, span: token.span })
+    let spans = render.output.text.spans.view_of()
+    let span = spans.partition_point { item => item.to <= offset }
+    if span >= spans.len() { return .None }
+    let remaining = 1_000_000u64
+    let uses = local_value_uses_at(render, local.variable, span, mut remaining)?
+    let source: Option<SourceValue> = match part {
+        .Some(.Read) => uses.read,
+        .Some(.Write) => uses.write,
+        .None => if uses.write.is_some() { uses.write } else { uses.read },
+    }
+    .Some(.{ local, span, source: source? })
 }
 
 /// Highlight one value of the local. Reassignments with different SSA values
@@ -45,8 +74,10 @@ pub fn SourceRender.local_value_references_until(
     let spans = render.output.text.spans
     let named = spans.get_view(selected.span)?
     if named.ink != .Name || named.about != .Some(.LocalName(local)) { return .None }
-    let seed = source_token_at(render, named.from)?
-    if seed.span != selected.span || !local_value_role(seed.source.role) { return .None }
+    let remaining = 1_000_000u64
+    let seed = local_value_uses_at(render, selected.local.variable, selected.span, mut remaining)?
+    let root = selected.source
+    if seed.read != .Some(root) && seed.write != .Some(root) { return .None }
 
     let tokens = render.output.tokens
     let maximum = std.num.min(limit, MOST_LOCAL_VALUE_MARKS)
@@ -55,33 +86,94 @@ pub fn SourceRender.local_value_references_until(
     let truncated = false
     let next = 0u64
     let defined = false
-    let edge_selected = seed.source.role is .PhiWrite { .. }
+    let edge_selected = root.role is .PhiWrite { .. }
     for i in 0..spans.len() {
         if i & 63 == 0 && interrupted() { return .None }
         let name = spans[i]
         if name.ink != .Name || name.about != .Some(.LocalName(local)) { continue }
         while next < tokens.len() && tokens[next].span < i { next += 1 }
-        if next >= tokens.len() || tokens[next].span != i || !local_value_role(tokens[next].source.role) {
-            if !bare_local_declaration(render, selected.local.variable, name.from) { incomplete = true }
-            continue
+        let uses = if next < tokens.len() && tokens[next].span == i {
+            local_value_single(tokens[next].source)
+        } else {
+            local_compound_value_uses(render, selected.local.variable, i, mut remaining)?
         }
-        let source = tokens[next].source
-        if source.value != seed.source.value || edge_selected && source != seed.source { continue }
-        if source.role == .Definition {
-            // A repeated printed definition does not identify a unique write.
-            if defined { return .None }
-            defined = true
+        if uses.compound {
+            if uses.read.is_none() || uses.write.is_none() { incomplete = true }
+        } else if uses.read.is_none() && uses.write.is_none() &&
+            !bare_local_declaration(render, selected.local.variable, name.from) { incomplete = true }
+        for item in [uses.read, uses.write] {
+            let .Some(source) = item else { continue }
+            if source.value != root.value || edge_selected && source != root { continue }
+            if source.role == .Definition {
+                // A repeated printed definition does not identify a unique write.
+                if defined { return .None }
+                defined = true
+            }
+            if occurrences.len() == maximum { truncated = true; continue }
+            occurrences.push(.{ bytes: .{ from: name.from, to: name.to }, source })
         }
-        if occurrences.len() == maximum { truncated = true; continue }
-        occurrences.push(.{ bytes: .{ from: name.from, to: name.to }, source })
     }
     if interrupted() { return .None }
-    let selected_mark = SourceMark { bytes: .{ from: named.from, to: named.to }, source: seed.source }
+    let selected_mark = SourceMark { bytes: .{ from: named.from, to: named.to }, source: root }
     .Some(.{ render: render.id(), local, selected: selected_mark, occurrences: move occurrences, incomplete, truncated })
 }
 
-priv fn local_value_role(role: SourceRole) -> bool {
-    role is .Definition | .Read | .PhiWrite { .. }
+priv fn local_value_single(source: SourceValue) -> LocalValueUses {
+    match source.role {
+        .Read => LocalValueUses { read: .Some(source) },
+        .Definition | .PhiWrite { .. } => LocalValueUses { write: .Some(source) },
+        _ => LocalValueUses {},
+    }
+}
+
+priv fn local_value_uses_at(render: SourceRender, variable: VariableId, span: u64, mut remaining: u64) -> Option<LocalValueUses> {
+    let named = render.output.text.spans[span]
+    if source_token_at(render, named.from) is .Some(token) && token.span == span {
+        return .Some(local_value_single(token.source))
+    }
+    local_compound_value_uses(render, variable, span, mut remaining)
+}
+
+/// The compact writer leaves the name unmarked and suppresses the matching
+/// operand. Recover each role from the two tracked expressions at this site.
+priv fn local_compound_value_uses(
+    render: SourceRender, variable: VariableId, span: u64, mut remaining: u64,
+) -> Option<LocalValueUses> {
+    let empty = LocalValueUses {}
+    let text = render.text()
+    let name = text.spans[span]
+    let marks = render.output.blank_line_sites.view_of()
+    let site = marks.partition_point { mark => mark.bytes.from < name.from }
+    if site >= marks.len() || marks[site].bytes.from != name.from || span + 1 >= text.spans.len() { return .Some(empty) }
+    let operator = text.spans[span + 1]
+    if operator.to > marks[site].bytes.to || local_reference_assignment(text, operator) != .Some(.ReadWrite) { return .Some(empty) }
+    let tree = render.presentation.tree
+    let .Assign { to, value } = tree.statements[marks[site].statement.index] else { return .Some(empty) }
+    if !(tree.expressions[to.index].form is .Variable(target) && target == variable) { return .Some(empty) }
+    let operand = local_reference_update_operand(tree, to, value, mut remaining)? ?? return .Some(empty)
+
+    let read = checked_local_value_source(render, operand, .Read, mut remaining)?
+    let write = checked_local_value_source(render, to, .Write, mut remaining)?
+    .Some(LocalValueUses { read, write, compound: true })
+}
+
+/// Hidden marks need the same live value and incoming-edge checks as printed marks.
+priv fn checked_local_value_source(
+    render: SourceRender, expression: ExpressionId, part: SourceLocalValuePart, mut remaining: u64,
+) -> Option<Option<SourceValue>> {
+    let .Some(source) = expression_source(render.presentation.tree, expression) else { return .Some(.None) }
+    if source.value.index >= render.live.len() || !render.live[source.value.index] { return .Some(.None) }
+    let uses = local_value_single(source)
+    if part == .Read { return .Some(uses.read) }
+    if source.role is .PhiWrite { block, slot } {
+        let f = render.f
+        if block.index >= f.blocks.len() || f.op(source.value) != .Phi ||
+            slot >= f.blocks[block.index].before.len() || slot >= f.args(source.value).len() { return .Some(.None) }
+        let phis = f.blocks[block.index].phis
+        spend_render(mut remaining, phis.len())?
+        if !phis.any({ id => id == source.value }) { return .Some(.None) }
+    }
+    .Some(uses.write)
 }
 
 priv fn bare_local_declaration(render: SourceRender, variable: VariableId, at: u64) -> bool {

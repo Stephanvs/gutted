@@ -1,0 +1,85 @@
+namespace gutted.decompile
+
+test "SSE2 word shift listing links signed displaced count addresses" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let address = X86_RIGHT_ENTRY
+        let origin = gutted.model.Address.new(address)
+        let cases: [([u8], str, i64, bool); 3] = [
+            (b"\x66\x0f\xf1\x4e\x10", "XMM1 = _mm_sll_epi16(XMM1, _mm_loadu_si128((const __m128i *)((uintptr_t)RSI + 16)));", 16i64, false),
+            (b"\x66\x0f\xe1\x46\xf0", "XMM0 = _mm_sra_epi16(XMM0, _mm_loadu_si128((const __m128i *)((uintptr_t)RSI - 16)));", -16i64, true),
+            (b"\x66\x0f\xf1\x8e\x00\x01\x00\x00", "XMM1 = _mm_sll_epi16(XMM1, _mm_loadu_si128((const __m128i *)((uintptr_t)RSI + 256)));", 256i64, false),
+        ]
+        for (opcode, expected, offset, signed) in cases {
+            let view = x86_sse2_shift_intrinsic(p, opcode, address) ?? fail NotFound {}
+            assert view.text.text == expected && view.at.offset == address
+            assert view.destination.register == view.source.register && view.source.shape.lane == CType.integer(2, signed)
+            let .Memory(memory) = view.count else { fail NotFound {} }
+            assert memory.displacement == offset && memory.width == 16 && memory.active_width == 8
+            assert memory.base == (p.register_named("RSI") ?? fail NotFound {})
+            let span = view.text.span_at(memory.bytes.from) ?? fail NotFound {}
+            assert span.at == .Some(origin) && span.to == memory.bytes.to
+            let spans = view.text.spans_for(origin)
+            assert spans.len() == 6 && spans[5].ink == .Number && spans[5].at == .Some(origin)
+        }
+        let view = x86_sse2_shift_intrinsic(p, b"\x66\x0f\xf1\xc0", address) ?? fail NotFound {}
+        let .Register(count) = view.count else { fail NotFound {} }
+        assert count.register == view.destination.register && count.active.size == 8
+        let direct = x86_sse2_shift_intrinsic(p, b"\x66\x0f\xf1\x06", address) ?? fail NotFound {}
+        let .Memory(memory) = direct.count else { fail NotFound {} }
+        assert memory.displacement == 0
+    }
+}
+
+test "SSE2 displaced word shift declines indexed and neighboring operations" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let cases: [[u8]; 6] = [
+            b"\x66\x0f\xf1\x4c\x8e\x10", b"\x66\x0f\xf1\x0d\x10\x00\x00\x00",
+            b"\x0f\xf1\x4e\x10", b"\xc5\xf1\xf1\x4e\x10", b"\x66\x0f\xd1\x4e\x10",
+            b"\x66\x0f\xf1\x4e\x10\x90",
+        ]
+        for opcode in cases { assert x86_sse2_shift_intrinsic(p, opcode, X86_RIGHT_ENTRY).is_none() }
+    }
+}
+
+test "SSE2 displaced word shifts read one aliased count and preserve overshifts" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let cases: [([u8], u64, u64, u64, u64); 4] = [
+            (b"\x66\x0f\xf1\x46\x10", 0x8010u64, 3u64, 0x0008_fff8_91a0_b3c0u64, 0xfff8_0000_fff8_0008u64),
+            (b"\x66\x0f\xf1\x46\x10", 0x8010u64, 16u64, 0u64, 0u64),
+            (b"\x66\x0f\xe1\x46\xf0", 0x7ff0u64, 3u64, 0xf000_ffff_0246_0acfu64, 0x0fff_f000_ffff_0000u64),
+            (b"\x66\x0f\xe1\x46\xf0", 0x7ff0u64, 0x1_0000_0000u64, 0xffff_ffff_0000_0000u64, 0x0000_ffff_ffff_0000u64),
+        ]
+        for (opcode, output, count, expected_low, expected_high) in cases {
+            assert x86_sse2_shift_intrinsic(p, opcode, X86_RIGHT_ENTRY + X86_UNSIGNED_PACK_PREFIX.len()).is_some()
+            let program = x86_unsigned_pack_fixture(opcode, opcode)
+            for stage in [IrStage.Lift, .Optimized] {
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, stage) ?? fail NotFound {}
+                assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => 0x8001_ffff_1234_5678u64, .Parameter(1) => 0x8000u64,
+                    .Parameter(2) => output, .Parameter(3) => 0x7fff_8000_ffff_0001u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => 0x8001_ffff_1234_5678u64,
+                    .Register(offset) if offset == d.convention.arguments[1] => 0x8000u64,
+                    .Register(offset) if offset == d.convention.arguments[2] => output,
+                    .Register(offset) if offset == d.convention.arguments[3] => 0x7fff_8000_ffff_0001u64,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(output, 8, count)
+                world.store(output + 8, 8, std.u64.MAX)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected_low))
+                assert world.load(output, 8) == expected_low && world.load(output + 8, 8) == expected_high
+                assert !world.trace_overflow
+                let effects = [event for event in world.trace if event.address == output]
+                assert effects.len() == 2 && effects[0].op is .Load && effects[0].width == 16
+                assert effects[1].op is .Store && effects[1].width == 16
+            }
+        }
+    }
+}

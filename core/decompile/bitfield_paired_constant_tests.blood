@@ -1,0 +1,160 @@
+namespace gutted.decompile
+
+priv fn paired_bitfield_masks(
+    set_first: bool = true, reverse: bool = false, example: str = "exact",
+) -> (Plan, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let origin = gutted.ir.NOWHERE
+    let address = f.input(.Parameter(0), 8)
+    let other = f.input(.Parameter(1), 8)
+    let load = f.push(.Load, 4, [if example == "other address" { other } else { address }], 0, origin)
+    let set = f.literal(4, if example == "neighbor" { 0xA1 } else { 0xA0 }, origin)
+    let clear = f.literal(4, if example == "partial" { 0xFFFF_FFFF } else { 0xFFFF_FFBF }, origin)
+    let (first_op, last_op): (gutted.ir.Op, gutted.ir.Op) = if set_first { (.Or, .And) } else { (.And, .Or) }
+    let (first_mask, last_mask) = if set_first { (set, clear) } else { (clear, set) }
+    let first = f.push(first_op, 4, if reverse { [first_mask, load] } else { [load, first_mask] }, 0, origin)
+    let value = f.push(last_op, 4, if reverse { [last_mask, first] } else { [first, last_mask] }, 0, origin)
+    let effects: Vec<gutted.ir.ValueId> = [load]
+    if example == "intervening" { effects.push(f.push(.Store, 0, [other, clear], 0, origin)) }
+    let store = f.push(.Store, 0, [address, value], 0, origin)
+    effects.push(store)
+    if example == "volatile load" { f.mark_volatile(load) }
+    if example == "volatile store" { f.mark_volatile(store) }
+    f.blocks.push(.{ effects: move effects, end: .Return { value: .None } })
+    assert f.faults().is_empty()
+    (new_plan(move f, Set.new()), store, load, first)
+}
+
+test "two constant masks replace only the field in either order" {
+    for set_first in [false, true] {
+        for reverse in [false, true] {
+            let (plan, store, load, _) = paired_bitfield_masks(set_first, reverse)
+            assert bitfield_constant(plan, bitfield_predecessors(plan.f), store, 5, 3) == .Some((load, 5))
+            let world = gutted.ir.World.new()
+            for byte in 0u64..256 {
+                let old = 0x1256_3400 | byte
+                world.store(16, 4, old)
+                assert plan.f.run([16, 32], mut world, 1) == .Returned(.None)
+                assert world.load(16, 4) == ((old & 0xFFFF_FF1F) | 0xA0)
+            }
+        }
+    }
+}
+
+test "two constant masks refuse partial replacement and observed memory" {
+    for set_first in [false, true] {
+        for example in ["partial", "neighbor", "other address", "intervening", "volatile load", "volatile store"] {
+            let (plan, store, _, _) = paired_bitfield_masks(set_first, false, example)
+            assert bitfield_constant(plan, bitfield_predecessors(plan.f), store, 5, 3).is_none()
+        }
+    }
+    let (plan, store, _, first) = paired_bitfield_masks()
+    let previous = bitfield_predecessors(plan.f)
+    assert bitfield_constant(plan, previous, store, 5, 2).is_none()
+    assert bitfield_constant(plan, previous, store, 4, 4).is_none()
+    plan.is_named[first.index] = true
+    assert bitfield_constant(plan, previous, store, 5, 3).is_none()
+    plan.is_named[first.index] = false
+    plan.is_shared[first.index] = true
+    assert bitfield_constant(plan, previous, store, 5, 3).is_none()
+}
+
+priv fn paired_bitfield_machine(
+    address: u64, signed: bool, set_first: bool = true, example: str = "exact",
+) -> (gutted.model.Program, u64) {
+    // mov eax,[rdi]; or eax,0xa0; and eax,-65 (or reverse the two masks).
+    let bytes: Vec<u8> = [0x8b, 0x07]
+    let set: Vec<u8> = [0x0d, 0xa0, 0, 0, 0]
+    let keep: u8 = if example == "neighbor" { 0xaf } else if example == "partial" { 0xff } else { 0xbf }
+    let clear: Vec<u8> = [0x83, 0xe0, keep]
+    if set_first {
+        bytes.append_copy(set)
+        bytes.append_copy(clear)
+    } else {
+        bytes.append_copy(clear)
+        bytes.append_copy(set)
+    }
+    if example == "intervening" { bytes.append_copy([0x89, 0x16]) } // mov [rsi],edx
+    let write = address + bytes.len()
+    bytes.append_copy([0x89, 0x07, 0xc3]) // mov [rdi],eax; ret.
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("debug", .Debug), ("file", .Loaded)])
+    let entry = at(address)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let named = gutted.model.Type.Named(gutted.model.TypeId.of("PairedControls"))
+    let source: gutted.model.Type = if example == "volatile" { .Volatile(move named) } else { move named }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "p", of: .Pointer(move source) }]
+    if example == "intervening" {
+        parameters.push(.{ name: "other", of: .Pointer(word.clone()) })
+        parameters.push(.{ name: "replacement", of: word.clone() })
+    }
+    says(mut program, "debug", 0, [
+        .Prototype { at: entry, prototype: .{ result: .Void, parameters: move parameters } },
+        .Type(.{ name: "PairedControls", shape: .Struct { size: 8, fields: [
+            .{ name: "state", offset: 0, of: word.clone(), bits: .Some(.{ first: 0, count: 5 }) },
+            .{ name: "mode", offset: 0, of: .Integer { size: 4, signed }, bits: .Some(.{ first: 5, count: 3 }) },
+            .{ name: "flags", offset: 0, of: word.clone(), bits: .Some(.{ first: 8, count: 24 }) },
+            .{ name: "tail", offset: 4, of: move word },
+        ] } }),
+    ])
+    (move program, write)
+}
+
+test "x86 paired bitfield masks link signed and unsigned constant assignments" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let address = 0x1000u64
+        let tag = gutted.model.TypeId.of("PairedControls")
+        for (signed, spelling) in [(false, "p->mode = 5;"), (true, "p->mode = -3;")] {
+            for set_first in [false, true] {
+                let (program, write) = paired_bitfield_machine(address, signed, set_first)
+                let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+                assert warnings.is_empty() && render.text().text.contains(spelling)
+                let link = field_token(render, tag, "mode", write) ?? fail NotFound {}
+                let selection = render.select_field(link.from) ?? fail NotFound {}
+                let hover = render.hover_field(selection).ok() ?? fail NotFound {}
+                assert hover.parent == tag && hover.offset == 0 && hover.bits == .Some(.{ first: 5, count: 3 })
+                assert hover.of == .Integer { size: 4, signed }
+            }
+        }
+    }
+}
+
+test "x86 paired bitfield masks refuse malformed and aliased writes" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let address = 0x1000u64
+        let tag = gutted.model.TypeId.of("PairedControls")
+        for example in ["partial", "neighbor", "intervening", "volatile"] {
+            let (program, write) = paired_bitfield_machine(address, true, true, example)
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && field_token(render, tag, "mode", write).is_none()
+        }
+
+        let (program, _) = paired_bitfield_machine(address, true, true, "intervening")
+        let pointer = 0x8000u64
+        for stage in [IrStage.Lift, .Optimized] {
+            let warnings: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), address, mut warnings, stage) ?? fail NotFound {}
+            assert warnings.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+            let inputs = [match input {
+                .Parameter(0) | .Parameter(1) => pointer,
+                .Register(offset) if offset == d.convention.arguments[0] || offset == d.convention.arguments[1] => pointer,
+                .StackPointer => 0x9000u64, _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.store(pointer, 4, 0xDEAD_BFFF)
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 32) is .Returned(_)
+            assert world.load(pointer, 4) == 0xDEAD_BFBF
+            let effects = [(event.op, event.width, event.value.low) for event in world.trace if event.address == pointer]
+            assert effects == [(gutted.ir.Op.Load, 4u8, 0xDEAD_BFFFu64), (.Store, 4, 0), (.Store, 4, 0xDEAD_BFBF)]
+        }
+    }
+}
