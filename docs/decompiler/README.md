@@ -697,6 +697,20 @@ On x86-64 and AArch64, a wrapper can also return the result of one direct call d
 
 An unoptimized Windows x64 leaf can leave a pointer in `RAX` after reading through it to compute a value in `XMM0`. When a straight-line function leaves an argument and a floating-point result derived from it in the two return registers, Gutted warns about the conflict and keeps the integer or pointer interpretation. Supply a prototype to select the intended result.
 
+## Inspect possible register arguments
+
+When a function reads a register on entry and its calling convention cannot explain the value, try `gut decompile combine --register-inputs`. For example, an x64 function can use `R11` before `R10`. Gutted lists the registers in physical order after the ordinary arguments and keeps each use linked to its original register.
+
+```c
+int64_t combine(int64_t a, int64_t b /* possible input R10 */, int64_t c /* possible input R11 */) {
+    return (a + c) ^ b;
+}
+```
+
+Check the caller before assigning a prototype. The warnings stay visible, and Gutted will not save a guessed signature from this view. A stored prototype, an edited local name or type, overlapping register views or an instruction with unknown effects can prevent a suggestion.
+
+This option considers full-width values in `R10` and `R11` for System V and Windows x64, and `x9` through `x15` for supported native AArch64 conventions. It also works with `export c`, `export html` and saved source settings. Add `--variable-locations` to see the ordinary argument locations too.
+
 ## Keep memory reads visible
 
 Use `gut decompile NAME --keep-unused-reads` to see ordinary memory reads whose results the program discards. For example, a discarded load through a pointer can appear as `(void)*p;`. The flag also keeps stack reads visible and can change which locals survive. A return instruction and a proven restore of a saved register still appear as part of the function exit.
@@ -1256,6 +1270,7 @@ gut export html main --callees --syntax --hide-casts --show-convention --line-co
 | `--single-line-prototype` | Exempt the function declaration from wrapping. |
 | `--suggest-names` | Suggest names from trusted parameter declarations, return values and types. Explicit local names take precedence. |
 | `--variable-locations` | Add register names or entry stack offsets to declarations where known. Mark variables whose address is taken. |
+| `--register-inputs` | Show possible extra arguments in selected x64 and AArch64 registers. Keep the entry warnings. |
 | `--hide-casts` | Hide integer and pointer casts for reading. Keep conversions to floating-point types and the parentheses needed to group operands. |
 | `--hide-nan-checks` | Combine scalar floating-point flags into one comparison when the result agrees for ordered inputs and every placement of NaN. The default keeps explicit checks. |
 | `--string-limit N` | Display at most 1 to 4,096 Unicode characters per string, counted before C escaping. A comment gives the omitted count. The full string remains in the syntax tree. C export always keeps the complete literal. |
