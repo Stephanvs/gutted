@@ -1,0 +1,167 @@
+namespace gutted.tools.decompile
+
+priv const AARCH64_WIDENING_SUM_ENTRY: u64 = 0x1000
+priv const AARCH64_WIDENING_SUM_PREFIX: [u8; 24] = [
+    0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+    0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+    0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+    0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+    0x82, 0x00, 0x67, 0x9e, // fmov d2,x4
+    0xa2, 0x1c, 0x18, 0x4e, // mov v2.d[1],x5
+]
+
+priv fn aarch64_widening_sum_decode(p: gutted.processors.Processor, bytes: [u8], at: u64) -> gutted.pcode.Code {
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_widening_sum_fixture(instruction: [u8; 4], half: u64) -> gutted.model.Program {
+    let bytes = AARCH64_WIDENING_SUM_PREFIX.to_vec()
+    for byte in instruction { bytes.push(byte) }
+    let result: [u8; 4] = if half == 0 { [0x00, 0x00, 0x66, 0x9e] } else { [0x00, 0x3c, 0x18, 0x4e] }
+    for byte in result { bytes.push(byte) }
+    for byte in [0xc0u8, 0x03, 0x5f, 0xd6] { bytes.push(byte) }
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(AARCH64_WIDENING_SUM_ENTRY), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0u64..6],
+    } }])
+}
+
+priv fn aarch64_widening_sum_inputs(f: gutted.ir.Function, convention: gutted.decompile.Convention, sample: [u64]) -> Vec<u64> {
+    [match input {
+        .Parameter(i) => sample[i],
+        .Register(offset) => if convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+        _ => 0u64,
+    } for input in f.inputs]
+}
+
+priv fn aarch64_widening_sum_reference(a: u64, b: u64, size: u8, half: u64, signed: bool, subtract: bool) -> u64 {
+    let bits = 8 * size.to_u64()
+    let lanes = 32 / bits
+    let narrow = (1u64 << bits) - 1
+    let sign = if signed { 1u64 << (bits - 1) } else { 0u64 }
+    let wide = gutted.ir.mask_of(2 * size)
+    let result = 0u64
+    for i in 0u64..lanes {
+        let shift = (half * lanes + i) * bits
+        let x = ((a >> shift & narrow) ^ sign).to_i64() - sign.to_i64()
+        let y = ((b >> shift & narrow) ^ sign).to_i64() - sign.to_i64()
+        let lane = if subtract { x - y } else { x + y }
+        result |= (lane.to_u64() & wide) << (2 * bits * i)
+    }
+    result
+}
+
+test "AArch64 widening add and subtract preserve lane widths and aliased low and high sources" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len()
+        let output = p.register_named("q0") ?? fail NotFound {}
+        let samples: [[u64; 6]; 2] = [
+            [0x8000_ffff_8000_ff7f, 0x7fff_8000_017f_feff, 0x80ff_807f_8001_fffe, 0x0780_ffff_8123_0180, 0x807f_03fe_0180_ff82, 0x027f_80ff_0380_7f01],
+            [std.u64.MAX, 0, 0, std.u64.MAX, std.u64.MAX, 0],
+        ]
+        for (size, size_bits) in [(1u8, 0x20u8), (2, 0x60), (4, 0xa0)] {
+            for signed in [false, true] {
+                for subtract in [false, true] {
+                    for source_half in 0u64..2 {
+                        for (left, right) in [(1u64, 2u64), (0, 2), (1, 0), (0, 0)] {
+                            let operation = if subtract { 0x20u8 } else { 0u8 }
+                            let sign_bit = if signed { 0u8 } else { 0x20u8 }
+                            let bytes: [u8; 4] = [
+                                (left << 5).to_u8(), operation, size_bits | right.to_u8(),
+                                0x0e | sign_bit | (source_half << 6).to_u8(),
+                            ]
+                            let code = aarch64_widening_sum_decode(p, bytes, at)
+                            let lanes = 8 / size.to_u64()
+                            let arith: gutted.pcode.Opcode = if subtract { .IntSub } else { .IntAdd }
+                            let extend: gutted.pcode.Opcode = if signed { .IntSignExtend } else { .IntZeroExtend }
+                            let tail = 2 * (lanes + source_half)
+                            assert code.ops.len() == tail + lanes + 2
+                            for side in 0u64..2 {
+                                let register = if side == 0 { left } else { right }
+                                let base = p.register_named("d$register") ?? fail NotFound {}
+                                let start = side * (lanes + source_half)
+                                let op = code.ops[start]
+                                if source_half == 0 {
+                                    assert op.opcode == extend && code.inputs(op) == [.{ size: size.to_u32(), ..base }]
+                                } else {
+                                    assert op.opcode == .Copy && code.inputs(op) == [.{ offset: base.offset + 8, ..base }]
+                                    assert code.ops[start + 1].opcode == extend
+                                }
+                            }
+                            for i in 0u64..lanes {
+                                let op = code.ops[tail + i]
+                                let lane = gutted.pcode.Varnode { offset: output.offset + 2 * i * size.to_u64(), size: 2 * size.to_u32(), ..output }
+                                assert op.opcode == arith && op.output == .Some(lane)
+                            }
+                            for half in 0u64..2 {
+                                let program = aarch64_widening_sum_fixture(bytes, half)
+                                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                                    let troubles: Vec<gutted.decompile.Trouble> = []
+                                    let f = d.at_stage(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                                    assert gutted.decompile.unmodeled_locations(f).is_empty()
+                                    if stage == .Lift {
+                                        let (live, _) = f.live_values(f.order())
+                                        assert !live.any({ id => f.op(id) == .And &&
+                                            f.addresses(f.values[id.index].origin).any({ source => source == at }) })
+                                        let expected: gutted.ir.Op = if subtract { .Sub } else { .Add }
+                                        assert live.any({ id => f.op(id) == expected && f.width(id) == 2 * size &&
+                                            f.addresses(f.values[id.index].origin).any({ source => source == at }) })
+                                    }
+                                    for sample in samples {
+                                        let inputs = aarch64_widening_sum_inputs(f, d.convention, sample)
+                                        let expected = aarch64_widening_sum_reference(sample[2 * left + source_half], sample[2 * right + source_half], size, half, signed, subtract)
+                                        let world = gutted.ir.World.new()
+                                        assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 widening add and subtract leave reserved and neighboring forms separate" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SUM_ENTRY + AARCH64_WIDENING_SUM_PREFIX.len()
+        let invalid = gutted.processors.Instruction.new()
+        for operation in [0u8, 0x20] {
+            for fourth in [0x0eu8, 0x2e, 0x4e, 0x6e] {
+                assert (try p.decode([0x20u8, operation, 0xe2, fourth], at, p.default_context(at), mut invalid)).is_err()
+            }
+        }
+
+        let saddw = [0x20u8, 0x10, 0xa2, 0x0e] // saddw v0.2d,v1.2d,v2.2s
+        let code = aarch64_widening_sum_decode(p, saddw, at)
+        assert [op for op in code.ops if op.opcode == .IntSignExtend].len() == 2
+        let sample: [u64; 6] = [0, 0, 11, std.u64.MAX, 0xffff_fffe_0000_0002, 0]
+        for (half, expected) in [(0u64, 13u64), (1, std.u64.MAX - 2)] {
+            let program = aarch64_widening_sum_fixture(saddw, half)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.lifted(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY, mut troubles) ?? fail NotFound {}
+            let inputs = aarch64_widening_sum_inputs(f, d.convention, sample)
+            let world = gutted.ir.World.new()
+            assert troubles.is_empty() && f.faults().is_empty()
+            assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+        }
+
+        let program = aarch64_widening_sum_fixture([0x20, 0x0c, 0x22, 0x0e], 0) // sqadd v0.8b,v1.8b,v2.8b
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let found = d.unmodeled(mut gutted.model.Lens.new(program), AARCH64_WIDENING_SUM_ENTRY, mut troubles) ?? fail NotFound {}
+        assert found.contains(gutted.ir.UnmodeledLocation { at, kind: .Named("NEON_sqadd") })
+    }
+}

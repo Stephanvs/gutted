@@ -1,9 +1,10 @@
 namespace gutted.decompile
 
-/// Widen four bytes of lane inputs and pack their products or updated accumulators.
-priv fn aarch64_widening_multiply_word(
+/// Widen four bytes of lane inputs and pack the arithmetic results.
+priv fn aarch64_widening_binary_word(
     mut f: gutted.ir.Function, left: gutted.ir.ValueId, right: gutted.ir.ValueId, start: u64, size: u8,
-    extend: gutted.ir.Op, accumulator: Option<(gutted.ir.ValueId, gutted.ir.Op)>, origin: gutted.ir.OriginId,
+    extend: gutted.ir.Op, arithmetic: gutted.ir.Op, accumulator: Option<(gutted.ir.ValueId, gutted.ir.Op)>,
+    origin: gutted.ir.OriginId,
 ) -> gutted.ir.ValueId {
     let wide = 2 * size
     let bytes = size.to_u64()
@@ -14,12 +15,12 @@ priv fn aarch64_widening_multiply_word(
         let b = aarch64_lane_slice(mut f, right, byte, size, origin)
         let x = f.push(extend, wide, [a], 0, origin)
         let y = f.push(extend, wide, [b], 0, origin)
-        let product = f.push(.Mul, wide, [x, y], 0, origin)
+        let value = f.push(arithmetic, wide, [x, y], 0, origin)
         let position = i * wide.to_u64()
         let result = if accumulator is .Some((word, operation)) {
             let previous = aarch64_lane_slice(mut f, word, position, wide, origin)
-            f.push(operation, wide, [previous, product], 0, origin)
-        } else { product }
+            f.push(operation, wide, [previous, value], 0, origin)
+        } else { value }
         let shift = f.push(.Constant, 8, [], 8 * position, origin)
         let part = f.push(.Shl, 8, [resized(mut f, result, 8, origin), shift], 0, origin)
         packed = f.push(.Or, 8, [packed, part], 0, origin)
@@ -28,12 +29,13 @@ priv fn aarch64_widening_multiply_word(
 }
 
 @derive(Copy)
-priv struct Aarch64WideningMultiply {
+priv struct Aarch64WideningBinary {
     left: gutted.pcode.Varnode
     right: gutted.pcode.Varnode
     output: gutted.pcode.Varnode
     size: u8
     extend: gutted.ir.Op
+    arithmetic: gutted.ir.Op
     accumulation: Option<gutted.ir.Op>
     /// The upper-register clears follow the lane calculations.
     end: u32
@@ -48,17 +50,18 @@ priv fn matches_aarch64_lane_op(
         op.output == .Some(output) && code.inputs(op) == inputs
 }
 
-/// Check the vector forms that widen into temporary registers before multiplying
-/// and optionally updating the original Q destination.
-priv fn aarch64_widening_multiply(
+/// Check the two widened operands, per-lane arithmetic and trailing register clears.
+priv fn aarch64_widening_binary(
     p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
-) -> Option<Aarch64WideningMultiply> {
+) -> Option<Aarch64WideningBinary> {
     if bytes.len() < 4 || first >= code.ops.len() { return .None }
     let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
-    let accumulation: Option<gutted.ir.Op> = match word & 0xbf20_fc00 {
-        0x0e20_c000 => .None,
-        0x0e20_8000 | 0x2e20_8000 => .Some(.Add),
-        0x0e20_a000 | 0x2e20_a000 => .Some(.Sub),
+    let (binary, arithmetic, accumulation): (gutted.pcode.Opcode, gutted.ir.Op, Option<gutted.ir.Op>) = match word & 0xbf20_fc00 {
+        0x0e20_0000 | 0x2e20_0000 => (.IntAdd, .Add, .None),
+        0x0e20_2000 | 0x2e20_2000 => (.IntSub, .Sub, .None),
+        0x0e20_c000 => (.IntMult, .Mul, .None),
+        0x0e20_8000 | 0x2e20_8000 => (.IntMult, .Mul, .Some(.Add)),
+        0x0e20_a000 | 0x2e20_a000 => (.IntMult, .Mul, .Some(.Sub)),
         _ => return .None,
     }
     let accumulate = accumulation.is_some()
@@ -83,39 +86,46 @@ priv fn aarch64_widening_multiply(
     let lanes = 8 / size.to_u64()
     let prefix_ops = if upper { 1u64 } else { 0u64 }
     let extensions = lanes + prefix_ops
-    let products = 2 * extensions
-    let updates = products + lanes
+    let calculations = 2 * extensions
+    let updates = calculations + lanes
     let end = updates + if accumulate { lanes } else { 0u64 }
     if code.ops.len() - first != end + 2 { return .None }
-    let bases = if upper { [0x4820u64, 0x4860u64] } else { [0x4800u64, 0x4820u64] }
+    let names = if upper { ["TMPQ2", "TMPQ4"] } else { ["TMPQ1", "TMPQ2"] }
+    let widened: [gutted.pcode.Varnode; 2] = [p.register_named(names[0])?, p.register_named(names[1])?]
+    if widened.any({ temporary => temporary.size != 16 || temporary.space != output.space }) { return .None }
+    let product_register: Option<gutted.pcode.Varnode> = if accumulate {
+        let temporary = p.register_named(if upper { "TMPQ5" } else { "TMPQ3" })?
+        if temporary.size != 16 || temporary.space != output.space { return .None }
+        .Some(temporary)
+    } else { .None }
     let wide = 2 * size
     for side in 0u64..2 {
         let input = if side == 0 { left } else { right }
         let start = side * extensions
         let from = if upper {
-            let temporary = gutted.pcode.Varnode { offset: bases[side] - 32, ..input }
-            if !matches_aarch64_lane_op(code, first, start, .Copy, temporary, [input]) { return .None }
+            let temporary = p.register_named(if side == 0 { "TMPD1" } else { "TMPD3" })?
+            if temporary.size != 8 || temporary.space != output.space ||
+                !matches_aarch64_lane_op(code, first, start, .Copy, temporary, [input]) { return .None }
             temporary
         } else { input }
         for i in 0..lanes {
             let source = gutted.pcode.Varnode { size, offset: from.offset + i * size.to_u64(), ..from }
-            let target = gutted.pcode.Varnode { size: wide, offset: bases[side] + i * wide.to_u64(), ..output }
+            let target = gutted.pcode.Varnode { size: wide, offset: widened[side].offset + i * wide.to_u64(), ..output }
             if !matches_aarch64_lane_op(code, first, start + prefix_ops + i, extension, target, [source]) { return .None }
         }
     }
     for i in 0..lanes {
         let byte = i * wide.to_u64()
-        let x = gutted.pcode.Varnode { size: wide, offset: bases[0] + byte, ..output }
-        let y = gutted.pcode.Varnode { size: wide, offset: bases[1] + byte, ..output }
+        let x = gutted.pcode.Varnode { size: wide, offset: widened[0].offset + byte, ..output }
+        let y = gutted.pcode.Varnode { size: wide, offset: widened[1].offset + byte, ..output }
         let result = gutted.pcode.Varnode { size: wide, offset: output.offset + byte, ..output }
-        let product = if accumulate {
-            let base = if upper { 0x4880u64 } else { 0x4840u64 }
-            gutted.pcode.Varnode { offset: base + byte, ..result }
+        let calculated = if product_register is .Some(temporary) {
+            gutted.pcode.Varnode { offset: temporary.offset + byte, ..result }
         } else { result }
-        if !matches_aarch64_lane_op(code, first, products + i, .IntMult, product, [x, y]) { return .None }
+        if !matches_aarch64_lane_op(code, first, calculations + i, binary, calculated, [x, y]) { return .None }
         if accumulation is .Some(operation) {
             let opcode: gutted.pcode.Opcode = if operation is .Sub { .IntSub } else { .IntAdd }
-            if !matches_aarch64_lane_op(code, first, updates + i, opcode, result, [result, product]) { return .None }
+            if !matches_aarch64_lane_op(code, first, updates + i, opcode, result, [result, calculated]) { return .None }
         }
     }
     let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
@@ -124,5 +134,5 @@ priv fn aarch64_widening_multiply(
         if !matches_aarch64_lane_op(code, first, end + i, .Copy, clear, [zero]) { return .None }
     }
     let extend: gutted.ir.Op = if signed { .SignExtend } else { .ZeroExtend }
-    .Some(Aarch64WideningMultiply { left, right, output, size: size.to_u8(), extend, accumulation, end: (first + end).to_u32() })
+    .Some(Aarch64WideningBinary { left, right, output, size: size.to_u8(), extend, arithmetic, accumulation, end: (first + end).to_u32() })
 }

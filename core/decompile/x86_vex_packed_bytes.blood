@@ -131,6 +131,90 @@ priv fn lower_x86_vex_packed_bytes(p: gutted.processors.Processor, mut code: gut
     clear_x86_vector_words(mut code, output, transfer.address, count, next)
 }
 
+/// Read VPCMPEQQ's single m128 operand before comparing the two decoded qwords.
+priv fn lower_x86_vex_qword_equality(
+    p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64, bytes: [u8],
+) {
+    // VEX.128.66.0F38.WIG 29 /r with a memory operand.
+    if p.id != "x86:LE:64:default" || bytes.len() < 5 || bytes[0] != 0xc4 || bytes[1] & 0x1f != 2 ||
+        bytes[2] & 7 != 1 || bytes[3] != 0x29 || bytes[4] >> 6 == 3 { return }
+    let end = code.ops.len()
+    if first >= end || end - first < 7 || end - first > 32 { return }
+    let extension = code.ops[end - 1]
+    let output = extension.output ?? return
+    let at = extension.address
+    if extension.opcode != .IntZeroExtend || extension.index.to_u64() != end - first - 1 ||
+        output.size != 64 || !x86_vector_register(p, output, "ZMM") ||
+        code.inputs(extension) != [.{ size: 16, ..output }] { return }
+    let high_at = end - 4
+    let high = code.inputs(code.ops[high_at])
+    if high.len() != 2 { return }
+    let direct = high[1].space == p.code_space()
+    if !direct && end - first < 10 { return }
+    let low_at = high_at - (if direct { 3u64 } else { 5 })
+    let start = if direct { low_at } else { low_at - 1 }
+    if direct && start != first || !x86_vector_straight_line(code, first, end, at) { return }
+    let low = code.inputs(code.ops[low_at])
+    if low.len() != 2 { return }
+    let left = gutted.pcode.Varnode { size: 16, ..low[0] }
+    let right = gutted.pcode.Varnode { size: 16, ..low[1] }
+    let spaces = p.spaces()
+    if left.space != output.space || !x86_vector_register(p, left, "XMM") ||
+        right.offset > std.u64.MAX - 15 || right.space.index >= spaces.len() ||
+        (if direct { right.space != p.code_space() } else { spaces[right.space.index].kind != .Unique }) { return }
+
+    let ones = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: std.u64.MAX }
+    for (offset, i) in [(0u64, low_at), (8, high_at)] {
+        let compare = code.ops[i]
+        let extend = code.ops[i + 1]
+        let scale = code.ops[i + 2]
+        let flag = compare.output ?? return
+        let widened = extend.output ?? return
+        let a = gutted.pcode.Varnode { offset: left.offset + offset, size: 8, ..left }
+        let b = gutted.pcode.Varnode { offset: right.offset + offset, size: 8, ..right }
+        let dest = gutted.pcode.Varnode { offset: output.offset + offset, size: 8, ..output }
+        if compare.opcode != .IntEqual || code.inputs(compare) != [a, b] || flag.size != 1 ||
+            flag.space.index >= spaces.len() || spaces[flag.space.index].kind != .Unique ||
+            extend.opcode != .IntZeroExtend || code.inputs(extend) != [flag] || widened.size != 8 || widened.space != flag.space ||
+            scale.opcode != .IntMult || code.inputs(scale) != [widened, ones] || scale.output != .Some(dest) { return }
+    }
+
+    let ram = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: spaces[p.code_space().index].code }
+    let source_op = code.ops[start]
+    let pointer: Option<gutted.pcode.Varnode> = if direct { .None } else {
+        let low_right = low[1]
+        let high_right = high[1]
+        let low_args = code.inputs(source_op)
+        let add = code.ops[high_at - 2]
+        let high_load = code.ops[high_at - 1]
+        let sum = add.output ?? return
+        let eight = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 8 }
+        if source_op.opcode != .Load || source_op.output != .Some(low_right) || low_args.len() != 2 || low_args[0] != ram ||
+            low_args[1].size != 8 || add.opcode != .IntAdd || sum.space != right.space || sum.size != 8 ||
+            code.inputs(add) != [low_args[1], eight] || high_load.opcode != .Load ||
+            high_load.output != .Some(high_right) || code.inputs(high_load) != [ram, sum] { return }
+        let address = low_args[1]
+        if address.space.index >= spaces.len() || !(spaces[address.space.index].kind is .Register | .Unique) { return }
+        for i in start..high_at - 2 {
+            let written = code.ops[i].output ?? return
+            if written.space == address.space && written.offset <= address.offset.saturating_add(7) &&
+                address.offset <= written.offset.saturating_add(written.size.to_u64() - 1) { return }
+        }
+        .Some(address)
+    }
+    let flag = code.ops[low_at].output ?? return
+    let saved = if direct { gutted.pcode.Varnode { size: 16, ..flag } } else { right }
+    if saved.offset > std.u64.MAX - 15 || source_op.index.to_u64() != start - first { return }
+    code.truncate(start)
+    if pointer is .Some(address) {
+        code.push(.Load, at, source_op.index, .Some(saved), [ram, address])
+    } else {
+        code.push(.Copy, at, source_op.index, .Some(saved), [right])
+    }
+    let next = emit_x86_vex_compare(mut code, at, source_op.index + 1, .IntEqual, 8, output, left, saved)
+    clear_x86_vector_words(mut code, output, at, 2, next)
+}
+
 /// Interleave the selected halves in each 128-bit lane, returning the next p-code index.
 priv fn emit_x86_vex_unpack(
     mut code: gutted.pcode.Code, at: gutted.pcode.Address, index: u32, element: u32, upper: bool,
