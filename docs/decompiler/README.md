@@ -801,6 +801,25 @@ In `IrStorage.page.rows`, `storage.result` classifies the definition. A load pro
 
 The page counts unresolved stack reads and computed accesses across the whole function. Use `--limit` from 1 to 256 and pass `next_after` as `--after` with the same function, filter, stage and effect settings. The command leaves the project unchanged.
 
+## Trace register reads and writes
+
+Use `ir-registers` to find which instructions supplied the bytes of a register and which instructions read them. Try these commands in the Linux x86-64 `control_flow-O0` sample.
+
+```sh
+gut ir-registers gcd RAX --limit 4
+gut --json ir-registers gcd RAX --access 1
+gut ir-registers gcd RAX --after 3
+gut ir-registers gcd RIP
+```
+
+In the first page, access 0 writes `EAX` at `0x1001f50.2`. Access 1 reads those four bytes at `0x1001f50.3`. The same operation zero-extends the value and writes all eight bytes of `RAX` at access 2. Access 3 reads only the low four bytes. The last command shows how the return reads the instruction pointer loaded from the stack.
+
+The number after the address identifies the decoded operation within that instruction. Each input has its own zero-based slot, even if two slots read the same register. An output has no input slot. The block number identifies the block in the lift. The `bytes` ranges start at zero in the register you queried, so a write to `AH` covers byte 1 of `RAX` and byte 0 of `AH`.
+
+Follow `writers` from a read or `readers` from a write. Different paths can supply the same byte, including a write from an earlier loop iteration. An `incoming` range can still hold its entry value. An `unknown` range crossed a possible clobber, such as a call that can change the register. A partial write replaces only the bytes it covers. The query follows explicit decoded operands and leaves implicit call arguments out.
+
+Use `--access` to follow a link outside the current page. For a list, use `--limit` from 1 to 256 and pass `next_after` as `--after` to continue. Access numbers belong to one function and register in the current analysis. Repeat the query after an edit. The [Blood API](../../core/requests/ir_registers.blood) accepts registers from 1 to 64 bytes.
+
 ## Follow a value through the stack
 
 Use `ir-slice` to follow operands back to their definitions. Add `--forward` to find uses, including branches, switches and returns. By default a load leads back to the address calculation. Add `--stack-links` to follow the stores that supplied its bytes as well.
@@ -879,6 +898,8 @@ The first query finds `return a` on line 7. The explicit layout defines `label_1
 The division at `0x1001f55` contributes to the loop header, the remainder calculation and the update of `b`. The instruction query finds all three statements. Look up any address in a row's `instructions` array to follow another contribution to the same statement. Use the start of a decoded instruction in this function. For example, `gcd+0x16` falls inside the division and the query rejects it.
 
 In a `switch`, a [case or default label](../../core/decompile/source_cross_highlight_switch_tests.blood) has its own source range. Select the label to see its instruction links or select the statement below it to inspect the body. A label with no independent origin has an empty list of instructions.
+
+In a [`for` loop](../../core/decompile/source_cross_highlight_for_tests.blood), select the initializer, condition or step to follow just that part of the header. Selecting the `for` keyword gives the whole header. The body keeps its own instruction links.
 
 Choose one of `return`, `assignment`, `call`, `branch`, `jump` or `loop`. Assignments include initialized declarations. A call may stand alone or supply a whole return value, initializer or assignment. A jump can be a `goto`, `break` or `continue`.
 
