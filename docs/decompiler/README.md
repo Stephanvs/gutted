@@ -8,7 +8,18 @@ See the [decompiler scorecards](targets.md) for tested behavior and gaps on each
 
 After you [open a project](../cli.md#projects), run `gut decompile NAME`. You can also give the start address or an address inside a function. When two functions share the same instructions, use the start address. To inspect an imported function, open the library that defines it.
 
-Use `gut decompile ADDRESS --entry` to start at an exact address without adding a function to the project. `--size N` restricts decoding to one contiguous range of 1 to 65,536 executable bytes and implies `--entry`. A truncated first instruction fails the request. Later gaps or incomplete instructions can produce warnings.
+Use `gut decompile ADDRESS --entry` to start at an exact address without adding a function to the project. `--size N` selects 1 to 65,536 executable bytes starting there and implies `--entry`. A truncated first instruction fails the request. Later gaps or incomplete instructions can produce warnings.
+
+For a function split across several blocks, add `--range PLACE:LENGTH` once per extra piece. Give the first piece an explicit `--size`. For example, in the Linux x86-64 control-flow sample built at `-O0`, these commands give the same C and instruction links.
+
+```sh
+gut --json decompile gcd
+gut --json decompile gcd --size 16 --range gcd+41:5 --range memory:0x1001f50:25
+```
+
+The first piece contains the entry. The remaining pieces can come in any order. Gutted follows control flow from the entry and ignores unreachable bytes. Omitting `--range gcd+41:5` leaves the return block out and produces a warning. A branch to another known function still leaves the current one.
+
+Each piece must fit in one executable, file-backed mapping. Use decimal lengths and disjoint pieces. The [range selection](../../core/decompile/instruction_ranges.blood) allows 32 pieces and 65,536 bytes in total. An instruction must fit inside one piece, even if the next piece starts immediately after it. In Blood, use `InstructionRanges.new(first, more)` with `pseudocode_in_ranges`, `pseudocode_in_ranges_until` or `capture_pseudocode_in_ranges`.
 
 `gut --json decompile NAME` returns a `Pseudocode` object. Its `at` field identifies the function. The `text` object contains the code and a list of spans. A span gives byte offsets into the text, the kind of token and, when available, the contributing instruction and the fact you can edit. The `warnings` array lists incomplete parts. The terminal prints those warnings above the function.
 
@@ -70,6 +81,8 @@ Use [`SourceRender.slice_lines`](../../core/decompile/source_slice_lines.blood) 
 
 If the marked token reads a private stack slot, [`stack_writer`](../../core/decompile/source_slice_stack_writer.blood) can take the slice across a memory transfer. Start a new slice from the returned `stored` selection to see where the written value came from. If several branches reach the read, use `stack_writers` to see each distinct write. Every incoming path must have an exact full-width writer. The singular query succeeds when all paths share one writer. Two different stores of the same value still count as two writers. An intervening call, volatile access or possible overlap can prevent the link. Ordinary operand links remain available.
 
+In the other direction, call [`stack_readers`](../../core/decompile/source_slice_stack_readers.blood) on the selected value to find the loads that read it. At a join, every incoming write must store that value. A partial overwrite can prevent a later link without hiding an earlier read.
+
 To display several constants in the same base in both views, use [`Session.shared_number_group`](../../core/requests/shared_number_group_session.blood) with up to four pairs of source offsets and instruction addresses. Pass the group to `set_shared_number_group_format`. Passing `.None` restores the original presentation. A stale selection leaves both views untouched. For a single immediate, [`Session.set_shared_number_enum`](../../core/requests/shared_number_enum_session.blood) shows a declared enum member in both views. An exact member takes precedence. Otherwise a combination such as `ReadBit | ModeBit` can name the operand when every bit has one distinct flag and all names are in scope.
 
 For a listing with C lines above their instructions, use [`Session.pseudocode_listing`](../../core/requests/pseudocode_function_listing.blood) with `enabled: true`. Inspect the report's `pseudocode` field before displaying it. If source recovery fails, the original disassembly and debug source markers are still available. Add `saved_locals: true` to get [links to saved stack names](../../core/requests/source_listing_saved_locals.blood). Each mark identifies the instruction and byte ranges in both views. The listing includes [intermediate reads](../../core/requests/source_listing_intermediate_locals_tests.blood) as well as the write and last read. A shared spelling or ambiguous stack access prevents a mark.
@@ -121,13 +134,31 @@ To review selected functions one at a time across a recursive call graph, use [`
 
 To include the rest of a program of up to 100 functions, pass empty roots and selections, keep the fixed declarations and set `whole_program` to `true`. Inspect `program_entries()` to see which signatures were already present and which functions still need a decision. A remaining cycle can block part of the graph while unrelated callees stay available for review.
 
+For a larger program, keep `whole_program` enabled and pass up to 100 selected entries at a time. Each review checks the recorded graph of up to 1,000 functions. A callee outside the selection still needs a declaration. Accept its signature in an earlier review or supply one yourself. Cycles through omitted functions still count.
+
 For a program with up to 100 functions, [`begin_program_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_program.blood) explains which entries are ready and what blocks the others. Review the first step, then call `apply_prototype_suggestion_step` or `decline_prototype_suggestion_step`. Accepting a callee makes its declaration available when `review_prototype_suggestion_step` recovers the next caller. Declining skips callers that depend on the missing declaration. Each acceptance has its own undo entry. For a smaller selection, use [`begin_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_pass.blood).
 
 [`Session.rename_locals`](../../core/requests/rename_locals.blood) changes one current local spelling in up to 32 selected functions. Each must have one matching editable local and no competing use of the new name. Undo restores all of them together.
 
-To save the names the decompiler gave ordinary locals, call [`review_recovered_local_names`](../../core/requests/commit_recovered_locals.blood) at a function entry. Review `entries` and pass the result to `commit_recovered_local_names`. The edit keeps each spelling with its storage slot, skips parameters and existing choices, and can be undone as a group. Recovery warnings and ambiguous slots stop the review. Some temporary values have no corresponding operand in the disassembly.
+To save the names the decompiler gave ordinary locals, call [`review_recovered_local_names`](../../core/requests/commit_recovered_locals.blood) at a function entry. Review `entries` and pass the result to `commit_recovered_local_names`. To keep a subset, pass `selected` with the distinct storage slots you reviewed. Omit it to keep them all. The edit keeps each spelling with its storage slot, skips parameters and existing choices, and can be undone as a group. Recovery warnings and ambiguous slots stop the review. Some temporary values have no corresponding operand in the disassembly.
 
 To find all the matches for a rename first, use [`begin_project_local_renames`](../../core/requests/project_local_rename.blood) and read each page with `next_project_local_renames`. Pass the reviewed slots in page order to `rename_project_locals`. An unresolved function, an incomplete scan or a collision prevents the edit. To withdraw one author's local names in one function while keeping its types, use [`review_local_name_reset`](../../core/requests/local_name_reset.blood) and `reset_local_names`.
+
+### Prepare pseudocode for later queries
+
+```sh
+gut preload gcd fibonacci --jobs 2
+gut preload gcd fibonacci --timeout-ms 0
+gut --json preload --limit 20
+```
+
+[`preload`](../../core/requests/preload_pseudocode.blood) returns a table of addresses, places and cache status. The first command prepares both functions. The second can return `cached` without doing any recovery. A miss with this deadline returns `timed out`. No C file or journal entry is created.
+
+Supply up to 64 names or addresses. Repeated spellings count once in the report. With no names, the command visits a project page in address order. Use `--limit` for 1 to 64 functions, or accept the default of 20. Pass the JSON field `Table.table.more` to `--after` until it is null. The default is four workers. Choose 1 to 16 with `--jobs`.
+
+Only complete results can be `stored`. The table distinguishes a refusal, a read limit, a timeout and an incomplete or oversized result. A later insertion can evict an earlier one, even on the same page. An `evicted` row tells you it no longer fits. Cancelling a page leaves the previous cache intact.
+
+Default `find pseudocode`, `find local`, `calls`, `diagnose` and `export c` queries can [reuse a matching entry](../../core/requests/stored_source_page.blood) by its canonical name or numeric address. Style changes, recovery limits and exports with global declarations can require fresh analysis. After an edit, the next request recomputes stale results.
 
 ### Reopen a saved result
 
@@ -529,6 +560,8 @@ The decompiler refuses known signatures with unsupported values, including exten
 For a call after a branch, Gutted checks where each argument came from on both paths. On [Thumb](../../tools/decompile_thumb_mixed_joined_arguments_tests.blood) a narrow register argument can accompany a stack word. On [A32](../../tools/decompile_arm32_narrow_stack_join_tests.blood) the paths can extend the value separately before a single stack store. A partial store cannot establish the word. On [Apple Silicon](../../core/decompile/arm64_apple_joined_spill_tests.blood) one path can use a packed store where the other uses separate stores.
 
 On [Linux i386](../../tools/decompile_i386_private_pair_call_tests.blood) two private spills can preserve the halves of a wide argument. A [Windows stdcall wrapper](../../core/requests/windows_i386_stdcall_multi_save_tests.blood) can save several registers before forwarding an argument, provided it restores them in reverse order and cleans up the expected stack bytes. On [Windows x64](../../tools/decompile_win64_realigned_home_source_tests.blood), a write-only home slot can become a local if it stays separate from every aligned access.
+
+A [bounded array member](../../core/decompile/bounded_record_indexes_tests.blood) can appear with two independent subscripts. The inner index must stay inside the declared array. The outer subscript still refers to the caller's pointer. A [conditional enum value](../../core/decompile/enum_conditional_value_tests.blood) can show the member on each side of the choice, even if simplifying the condition exchanges the arms.
 
 The linked instruction views distinguish [SSE2 signed saturation](../../core/decompile/x86_sse2_signed_pack_source_tests.blood) from truncation and [NEON horizontal minimum and maximum](../../tools/decompile_arm64_neon_horizontal_extrema_tests.blood) from addition. For a [YMM half permutation](../../tools/decompile_x86_vex_half_permute_tests.blood), both input halves are read before any destination write. The register form also honors explicit zero halves.
 
