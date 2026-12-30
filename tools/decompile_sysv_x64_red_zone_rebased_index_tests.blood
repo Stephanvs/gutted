@@ -1,0 +1,105 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum SysVRebasedIndex { Guarded, DifferentGuard, Observed }
+
+priv fn sysv_rebased_index_bytes(which: SysVRebasedIndex) -> Vec<u8> {
+    let tested: u8 = if which is .DifferentGuard { 0xc9 } else { 0xff }
+    [
+        0x48, 0x89, 0x74, 0x24, 0xd8, // 0x1000: mov [rsp-40], rsi
+        0x89, 0xf8,                   // mov eax, edi
+        0x83, 0xe8, 1,                // sub eax, 1
+        0x4c, 0x63, 0xd0,             // movsxd r10, eax
+        0x85, tested,                 // test edi, edi or test ecx, ecx
+        0x75, 0x13,                   // jne 0x1024
+        0x4a, 0x89, 0x54, 0xd4, 0xe8, // 0x1011: mov [rsp+r10*8-24], rdx
+        0x48, 0x8b, 0x44, 0x24, 0xd8, // 0x1016: mov rax, [rsp-40]
+        0x4e, 0x8b, 0x5c, 0xd4, 0xe8, // 0x101b: mov r11, [rsp+r10*8-24]
+        0x4c, 0x31, 0xd8, 0xc3,       // xor rax, r11; ret
+        0x31, 0xc0, 0xc3,             // 0x1024: xor eax, eax; ret
+    ]
+}
+
+priv fn sysv_rebased_index_ir(
+    f: gutted.ir.Function, which: SysVRebasedIndex, sp: u64, arguments: [u64], expected: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Register(0x38) => arguments[0],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        .Register(0x08) => arguments[3],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.trace_limit = 8
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && !world.trace_overflow
+    let slot = sp - 40
+    let index = arguments[0].to_u32()
+    let executes = if which is .DifferentGuard { arguments[3] == 0 } else { index == 0 }
+    let offset = gutted.ir.signed(index.wrapping_sub(1).to_u64(), 4) * 8 - 24
+    let indexed = sp.wrapping_add(offset.to_u64())
+    let events: Vec<(gutted.ir.Op, u64, u64, u64)> = []
+    if !promoted {
+        events.push((.Store, slot, arguments[1], 0x1000u64))
+        if executes {
+            let left = if indexed == slot { arguments[2] } else { arguments[1] }
+            events.push((.Store, indexed, arguments[2], 0x1011u64))
+            events.push((.Load, slot, left, 0x1016u64))
+            events.push((.Load, indexed, arguments[2], 0x101bu64))
+        }
+    }
+    let sites: Vec<u64> = [0x1000, 0x1011, 0x1016, 0x101b]
+    assert [(event.op, event.address, event.value.low, event.instruction ?? 0) for event in world.trace
+        if sites.contains(event.instruction ?? 0)] == events
+    if which is .Observed && executes {
+        assert world.trace.any({ event => event.instruction == .Some(0x101b) && event.access == .PreserveRead })
+    }
+}
+
+priv fn sysv_rebased_index_check(cases: [SysVRebasedIndex]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let dword = gutted.model.Type.Integer { signed: false, size: 4 }
+    for which in cases {
+        d.keep_unused_reads = which is .Observed
+        let code = sysv_rebased_index_bytes(which)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "index", of: dword.clone() }, .{ name: "payload", of: word.clone() },
+                .{ name: "replacement", of: word.clone() }, .{ name: "other", of: dword.clone() },
+            ] } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        if which is .Guarded {
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            let text = source.text.text
+            assert source.troubles.is_empty() && !text.contains("local_") && !text.contains("frame_address(")
+            assert text.contains("payload ^ replacement") || text.contains("replacement ^ payload")
+        }
+        for (index, other) in [(0u64, 0u64), (0, 1), (1, 0), (0xffff_ffff, 0), (0xffff_ffff, 1), (0x1234_5678_0000_0000, 0)] {
+            let arguments = [index, 0xcafe_beef_cab0_5e71u64, 0x1234_5678_aabb_ccdd, other, 0, 0, 0, 0]
+            let executes = if which is .DifferentGuard { other == 0 } else { index.to_u32() == 0 }
+            let expected = if !executes || index.to_u32() == std.u32.MAX { 0u64 } else { arguments[1] ^ arguments[2] }
+            let sp = 0x5000_0008u64
+            assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+            sysv_rebased_index_ir(before, which, sp, arguments, expected, false)
+            sysv_rebased_index_ir(after, which, sp, arguments, expected, which is .Guarded)
+        }
+    }
+}
+
+test "System V x64 resolves a guarded red-zone index through narrow subtraction and sign extension" {
+    provide { std.sys.Host } { sysv_rebased_index_check([.Guarded])? }
+}
+
+test "System V x64 retains rebased red-zone accesses with an unrelated guard or observation" {
+    provide { std.sys.Host } { sysv_rebased_index_check([.DifferentGuard, .Observed])? }
+}

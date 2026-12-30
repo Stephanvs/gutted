@@ -1,0 +1,108 @@
+namespace gutted.decompile
+
+priv fn guarded_bitfield_store_example(case: str = "exact", masked: bool = false)
+    -> (Plan, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let origin = gutted.ir.NOWHERE
+    let address = f.input(.Parameter(0), 8)
+    let input = f.input(.Parameter(1), 1)
+    let other = f.input(.Parameter(2), 8)
+    let effects: Vec<gutted.ir.ValueId> = []
+    let guard_input = if case == "inline read" {
+        let id = f.push(.Load, 1, [other], 0, origin)
+        effects.push(id)
+        id
+    } else { input }
+    let byte_zero = f.literal(1, 0, origin)
+    let flag = if case == "arbitrary byte" { input } else { f.push(.Ne, 1, [guard_input, byte_zero], 0, origin) }
+    let load = f.push(.Load, 4, [if case == "other address" { other } else { address }], 0, origin)
+    effects.push(load)
+    let keep = f.literal(4, if case == "overlapping keep" { 0xFFFF_FF3F } else { 0xFFFF_FF1F }, origin)
+    let preserved = f.push(.And, 4, [load, keep], 0, origin)
+    let yes = f.literal(4, if case == "neighbor bit" { 0x120 } else { 0x20 }, origin)
+    let no = f.literal(4, if case == "nonzero false arm" { 0x40 } else { 0 }, origin)
+    let selected = f.push(.Select, 4, [flag, yes, no], 0, origin)
+    let mask = f.literal(4, 0xE0, origin)
+    let inserted = if masked { f.push(.And, 4, [selected, mask], 0, origin) } else { selected }
+    let combined = f.push(.Or, 4, [preserved, inserted], 0, origin)
+    if case == "intervening write" { effects.push(f.push(.Store, 0, [address, no], 0, origin)) }
+    let store = f.push(.Store, 0, [address, combined], 0, origin)
+    effects.push(store)
+    if case == "volatile load" { f.mark_volatile(load) }
+    if case == "volatile store" { f.mark_volatile(store) }
+    f.blocks.push(.{ effects: move effects, end: .Return { value: .None } })
+    assert f.faults() == []
+    (new_plan(move f, Set.new()), store, load, flag)
+}
+
+test "guarded bitfield stores recover the unshifted Boolean" {
+    for masked in [false, true] {
+        let (plan, store, load, flag) = guarded_bitfield_store_example("exact", masked)
+        assert bitfield_store(plan, bitfield_predecessors(plan.f), store, 5, 3) == .Some((load, flag))
+        let world = gutted.ir.World.new()
+        for old in [0u64, 0xFFFF_FFFF, 0xA5BC_33FF] {
+            for input in [0u64, 1, 2, 255] {
+                world.store(16, 4, old)
+                world.trace.clear()
+                world.trace_limit = 8
+                assert plan.f.run([16, input, 32], mut world, 1) == .Returned(.None)
+                let expected = (old & 0xFFFF_FF1F) | (if input == 0 { 0u64 } else { 0x20 })
+                assert world.load(16, 4) == expected
+                let accesses = [(event.op, event.width) for event in world.trace if event.address == 16]
+                assert accesses == [(gutted.ir.Op.Load, 4u8), (.Store, 4u8)]
+            }
+        }
+    }
+}
+
+test "guarded bitfield stores refuse unproved bits and changed memory effects" {
+    for case in ["arbitrary byte", "neighbor bit", "overlapping keep", "nonzero false arm", "other address",
+        "inline read", "intervening write", "volatile load", "volatile store"] {
+        let (plan, store, _, _) = guarded_bitfield_store_example(case)
+        assert bitfield_store(plan, bitfield_predecessors(plan.f), store, 5, 3).is_none()
+    }
+    let (plan, store, load, _) = guarded_bitfield_store_example()
+    plan.is_shared[load.index] = true
+    assert bitfield_store(plan, bitfield_predecessors(plan.f), store, 5, 3).is_none()
+}
+
+test "AArch64 guarded bitfield stores link the member assignment" {
+    provide { std.sys.SystemFs } {
+        let processor = aarch64_cond_compare_processor()?
+        let d = Decompiler.new(processor)?
+        let address = 0x1000u64
+        let entry = at(address)
+        let tag = gutted.model.TypeId.of("GuardedControls")
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        for signed in [false, true] {
+            // cmp w1,#0; mov w8,#32; mov w10,#0; csel w8,w8,w10,ne
+            // ldr w9,[x0]; and w9,w9,#0xffffff1f; orr w9,w9,w8; str w9,[x0]; ret.
+            let code = std.text.from_hex("3f000071080480520a00805208118a1a090040b9297118122901082a090000b9c0035fd6")
+                ?? fail NotFound {}
+            let size = code.len()
+            let program = gutted.model.Program.new(move code, [("debug", .Debug), ("file", .Loaded)])
+            says(mut program, "file", 0, [
+                .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+                .Function(entry),
+            ])
+            let field = gutted.model.Type.Integer { size: 4, signed }
+            says(mut program, "debug", 0, [
+                .Prototype { at: entry, prototype: .{ result: .Void, parameters: [
+                    .{ name: "p", of: .Pointer(.Named(tag)) },
+                    .{ name: "gate", of: word.clone() },
+                ] } },
+                .Type(.{ name: "GuardedControls", shape: .Struct { size: 8, fields: [
+                    .{ name: "state", offset: 0, of: field.clone(), bits: .Some(.{ first: 0, count: 5 }) },
+                    .{ name: "mode", offset: 0, of: field.clone(), bits: .Some(.{ first: 5, count: 3 }) },
+                    .{ name: "tail", offset: 4, of: word.clone() },
+                ] } }),
+            ])
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && render.text().text.contains("p->mode = ")
+            assert !render.text().text.contains(" ? ")
+            let store = address + 28
+            let link = field_token(render, tag, "mode", store) ?? fail NotFound {}
+            assert link.ink == .Name && link.at == .Some(at(store)) && link.about == .Some(.Type(tag))
+        }
+    }
+}

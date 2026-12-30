@@ -1,0 +1,200 @@
+namespace gutted.decompile
+
+/// One printed statement site, bound by byte offset to a retained render.
+@derive(Copy, Eq)
+pub struct SourceHighlightSelection { priv render: SourceRenderId, priv from: u64 }
+
+@derive(Eq)
+pub struct SourceHighlightedStatement {
+    pub selection: SourceHighlightSelection
+    /// The code token window, or the header of a compound statement.
+    pub bytes: SourceWindow
+    /// Sorted, distinct decoded origins carried by code tokens in the window.
+    pub instructions: Vec<gutted.model.Address>
+}
+
+pub struct SourceInstructionHighlight {
+    pub render: SourceRenderId
+    pub instruction: gutted.model.Address
+    pub statements: Vec<SourceHighlightedStatement>
+    /// A token for this instruction lies outside the available statement windows.
+    pub incomplete: bool
+    pub truncated: bool
+}
+
+priv const MOST_HIGHLIGHT_STATEMENTS: u64 = 256
+priv const MOST_HIGHLIGHT_LINKS: u64 = 16_384
+
+/// Select the statement containing this code token, including verified headers.
+pub fn SourceRender.select_highlight_statement(render: SourceRender, offset: u64) -> Option<SourceHighlightSelection> {
+    let text = render.text()
+    let span = text.span_at(offset)?
+    if span.ink is .Comment | .Warning | .Label { return .None }
+    let marks = render.output.blank_line_sites.view_of()
+    let next = marks.partition_point { mark => mark.bytes.from <= span.from }
+    if next == 0 || !highlight_printed_site(render, marks[next - 1]) { return .None }
+    let steps = 1_000_000u64
+    let bytes = highlight_statement_window(render, next - 1, mut steps)?
+    if span.from < bytes.from || span.to > bytes.to { return .None }
+    .Some(.{ render: render.id(), from: bytes.from })
+}
+
+/// Resolve a current statement token to its decoded instruction links.
+pub fn SourceRender.highlight_statement(
+    render: SourceRender, selected: SourceHighlightSelection, limit: u64 = MOST_HIGHLIGHT_LINKS,
+) -> Option<SourceHighlightedStatement> fails { SourceSelectionError } {
+    if selected.render != render.id() { fail SourceSelectionError.OtherRender }
+    let marks = render.output.blank_line_sites.view_of()
+    let index = marks.partition_point { mark => mark.bytes.from < selected.from }
+    if index >= marks.len() || marks[index].bytes.from != selected.from || !highlight_printed_site(render, marks[index]) { return .None }
+    let decoded = highlight_decoded(render)?
+    let steps = 1_000_000u64
+    let bytes = highlight_statement_window(render, index, mut steps)?
+    let instructions = highlight_links(render, bytes, decoded, mut steps)?
+    if instructions.len() > std.num.min(limit, MOST_HIGHLIGHT_LINKS) { return .None }
+    .Some(.{ selection: selected, bytes, instructions: move instructions })
+}
+
+/// Find statement sites for one decoded instruction. Shared origins may link
+/// several sites. The limit preserves a prefix of complete sites in source order.
+pub fn SourceRender.highlight_instruction(
+    render: SourceRender, instruction: gutted.model.Address, limit: u64 = MOST_HIGHLIGHT_STATEMENTS,
+) -> Option<SourceInstructionHighlight> {
+    if instruction.space != gutted.model.Space.main() { return .None }
+    let decoded = highlight_decoded(render)?
+    if !decoded.contains(instruction.offset()) { return .None }
+    let revision = render.id()
+    let statements: Vec<SourceHighlightedStatement> = []
+    let maximum = std.num.min(limit, MOST_HIGHLIGHT_STATEMENTS)
+    let outstanding = MOST_HIGHLIGHT_LINKS
+    let steps = 1_000_000u64
+    let from = 0u64
+    let incomplete = false
+    let truncated = false
+    let marks = render.output.blank_line_sites
+    for i in 0..marks.len() {
+        if !highlight_printed_site(render, marks[i]) { continue }
+        let bytes = highlight_statement_window(render, i, mut steps)?
+        if !incomplete && from < bytes.from {
+            let outside = highlight_links(render, .{ from, to: bytes.from }, decoded, mut steps)?
+            incomplete = outside.contains(instruction)
+        }
+        from = bytes.to
+        if truncated { continue }
+        let instructions = highlight_links(render, bytes, decoded, mut steps)?
+        if !instructions.contains(instruction) { continue }
+        if statements.len() == maximum || instructions.len() > outstanding {
+            truncated = true
+            continue
+        }
+        outstanding -= instructions.len()
+        let selection = SourceHighlightSelection { render: revision, from: bytes.from }
+        statements.push(.{ selection, bytes, instructions: move instructions })
+    }
+    let end = render.output.text.text.len()
+    if !incomplete && from < end {
+        let outside = highlight_links(render, .{ from, to: end }, decoded, mut steps)?
+        incomplete = outside.contains(instruction)
+    }
+    .Some(.{ render: revision, instruction, statements: move statements, incomplete, truncated })
+}
+
+priv fn highlight_printed_site(render: SourceRender, mark: SourceStatementMark) -> bool {
+    // A wide store presentation can print several scalar statements at one site.
+    !render.presentation.tree.split_memory_accesses.contains(mark.statement.index)
+}
+
+priv fn highlight_decoded(render: SourceRender) -> Option<Set<u64>> {
+    if render.f.instructions.len() > 65_536 { return .None }
+    let decoded: Set<u64> = Set.new()
+    for address in render.f.instructions { let _ = decoded.insert(address) }
+    .Some(move decoded)
+}
+
+priv fn highlight_statement_window(render: SourceRender, index: u64, mut steps: u64) -> Option<SourceWindow> {
+    spend_render(mut steps, 1)?
+    let marks = render.output.blank_line_sites
+    let mark = marks[index]
+    let text = render.text()
+    let spans = text.spans.view_of()
+    let head = text.text[mark.bytes.from..mark.bytes.to]
+    let statement = render.presentation.tree.statements[mark.statement.index]
+    let parenthesized = statement is .If { .. } | .While { .. } | .For { .. } | .Switch { .. }
+    if parenthesized && head is "if" | "while" | "for" | "switch" {
+        let stop = if index + 1 < marks.len() { marks[index + 1].bytes.from } else { text.text.len() }
+        return highlight_header_window(text, mark.bytes, stop, mut steps)
+    }
+
+    let last = spans.partition_point { span => span.to <= mark.bytes.to }
+    while last > 0 && spans[last - 1].from > mark.bytes.from && spans[last - 1].ink is .Comment | .Warning {
+        spend_render(mut steps, 1)?
+        last -= 1
+    }
+    if last > 0 && spans[last - 1].to >= mark.bytes.from {
+        return .Some(.{ from: mark.bytes.from, to: spans[last - 1].to })
+    }
+    .Some(mark.bytes)
+}
+
+/// Anchor to the writer's opening keyword, and stop at the matched close
+/// before the next statement mark. Literal and comment spans are opaque.
+priv fn highlight_header_window(
+    text: gutted.model.Text, opening: SourceWindow, stop: u64, mut steps: u64,
+) -> Option<SourceWindow> {
+    let spans = text.spans.view_of()
+    if !text.text[opening.to..stop].starts_with(" (") { return .Some(opening) }
+    let cursor = opening.to + 1
+    let depth = 0u64
+    let index = spans.partition_point { span => span.to <= cursor }
+    while cursor < stop {
+        spend_render(mut steps, 1)?
+        while index < spans.len() && spans[index].to <= cursor { index += 1 }
+        let in_span = index < spans.len() && spans[index].from <= cursor
+        if in_span && spans[index].ink != .Punctuation {
+            cursor = spans[index].to
+            continue
+        }
+        let byte = text.text.byte(cursor)
+        cursor += 1
+        if byte == '(' { depth += 1 }
+        else if byte == ')' {
+            if depth == 0 { return .Some(opening) }
+            depth -= 1
+            if depth == 0 {
+                if in_span && spans[index].to != cursor { return .Some(opening) }
+                return .Some(.{ from: opening.from, to: cursor })
+            }
+        }
+    }
+    .Some(opening)
+}
+
+priv fn highlight_links(
+    render: SourceRender, bounds: SourceWindow, decoded: Set<u64>, mut steps: u64,
+) -> Option<Vec<gutted.model.Address>> {
+    let spans = render.output.text.spans.view_of()
+    let tokens = render.output.tokens.view_of()
+    let first = spans.partition_point { span => span.to <= bounds.from }
+    let token = tokens.partition_point { mark => mark.span < first }
+    let found: Set<u64> = Set.new()
+    for i in first..spans.len() {
+        let span = spans[i]
+        if span.from >= bounds.to { break }
+        spend_render(mut steps, 1)?
+        if span.from < bounds.from || span.to > bounds.to || span.ink is .Comment | .Warning { continue }
+        if span.at is .Some(at) && at.space == gutted.model.Space.main() && decoded.contains(at.offset()) {
+            let _ = found.insert(at.offset())
+        }
+        while token < tokens.len() && tokens[token].span < i { token += 1 }
+        if token == tokens.len() || tokens[token].span != i { continue }
+        let origin = listing_token_origin(render, tokens[token])
+        if origin == gutted.ir.NOWHERE { continue }
+        let addresses = render.f.addresses_within(origin, mut steps)?
+        for at in addresses {
+            if decoded.contains(at) { let _ = found.insert(at) }
+        }
+    }
+    let instructions = [gutted.model.Address.new(at) for at in found.items_view()]
+    instructions.sort()
+    .Some(move instructions)
+}

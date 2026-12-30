@@ -1,0 +1,113 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum NestedPointerArm { Same, Signed, Unqualified, Narrowed, Weak }
+
+priv fn nested_pointer_phi_fixture(
+    width: u8, example: NestedPointerArm, reversed: bool,
+) -> (gutted.model.Program, gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let element = gutted.model.Type.Integer { size: 2, signed: false }
+    let pointer = gutted.model.Type.Pointer(.Const(.Volatile(element.clone())))
+    let alternate = match example {
+        .Signed => gutted.model.Type.Pointer(.Const(.Volatile(.Integer { size: 2, signed: true }))),
+        .Unqualified => gutted.model.Type.Pointer(.Const(element.clone())),
+        _ => pointer.clone(),
+    }
+    let strength: gutted.model.Strength = if example == .Weak { .Suggested } else { .Debug }
+    let program = gutted.model.Program.new([], [("types", strength)])
+    says(mut program, "types", 0, [.Prototype { at: at(f.address), prototype: .{ result: move element, parameters: [
+        .{ name: "left", of: pointer.clone() }, .{ name: "right", of: move pointer },
+        .{ name: "alternate", of: move alternate }, .{ name: "selector", of: .Integer { size: 1, signed: false } },
+    ] } }])
+    let left = f.input(.Register(0), width)
+    let right = f.input(.Register(1), width)
+    let spare = f.input(.Register(2), width)
+    let selector = f.input(.Register(3), 1)
+    let one = f.literal(1, 1, gutted.ir.NOWHERE)
+    let two = f.literal(1, 2, gutted.ir.NOWHERE)
+    let first_test = f.push(.Eq, 1, [selector, one], 0, f.one_origin(68))
+    let inner = f.push(.Phi, width, [left, right], 0, f.one_origin(72))
+    let second_test = f.push(.Ne, 1, [selector, two], 0, f.one_origin(76))
+    let other = if example == .Narrowed {
+        let narrow = f.push(.Truncate, width / 2, [spare], 0, f.one_origin(80))
+        f.push(.ZeroExtend, width, [narrow], 0, f.one_origin(84))
+    } else { spare }
+    let arms: Vec<gutted.ir.ValueId> = if reversed { [other, inner] } else { [inner, other] }
+    let outer = f.push(.Phi, width, arms, 0, f.one_origin(88))
+    let load = f.push(.Load, 2, [outer], 0, f.one_origin(92))
+    f.mark_volatile(load)
+
+    let first_side = gutted.ir.BlockId { index: 1 }
+    let first_join = gutted.ir.BlockId { index: 2 }
+    let second_side = gutted.ir.BlockId { index: 3 }
+    let second_join = gutted.ir.BlockId { index: 4 }
+    let predecessors: Vec<gutted.ir.BlockId> = if reversed { [second_side, first_join] } else { [first_join, second_side] }
+    f.blocks.push(.{ end: .Branch { condition: first_test, yes: first_join, no: first_side } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(first_join) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, first_side], phis: [inner],
+        end: .Branch { condition: second_test, yes: second_join, no: second_side } })
+    f.blocks.push(.{ before: [first_join], end: .Jump(second_join) })
+    f.blocks.push(.{ before: move predecessors, phis: [outer], effects: [load], end: .Return { value: .Some(load) } })
+    (move program, move f, inner, outer, load)
+}
+
+test "nested pointer phis keep exact qualifiers and volatile read behavior" {
+    for width in [4u8, 8] {
+        let (program, f, inner, outer, load) = nested_pointer_phi_fixture(width, .Same, false)
+        assert f.faults().is_empty()
+        let args = f.args(outer).to_vec()
+        let report = null_choice_report(program, f.clone(), width)?
+        let scalar = CType.integer(2, false)
+        let pointer = CType { points_to_const: true, points_to_volatile: true, ..scalar.pointer_with_size(width) }
+        let merged = class_of(report, outer)?
+        let previous = class_of(report, inner)?
+        assert merged.values[0].of == pointer && merged.values[0].basis == .DeclaredType
+        assert previous.values[0].of == pointer && previous.leader != merged.leader
+        let listing = report.listing()
+        let selected = listing.select_value(outer) ?? fail NotFound {}
+        for arg in args {
+            let witness = listing.select_value(arg) ?? fail NotFound {}
+            assert merged.evidence.any({ fact => fact.kind == .PhiPointerChoice && fact.value == selected &&
+                fact.source == .Some(witness) && fact.width == .Some(width) && fact.proposed == .Some(pointer) })
+        }
+        let loaded = class_of(report, load)?
+        assert loaded.values[0].of == scalar && loaded.evidence.any({ fact => fact.kind == .Pointee })
+        let captured = listing.function()
+        assert captured.args(outer).to_vec() == args && captured.args(load) == [outer]
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), null_choice_abi(width), false, [], move f)
+        assert tree.expressions.any({ expression => expression.form is .Follow(address) && tree.type_of(address) == pointer })
+        assert tree.write_c(source).text.contains("const volatile uint16_t *")
+
+        for (selector, address, expected) in [(0u64, 0x3000u64, 0x8493u64), (1, 0x2000, 0x789a), (2, 0x4000, 0xd71f)] {
+            let world = gutted.ir.World.new()
+            world.trace_limit = 2
+            world.store(0x2000, 2, 0x789a)
+            world.store(0x3000, 2, 0x8493)
+            world.store(0x4000, 2, 0xd71f)
+            assert captured.run([0x2000, 0x3000, 0x4000, selector], mut world, 8) == .Returned(.Some(expected))
+            assert world.trace.len() == 1 && world.trace[0].address == address &&
+                world.trace[0].width == 2 && world.trace[0].access == .Volatile
+        }
+    }
+}
+
+test "nested pointer phis refuse conflicting qualifiers and unproved incoming values in either order" {
+    for example in [NestedPointerArm.Signed, .Unqualified, .Narrowed, .Weak] {
+        for reversed in [false, true] {
+            let (program, f, inner, outer, load) = nested_pointer_phi_fixture(8, example, reversed)
+            assert f.faults().is_empty()
+            let report = null_choice_report(program, move f, 8)?
+            let merged = class_of(report, outer)?
+            let previous = class_of(report, inner)?
+            assert merged.leader != previous.leader && merged.values[0].basis == .Pointer
+            assert !merged.evidence.any({ fact => fact.kind is .PhiPointerChoice | .FormalPointerChoice | .EntryPrototype })
+            let loaded = class_of(report, load)?
+            assert !loaded.evidence.any({ fact => fact.kind == .Pointee })
+            if example != .Weak {
+                assert previous.values[0].of.points_to_const && previous.values[0].of.points_to_volatile
+                assert previous.evidence.any({ fact => fact.kind == .FormalPointerChoice })
+            }
+        }
+    }
+}
