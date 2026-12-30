@@ -843,6 +843,10 @@ At `gcd+16`, operation 2 copies a value to `EAX`. Operation 3 reads it and zero-
 
 The second command selects the `LOAD` operation. Input 0 names the memory space and input 1 holds the address. In `IrOperations.page`, `instruction.operations` lists the decoded operations and their zero-based input slots. An output has a null `input`. An operation skipped by control flow inside the instruction has no block or register link. Some instructions have no operations.
 
+The `temporaries` array tracks [bytes passed between operations](../../core/decompile/instruction_temporaries.blood) inside this instruction. At `gcd+16`, operation 0 computes an eight-byte address that operation 1 reads in input 1. Operation 1 loads four bytes that operation 2 reads in input 0. Try `gut --json ir-operations gcd gcd+16 --operation 1` to see both links. Selecting one operation keeps the links it reads or writes.
+
+Each link gives the writer and reader operation numbers, the reader's input slot and the byte range in the temporary space. A partial write can split a range. A branch can leave several possible writers, including one in an earlier loop iteration inside the instruction. A null `writer` means at least one path reaches the read without a definition in this instruction. The query never carries temporary bytes across machine instructions.
+
 The `values` and `exits` arrays describe the **whole instruction**, even with `--operation`. Several operations can contribute to one lifted value, and some produce no live value. Follow the load at `gcd+10` with `gut ir-storage gcd --value v17` or `gut ir-uses gcd v17`. The branch at `gcd+14` has the same condition and successors as `gut ir-block gcd b4`. At `gcd+45`, the return uses the instruction pointer loaded from the stack.
 
 The [Blood query](../../core/requests/ir_operations.blood) uses the initial lift and leaves the project unchanged. Use the same function and analysis when following its links. An edit or a different optimization stage can change the IDs.
