@@ -324,7 +324,7 @@ priv fn x64_register_leaf_body(
 }
 
 @derive(Copy, Eq)
-priv enum X64UnusedGuard { Test, Compare { signed: bool } }
+priv enum X64UnusedGuard { Test { flags: bool }, Compare { flags: bool } }
 
 priv const X64_UNUSED_REGISTERS: [str; 16] =
     ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
@@ -335,13 +335,33 @@ priv fn x64_unused_branch_guard(
 ) -> Option<X64UnusedGuard> {
     if bytes.len() == 2 && bytes[0] == 0x85 {
         let modrm = bytes[1]
-        if modrm & 0xc0 == 0xc0 && (modrm >> 3 & 7) == (modrm & 7) { return .Some(.Test) }
+        if modrm & 0xc0 == 0xc0 && (modrm >> 3 & 7) == (modrm & 7) {
+            let full = p.register_named(X64_UNUSED_REGISTERS[modrm & 7])?
+            let source = gutted.pcode.Varnode { size: 4, ..full }
+            return .Some(.Test { flags: x64_unused_test_flags(p, code, ins, source, source) })
+        }
     }
     if bytes.len() < 3 || ins.end - ins.first < 2 { return .None }
     let extended = bytes[0] == 0x41
     let at = if extended { 1u64 } else { 0 }
     let opcode = bytes[at]
     let modrm = bytes[at + 1]
+    // F7 /0 must name a register. The A9 accumulator form has no ModRM.
+    if opcode is 0xa9 | 0xf7 {
+        let accumulator = opcode == 0xa9
+        if accumulator && (extended || bytes.len() != 5) ||
+            !accumulator && (bytes.len() != at + 6 || modrm & 0xf8 != 0xc0) { return .None }
+        let number = if accumulator { 0u64 } else { (modrm & 7).to_u64() + if extended { 8 } else { 0 } }
+        if number == 4 { return .None }
+        let full = p.register_named(X64_UNUSED_REGISTERS[number])?
+        let source = gutted.pcode.Varnode { size: 4, ..full }
+        let literal = if accumulator { 1u64 } else { at + 2 }
+        let mask = 0u64
+        for i in 0u64..4 { mask |= bytes[literal + i].to_u64() << (8 * i) }
+        let immediate = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: mask, size: 4 }
+        if !x64_unused_test_flags(p, code, ins, source, immediate) { return .None }
+        return .Some(.Test { flags: true })
+    }
     // 81 /7 takes imm32, while 83 /7 sign-extends imm8 to the dword.
     if !(opcode is 0x81 | 0x83) || modrm & 0xf8 != 0xf8 { return .None }
     let width = if opcode == 0x81 { 4u64 } else { 1 }
@@ -362,7 +382,26 @@ priv fn x64_unused_branch_guard(
     let carry = code.ops[ins.first + 1]
     let cf = p.register_named("CF")?
     if carry.opcode != .IntLess || carry.output != .Some(cf) || code.inputs(carry) != [operand, immediate] { return .None }
-    .Some(.Compare { signed: x64_unused_signed_flags(p, code, ins, operand, immediate) })
+    .Some(.Compare { flags: x64_unused_signed_flags(p, code, ins, operand, immediate) })
+}
+
+/// Verify the carry cleared by TEST and the zero flag from the masked data.
+priv fn x64_unused_test_flags(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, ins: Decoded,
+    source: gutted.pcode.Varnode, mask: gutted.pcode.Varnode,
+) -> bool {
+    if ins.end - ins.first < 5 { return false }
+    let cf = p.register_named("CF") ?? return false
+    let zf = p.register_named("ZF") ?? return false
+    let carry = code.ops[ins.first]
+    let masked = code.ops[ins.first + 2]
+    let equal = code.ops[ins.first + 4]
+    let result = masked.output ?? return false
+    let zero_flag = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 1 }
+    let zero_word = gutted.pcode.Varnode { size: 4, ..zero_flag }
+    carry.opcode == .Copy && carry.output == .Some(cf) && code.inputs(carry) == [zero_flag] &&
+        masked.opcode == .IntAnd && code.inputs(masked) == [source, mask] && x64_unused_temporary(p.spaces(), result, 4) &&
+        equal.opcode == .IntEqual && equal.output == .Some(zf) && code.inputs(equal) == [result, zero_word]
 }
 
 priv fn x64_unused_signed_flags(
@@ -386,16 +425,24 @@ priv fn x64_unused_signed_flags(
         equal.opcode == .IntEqual && equal.output == .Some(zf) && code.inputs(equal) == [result, zero]
 }
 
-/// A short forward conditional jump within the same leaf.
+/// A forward short or near conditional jump within the same leaf.
 priv fn x64_unused_branch_target(
     p: gutted.processors.Processor, code: gutted.pcode.Code, ins: Decoded, bytes: [u8], guard: X64UnusedGuard,
 ) -> Option<u64> {
-    if bytes.len() != 2 || bytes[1] == 0 || bytes[1] >= 0x80 || ins.tail.is_some() { return .None }
+    if ins.tail.is_some() { return .None }
+    let (opcode, displacement) = if bytes.len() == 2 {
+        (bytes[0], gutted.ir.signed(bytes[1].to_u64(), 1))
+    } else if bytes.len() == 6 && bytes[0] == 0x0f && bytes[1] >= 0x80 && bytes[1] <= 0x8f {
+        // The near encoding uses the same condition with a signed rel32.
+        let bits = 0u64
+        for i in 0u64..4 { bits |= bytes[2 + i].to_u64() << (8 * i) }
+        (bytes[1] - 0x10, gutted.ir.signed(bits, 4))
+    } else { return .None }
+    if displacement <= 0 { return .None }
     let next = ins.next?
-    let displacement = bytes[1].to_u64()
-    if next != ins.address + 2 || next > std.u64.MAX - displacement { return .None }
-    let target = next + displacement
-    let condition = x64_unused_branch_condition(p, code, ins, bytes[0], guard)?
+    if next != ins.address + bytes.len() { return .None }
+    let target = unused_relative_target(next, displacement)?.offset()
+    let condition = x64_unused_branch_condition(p, code, ins, opcode, guard)?
     let op = code.ops[ins.end - 1]
     let destination = gutted.pcode.Varnode { space: p.code_space(), offset: target, size: 8 }
     if op.opcode != .BranchIf || op.output.is_some() || code.inputs(op) != [destination, condition] { return .None }
@@ -408,7 +455,7 @@ priv fn x64_unused_branch_condition(
     let spaces = p.spaces()
     let count = ins.end - ins.first
     if opcode is 0x7c | 0x7d | 0x7e | 0x7f {
-        if !(guard is .Compare { signed: true }) { return .None }
+        if !(guard is .Compare { flags: true }) { return .None }
         let of = p.register_named("OF")?
         let sf = p.register_named("SF")?
         let first = ins.first
@@ -427,6 +474,18 @@ priv fn x64_unused_branch_condition(
         let unequal = x64_unused_flag_step(spaces, code, first, .BoolNot, [zf])?
         let at_least = x64_unused_flag_step(spaces, code, first + 1, .IntEqual, [of, sf])?
         return x64_unused_flag_step(spaces, code, first + 2, .BoolAnd, [unequal, at_least])
+    }
+    if opcode is 0x76 | 0x77 {
+        if !(guard is .Test { flags: true } | .Compare { flags: true }) { return .None }
+        let cf = p.register_named("CF")?
+        let zf = p.register_named("ZF")?
+        if opcode == 0x76 {
+            if count != 2 { return .None }
+            return x64_unused_flag_step(spaces, code, ins.first, .BoolOr, [cf, zf])
+        }
+        if count != 3 { return .None }
+        let at_most = x64_unused_flag_step(spaces, code, ins.first, .BoolOr, [cf, zf])?
+        return x64_unused_flag_step(spaces, code, ins.first + 1, .BoolNot, [at_most])
     }
     let unsigned = opcode is 0x72 | 0x73
     if !(opcode is 0x74 | 0x75) && !(unsigned && guard is .Compare { .. }) { return .None }

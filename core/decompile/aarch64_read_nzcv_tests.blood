@@ -1,0 +1,114 @@
+namespace gutted.decompile
+
+priv fn aarch64_nzcv_decoded_pair(p: gutted.processors.Processor, compare: str, read: str) -> gutted.pcode.Code fails { NotFound, gutted.processors.Refusal } {
+    let code = gutted.pcode.Code.new()
+    for (hex, at) in [(compare.clone(), 0x1000u64), (read.clone(), 0x1004u64)] {
+        let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+        let instruction = gutted.processors.Instruction.new()
+        p.decode(bytes, at, p.default_context(at), mut instruction)?
+        let part = gutted.pcode.Code.new()
+        p.write_pcode(mut instruction, mut part)
+        for op in part.ops { code.push(op.opcode, op.address, op.index, op.output, part.inputs(op)) }
+    }
+    move code
+}
+
+test "AArch64 CMP followed by MRS NZCV packs four architectural flag bits" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let flags: Vec<gutted.pcode.Varnode> = []
+        for name in ["NG", "ZR", "CY", "OV"] { flags.push(p.register_named(name) ?? fail NotFound {}) }
+        let dest = p.register_named("x0") ?? fail NotFound {}
+        let read = std.text.from_hex("00423bd5") ?? fail NotFound {}
+        let lowered = aarch64_nzcv_decoded_pair(p, "1f0001eb", "00423bd5")?
+        let first = lowered.ops.len() - 1
+        let compare = std.text.from_hex("1f0001eb") ?? fail NotFound {}
+        lower_aarch64_read_nzcv(p, mut lowered, first, read, compare, true)
+        assert lowered.ops.len() > first + 1
+        let tail = gutted.pcode.Code.new()
+        for op in lowered.ops.view_of()[first..] { tail.push(op.opcode, op.address, op.index, op.output, lowered.inputs(op)) }
+        let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+        for incoming in 0u64..16 {
+            for i in 0u64..4 { machine.state.set(flags[i], (incoming >> (3 - i).to_u32()) & 1)? }
+            machine.jump(p, 0x1004)
+            assert machine.run_code(p, tail, 1).is_none() && machine.state.get(dest) == .Some(incoming << 28)
+            for i in 0u64..4 { assert machine.state.get(flags[i]) == .Some((incoming >> (3 - i).to_u32()) & 1) }
+        }
+    }
+}
+
+test "AArch64 CMP MRS NZCV follows compared width into linked source" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        let offsets = aarch64_cond_compare_args(p)?
+        for (hex, width) in [
+            // cmp w0,w1; mrs x0,nzcv; ret, then the X compare.
+            ("1f00016b00423bd5c0035fd6", 4u8),
+            ("1f0001eb00423bd5c0035fd6", 8),
+        ] {
+            let raw = aarch64_cond_compare_fixture(p, hex)?
+            let f = choose_values(raw.clone(), gutted.ir.Rules.new(false)?)
+            let (tree, source) = aarch64_projected_extreme_tree(p, f.clone())?
+            assert tree.expressions.any({ exp => source.addresses(exp.origin).contains(0x1000) })
+            assert tree.expressions.any({ exp => source.addresses(exp.origin).contains(0x1004) })
+            let text = tree.write_c(source).text
+            assert text.contains(if width == 4 { "(unsigned)a - (unsigned)b >= 0x80000000u" }
+                else { "(uint64_t)a - (uint64_t)b >= 0x8000000000000000u" })
+            for mask_text in ["0x80000000", "0x40000000", "0x20000000", "0x10000000"] { assert text.contains(mask_text) }
+            assert text.contains("__builtin_sub_overflow") && text.count(" | ") == 3
+            let mask = gutted.ir.mask_of(width)
+            let sign = (mask >> 1) + 1
+            for (a, b) in [(0u64, 0u64), (0, 1), (1, 0), (sign, 1), (sign - 1, mask), (mask, mask), (0x1_0000_0000, 1)] {
+                let x = a & mask
+                let y = b & mask
+                let difference = x.wrapping_sub(y) & mask
+                let negative = difference & sign != 0
+                let zero = difference == 0
+                let carry = x >= y
+                let overflow = (x ^ y) & (x ^ difference) & sign != 0
+                let expected = (if negative { 8u64 } else { 0 }) | (if zero { 4u64 } else { 0 }) |
+                    (if carry { 2u64 } else { 0 }) | (if overflow { 1u64 } else { 0 })
+                aarch64_cond_compare_run(raw, offsets, [a, b, 0, 0], expected << 28)
+                aarch64_cond_compare_run(f, offsets, [a, b, 0, 0], expected << 28)
+            }
+        }
+    }
+}
+
+test "AArch64 MRS NZCV keeps unknown flags and other system operations unmodified" {
+    provide { std.sys.Host } {
+        let p = aarch64_cond_compare_processor()?
+        for hex in ["00423bd5", "00443bd5", "00421bd5", "1f423bd5"] {
+            // Standalone MRS NZCV; MRS FPCR; MSR NZCV; discarded XZR destination.
+            let bytes = std.text.from_hex(hex) ?? fail NotFound {}
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(bytes, 0x1000, p.default_context(0x1000), mut instruction)?
+            let code = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut code)
+            let before = code.clone()
+            lower_aarch64_read_nzcv(p, mut code, 0, bytes, [], true)
+            assert code.ops == before.ops
+            for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+        }
+        // A write to NZCV is not a known all-flags producer in this model.
+        let pair = aarch64_nzcv_decoded_pair(p, "00421bd5", "00423bd5")?
+        let first = pair.ops.len() - 1
+        let before = pair.clone()
+        let bytes = std.text.from_hex("00423bd5") ?? fail NotFound {}
+        lower_aarch64_read_nzcv(p, mut pair, first, bytes, [], true)
+        assert pair.ops == before.ops
+        for op in pair.ops { assert pair.inputs(op) == before.inputs(op) }
+        // Even a matching p-code pair is refused without a complete path proof.
+        let guarded = aarch64_nzcv_decoded_pair(p, "1f0001eb", "00423bd5")?
+        let guarded_first = guarded.ops.len() - 1
+        let guarded_before = guarded.clone()
+        lower_aarch64_read_nzcv(p, mut guarded, guarded_first, bytes, [], false)
+        assert guarded.ops == guarded_before.ops
+        let standalone = aarch64_cond_compare_fixture(p, "00423bd5c0035fd6")?
+        let system = p.register_named("nzcv") ?? fail NotFound {}
+        assert standalone.inputs.any({ input => input == .Register(system.offset) })
+        // cbz x2,mrs; cmp x0,x1; mrs x0,nzcv; ret: the compare can be skipped.
+        let branch = aarch64_cond_compare_fixture(p, "420000b41f0001eb00423bd5c0035fd6")?
+        assert branch.inputs.any({ input => input == .Register(system.offset) })
+    }
+}

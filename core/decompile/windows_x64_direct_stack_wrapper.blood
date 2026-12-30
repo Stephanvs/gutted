@@ -115,12 +115,12 @@ priv fn win64_direct_stack_wrapper_frame(
     while reserve < 2 && (offsets[reserve + 1] - offsets[reserve] is 1 | 2) { reserve += 1 }
     if instructions.len() < 4 + 2 * reserve { return false }
     let call_index = instructions.len() - 3 - reserve
-    if call_index <= reserve || instructions[call_index] != site.instruction || offsets[reserve + 1] != offsets[reserve] + 4 { return false }
+    if call_index <= reserve || instructions[call_index] != site.instruction { return false }
     let transfer = offsets[call_index]
     let next = transfer + 5
     let ret = offsets[offsets.len() - 1]
     let length = ret + 1
-    if offsets[call_index + 1] != next || offsets[call_index + 2] != next + 4 { return false }
+    if offsets[call_index + 1] != next { return false }
 
     let start = gutted.model.Address.new(f.address)
     let span = gutted.model.Extent.new(start, length) ?? return false
@@ -139,9 +139,10 @@ priv fn win64_direct_stack_wrapper_frame(
     }
     let bytes = [0u8; 96]
     let reserve_at = offsets[reserve]
-    if lens.read(start, mut bytes[..length]) != length || bytes[reserve_at..reserve_at + 3] != b"\x48\x83\xec" ||
-        bytes[next..next + 3] != b"\x48\x83\xc4" || bytes[next + 3] != bytes[reserve_at + 3] || bytes[ret] != 0xc3 ||
+    if lens.read(start, mut bytes[..length]) != length || bytes[ret] != 0xc3 ||
         bytes[transfer] != 0xe8 { return false }
+    let frame = win64_direct_stack_adjustment(bytes[reserve_at..offsets[reserve + 1]], 0xec) ?? return false
+    if win64_direct_stack_adjustment(bytes[next..offsets[call_index + 2]], 0xc4) != .Some(frame) { return false }
     let saved: Set<u8> = Set.new()
     for i in 0..reserve {
         let register = win64_direct_push_pop(bytes[offsets[i]..offsets[i + 1]], 0x50) ?? return false
@@ -149,59 +150,87 @@ priv fn win64_direct_stack_wrapper_frame(
         if !saved.insert(register) ||
             win64_direct_push_pop(bytes[offsets[restore]..offsets[restore + 1]], 0x58) != .Some(register) { return false }
     }
-    let frame = bytes[reserve_at + 3]
-    let save_bytes = reserve.to_u8() * popped
-    let last = if payloads.is_empty() { 0u8 } else { payloads[payloads.len() - 1].offset.to_u8() }
-    let reserved = std.num.max(4 * popped, last)
-    // Outgoing slots and spills lie below any save. Incoming reads cross it.
-    if frame < reserved || frame > 127 || (frame + save_bytes) % 16 != popped { return false }
+    if payloads.any({ part => part.offset < popped.to_i64() }) { return false }
+    let save_bytes = reserve * popped.to_u64()
+    let last = if payloads.is_empty() { 0u64 } else { payloads[payloads.len() - 1].offset.to_u64() }
+    let reserved = std.num.max(4 * popped.to_u64(), last)
+    // Outgoing slots lie below the saves, and the frame fits within one stack probe interval.
+    if frame < reserved || frame + save_bytes >= 4096 || (frame + save_bytes) % 16 != popped.to_u64() { return false }
     let displacement = (bytes[transfer + 1].to_u64() | bytes[transfer + 2].to_u64() << 8 |
         bytes[transfer + 3].to_u64() << 16 | bytes[transfer + 4].to_u64() << 24)
     if site.target != .Some((f.address + next).wrapping_add(gutted.ir.signed(displacement, 4).to_u64())) { return false }
     let written: Set<i64> = Set.new()
-    let spills: Map<u8, u8> = Map.new()
-    let i = reserve + 1
-    while i < call_index {
-        let load = offsets[i]
-        let store = offsets[i + 1]
-        let instruction = bytes[load..store]
-        if win64_direct_register_copy(instruction, saved) { i += 1; continue }
+    let spills: Map<u64, u8> = Map.new()
+    let pending: Vec<(i64, (bool, u8))> = []
+    for i in reserve + 1..call_index {
+        let instruction = bytes[offsets[i]..offsets[i + 1]]
+        if win64_direct_register_copy(instruction, saved) {
+            if !pending.is_empty() { return false }
+            continue
+        }
         let scalar = win64_direct_scalar_transfer(instruction)
-        if scalar is .Some((distance, width, read, _)) && distance >= reserved.to_u64() && distance < frame.to_u64() {
+        if scalar is .Some((slot, width, read, _)) && slot >= reserved && slot < frame {
             // Private spills fit between the outgoing arguments and the save.
-            let slot = distance.to_u8()
-            if slot % 8 != 0 || slot > frame - width { return false }
+            if !pending.is_empty() || slot % 8 != 0 || slot > frame - width.to_u64() { return false }
             if spills.lookup(slot) is .Some(prior) {
                 if width != prior { return false }
             } else if read { return false }
             else { spills.insert(slot, width) }
-            i += 1
             continue
         }
-        if i + 1 >= call_index { return false }
-        let end = offsets[i + 2]
-        let outgoing = bytes[end - 1].to_u64()
-        let slot = outgoing.to_i64() + popped.to_i64()
-        let index = payloads.find_index({ part => part.offset == slot }) ?? return false
-        if !written.insert(slot) { return false }
-        let width = payloads[index].width
-        let (from, signed) = widening.lookup(slot) ?? (width, false)
-        let incoming = frame.to_u64() + save_bytes.to_u64() + slot.to_u64()
-        let convert = floating_widening.contains(slot)
-        let xmm = if convert { win64_direct_scalar_transfer(instruction, true) } else { scalar }
-        if xmm is .Some((distance, size, read, lane)) {
-            let expected: u8 = if convert { 4 } else { width }
-            if !read || distance != incoming || size != expected || from != width || signed || convert && width != 8 { return false }
-            if win64_direct_scalar_transfer(bytes[store..end]) != .Some((outgoing, width, false, lane)) { return false }
-        } else {
-            if convert { return false }
-            let loaded = win64_direct_stack_wrapper_move(instruction, from, incoming, true, saved, signed) ?? return false
-            let stored = win64_direct_stack_wrapper_move(bytes[store..end], width, outgoing, false, saved) ?? return false
-            if loaded != stored { return false }
+        // Independent stack transfers can overlap in time. Keep a distinct
+        // live carrier for each load until its exact outgoing store consumes it.
+        let matched = false
+        for part in payloads {
+            let slot = part.offset
+            if written.contains(slot) { continue }
+            let width = part.width
+            let outgoing = slot.to_u64() - popped.to_u64()
+            if pending.find_index({ item => item.0 == slot }) is .Some(at) {
+                let (_, (xmm, lane)) = pending[at]
+                let matched_store = if xmm { scalar == .Some((outgoing, width, false, lane)) }
+                    else { win64_direct_stack_wrapper_move(instruction, width, outgoing, false, saved) == .Some(lane) }
+                if !matched_store { continue }
+                pending.retain({ item => item.0 != slot })
+                let _ = written.insert(slot)
+            } else {
+                let incoming = frame + save_bytes + slot.to_u64()
+                let (from, signed) = widening.lookup(slot) ?? (width, false)
+                let convert = floating_widening.contains(slot)
+                let carrier = win64_direct_incoming_carrier(instruction, scalar, incoming, width, from, signed, convert, saved) ?? continue
+                if pending.any({ item => item.1 == carrier }) { return false }
+                pending.push((slot, carrier))
+            }
+            matched = true
+            break
         }
-        i += 2
+        if !matched { return false }
     }
     written.len() == payloads.len() && !lens.was_limited()
+}
+
+/// Match the exact incoming payload read and distinguish XMM from GPR carriers.
+priv fn win64_direct_incoming_carrier(
+    bytes: [u8], scalar: Option<(u64, u8, bool, u8)>, incoming: u64, width: u8,
+    from: u8, signed: bool, convert: bool, saved: Set<u8>,
+) -> Option<(bool, u8)> {
+    let xmm: Option<(u64, u8, bool, u8)> = if convert { win64_direct_scalar_transfer(bytes, true) } else { scalar }
+    if xmm is .Some((distance, size, read, lane)) {
+        let expected: u8 = if convert { 4 } else { width }
+        if !read || distance != incoming || size != expected || from != width || signed || convert && width != 8 { return .None }
+        return .Some((true, lane))
+    }
+    if convert { return .None }
+    let lane = win64_direct_stack_wrapper_move(bytes, from, incoming, true, saved, signed)?
+    .Some((false, lane))
+}
+
+/// A positive SUB or ADD immediate on the full RSP register.
+priv fn win64_direct_stack_adjustment(bytes: [u8], modrm: u8) -> Option<u64> {
+    if !(bytes.len() is 4 | 7) || bytes[0] != 0x48 || bytes[2] != modrm { return .None }
+    if bytes.len() == 4 && bytes[1] == 0x83 && bytes[3] < 128 { return .Some(bytes[3].to_u64()) }
+    if bytes.len() != 7 || bytes[1] != 0x81 || bytes[6] >= 128 { return .None }
+    .Some(bytes[3].to_u64() | bytes[4].to_u64() << 8 | bytes[5].to_u64() << 16 | bytes[6].to_u64() << 24)
 }
 
 /// A full nonvolatile GPR push or pop, with its x86 register number.

@@ -1,0 +1,120 @@
+namespace gutted.decompile
+
+priv fn x86_sse2_unsigned_sat_fixture(width: u8, normalized: bool, mismatch: u8) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let a = f.input(.Register(0), width)
+    let b = f.input(.Register(1), width)
+    let wide = 2 * width
+    let extension: gutted.ir.Op = if mismatch == 1 { .SignExtend } else { .ZeroExtend }
+    let left = f.push(extension, wide, [a], 0, f.one_origin(68))
+    let right = f.push(extension, wide, [b], 0, f.one_origin(69))
+    let operation: gutted.ir.Op = if mismatch == 4 { .Sub } else { .Add }
+    let sum = f.push(operation, wide, [left, right], 0, f.one_origin(70))
+    let bound = if mismatch == 3 { gutted.ir.mask_of(width) - 1 } else { gutted.ir.mask_of(width) }
+    let max = f.literal(wide, bound, f.one_origin(71))
+    let result = if normalized {
+        let flag = f.push(.SignedLessEqual, 1, [sum, max], 0, f.one_origin(72))
+        let other = if mismatch == 2 { f.push(.Xor, width, [b, f.literal(width, 1, f.one_origin(73))], 0, f.one_origin(73)) } else { b }
+        let low = f.push(.Add, width, [a, other], 0, f.one_origin(74))
+        f.push(.Select, width, [flag, low, f.literal(width, bound, f.one_origin(75))], 0, f.one_origin(76))
+    } else {
+        let zero = f.literal(wide, 0, f.one_origin(72))
+        let below = f.push(.SignedLess, 1, [sum, zero], 0, f.one_origin(73))
+        let low = f.push(.Select, wide, [below, zero, sum], 0, f.one_origin(74))
+        let above = f.push(.SignedLess, 1, [max, sum], 0, f.one_origin(75))
+        let high = f.push(.Select, wide, [above, max, low], 0, f.one_origin(76))
+        f.push(.Truncate, width, [high], 0, f.one_origin(77))
+    }
+    (move f, result)
+}
+
+test "SSE2 unsigned saturation prints a single widened upper clamp" {
+    for (width, high) in [(1u8, 255u64), (2u8, 65535u64)] {
+        for normalized in [false, true] {
+            let (f, result) = x86_sse2_unsigned_sat_fixture(width, normalized, 0)
+            f.blocks.push(.{ end: .Return { value: .Some(result) } })
+            for (a, b, expected) in [(0u64, 0u64, 0u64), (1u64, 1u64, 2u64), (high, 0u64, high), (high, 1u64, high), (high, high, high)] {
+                let world = gutted.ir.World.new()
+                assert f.run([a, b], mut world, 1) == .Returned(.Some(expected))
+            }
+            let (source, id) = x86_sse2_unsigned_sat_fixture(width, normalized, 0)
+            let text = integer_source(move source, id, width, [])
+            assert text.contains("__builtin_elementwise_min")
+        }
+    }
+}
+
+test "SSE2 unsigned saturation declines signed altered and subtractive lanes" {
+    for mismatch in [1u8, 2, 3, 4] {
+        let (f, result) = x86_sse2_unsigned_sat_fixture(2, true, mismatch)
+        assert !integer_source(move f, result, 2, []).contains("__builtin_elementwise_min")
+    }
+}
+
+test "SSE2 unsigned saturating add keeps one aliased memory read and default C" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let pointer = 0x8000u64
+        let cases: [([u8], u64, u64, bool); 2] = [
+            (b"\x66\x0f\xdc\x06", 0x01ff_04ff_ffff_1fffu64, 0xff01_ff01_ff01_ff01u64, true),
+            (b"\x66\x0f\xdd\xc0", 0x01fe_03fc_ffff_21e0u64, 0xffff_ffff_ffff_ffffu64, false),
+        ]
+        for (opcode, expected_low, expected_high, memory) in cases {
+            let program = x86_unsigned_pack_fixture(opcode, opcode)
+            for stage in [IrStage.Lift, .Optimized] {
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, stage) ?? fail NotFound {}
+                assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => 0x00ff_01fe_8000_10f0u64, .Parameter(1) => pointer,
+                    .Parameter(2) => pointer, .Parameter(3) => 0xff00_ff00_ff00_ff00u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => 0x00ff_01fe_8000_10f0u64,
+                    .Register(offset) if offset == d.convention.arguments[1] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[2] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[3] => 0xff00_ff00_ff00_ff00u64,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(pointer, 8, 0x0102_0304_ffff_0f20)
+                world.store(pointer + 8, 8, 0x0101_0101_0101_0101)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected_low))
+                assert world.load(pointer, 8) == expected_low && world.load(pointer + 8, 8) == expected_high
+                assert !world.trace_overflow
+                let effects = [event for event in world.trace if event.address == pointer]
+                assert effects.len() == if memory { 2 } else { 1 }
+                if memory { assert effects[0].op is .Load && effects[0].width == 16 }
+                let written = effects[effects.len() - 1]
+                assert written.op is .Store && written.width == 16
+            }
+            if memory {
+                let shown = d.pseudocode(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY)
+                assert shown.troubles.is_empty() && shown.text.text.contains("__builtin_elementwise_min")
+                let origin = gutted.model.Address.new(X86_RIGHT_ENTRY + X86_UNSIGNED_PACK_PREFIX.len())
+                assert !shown.text.spans_for(origin).is_empty()
+            }
+        }
+    }
+}
+test "SSE2 unsigned saturation preserves source evaluation order" {
+    let f = gutted.ir.Function.new(64)
+    f.calls.push(.{ target: .Some(80), instruction: 65, is_jump: false })
+    f.calls.push(.{ target: .Some(96), instruction: 66, is_jump: false })
+    let a = f.push(.Call, 1, [], 0, f.one_origin(65))
+    let b = f.push(.Call, 1, [], 1, f.one_origin(66))
+    let left = f.push(.ZeroExtend, 2, [a], 0, f.one_origin(68))
+    let right = f.push(.ZeroExtend, 2, [b], 0, f.one_origin(69))
+    let sum = f.push(.Add, 2, [left, right], 0, f.one_origin(70))
+    let maximum = f.literal(2, 255, f.one_origin(71))
+    let zero = f.literal(2, 0, f.one_origin(72))
+    let below = f.push(.SignedLess, 1, [sum, zero], 0, f.one_origin(73))
+    let low = f.push(.Select, 2, [below, zero, sum], 0, f.one_origin(74))
+    let above = f.push(.SignedLess, 1, [maximum, sum], 0, f.one_origin(75))
+    let high = f.push(.Select, 2, [above, maximum, low], 0, f.one_origin(76))
+    let result = f.push(.Truncate, 1, [high], 0, f.one_origin(77))
+    let text = integer_source(move f, result, 1, [a, b])
+    assert text.contains("__builtin_elementwise_min")
+    assert text.split("read_word()").len() == 2 && text.split("read_count()").len() == 2
+    assert text.find("read_word()")? < text.find("read_count()")? && text.find("read_count()")? < text.find("return ")?
+}

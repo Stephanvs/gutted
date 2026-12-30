@@ -1,0 +1,142 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum RuntimeStrideBound { Unsigned, Signed, FullBound }
+
+priv struct RuntimeStrideRun {
+    start: u64
+    bound: u64
+    step_code: u64
+    returned: u64
+    visits: Vec<u64>
+}
+
+priv fn runtime_stride_loop_program(shape: RuntimeStrideBound) -> gutted.model.Program {
+    let narrow: [u8; 3] = if shape is .FullBound { [0x90, 0x90, 0x90] } else { [0x0f, 0xb7, 0xd2] }
+    let skip: u8 = if shape is .Signed { 0x7d } else { 0x73 }
+    let again: u8 = if shape is .Signed { 0x7c } else { 0x72 }
+    let bytes: Vec<u8> = [
+        narrow[0], narrow[1], narrow[2], // movzx edx, dx or nops
+        0x0f, 0xb6, 0xc9,              // movzx ecx, cl
+        0x83, 0xc1, 1,                 // add ecx, 1
+        0x4c, 0x8d, 0x0c, 0x0a,        // lea r9, [rdx+rcx]
+        0x48, 0x89, 0xf8,              // mov rax, rdi
+        0x4c, 0x39, 0xc8, skip, 0x10,  // cmp rax, r9; jae or jge done
+        0x48, 0x89, 0x06,              // body: mov [rsi], rax
+        0x48, 0x89, 0x46, 8,           // mov [rsi+8], rax
+        0x48, 0x39, 0xd0,              // cmp rax, rdx
+        0x48, 0x8d, 0x04, 0x08,        // lea rax, [rax+rcx], preserving flags
+        again, 0xf0, 0xc3,             // jb or jl body; done: ret
+    ]
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+    says(mut program, "file", 0x1000, [
+        .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(0x1000)),
+    ])
+    let word = gutted.model.Type.Integer { signed: shape is .Signed, size: 8 }
+    says(mut program, "person", 0x1000, [
+        .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "start", of: word.clone() }, .{ name: "ports", of: .Pointer(.Volatile(word.clone())) },
+            .{ name: "bound", of: move word }, .{ name: "step_code", of: .Integer { signed: false, size: 1 } },
+        ] } },
+    ])
+    move program
+}
+
+priv fn check_runtime_stride_loop(
+    d: Decompiler, program: gutted.model.Program, shape: RuntimeStrideBound, runs: [RuntimeStrideRun],
+) fails { NotFound } {
+    for stage in [IrStage.Lift, .Loops, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let lens = gutted.model.Lens.new(program)
+        let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults() == []
+        if stage is .Loops {
+            let loops = simple_loops(f)
+            assert loops.len() == 1
+            let l = loops[0]
+            let .Branch { condition, .. } = f.blocks[l.head.index].end else { fail NotFound {} }
+            let op = f.op(condition)
+            if shape is .Signed { assert op is .SignedLess | .SignedLessEqual }
+            else { assert op is .Less | .LessEqual }
+            assert f.addresses(f.values[condition.index].origin).contains(0x101c)
+            let phis = f.blocks[l.head.index].phis
+            let at = phis.find_index({ phi => other_addend(f, f.arg(phi, l.back_edge), phi).is_some() }) ?? fail NotFound {}
+            let counter = phis[at]
+            let step = other_addend(f, f.arg(counter, l.back_edge), counter) ?? fail NotFound {}
+            assert f.width(counter) == 8 && f.width(step) == 8 && f.constant(step).is_none()
+            assert f.args(condition).any({ arg => arg == counter })
+            if shape is .FullBound {
+                assert l.head == l.latch && f.blocks[l.head.index].effects.len() == 2
+            } else {
+                assert f.blocks[l.head.index].effects.is_empty() && f.blocks[l.latch.index].end == .Jump(l.head)
+            }
+        }
+        for sample in runs {
+            let inputs: Vec<u64> = [match input {
+                .Parameter(0) => sample.start, .Parameter(1) => 0x4000u64, .Parameter(2) => sample.bound, .Parameter(3) => sample.step_code,
+                .Register(offset) if offset == d.convention.arguments[0] => sample.start,
+                .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                .Register(offset) if offset == d.convention.arguments[2] => sample.bound,
+                .Register(offset) if offset == d.convention.arguments[3] => sample.step_code,
+                .StackPointer => 0x8000u64,
+                _ => 0u64,
+            } for input in f.inputs]
+            let expected: Vec<(u64, u64, Option<u64>)> = []
+            for value in sample.visits {
+                expected.push((0x4000u64, value, .Some(0x1015u64)))
+                expected.push((0x4008u64, value, .Some(0x1018u64)))
+            }
+            let world = gutted.ir.World.new()
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 32) == .Returned(.Some(sample.returned)) && !world.trace_overflow
+            assert [(event.address, event.value.low, event.instruction) for event in world.trace if event.op is .Store] == expected
+            assert world.trace.all({ event => event.op != .Store || event.width == 8 })
+        }
+    }
+}
+
+test "x64 unsigned loops with runtime steps recover the shifted pretest" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = runtime_stride_loop_program(.Unsigned)
+        let runs: Vec<RuntimeStrideRun> = [
+            .{ start: 13, bound: 10, step_code: 2, returned: 13, visits: [] },
+            .{ start: std.u64.MAX, bound: 8, step_code: 2, returned: std.u64.MAX, visits: [] },
+            .{ start: 2, bound: 8, step_code: 2, returned: 11, visits: [2u64, 5u64, 8u64] },
+            .{ start: 65_534, bound: 65_535, step_code: 255, returned: 66_046, visits: [65_534u64, 65_790u64] },
+        ]
+        check_runtime_stride_loop(d, program, .Unsigned, runs)?
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        assert source.text.text.contains("for (") || source.text.text.contains("while (")
+        assert source_find_token(source.text, "do", .Keyword).is_none()
+    }
+}
+
+test "x64 signed loops with runtime steps recover across zero" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = runtime_stride_loop_program(.Signed)
+        let runs: Vec<RuntimeStrideRun> = [
+            .{ start: std.u64.MAX - 1, bound: 3, step_code: 2, returned: 7, visits: [std.u64.MAX - 1, 1u64, 4u64] },
+        ]
+        check_runtime_stride_loop(d, program, .Signed, runs)?
+    }
+}
+
+test "x64 loops with runtime steps retain old flags when the final update wraps" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = runtime_stride_loop_program(.FullBound)
+        let runs: Vec<RuntimeStrideRun> = [
+            .{ start: std.u64.MAX - 1, bound: std.u64.MAX - 3, step_code: 2, returned: 1, visits: [std.u64.MAX - 1] },
+        ]
+        check_runtime_stride_loop(d, program, .FullBound, runs)?
+    }
+}

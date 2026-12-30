@@ -1,0 +1,123 @@
+namespace gutted.tools.decompile_check
+
+priv fn x87_signed_arithmetic_spill_program(arithmetic: u8, sign: u8, observe: bool = false) -> gutted.model.Program fails { NotFound } {
+    let code: Vec<u8> = [
+        0x83, 0xEC, 12                        // 1000 sub esp,12
+        0xDF, 0x44, 0x24, 16                 // 1003 fild word ptr [esp+16]
+        0xDE, arithmetic, 0x24, 20           // 1007 fiadd or fimul word ptr [esp+20]
+        0xC7, 0x05, 0, 0x30, 0, 0, 17, 0, 0, 0 // 100B mov dword ptr [3000],17
+        0xD9, sign                           // 1015 fchs or fabs
+    ]
+    if observe {
+        let observer: Vec<u8> = [0xD9, 0xC0, 0xDB, 0x3D, 0, 0x40, 0, 0] // fld st(0); fstp tbyte ptr [4000]
+        code.append_copy(observer)
+    }
+    let finish: Vec<u8> = [
+        0xC7, 0x05, 4, 0x30, 0, 0, 34, 0, 0, 0 // mov dword ptr [3004],34
+        0xD9, 0x1C, 0x24                     // fstp dword ptr [esp]
+        0xD9, 0x04, 0x24                     // fld dword ptr [esp]
+        0x83, 0xC4, 12, 0xC3                 // add esp,12; ret
+    ]
+    code.append_copy(finish)
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    let draft = gutted.model.Draft.new()
+    let at = gutted.model.Address.new(0x1000)
+    draft.say(.Region { at, mapped: .{ name: "code", size, access: .{ read: true, execute: true }, file_offset: 0, file_size: size } })
+    draft.say(.Prototype { at, prototype: .{ result: .Float(8), parameters: [
+        .{ name: "left", of: .Integer { signed: true, size: 2 } },
+        .{ name: "right", of: .Integer { signed: true, size: 2 } },
+    ] } })
+    let layer = program.layer_of("file") ?? fail NotFound {}
+    let _ = program.absorb(layer, .Whole, move draft)
+    move program
+}
+
+priv fn check_x87_signed_arithmetic_spill(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, program: gutted.model.Program,
+    arguments: [u64], expected: gutted.ir.Word, observed: Option<gutted.ir.Word> = .None,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = Machine.new(p, d.convention.clone(), image_of(program)?)?
+    let integer = gutted.decompile.CType.integer(2, true)
+    let parameters = [integer, integer]
+    let raw = gutted.ir.World.new()
+    assert run_machine_value(mut machine, p, 0x1000, arguments, mut raw, parameters, 8, true)? == .Some(expected)
+    assert machine.e.state.get(in_memory(p, 0x3000, 4)) == .Some(17)
+    assert machine.e.state.get(in_memory(p, 0x3004, 4)) == .Some(34)
+    if observed is .Some(word) {
+        assert machine.e.state.get(in_memory(p, 0x4000, 8)) == .Some(word.low)
+        assert machine.e.state.get(in_memory(p, 0x4008, 2)) == .Some(word.high)
+    }
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.float_result == .Some(10) && f.faults().is_empty()
+        let world = gutted.ir.World.new()
+        world.trace_limit = 32
+        assert same_x87(run_stage_x87(f, p, d.convention, arguments, mut world, parameters), expected)
+        let stores = [(event.address, event.value.low) for event in world.trace if event.op is .Store &&
+            (event.address is 0x3000 | 0x3004)]
+        assert !world.trace_overflow && stores == [(0x3000u64, 17u64), (0x3004u64, 34u64)]
+        if observed is .Some(word) { assert world.load(0x4000, 8) == word.low && world.load(0x4008, 2) == word.high }
+    }
+}
+
+test "i386 x87 exact arithmetic keeps FCHS and FABS before the return spill" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let single = gutted.decompile.CType.floating(4)
+        let double = gutted.decompile.CType.floating(8)
+        for (opcode, zero_sign) in [(0xE0u8, 0x8000u64), (0xE1u8, 0u64)] {
+            let program = x87_signed_arithmetic_spill_program(0x44, opcode)?
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            let expressions = source.tree.expressions
+            assert source.troubles.is_empty() && source.tree.result == double && !source.text.text.contains("float80")
+            assert expressions.any({ exp => exp.of == single && exp.form is .Binary { operator: .Add, .. } })
+            assert expressions.any({ exp => exp.of == double && exp.form is .Cast(input) && expressions[input.index].of == single })
+            if opcode == 0xE0 {
+                assert expressions.any({ exp => exp.of == single && exp.form is .Negate(_) })
+            } else {
+                assert expressions.any({ exp => exp.of == single && exp.form is .Call { name, .. } && name == "fabsf" })
+            }
+            let first = source.text.text.find("*(int *)0x3000 = 17;")?
+            let second = source.text.text.find("*(int *)0x3004 = 34;")?
+            assert first < second
+            assert source.text.span_at(first) is .Some(before) && before.at == .Some(gutted.model.Address.new(0x100B))
+            assert source.text.span_at(second) is .Some(after) && after.at == .Some(gutted.model.Address.new(0x1017))
+            check_x87_signed_arithmetic_spill(p, d, program, [0x8000, 0x8000],
+                .{ low: 0x8000_0000_0000_0000, high: 0x400F })?
+            check_x87_signed_arithmetic_spill(p, d, program, [3, 0xFFFD], .{ high: zero_sign })?
+        }
+    } }
+}
+
+test "i386 x87 signed arithmetic spill retains an extended observation before rounding" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let program = x87_signed_arithmetic_spill_program(0x44, 0xE0, true)?
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
+        let negative_zero = gutted.ir.Word { high: 0x8000 }
+        check_x87_signed_arithmetic_spill(p, d, program, [3, 0xFFFD], negative_zero, .Some(negative_zero))?
+    } }
+}
+
+test "i386 x87 signed arithmetic spill refuses a product needing extra precision" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("x86:LE:32:default")?
+        let cpu = gutted.library.Machine { container: .Elf, number: 3, bits: 32 }
+        let spec = gutted.library.open_convention(p, "gcc", .Some(cpu)) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let program = x87_signed_arithmetic_spill_program(0x4C, 0xE0)?
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.any({ warning => warning.what == gutted.decompile.X87_RETURN_PRECISION })
+        // -4097 * 4097 is halfway between binary32 values and rounds to -16785408.
+        check_x87_signed_arithmetic_spill(p, d, program, [4097, 4097], .{ low: 0x8010_0000_0000_0000, high: 0xC017 })?
+    } }
+}

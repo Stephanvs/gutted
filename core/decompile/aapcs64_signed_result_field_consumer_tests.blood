@@ -1,0 +1,137 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum ElfSignedResultField { Lower, Upper, Padding, Unsigned, TooWide, Zeroed }
+
+priv const ELF_SIGNED_RESULT_SP: u64 = 0x8000
+priv const ELF_SIGNED_RESULT_BITS: gutted.ir.Word = .{ low: 0x8000_0042_ffff_ff81, high: 0x1223_3445_5667_7889 }
+
+priv fn elf_signed_result_code(form: ElfSignedResultField) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0xfe, 0x0f, 0x1f, 0xf8, // str x30, [sp, #-16]!
+        0x05, 0x00, 0x00, 0x94, // bl read_deltas
+        0x00, 0x7c, 0x40, 0x93, // sxtw x0, w0
+        0x04, 0x00, 0x00, 0x94, // bl take_delta
+        0xfe, 0x07, 0x41, 0xf8, // ldr x30, [sp], #16
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+        0xc0, 0x03, 0x5f, 0xd6, // read_deltas: ret
+        0x00, 0x1c, 0x00, 0x91, // take_delta: add x0, x0, #7
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ]
+    match form {
+        .Upper | .Padding | .Unsigned => {
+            code[9] = 0xfc
+            code[10] = 0x60 // asr x0, x0, #32
+        },
+        .TooWide | .Zeroed => {
+            code[8] = 0xe0
+            code[9] = 0x03
+            code[10] = 0x00
+            code[11] = if form == .TooWide { 0xaa } else { 0x2a } // mov x0, x0 or mov w0, w0
+        },
+        _ => {},
+    }
+    move code
+}
+
+priv fn elf_signed_result_program(code: [u8], form: ElfSignedResultField) -> gutted.model.Program {
+    let entry = at(ELF_C_RESULT_ENTRY)
+    let producer = at(ELF_C_RESULT_ENTRY + 24)
+    let consumer = at(ELF_C_RESULT_ENTRY + 28)
+    let program = gutted.model.Program.new(code.to_vec(), [("person", .Stated), ("elf", .Loaded)])
+    says(mut program, "elf", ELF_C_RESULT_ENTRY, [
+        .Region { at: entry, mapped: .{ name: "code", size: code.len(), file_size: code.len(), file_offset: 0, access: .{ execute: true } } },
+        .Function(entry), .Function(producer), .Function(consumer),
+        .Name { at: producer, name: .{ text: "read_deltas", role: .Function } },
+        .Name { at: consumer, name: .{ text: "take_delta", role: .Function } },
+    ])
+    let limb = gutted.model.Type.Integer { size: 8, signed: false }
+    let signed_limb = gutted.model.Type.Integer { size: 8, signed: true }
+    let alias = gutted.model.TypeId.of("DeltaWord")
+    let fields: Vec<gutted.model.Field> = [.{ name: "lower", offset: 0, of: .Named(alias) }]
+    if form != .Padding { fields.push(.{ name: "upper", offset: 4, of: .Named(alias) }) }
+    fields.push(.{ name: "other", offset: 8, of: limb.clone() })
+    let args: Vec<gutted.model.Parameter> = [.{ name: "a", of: limb.clone() }, .{ name: "b", of: move limb }]
+    says(mut program, "person", 1, [
+        .Type(.{ name: "DeltaWord", shape: .Alias(.Integer { size: 4, signed: form != .Unsigned }) }),
+        .Type(.{ name: "DeltaPair", shape: .Struct { size: 16, fields: move fields } }),
+        .Prototype { at: entry, prototype: .{ result: signed_limb.clone(), parameters: args.clone() } },
+        .Prototype { at: producer, prototype: .{ result: .Named(gutted.model.TypeId.of("DeltaPair")), parameters: move args } },
+        .Prototype { at: consumer, prototype: .{ result: signed_limb.clone(), parameters: [.{ name: "value", of: move signed_limb }] } },
+    ])
+    move program
+}
+
+test "Linux AArch64 recovers signed low and packed result fields widened for a typed call" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let x1 = p.register_named("x1") ?? fail NotFound {}
+        let lr = p.register_named("x30") ?? fail NotFound {}
+        let bits = ELF_SIGNED_RESULT_BITS
+        for form in [ElfSignedResultField.Lower, .Upper] {
+            let code = elf_signed_result_code(form)
+            let program = elf_signed_result_program(code, form)
+            let lens = gutted.model.Lens.new(program)
+            let proof = linux_arm64_result_call_proof(d, mut lens, ELF_C_RESULT_ENTRY) ?? fail NotFound {}
+            let f = proof.f
+            let producer = ELF_C_RESULT_ENTRY + 24
+            let consumer = ELF_C_RESULT_ENTRY + 28
+            assert [site.target for site in f.calls] == [.Some(producer), .Some(consumer)]
+            let order = f.order()
+            let effects = f.blocks[order[1].index].effects
+            assert [f.op(id) for id in effects] == [gutted.ir.Op.Store, .Call, .Call, .Load]
+            let argument = f.arg(effects[2], 0)
+            let op: gutted.ir.Op = if form == .Lower { .SignExtend } else { .Sar }
+            assert f.op(argument) == op && f.width(argument) == 8
+            assert f.first_address(f.values[argument.index].origin) == .Some(ELF_C_RESULT_ENTRY + 8)
+            let low = if form == .Lower { bits.low & 0xffff_ffff } else { bits.low >> 32 }
+            let expected = 0xffff_ffff_0000_0000 | low
+            let machine = elf_c_result_machine(p, code, [("x0", bits.low), ("x1", bits.high), ("sp", ELF_SIGNED_RESULT_SP)])?
+            assert machine.state.get(x0) == .Some(expected.wrapping_add(7))
+            let inputs: Vec<gutted.ir.Word> = [match input {
+                .StackPointer => .{ low: ELF_SIGNED_RESULT_SP },
+                .Register(reg) if reg == x0.offset => .{ low: bits.low },
+                .Register(reg) if reg == x1.offset => .{ low: bits.high },
+                .Register(reg) if reg == lr.offset => .{ low: ELF_C_RESULT_EXIT },
+                _ => .{},
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.set_wide_answer(producer, bits)
+            world.counted.insert(consumer, [8])
+            let value = f.run_wide(inputs, mut world, 32)
+            assert world.calls.len() == 1 && world.calls[0].target == consumer && world.calls[0].arguments == [expected]
+            assert value == .Returned(.Some(.{ low: world.calls[0].answer }))
+            let source = d.linux_arm64_register_call_result_source(mut lens, ELF_C_RESULT_ENTRY) ?? fail NotFound {}
+            let member = if form == .Lower { "lower" } else { "upper" }
+            assert source.text.contains("return take_delta(result.$member);")
+            let spans = source.spans_for(at(ELF_C_RESULT_ENTRY + 12))
+            assert spans.any({ span => span.about == .Some(.Name(at(consumer))) })
+            assert spans.any({ span => span.about == .Some(.Type(proof.record)) && source.text[span.from..span.to] == member })
+        }
+    }
+}
+
+test "Linux AArch64 refuses signed result field arguments with padding or the wrong width or signedness" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        let x0 = p.register_named("x0") ?? fail NotFound {}
+        let bits = ELF_SIGNED_RESULT_BITS
+        for form in [ElfSignedResultField.Padding, .Unsigned, .TooWide, .Zeroed] {
+            let code = elf_signed_result_code(form)
+            let program = elf_signed_result_program(code, form)
+            let lens = gutted.model.Lens.new(program)
+            assert d.linux_arm64_c_result_storage(mut lens, ELF_C_RESULT_ENTRY + 24).is_some()
+            assert d.linux_arm64_register_call_result_source(mut lens, ELF_C_RESULT_ENTRY).is_none()
+            let machine = elf_c_result_machine(p, code, [("x0", bits.low), ("x1", bits.high), ("sp", ELF_SIGNED_RESULT_SP)])?
+            let observed = match form {
+                .TooWide => bits.low,
+                .Zeroed => bits.low & 0xffff_ffff,
+                _ => 0xffff_ffff_0000_0000 | bits.low >> 32,
+            }
+            assert machine.state.get(x0) == .Some(observed.wrapping_add(7))
+        }
+    }
+}

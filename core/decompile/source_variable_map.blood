@@ -1,0 +1,155 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq, Show)
+pub enum SourceVariableMapError { OtherRender, AnotherMapping, UnsafeRange, RenderLimit, UnavailableEvidence }
+
+/// The second initializer becomes an assignment. The names on either
+/// side still refer to their own storage, definitions and source locations.
+@derive(Copy)
+priv struct SourceVariableMap {
+    earlier: VariableId
+    later: VariableId
+    first: gutted.ir.ValueId
+    second: gutted.ir.ValueId
+    first_reads: u64
+    second_reads: u64
+}
+
+priv fn mapped_variable(tree: Tree, variable: VariableId) -> VariableId {
+    if tree.variable_map is .Some(pair) && pair.later == variable { return pair.earlier }
+    variable
+}
+
+priv fn mappable_local(tree: Tree, variable: VariableId) -> Option<gutted.model.Local> {
+    let v = tree.variables[variable.index]
+    let .Some(.LocalName(local)) = v.about else { return .None }
+    let space = local.storage.at.space
+    if space != gutted.model.Space.of("value") && space != gutted.model.Space.of("register") &&
+        space != gutted.model.Space.of("temporary") { return .None }
+    if v.count.is_some() || v.of.stars != 0 || !(v.of.base is .Integer { size: 1 | 2 | 4 | 8, .. }) ||
+        local.storage.size != v.of.size().to_u32() || tree.parameters.contains(variable) ||
+        !unique_local_declaration(tree, variable) { return .None }
+    .Some(local)
+}
+
+/// Limit mapping to two initialized scalars in straight-line code. A read
+/// of the earlier value in the second initializer precedes its assignment.
+priv fn prove_variable_map(render: SourceRender, earlier: VariableId, later: VariableId) -> Option<SourceVariableMap> {
+    let tree = render.presentation.tree
+    if earlier == later || tree.variable_split.is_some() || earlier.index >= tree.variables.len() ||
+        later.index >= tree.variables.len() { return .None }
+    let a = mappable_local(tree, earlier)?
+    let b = mappable_local(tree, later)?
+    if a == b || a.function != b.function || a.function != gutted.model.Address.new(render.f.address) { return .None }
+    let of = tree.variables[earlier.index].of
+    if tree.variables[later.index].of != of || !quick_local_name_available(tree, earlier, tree.variables[earlier.index].name) { return .None }
+    let syntax = live_syntax(tree)?
+    if tree.body.len() != syntax.statements.len() { return .None }
+    let start = tree.body.find_index({ id => tree.statements[id.index] is .Declare { variable, value: .Some(_) } && variable == earlier })?
+    let change = tree.body.find_index({ id => tree.statements[id.index] is .Declare { variable, value: .Some(_) } && variable == later })?
+    if start >= change { return .None }
+    let first = split_variable_source(render, declaration_source(tree, tree.body[start])?, of.size())?
+    let second = split_variable_source(render, declaration_source(tree, tree.body[change])?, of.size())?
+    if first == second { return .None }
+    let first_reads = 0u64
+    let second_reads = 0u64
+    let remaining = SYNTAX_ROWS
+    let open: Vec<ExpressionId> = []
+    let children: Vec<StatementId> = []
+    let seen: Set<u32> = Set.new()
+    for i in 0..tree.body.len() {
+        let statement = tree.body[i]
+        if !seen.insert(statement.index) || hidden_source(tree, statement) { return .None }
+        match tree.statements[statement.index] {
+            .Assign { to, .. } => if tree.expressions[to.index].form is .Variable(v) && (v == earlier || v == later) { return .None },
+            .Declare { .. } | .Do(_) => {},
+            .Return(_) if i + 1 == tree.body.len() => {},
+            _ => return .None,
+        }
+        statement_parts(tree, statement, mut open, mut children)
+        while open.try_pop() is .Some(id) {
+            spend_syntax(mut remaining, 1)?
+            let expression = tree.expressions[id.index]
+            if expression.form is .AddressOf(place) && addressed_object(tree, place) is .Some(v) && (v == earlier || v == later) { return .None }
+            if expression.form is .Variable(v) && (v == earlier || v == later) {
+                let value = if v == earlier { first } else { second }
+                if expression.of != of || syntax.references[id.index] != 1 ||
+                    expression_source(tree, id) != .Some(.{ value, role: .Read }) { return .None }
+                if v == earlier {
+                    if i <= start || i > change { return .None }
+                    first_reads += 1
+                } else {
+                    if i <= change { return .None }
+                    second_reads += 1
+                }
+            }
+            spend_expression_parts(expression.form, mut remaining)?
+            expression_parts(tree, id, mut open)
+        }
+    }
+    if first_reads == 0 || second_reads == 0 { return .None }
+    .Some(.{ earlier, later, first, second, first_reads, second_reads })
+}
+
+/// Guard every subsequent reprint as well as the initial edit. In particular,
+/// the shared spelling must not hide a missing definition or an unrelated read.
+priv fn verify_variable_map(tree: Tree, text: gutted.model.Text, tokens: [SourceToken]) -> bool {
+    let .Some(pair) = tree.variable_map else { return true }
+    let a = tree.variables[pair.earlier.index]
+    let b = tree.variables[pair.later.index]
+    if tree.variable_split.is_some() || !quick_local_name_available(tree, pair.earlier, a.name) { return false }
+    let next = 0u64
+    let definitions = 0u64
+    let first_reads = 0u64
+    let second_reads = 0u64
+    for i in 0..text.spans.len() {
+        let span = text.spans[i]
+        if span.ink != .Name || span.about != a.about && span.about != b.about { continue }
+        while next < tokens.len() && tokens[next].span < i { next += 1 }
+        if next >= tokens.len() || tokens[next].span != i || text.text[span.from..span.to] != a.name { return false }
+        let source = tokens[next].source
+        let first = span.about == a.about
+        if source.value != (if first { pair.first } else { pair.second }) { return false }
+        if source.role == .Definition {
+            if definitions != (if first { 0u64 } else { 1u64 }) { return false }
+            definitions += 1
+        } else if source.role == .Read {
+            if first { first_reads += 1 } else { second_reads += 1 }
+        } else { return false }
+    }
+    definitions == 2 && first_reads == pair.first_reads && second_reads == pair.second_reads
+}
+
+/// Get current selections for the active mapping, including after a reprint.
+pub fn SourceRender.variable_mapping(render: SourceRender) -> Option<(SourceLocalSelection, SourceLocalSelection)> {
+    let pair = render.presentation.tree.variable_map?
+    .Some((.{ render: render.identity, variable: pair.earlier }, .{ render: render.identity, variable: pair.later }))
+}
+
+/// Display a later local under the name of an earlier one, or restore both
+/// declarations. The project, executable IR and original variable slots stay intact.
+pub fn SourceRender.set_variable_mapping(
+    mut render: SourceRender, earlier: SourceLocalSelection, later: SourceLocalSelection, enabled: bool,
+) -> Result<bool, SourceVariableMapError> {
+    if earlier.render != render.identity || later.render != render.identity { return .Err(.OtherRender) }
+    if render.variable_mapping() is .Some(pair) && pair != (earlier, later) { return .Err(.AnotherMapping) }
+    if render.presentation.tree.variable_map.is_some() == enabled { return .Ok(false) }
+    let proposed: Option<SourceVariableMap> = if enabled {
+        .Some(prove_variable_map(render, earlier.variable, later.variable) ?? return .Err(.UnsafeRange))
+    } else { .None }
+    let old = std.mem.replace(mut render.presentation.tree.variable_map, proposed)
+    let tree = render.presentation.tree
+    let printed = print_source_edit(render, tree.switch_label_modes, render.presentation.inverted_branches)
+    let .Some(output) = move printed else {
+        render.presentation.tree.variable_map = old
+        return .Err(.RenderLimit)
+    }
+    let verified = verify_source_output(render.f, render.live, tree, move output)
+    let .Some(output) = move verified else {
+        render.presentation.tree.variable_map = old
+        return .Err(.UnavailableEvidence)
+    }
+    render.output = move output
+    render.identity = .{ serial: std.sync.next_unique_id() }
+    .Ok(true)
+}

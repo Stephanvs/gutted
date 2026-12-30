@@ -1,0 +1,158 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum I386IndexedHalfPush { Signed, Unsigned, WrongStride, PartialSpill, OutgoingOverwrite }
+
+priv fn i386_indexed_half_push_fixture(mode: I386IndexedHalfPush)
+    -> (gutted.model.Program, Vec<u8>, u64, u64) fails { NotFound } {
+    let code: Vec<u8> = [
+        0x55, 0x89, 0xe5, 0x53, 0x83, 0xec, 12, // save EBP and EBX and reserve twelve bytes
+        0x66, 0x8b, 0x55, 8, 0x66, 0x89, 0x55, 0xf0,  // mov dx,[ebp+8]; mov [ebp-16],dx
+        0x66, 0x8b, 0x55, 12, 0x66, 0x89, 0x55, 0xf2, // mov dx,[ebp+12]; mov [ebp-14],dx
+        0x66, 0xc7, 0x45, 0xf4, 0x57, 0xa3,           // mov word [ebp-12],0xa357
+        0x8b, 0x4d, 16, 0x83, 0xe1, 1,         // mov ecx,[ebp+16]; and ecx,1
+        0x6a, 17,                               // push the tag
+    ]
+    if mode == .PartialSpill {
+        let overwrite: Vec<u8> = [0xc6, 0x45, 0xf1, 0x66] // mov byte [ebp-15],0x66
+        code.append_copy(overwrite)
+    }
+    let indexed = 0x1000 + code.len()
+    let signed = mode != .Unsigned
+    let extension: u8 = if signed { 0xbf } else { 0xb7 }
+    let sib: u8 = if mode == .WrongStride { 0x8d } else { 0x4d }
+    let observe: Vec<u8> = [
+        0x0f, extension, 0x44, sib, 0xf0,  // movsx or movzx eax,word [ebp+ecx*stride-16]
+        0x50,                             // push eax
+        0xf3, 0x0f, 0x7e, 0x04, 0x24,      // movq xmm0,[esp]
+        0x66, 0x0f, 0x7e, 0xc3,           // movd ebx,xmm0
+    ]
+    code.append_copy(observe)
+    if mode == .OutgoingOverwrite {
+        let overwrite: Vec<u8> = [0xc6, 0x44, 0x24, 1, 0x66] // mov byte [esp+1],0x66
+        code.append_copy(overwrite)
+    }
+    let site = 0x1000 + code.len()
+    let finish: Vec<u8> = [
+        0xe8, (0x1080 - site - 5).to_u8(), 0, 0, 0,
+        0x89, 0xd8, 0x83, 0xc4, 20, 0x5b, 0xc9, 0xc3, // mov eax,ebx; add esp,20; pop ebx; leave; ret
+    ]
+    code.append_copy(finish)
+    while code.len() < 0x80 { code.push(0x90) }
+    let callee: Vec<u8> = [0x8b, 0x44, 0x24, 4, 0x8b, 0x54, 0x24, 8, 0xc3]
+    code.append_copy(callee)
+
+    let half = gutted.model.Type.Integer { size: 2, signed }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    facts.say(.Name { at: target, name: .{ text: "consume_indexed_half", role: .Function } })
+    facts.say(.Prototype { at: entry, prototype: .{ result: word.clone(), parameters: [
+        .{ name: "left", of: half.clone() },
+        .{ name: "right", of: move half },
+        .{ name: "selector", of: word.clone() },
+    ] } })
+    facts.say(.Prototype { at: target, prototype: .{ result: .Void, parameters: [
+        .{ name: "selected", of: .Integer { size: 4, signed } },
+        .{ name: "tag", of: move word },
+    ] } })
+    (mapped_register_call(code.clone(), move facts)?, move code, site, indexed)
+}
+
+priv fn i386_indexed_half_push_check(p: gutted.processors.Processor, d: gutted.decompile.Decompiler, mode: I386IndexedHalfPush)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let (program, machine, site, indexed) = i386_indexed_half_push_fixture(mode)?
+    let recover = mode is .Signed | .Unsigned
+    let signed = mode != .Unsigned
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+        let call = register_call_instruction(f, site) ?? fail NotFound {}
+        assert f.faults() == [] && troubles.is_empty() && [f.width(arg) for arg in f.args(call)] == [4u8, 4]
+        if stage == .Lift {
+            let argument = f.arg(call, 0)
+            if recover {
+                let op: gutted.ir.Op = if signed { .SignExtend } else { .ZeroExtend }
+                assert f.op(argument) == op && f.addresses(f.values[argument.index].origin) == [indexed]
+                let load = f.arg(argument, 0)
+                assert f.op(load) == .Load && f.width(load) == 2 && f.addresses(f.values[load.index].source_origin()) == [indexed]
+            } else {
+                assert f.op(argument) == .Load && f.addresses(f.values[argument.index].source_origin()) == [site]
+            }
+            if recover || mode == .OutgoingOverwrite { assert f.constant(f.arg(call, 1)) == .Some(17) }
+        }
+        let left = I386_INDEXED_LEFT & 0xffff
+        let right = I386_INDEXED_RIGHT & 0xffff
+        for selector in [0u64, 1, 2] {
+            let lane = selector & 1
+            let bits = if lane == 0 {
+                if mode == .PartialSpill { 0x66efu64 } else { left }
+            } else if mode == .WrongStride { 0xa357u64 } else { right }
+            let observed = if signed { gutted.ir.signed(bits, 2).to_u64() & 0xffff_ffff } else { bits }
+            let argument = if mode == .OutgoingOverwrite { (observed & 0xffff_00ff) | 0x6600 } else { observed }
+            if stage == .Lift { i386_indexed_push_machine(p, machine, selector, observed, argument)? }
+
+            let world = gutted.ir.World.new()
+            world.counted.insert(0x1080, [4, 4])
+            world.store(0x8000, 4, 0x9000)
+            world.store(0x8004, 4, I386_INDEXED_LEFT)
+            world.store(0x8008, 4, I386_INDEXED_RIGHT)
+            world.store(0x800c, 4, selector)
+            world.trace_limit = 32
+            let inputs = [match input {
+                .StackPointer => 0x8000u64,
+                .Stack(4) | .Parameter(0) => left,
+                .Stack(8) | .Parameter(1) => right,
+                .Stack(12) | .Parameter(2) => selector,
+                _ => 0u64,
+            } for input in f.inputs]
+            assert f.run(inputs, mut world, 100) == .Returned(.Some(observed))
+            assert world.calls.len() == 1 && world.calls[0].target == 0x1080 && world.calls[0].arguments == [argument, 17]
+            let stride = if mode == .WrongStride { 4u64 } else { 2u64 }
+            let address = 0x7fec + stride * lane
+            let selected = world.trace.find_index({ e => e.op == .Load && e.address == address && e.width == 2 &&
+                e.value.low == bits }) ?? fail NotFound {}
+            let pushed = world.trace.find_index({ e => e.op == .Store && e.address == 0x7fe4 && e.width == 4 }) ?? fail NotFound {}
+            let observer = world.trace.find_index({ e => e.op == .Load && e.address == 0x7fe4 && e.width == 8 &&
+                e.value.low == ((17u64 << 32) | observed) }) ?? fail NotFound {}
+            assert selected < pushed && pushed < observer
+            if mode == .OutgoingOverwrite {
+                let overwrite = world.trace.find_index({ e => e.op == .Store && e.address == 0x7fe5 && e.width == 1 }) ?? fail NotFound {}
+                assert observer < overwrite
+            }
+        }
+    }
+    if recover {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("consume_indexed_half(")
+        assert !source.text.spans_for(gutted.model.Address.new(indexed)).is_empty()
+        let at = source.tree.expressions.find_index({ e => e.form is .Call { at: .Some(0x1080), .. } }) ?? fail NotFound {}
+        let .Call { arguments, .. } = source.tree.expressions[at].form else { fail NotFound {} }
+        assert arguments.len() == 2 && i386_result_constant(source.tree, arguments[1]) == .Some(17)
+    }
+}
+
+test "i386 cdecl recovers sign and zero extended pushes from indexed halfword spills" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        for mode in [I386IndexedHalfPush.Signed, .Unsigned] { i386_indexed_half_push_check(p, d, mode)? }
+    } }
+}
+
+test "i386 cdecl keeps widened indexed argument reads for a mismatched stride or partial write" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        for mode in [I386IndexedHalfPush.WrongStride, .PartialSpill, .OutgoingOverwrite] {
+            i386_indexed_half_push_check(p, d, mode)?
+        }
+    } }
+}

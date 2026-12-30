@@ -1,0 +1,177 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum Win64LargeFrame { Plain, Saved, ShortRestore, Shadow }
+
+priv const WIN64_LARGE_FRAME_WORKER: u64 = 0x1100
+priv const WIN64_LARGE_FRAME_PAYLOAD: u64 = 0x7ff8_1234_5678_9abc
+
+priv fn win64_large_frame_bytes(case: Win64LargeFrame) -> Vec<u8> {
+    let saved = case is .Saved
+    let low: u8 = if saved { 0x10 } else { 0x18 }
+    let scratch: [u8; 2] = if case is .Shadow { [24, 0] } else { [8, 1] }
+    let load: u8 = if saved { 0x9c } else { 0x84 }
+    let store: u8 = if saved { 0x5c } else { 0x44 }
+    let code: Vec<u8> = []
+    if saved { code.push(0x53) } // push rbx
+    for byte in [
+        0x48u8, 0x81, 0xec, low, 1, 0, 0,                 // sub rsp,272/280
+        0xf2, 0x0f, 0x11, 0x8c, 0x24, scratch[0], scratch[1], 0, 0, // movsd [rsp+264/24],xmm1
+        0xf2, 0x0f, 0x10, 0x8c, 0x24, scratch[0], scratch[1], 0, 0, // movsd xmm1,[rsp+264/24]
+        0xf2, 0x0f, 0x10, 0xa4, 0x24, 0x48, 1, 0, 0,    // movsd xmm4,[rsp+328]
+        0xf2, 0x0f, 0x11, 0x64, 0x24, 0x28,             // movsd [rsp+40],xmm4
+        0x0f, 0xb7, load, 0x24, 0x40, 1, 0, 0,          // movzx eax/ebx,word [rsp+320]
+        0x66, 0x89, store, 0x24, 0x20,                  // mov [rsp+32],ax/bx
+    ] { code.push(byte) }
+    assert WIN64_DIRECT_STACK_ENTRY + code.len() + 16 < WIN64_LARGE_FRAME_WORKER
+    let relative = WIN64_LARGE_FRAME_WORKER - (WIN64_DIRECT_STACK_ENTRY + code.len() + 5)
+    code.push(0xe8)
+    for i in 0u32..4 { code.push((relative >> (8 * i)).to_u8()) }
+    let restore: u8 = if case is .ShortRestore { 0x10 } else { low }
+    for byte in [0x48u8, 0x81, 0xc4, restore, 1, 0, 0] { code.push(byte) }
+    if saved { code.push(0x5b) } // pop rbx
+    code.push(0xc3)
+    while code.len() < WIN64_LARGE_FRAME_WORKER - WIN64_DIRECT_STACK_ENTRY { code.push(0x90) }
+    for byte in [0xf2u8, 0x0f, 0x10, 0x44, 0x24, 0x30, 0xc3] { code.push(byte) } // movsd xmm0,[rsp+48]; ret
+    move code
+}
+
+priv fn win64_large_frame_program(move code: Vec<u8>) -> gutted.model.Program {
+    let length = code.len()
+    let entry = at(WIN64_DIRECT_STACK_ENTRY)
+    let worker = at(WIN64_LARGE_FRAME_WORKER)
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: ".text", size: length, file_size: length, file_offset: 0, access: .{ read: true, execute: true } } },
+        .Function(entry), .Function(worker), .Name { at: worker, name: .{ text: "framed_worker", role: .Function } },
+        .Prototype { at: worker, prototype: win64_contiguous_wrapper_signature(.Pair) },
+    ])
+    move program
+}
+
+priv fn win64_large_frame_machine(p: gutted.processors.Processor, code: [u8], case: Win64LargeFrame) -> Vec<u64>
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let sp = WIN64_DIRECT_STACK_SP
+    let callee_sp = sp - 288
+    e.state.write(.{ space, offset: WIN64_DIRECT_STACK_ENTRY, size: code.len().to_u32() }, code)?
+    for (name, bits) in [("RSP", sp), ("RCX", WIN64_DIRECT_STACK_GP), ("R8", WIN64_DIRECT_STACK_INTEGER),
+        ("RBX", WIN64_DIRECT_STACK_CANARY), ("XMM0_Qa", 0u64), ("XMM0_Qb", WIN64_DIRECT_STACK_CANARY),
+        ("XMM1_Qa", WIN64_DIRECT_STACK_DOUBLE), ("XMM1_Qb", WIN64_DIRECT_STACK_CANARY),
+        ("XMM3_Qa", WIN64_DIRECT_STACK_SINGLE), ("XMM3_Qb", WIN64_DIRECT_STACK_CANARY)] {
+        e.state.set(p.register_named(name) ?? fail NotFound {}, bits)?
+    }
+    for (address, bits) in [(sp, WIN64_DIRECT_STACK_EXIT), (sp - 8, WIN64_DIRECT_STACK_EXIT), (sp + 40, WIN64_DIRECT_STACK_VALUE),
+        (sp + 48, WIN64_LARGE_FRAME_PAYLOAD), (callee_sp + 40, WIN64_DIRECT_STACK_CANARY)] {
+        e.state.set(.{ space, offset: address, size: 8 }, bits)?
+    }
+    for base in [callee_sp, sp] {
+        for offset in [8u64, 16, 24, 32] { e.state.set(.{ space, offset: base + offset, size: 8 }, WIN64_DIRECT_STACK_CANARY + offset)? }
+    }
+    e.jump(p, WIN64_DIRECT_STACK_ENTRY)
+    e.finish_at(WIN64_LARGE_FRAME_WORKER)
+    assert e.run(p, 32) == .Finished && e.state.get(rsp) == .Some(callee_sp)
+    let arguments: Vec<u64> = []
+    for (name, size) in [("RCX", 4u32), ("XMM1_Qa", 8), ("R8", 8), ("XMM3_Qa", 4)] {
+        let lane = p.register_named(name) ?? fail NotFound {}
+        arguments.push(e.state.get(.{ size, ..lane }) ?? fail NotFound {})
+    }
+    arguments.push(e.state.get(.{ space, offset: callee_sp + 40, size: 2 }) ?? fail NotFound {})
+    arguments.push(e.state.get(.{ space, offset: callee_sp + 48, size: 8 }) ?? fail NotFound {})
+    e.finish_at(WIN64_DIRECT_STACK_EXIT)
+    let restored_sp = sp + if case is .ShortRestore { 0u64 } else { 8u64 }
+    assert e.run(p, 32) == .Finished && e.state.get(rsp) == .Some(restored_sp)
+    assert e.state.get(p.register_named("RBX") ?? fail NotFound {}) == .Some(WIN64_DIRECT_STACK_CANARY)
+    assert e.state.get(p.register_named("XMM0_Qa") ?? fail NotFound {}) == .Some(WIN64_LARGE_FRAME_PAYLOAD)
+    assert e.state.get(.{ space, offset: sp, size: 8 }) == .Some(WIN64_DIRECT_STACK_EXIT)
+    assert e.state.get(.{ space, offset: callee_sp + 40, size: 8 }) == .Some(0x9abc_def0_7654_fedcu64)
+    for base in [callee_sp, sp] {
+        for offset in [8u64, 16, 24, 32] {
+            let expected = if case is .Shadow && base == callee_sp && offset == 32 { WIN64_DIRECT_STACK_DOUBLE }
+                else { WIN64_DIRECT_STACK_CANARY + offset }
+            assert e.state.get(.{ space, offset: base + offset, size: 8 }) == .Some(expected)
+        }
+    }
+    move arguments
+}
+
+priv fn check_win64_large_frame(d: Decompiler, p: gutted.processors.Processor, case: Win64LargeFrame)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let code = win64_large_frame_bytes(case)
+    let machine = win64_large_frame_machine(p, code, case)?
+    assert machine == [0xffff_ffd6u64, WIN64_DIRECT_STACK_DOUBLE, WIN64_DIRECT_STACK_INTEGER, 0x3fc0_0000, 0xfedc, WIN64_LARGE_FRAME_PAYLOAD]
+    let program = win64_large_frame_program(move code)
+    let abi = d.convention
+    let rbx = p.register_named("RBX") ?? fail NotFound {}
+    let recovered = case is .Plain | .Saved
+    let widths: Vec<u8> = [4, 8, 8, 4, 2, 8]
+    for stage in [IrStage.Lift, .Optimized] {
+        let troubles: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1 && !f.calls[0].is_jump
+        let index = f.values.find_index({ v => v.op == .Call && v.number == 0 }) ?? fail NotFound {}
+        let call = gutted.ir.ValueId { index: index.to_u32() }
+        assert [f.width(arg) for arg in f.args(call)] == widths
+        if stage == .Optimized {
+            let known = win64_contiguous_wrapper_signature(.Pair)
+            let bound = bind_call_type(abi, known, true).ok() ?? fail NotFound {}
+            let payloads = declared_stack_payloads(mut gutted.model.Lens.new(program), abi, known, bound)
+            assert win64_direct_stack_wrapper_frame(mut gutted.model.Lens.new(program), f, f.calls[0], payloads,
+                abi.popped.to_u8()) == recovered
+            assert win64_direct_stack_wrapper_inputs(mut gutted.model.Lens.new(program), f, abi).is_some() == recovered
+        }
+        let inputs = [match input {
+            .StackPointer => WIN64_DIRECT_STACK_SP,
+            .Stack(40) => WIN64_DIRECT_STACK_VALUE,
+            .Stack(48) => WIN64_LARGE_FRAME_PAYLOAD,
+            .Register(offset) if offset == abi.arguments[0] => WIN64_DIRECT_STACK_GP,
+            .Register(offset) if offset == abi.float_arguments[1] => WIN64_DIRECT_STACK_DOUBLE,
+            .Register(offset) if offset == abi.arguments[2] => WIN64_DIRECT_STACK_INTEGER,
+            .Register(offset) if offset == abi.float_arguments[3] => WIN64_DIRECT_STACK_SINGLE,
+            .Register(offset) if offset == rbx.offset => WIN64_DIRECT_STACK_CANARY,
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 16
+        world.counted.insert(WIN64_LARGE_FRAME_WORKER, widths.clone())
+        world.store(WIN64_DIRECT_STACK_SP, 8, WIN64_DIRECT_STACK_EXIT)
+        world.store(WIN64_DIRECT_STACK_SP - 8, 8, WIN64_DIRECT_STACK_EXIT)
+        world.store(WIN64_DIRECT_STACK_SP + 40, 8, WIN64_DIRECT_STACK_VALUE)
+        world.store(WIN64_DIRECT_STACK_SP + 48, 8, WIN64_LARGE_FRAME_PAYLOAD)
+        let returned = f.run(inputs, mut world, 32)
+        assert world.calls.len() == 1 && world.calls[0].target == WIN64_LARGE_FRAME_WORKER && world.calls[0].arguments == machine
+        if recovered { assert f.float_result == .Some(8) && returned == .Returned(.Some(world.calls[0].answer)) }
+        if stage == .Lift {
+            let slot = WIN64_DIRECT_STACK_SP - if case is .Shadow { 256u64 } else { 16u64 }
+            let origin = WIN64_DIRECT_STACK_ENTRY + if case is .Saved { 8u64 } else { 7u64 }
+            assert world.trace.any({ event => event.op == .Store && event.address == slot && event.width == 8 &&
+                event.value.low == WIN64_DIRECT_STACK_DOUBLE && event.instruction == .Some(origin) })
+            assert world.trace.any({ event => event.op == .Load && event.address == slot && event.width == 8 && event.instruction == .Some(origin + 9) })
+        }
+    }
+    if recovered {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY)
+        let found = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        let known = win64_contiguous_wrapper_signature(.Pair)
+        assert source.text.text.contains("return framed_worker(") && found.result == known.result
+        assert [item.of.clone() for item in found.parameters] == [item.of.clone() for item in known.parameters]
+    }
+}
+
+test "Windows x64 mixed wrappers recover stack arguments in wide immediate frames" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64LargeFrame.Plain, .Saved] { check_win64_large_frame(d, p, case)? }
+    }
+}
+
+test "Windows x64 wide frame forwarding refuses an unmatched cleanup and a shadow spill" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64LargeFrame.ShortRestore, .Shadow] { check_win64_large_frame(d, p, case)? }
+    }
+}

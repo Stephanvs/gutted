@@ -1,0 +1,86 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct Aarch64IndexedAccumulate {
+    output: gutted.pcode.Varnode
+    source: gutted.pcode.Varnode
+    element: gutted.pcode.Varnode
+    size: u8
+    update: gutted.ir.Op
+    end: u32
+}
+
+/// Check the saved element, lane products and wrapping updates of indexed MLA and MLS.
+priv fn aarch64_indexed_accumulate(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
+) -> Option<Aarch64IndexedAccumulate> {
+    if bytes.len() < 4 || first >= code.ops.len() || p.is_big_endian() { return .None }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    let (opcode, update): (gutted.pcode.Opcode, gutted.ir.Op) = match word & 0xbf00_f400 {
+        0x2f00_0000 => (.IntAdd, .Add),
+        0x2f00_4000 => (.IntSub, .Sub),
+        _ => return .None,
+    }
+    let size = 1u32 << (word >> 22 & 3)
+    if !(size is 2 | 4) { return .None }
+    let full = word & 0x4000_0000 != 0
+    let width: u32 = if full { 16 } else { 8 }
+    let prefix = if full { "q" } else { "d" }
+    let rd = word & 31
+    let rn = word >> 5 & 31
+    let rm = word >> 16 & (if size == 2 { 15 } else { 31 })
+    let hl = (word >> 10 & 2) | (word >> 21 & 1)
+    let lane = if size == 2 { (hl << 1) | (word >> 20 & 1) } else { hl }
+    let output = p.register_named("$prefix$rd")?
+    let source = p.register_named("$prefix$rn")?
+    let vector = p.register_named("q$rm")?
+    let scratch = p.register_named("TMPQ1")?
+    if output.size != width || source.size != width || vector.size != 16 || scratch.size != 16 { return .None }
+    for register in [output, source, vector, scratch] {
+        if register.space != output.space || register.offset % 32 != 0 { return .None }
+    }
+    if [output, source, vector].any({ input => input.offset == scratch.offset }) { return .None }
+
+    let lanes = (width / size).to_u64()
+    let end = 1 + 2 * lanes
+    let tail = gutted.pcode.Varnode { size: 8, offset: output.offset + width.to_u64() - 8, ..output }
+    if !aarch64_narrow_register_clears(code, first, end, (32 - width.to_u64()) / 8, tail) { return .None }
+    let element = gutted.pcode.Varnode { size, offset: vector.offset + (lane * size).to_u64(), ..vector }
+    let saved = code.ops[first].output?
+    if !aarch64_lane_compare_unique(p.spaces(), saved, size) ||
+        !matches_aarch64_lane_op(code, first, 0, .Copy, saved, [element]) { return .None }
+    for i in 0u64..lanes {
+        let byte = i * size.to_u64()
+        let input = gutted.pcode.Varnode { size, offset: source.offset + byte, ..source }
+        let dest = gutted.pcode.Varnode { size, offset: output.offset + byte, ..output }
+        let product = gutted.pcode.Varnode { size, offset: scratch.offset + byte, ..scratch }
+        if !matches_aarch64_lane_op(code, first, 1 + i, .IntMult, product, [input, saved]) ||
+            !matches_aarch64_lane_op(code, first, 1 + lanes + i, opcode, dest, [dest, product]) { return .None }
+    }
+    .Some(Aarch64IndexedAccumulate { output, source, element, size: size.to_u8(), update, end: (first + end).to_u32() })
+}
+
+priv fn aarch64_indexed_accumulate_word(
+    mut f: gutted.ir.Function, previous: gutted.ir.ValueId, source: gutted.ir.ValueId, element: gutted.ir.ValueId,
+    size: u8, update: gutted.ir.Op, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    // Twice the lane width holds the signed product and its accumulation.
+    let wide = 2 * size
+    let y = f.push(.SignExtend, wide, [element], 0, origin)
+    let packed = f.push(.Constant, 8, [], 0, origin)
+    let bytes = size.to_u64()
+    for i in 0u64..8 / bytes {
+        let byte = i * bytes
+        let lane = aarch64_lane_slice(mut f, source, byte, size, origin)
+        let old = aarch64_lane_slice(mut f, previous, byte, size, origin)
+        let x = f.push(.SignExtend, wide, [lane], 0, origin)
+        let prior = f.push(.SignExtend, wide, [old], 0, origin)
+        let product = f.push(.Mul, wide, [x, y], 0, origin)
+        let updated = f.push(update, wide, [prior, product], 0, origin)
+        let result = resized(mut f, updated, size, origin)
+        let count = f.push(.Constant, 8, [], 8 * byte, origin)
+        let part = f.push(.Shl, 8, [resized(mut f, result, 8, origin), count], 0, origin)
+        packed = f.push(.Or, 8, [packed, part], 0, origin)
+    }
+    packed
+}

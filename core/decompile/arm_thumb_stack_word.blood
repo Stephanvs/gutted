@@ -1,42 +1,107 @@
 namespace gutted.decompile
 
+@derive(Copy)
+priv struct ThumbLeafStackWord { displacement: u64, data: gutted.pcode.Varnode }
+
+@derive(Copy)
+priv struct ThumbLeafSpillSlot { instruction: u64, displacement: u64 }
+
+@derive(Copy)
+priv struct ThumbLeafSpill { first: ThumbLeafSpillSlot, second: Option<ThumbLeafSpillSlot>, release: u64 }
+
 /// Match a read of one declared incoming word with no SP writeback.
 priv fn thumb_leaf_declared_stack_word(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, at: u64, bound: BoundSignature,
     frame_bytes: u64 = 0,
 ) -> bool {
-    let index = listing.by_address.lookup(at) ?? return false
+    let word = thumb_leaf_stack_word(mut lens, p, listing, at, false) ?? return false
+    if word.displacement < frame_bytes { return false }
+    let incoming = (word.displacement - frame_bytes).to_i64()
+    bound.arguments.any({ arg => arg.0 == .Stack(incoming) && arg.1 == 4 })
+}
+
+priv fn thumb_leaf_local_spill_slot(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing,
+    at: u64, local: ThumbLeafAllocation, bound: BoundSignature,
+) -> Option<ThumbLeafSpillSlot> {
+    if at >= local.release { return .None }
+    let item = listing.instructions[listing.by_address.lookup(at)?]
+    if item.first >= item.end || listing.code.ops[item.end - 1].opcode != .Store { return .None }
+    let word = thumb_leaf_stack_word(mut lens, p, listing, at, true)?
+    if word.displacement + 4 > local.size ||
+        !bound.arguments.any({ arg => arg.0 == .Register(word.data.offset) && arg.1 == 4 }) { return .None }
+    .Some(ThumbLeafSpillSlot { instruction: at, displacement: word.displacement })
+}
+
+/// Consecutive stores after the entry allocation dominate the guarded reloads.
+priv fn thumb_leaf_local_spill(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing,
+    local: ThumbLeafAllocation, bound: BoundSignature,
+) -> Option<ThumbLeafSpill> {
+    let allocate = listing.instructions[listing.by_address.lookup(local.start)?]
+    let at = allocate.next?
+    let first = thumb_leaf_local_spill_slot(mut lens, p, listing, at, local, bound)?
+    let next = listing.instructions[listing.by_address.lookup(at)?].next?
+    let candidate = thumb_leaf_local_spill_slot(mut lens, p, listing, next, local, bound)
+    let second: Option<ThumbLeafSpillSlot> = if candidate is .Some(slot) && slot.displacement != first.displacement {
+        .Some(slot)
+    } else { .None }
+    .Some(ThumbLeafSpill { first, second, release: local.release })
+}
+
+priv fn thumb_leaf_local_spill_store_at(spill: ThumbLeafSpill, at: u64) -> bool {
+    spill.first.instruction == at || spill.second is .Some(slot) && slot.instruction == at
+}
+
+priv fn thumb_leaf_local_spill_read(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, at: u64, spill: ThumbLeafSpill,
+) -> bool {
+    if at <= spill.first.instruction || at >= spill.release { return false }
+    let word = thumb_leaf_stack_word(mut lens, p, listing, at, false) ?? return false
+    word.displacement == spill.first.displacement ||
+        spill.second is .Some(slot) && at > slot.instruction && word.displacement == slot.displacement
+}
+
+/// Check the entire address computation and exactly one word transfer.
+priv fn thumb_leaf_stack_word(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, at: u64, store: bool,
+) -> Option<ThumbLeafStackWord> {
+    let index = listing.by_address.lookup(at)?
     let item = listing.instructions[index]
     let width = item.length.to_u64()
     if !(width is 2 | 4) || item.next != .Some(at + width) ||
-        listing.thumb_it_slots.contains(at) || item.first >= item.end { return false }
+        listing.thumb_it_slots.contains(at) || item.first >= item.end { return .None }
     let bytes: [u8; 4] = [0; 4]
-    if lens.read(gutted.model.Address.new(at), mut bytes[..width]) != width || lens.was_limited() { return false }
-    let (register, displacement) = if width == 2 && bytes[1] & 0xf8 == 0x98 {
+    if lens.read(gutted.model.Address.new(at), mut bytes[..width]) != width || lens.was_limited() { return .None }
+    let narrow = if store { 0x90u8 } else { 0x98u8 }
+    let wide = if store { 0xcdu8 } else { 0xddu8 }
+    let (register, displacement) = if width == 2 && bytes[1] & 0xf8 == narrow {
         ((bytes[1] & 7).to_u32(), bytes[0].to_u64() * 4)
-    } else if width == 4 && bytes[0] == 0xdd && bytes[1] == 0xf8 {
+    } else if width == 4 && bytes[0] == wide && bytes[1] == 0xf8 {
         ((bytes[3] >> 4).to_u32(), (bytes[3] & 15).to_u64() << 8 | bytes[2].to_u64())
-    } else { return false }
-    if register > 3 || displacement % 4 != 0 || displacement < frame_bytes { return false }
-    let incoming = (displacement - frame_bytes).to_i64()
-    if !bound.arguments.any({ arg => arg.0 == .Stack(incoming) && arg.1 == 4 }) { return false }
-    let sp = p.register_named("sp") ?? return false
-    let output = p.register_named("r$register") ?? return false
-    if sp.size != 4 || output.size != 4 { return false }
+    } else { return .None }
+    if register > 3 || displacement % 4 != 0 { return .None }
+    let sp = p.register_named("sp")?
+    let data = p.register_named("r$register")?
+    if sp.size != 4 || data.size != 4 || data.space != sp.space { return .None }
     let site = gutted.pcode.Address { space: p.code_space(), offset: at }
-    let load = listing.code.ops[item.end - 1]
+    let transfer = listing.code.ops[item.end - 1]
     let count = item.end - item.first
-    if load.address != site || load.index != count - 1 || load.opcode != .Load || load.output != .Some(output) { return false }
+    if transfer.address != site || transfer.index != count - 1 { return .None }
     let address = sp
     if count == 2 {
         let add = listing.code.ops[item.first]
-        let sum = add.output ?? return false
+        let sum = add.output?
         if add.address != site || add.index != 0 || add.opcode != .IntAdd || sum.size != 4 ||
             !(p.spaces()[sum.space.index].kind is .Unique) ||
-            listing.code.inputs(add) != [sp, .{ space: gutted.pcode.CONSTANT, size: 4, offset: displacement }] { return false }
+            listing.code.inputs(add) != [sp, .{ space: gutted.pcode.CONSTANT, size: 4, offset: displacement }] { return .None }
         address = sum
-    } else if count != 1 || displacement != 0 { return false }
-    let args = listing.code.inputs(load)
+    } else if count != 1 || displacement != 0 { return .None }
+    let args = listing.code.inputs(transfer)
     let space = p.spaces()[site.space.index].code
-    args.len() == 2 && args[0].space == gutted.pcode.CONSTANT && args[0].offset == space && args[1] == address
+    if store {
+        if transfer.opcode != .Store || transfer.output.is_some() || args.len() != 3 || args[2] != data { return .None }
+    } else if transfer.opcode != .Load || transfer.output != .Some(data) || args.len() != 2 { return .None }
+    if args[0].space != gutted.pcode.CONSTANT || args[0].offset != space || args[1] != address { return .None }
+    .Some(ThumbLeafStackWord { displacement, data })
 }

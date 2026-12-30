@@ -1,0 +1,100 @@
+namespace gutted.tools.decompile
+
+priv fn a32_copied_halfword_spill_fixture(signed: bool, clobber_before_read: bool = false) -> Arm32LocalLeafCallFixture {
+    let extend = if signed { 0xe6bf_c07cu32 } else { 0xe6ff_c07cu32 } // sxth/uxth ip,ip
+    let choose = if signed { 0x16bf_c072u32 } else { 0x16ff_c072u32 } // sxthne/uxthne ip,r2
+    let code = a32_real_fp_bytes([
+        0xe92d_4010, 0xe24d_d018, // push {r4,lr}; sub sp,#24
+        0xe59d_c020, extend, // load an incoming word; extend its low half
+        0xe350_0000, choose, // cmp r0,#0; optionally choose the low half of r2
+        0xe58d_c010, // str ip,[sp,#16]
+        if clobber_before_read { 0xe1cd_21b2 } else { 0xe1a0_0000 }, // strh r2,[sp,#18] or nop
+        0xe59d_c010, // ldr ip,[sp,#16]
+        if clobber_before_read { 0xe1a0_0000 } else { 0xe1cd_21b2 }, // nop or strh r2,[sp,#18]
+        0xe58d_c014, 0xe59d_c014, 0xe58d_c000, // copy to the second spill, reload and store [sp]
+        0xe1a0_4000, 0xe1cd_02d8, 0xe1cd_00f8, 0xe1a0_0004, // copy the aligned pair with LDRD/STRD and restore r0
+        0xeb00_000d, 0xe28d_d018, 0xe8bd_8010, // bl 0x1080; add sp,#24; pop {r4,pc}
+    ])
+    while code.len() < A32_WIDE_CALL_TARGET - ARM32_LEAF_CALL_ENTRY { code.push(0) }
+    let (_, original) = a32_wide_call_fixture(.Aligned)
+    code.append_copy(original[A32_WIDE_CALL_TARGET - ARM32_LEAF_CALL_ENTRY..].to_vec())
+    let caller = a32_stack_tail_signature()
+    let callee = caller.clone()
+    callee.parameters[2].of = .Integer { size: 2, signed }
+    let target = gutted.model.Address.new(A32_WIDE_CALL_TARGET)
+    let program = a32_mode_program(code.clone(), [
+        a32_mode_fact(ARM32_LEAF_CALL_ENTRY, 0), a32_mode_fact(A32_WIDE_CALL_TARGET, 0),
+        .Name { at: target, name: .{ text: "consume_copied_halfword", role: .Function } },
+        .Prototype { at: gutted.model.Address.new(ARM32_LEAF_CALL_ENTRY), prototype: move caller },
+        .Prototype { at: target, prototype: move callee },
+    ])
+    Arm32LocalLeafCallFixture { code: move code, program: move program, call_at: 0x1044, return_at: 0x104c }
+}
+
+test "A32 mixed call follows an extended halfword through two spills in read order" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for signed in [false, true] {
+            let fixture = a32_copied_halfword_spill_fixture(signed)
+            let rendered = d.pseudocode(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_ENTRY)
+            let at = gutted.model.Address.new(fixture.call_at)
+            let target = gutted.model.Address.new(A32_WIDE_CALL_TARGET)
+            assert rendered.troubles.is_empty() && rendered.text.spans.any({ span => span.at == .Some(at) &&
+                span.about == .Some(.Name(target)) && rendered.text.text[span.from..span.to] == "consume_copied_halfword" })
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+                let invoke = register_call_instruction(f, fixture.call_at) ?? fail NotFound {}
+                assert f.calls[0].target == .Some(A32_WIDE_CALL_TARGET) && f.calls[0].preserved_frame_from == .Some(-16)
+                assert [f.width(arg) for arg in f.args(invoke)] == [4u8, 8, 2, 8]
+                let alternate = if signed { 0xffff_8081u64 } else { 0x8081u64 }
+                for (selector, physical) in [(0u64, 0x7eu64), (1u64, alternate)] {
+                    let words = [selector, 0x1234_5678_aabb_8081u64, 0x8765_007e, 0x9abc_def0_7654_3210]
+                    let expected = [selector, words[1], physical & 0xffff, words[3]]
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 32
+                    world.counted.insert(A32_WIDE_CALL_TARGET, [4u8, 8, 2, 8])
+                    let outgoing = A32_WIDE_CALL_STACK - 32
+                    world.store(outgoing + 4, 4, A32_WIDE_CALL_HOLE)
+                    let inputs = a32_wide_call_inputs(d, f, words, A32_WIDE_CALL_STACK, A32_WIDE_CALL_LINK, mut world)
+                    let outcome = f.run(inputs, mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == expected
+                    assert outcome == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+                    assert world.load(outgoing + 4, 4) == A32_WIDE_CALL_HOLE && !world.trace_overflow
+                    if stage is .Lift {
+                        let effects: Vec<(gutted.ir.Op, u64, u8)> = [(event.op, event.address, event.width)
+                            for event in world.trace if event.instruction is .Some(pc) && pc >= ARM32_LEAF_CALL_ENTRY + 0x18 &&
+                                pc < fixture.call_at - 0x10]
+                        assert effects == [
+                            (gutted.ir.Op.Store, outgoing + 16, 4u8), (.Load, outgoing + 16, 4),
+                            (.Store, outgoing + 18, 2), (.Store, outgoing + 20, 4),
+                            (.Load, outgoing + 20, 4), (.Store, outgoing, 4),
+                        ]
+                        a32_reloaded_stack_slot_machine(p, fixture, words, physical)?
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "A32 mixed call refuses a halfword clobber before the first spill reload" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for signed in [false, true] {
+            let fixture = a32_copied_halfword_spill_fixture(signed, true)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(fixture.program), ARM32_LEAF_CALL_ENTRY, mut troubles, .Lift) ?? fail NotFound {}
+            assert f.faults().is_empty() && f.calls.len() == 1 && f.calls[0].preserved_frame_from.is_none()
+            assert f.blocks.any({ block => block.end is .Stop }) && f.blocks.all({ block => !(block.end is .Return { .. }) })
+            assert troubles.any({ trouble => trouble.at == fixture.return_at })
+            for (selector, physical) in [(0u64, 0x8081_007eu64), (1u64, 0x8081_8081u64)] {
+                let words = [selector, 0x1234_5678_aabb_8081u64, 0x8765_007e, 0x9abc_def0_7654_3210]
+                a32_reloaded_stack_slot_machine(p, fixture, words, physical)?
+            }
+        }
+    } }
+}

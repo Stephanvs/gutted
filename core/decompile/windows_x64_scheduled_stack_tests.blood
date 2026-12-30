@@ -1,0 +1,93 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum Win64ScheduledStack { Volatile, Saved, CarrierReuse, Shadow, ShortRestore }
+
+priv fn win64_scheduled_stack_bytes(case: Win64ScheduledStack) -> Vec<u8> {
+    let saved = case is .Saved
+    let frame: u8 = if saved { 0x10 } else { 0x18 }
+    let reg: u8 = if saved { 0x9c } else { 0x84 }
+    let word_load = [0x0fu8, 0xb7, reg, 0x24, 0x40, 1, 0, 0] // movzx eax/ebx,word [rsp+320]
+    let word_store = [0x66u8, 0x89, if saved { 0x5c } else { 0x44 }, 0x24, 0x20] // mov [rsp+32],ax/bx
+    let real_store = [0xf2u8, 0x0f, 0x11, 0x44, 0x24, 0x28] // movsd [rsp+40],xmm0
+    let code: Vec<u8> = []
+    if saved { code.push(0x53) }
+    for byte in [0x48u8, 0x81, 0xec, frame, 1, 0, 0] { code.push(byte) }
+    for byte in word_load { code.push(byte) }
+    if case is .CarrierReuse {
+        for byte in [0x48u8, 0x8b, 0x84, 0x24, 0x48, 1, 0, 0, 0x48, 0x89, 0x44, 0x24, 0x28] { code.push(byte) }
+        // RAX held the word before carrying the double. Reload the word from input.
+        for byte in word_load { code.push(byte) }
+        for byte in word_store { code.push(byte) }
+    } else {
+        for byte in [0xf2u8, 0x0f, 0x10, 0x84, 0x24, 0x48, 1, 0, 0] { code.push(byte) } // movsd xmm0,[rsp+328]
+        if case is .Shadow {
+            for byte in [0xf2u8, 0x0f, 0x11, 0x4c, 0x24, 0x18, 0xf2, 0x0f, 0x10, 0x4c, 0x24, 0x18] { code.push(byte) }
+        }
+        if saved {
+            for byte in real_store { code.push(byte) }
+            for byte in word_store { code.push(byte) }
+        } else {
+            for byte in word_store { code.push(byte) }
+            for byte in real_store { code.push(byte) }
+        }
+    }
+    assert WIN64_DIRECT_STACK_ENTRY + code.len() + 16 < WIN64_LARGE_FRAME_WORKER
+    let relative = WIN64_LARGE_FRAME_WORKER - (WIN64_DIRECT_STACK_ENTRY + code.len() + 5)
+    code.push(0xe8)
+    for i in 0u32..4 { code.push((relative >> (8 * i)).to_u8()) }
+    let restore: u8 = if case is .ShortRestore { 0x10 } else { frame }
+    for byte in [0x48u8, 0x81, 0xc4, restore, 1, 0, 0] { code.push(byte) }
+    if saved { code.push(0x5b) }
+    code.push(0xc3)
+    while code.len() < WIN64_LARGE_FRAME_WORKER - WIN64_DIRECT_STACK_ENTRY { code.push(0x90) }
+    for byte in [0xf2u8, 0x0f, 0x10, 0x44, 0x24, 0x30, 0xc3] { code.push(byte) } // movsd xmm0,[rsp+48]; ret
+    move code
+}
+
+priv fn check_win64_scheduled_stack(d: Decompiler, p: gutted.processors.Processor, case: Win64ScheduledStack)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let code = win64_scheduled_stack_bytes(case)
+    let machine_case: Win64LargeFrame = match case {
+        .Saved => .Saved, .Shadow => .Shadow, .ShortRestore => .ShortRestore, _ => .Plain,
+    }
+    // The existing machine fixture checks the floating result, full RBX and RSP
+    // preservation, both home areas, and the untouched bytes of the narrow slot.
+    let machine = win64_large_frame_machine(p, code, machine_case)?
+    assert machine == [0xffff_ffd6u64, WIN64_DIRECT_STACK_DOUBLE, WIN64_DIRECT_STACK_INTEGER,
+        0x3fc0_0000, 0xfedc, WIN64_LARGE_FRAME_PAYLOAD]
+    let program = win64_large_frame_program(move code)
+    let abi = d.convention
+    let known = win64_contiguous_wrapper_signature(.Pair)
+    let bound = bind_call_type(abi, known, true).ok() ?? fail NotFound {}
+    let payloads = declared_stack_payloads(mut gutted.model.Lens.new(program), abi, known, bound)
+    let troubles: Vec<Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+    assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+    let recovered = case is .Volatile | .Saved
+    assert win64_direct_stack_wrapper_frame(mut gutted.model.Lens.new(program), f, f.calls[0], payloads,
+        abi.popped.to_u8()) == recovered
+    assert win64_direct_stack_wrapper_inputs(mut gutted.model.Lens.new(program), f, abi).is_some() == recovered
+    if recovered {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY)
+        let found = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.text.text.contains("return framed_worker(") && found.result == known.result
+        assert [item.of.clone() for item in found.parameters] == [item.of.clone() for item in known.parameters]
+    }
+}
+
+test "Windows x64 mixed wrappers recover interleaved narrow and floating stack transfers" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64ScheduledStack.Volatile, .Saved] { check_win64_scheduled_stack(d, p, case)? }
+    }
+}
+
+test "Windows x64 interleaved stack forwarding refuses clobbered carriers, home spills, and short cleanup" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64ScheduledStack.CarrierReuse, .Shadow, .ShortRestore] { check_win64_scheduled_stack(d, p, case)? }
+    }
+}

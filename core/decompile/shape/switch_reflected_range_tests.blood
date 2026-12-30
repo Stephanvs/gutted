@@ -1,0 +1,139 @@
+namespace gutted.decompile
+
+priv fn reflect_switch_guard(mut f: gutted.ir.Function, condition: gutted.ir.ValueId, last: u64) -> gutted.ir.ValueId {
+    let shifted = f.arg(condition, 0)
+    let selector = f.arg(shifted, 0)
+    let bias = f.arg(shifted, 1)
+    f.values[bias.index].number = last
+    f.set_args(shifted, [bias, selector])
+    shifted
+}
+
+test "reflected switch guards restore signed byte labels through a widened lookup" {
+    for signed in [false, true] {
+        let original = guarded_table_fixture(.Positive)
+        let .Branch { condition, yes, no } = original.blocks[0].end else { fail NotFound {} }
+        let last = if signed { 251u64 } else { 3u64 }
+        let shifted = reflect_switch_guard(mut original, condition, last)
+        if signed {
+            let limit = original.arg(condition, 1)
+            original.values[condition.index].op = .Less
+            original.set_args(condition, [limit, shifted])
+            original.blocks[0].end = .Branch { condition, yes: no, no: yes }
+            let .Switch { table, other, .. } = original.blocks[1].end else { fail NotFound {} }
+            let wide = original.push(.SignExtend, 4, [shifted], 0, original.one_origin(0x4a))
+            original.blocks[1].end = .Switch { index: wide, table, other }
+        }
+        assert original.faults() == []
+        let recovered = original.clone()
+        comparison_switches(mut recovered)
+        let .Switch { index, table, other } = recovered.blocks[0].end else { fail NotFound {} }
+        assert recovered.faults() == [] && recovered.op(index) == .Input && recovered.width(index) == 1 && other.index == 3
+        assert recovered.tables[table].values == [last, last - 3]
+        assert [to.index for to in recovered.tables[table].targets] == [2, 2]
+        let origins: Vec<u64> = if signed { [0x40, 0x42, 0x44, 0x46, 0x48, 0x4a, 0x4e] } else { [0x40, 0x42, 0x44, 0x46, 0x48, 0x4e] }
+        assert recovered.addresses(recovered.blocks[0].end_origin) == origins
+        for key in 0u64..256 {
+            let matched = key == last || key == last - 3
+            let result: u64 = if matched { 17 } else { 29 }
+            let writes: Vec<u64> = if matched { [11, 22] } else { [22] }
+            check_range_table_cluster(original, key, result, writes)
+            check_range_table_cluster(recovered, key, result, writes)
+        }
+
+        let program = gutted.model.Program.new([], [("debug", .Debug)])
+        says(mut program, "debug", 0, [
+            .Prototype { at: at(0x40), prototype: .{ result: .Integer { signed: true, size: 4 }, parameters: [
+                .{ name: "selector", of: .Integer { signed, size: 1 } },
+                .{ name: "port", of: .Pointer(.Volatile(.Integer { signed: true, size: 4 })) },
+            ] } },
+        ])
+        let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move recovered)
+        let text = tree.write_c(source)
+        assert text.text.contains("switch (selector)")
+        let first = if signed { "case -8:" } else { "case 0:" }
+        let end = if signed { "case -5:" } else { "case 3:" }
+        assert text.text.count(first) == 1 && text.text.count(end) == 1
+        let effect = source_find_token(text, "11", .Number) ?? fail NotFound {}
+        assert effect.at == .Some(at(0x50)) && source_find_token(text, "11", .Number, 1).is_none()
+    }
+}
+
+test "a reflected comparison range retains wrapping signed and overlapping dispatches" {
+    for (last, comparison, matched, outside) in [
+        (1u64, gutted.ir.Op.LessEqual, 254u64, 2u64),
+        (43, .SignedLessEqual, 44, 39),
+        (91, .LessEqual, 90, 92),
+    ] {
+        let f = range_case_fixture(.Inclusive)
+        let .Branch { condition, .. } = f.blocks[0].end else { fail NotFound {} }
+        let _ = reflect_switch_guard(mut f, condition, last)
+        f.values[condition.index].op = comparison
+        let blocks = f.blocks.clone()
+        comparison_switches(mut f)
+        assert f.faults() == [] && f.tables.is_empty() && f.blocks == blocks
+        let world = gutted.ir.World.new()
+        world.trace_limit = 2
+        assert f.run([matched, 0x4000], mut world, 8) == .Returned(.Some(21))
+        assert [event.value.low for event in world.trace] == [17]
+        let bypass = gutted.ir.World.new()
+        bypass.trace_limit = 2
+        assert f.run([outside, 0x4000], mut bypass, 8) == .Returned(.Some(39))
+        assert bypass.trace.is_empty()
+    }
+}
+
+test "decoded x86 combines a reflected range and a singleton on the original selector" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let bytes: Vec<u8> = [
+            0xb8, 43, 0, 0, 0,      // mov eax, 43
+            0x29, 0xf8,             // sub eax, edi
+            0x83, 0xf8, 4,          // cmp eax, 4
+            0x72, 11,               // jb grouped
+            0x83, 0xff, 90,         // cmp edi, 90
+            0x74, 18,               // je singleton
+            0xb8, 39, 0, 0, 0, 0xc3, // default: return 39
+            0xc7, 0x06, 17, 0, 0, 0, // grouped: mov dword ptr [rsi], 17
+            0xb8, 21, 0, 0, 0, 0xc3, // return 21
+            0xb8, 91, 0, 0, 0, 0xc3, // singleton: return 91
+        ]
+        let size = bytes.len()
+        let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+        says(mut program, "file", 0x1000, [
+            .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(at(0x1000)),
+        ])
+        let word = gutted.model.Type.Integer { signed: false, size: 4 }
+        says(mut program, "person", 0x1000, [
+            .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "selector", of: word.clone() }, .{ name: "port", of: .Pointer(.Volatile(move word)) },
+            ] } },
+        ])
+        let .Ok((view, warnings)) = d.source_render(mut gutted.model.Lens.new(program), 0x1000) else { fail NotFound {} }
+        let result = view.text()
+        assert warnings.is_empty() && view.f.faults() == [] && result.text.contains("switch (selector)")
+        assert result.text.contains("case 40: case 41: case 42: case 43:") && result.text.contains("case 90:") && result.text.contains("default:")
+        let effect = source_find_token(result, "17", .Number) ?? fail NotFound {}
+        assert effect.at == .Some(at(0x1017)) && source_find_token(result, "17", .Number, 1).is_none()
+        for key in [0u64, 39, 40, 42, 43, 44, 90, 0xffff_ffff] {
+            let inputs = [match input {
+                .Parameter(0) => key, .Parameter(1) => 0x4000u64,
+                .Register(slot) if slot == d.convention.arguments[0] => key,
+                .Register(slot) if slot == d.convention.arguments[1] => 0x4000u64,
+                .StackPointer => 0x8000u64,
+                _ => 0u64,
+            } for input in view.f.inputs]
+            let hit = 40 <= key && key <= 43
+            let expected: u64 = if hit { 21 } else if key == 90 { 91 } else { 39 }
+            let writes: Vec<u64> = if hit { [17] } else { [] }
+            let world = gutted.ir.World.new()
+            world.trace_limit = 2
+            assert view.f.run(inputs, mut world, 16) == .Returned(.Some(expected))
+            assert [event.value.low for event in world.trace] == writes
+            assert world.trace.all({ event => event.op == .Store && event.width == 4 && event.access == .Volatile })
+        }
+    }
+}

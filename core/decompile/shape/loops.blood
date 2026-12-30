@@ -57,13 +57,14 @@ priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
         let .Branch { condition: again, yes, no } = b.f.blocks[l.latch.index].end else { continue }
         let exit = if yes == l.head { no } else { yes }
         if exit == l.head || l.latch == l.entry { continue }
-        // Between the first test and the loop there can be a block that does nothing.
+        // An entry block can do work that runs only when the guard succeeds.
         let guard = l.entry
         let below = l.head
-        if b.f.blocks[guard.index].end is .Jump(_) && b.f.blocks[guard.index].effects.is_empty() && b.f.blocks[guard.index].phis.is_empty() && b.f.blocks[guard.index].before.len() == 1 {
+        if b.f.blocks[guard.index].end == .Jump(l.head) && b.f.blocks[guard.index].before.len() == 1 {
             below = guard
             guard = b.f.blocks[guard.index].before[0]
         }
+        let keep_entry = below != l.head && (!b.f.blocks[below.index].effects.is_empty() || !b.f.blocks[below.index].phis.is_empty())
         if touched.contains(guard) || touched.contains(exit) { continue }
         let .Branch { condition: first, yes: first_yes, no: first_no } = b.f.blocks[guard.index].end else { continue }
         if !(first_yes == below && first_no == exit) && !(first_no == below && first_yes == exit) { continue }
@@ -98,17 +99,22 @@ priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
         }
         // The new block tests, and the old start of the loop follows it.
         let top = gutted.ir.BlockId { index: b.f.blocks.len().to_u32() }
-        b.f.blocks.push(gutted.ir.Block { end: .Branch { condition: check, yes: l.head, no: exit }, end_origin: b.f.blocks[l.latch.index].end_origin, before: [guard, l.latch] })
+        let entry = if keep_entry { below } else { guard }
+        b.f.blocks.push(gutted.ir.Block { end: .Branch { condition: check, yes: l.head, no: exit }, end_origin: b.f.blocks[l.latch.index].end_origin, before: [entry, l.latch] })
         b.f.blocks[top.index].phis = phis.clone()
         for at in 0..phis.len() { b.f.set_args(phis[at], [starts[at], ends[at]]) }
         b.f.blocks[l.head.index].phis = []
         b.f.blocks[l.head.index].before = [top]
-        b.f.blocks[guard.index].end = if keep_guard {
-            if first_yes == below { .Branch { condition: first, yes: top, no: exit } }
-            else { .Branch { condition: first, yes: exit, no: top } }
-        } else { .Jump(top) }
+        if keep_entry {
+            b.f.blocks[below.index].end = .Jump(top)
+        } else {
+            b.f.blocks[guard.index].end = if keep_guard {
+                if first_yes == below { .Branch { condition: first, yes: top, no: exit } }
+                else { .Branch { condition: first, yes: exit, no: top } }
+            } else { .Jump(top) }
+            if below != l.head { b.f.blocks[below.index] = gutted.ir.Block {} }
+        }
         b.f.blocks[l.latch.index].end = .Jump(top)
-        if below != l.head { b.f.blocks[below.index] = gutted.ir.Block {} }
         let (from_guard, from_latch) = (edge_of(b.f, exit, guard), edge_of(b.f, exit, l.latch))
         for phi in b.f.blocks[exit.index].phis.clone() {
             let args = b.f.args(phi).to_vec()
@@ -122,7 +128,7 @@ priv fn unrotate(mut b: gutted.ir.Builder) -> bool {
             b.f.set_args(phi, args)
         }
         b.f.blocks[exit.index].before[from_latch] = top
-        if !keep_guard { b.f.drop_edge(guard, exit) }
+        if !keep_guard && !keep_entry { b.f.drop_edge(guard, exit) }
         for block in [l.head, l.latch, guard, below, exit, top] { let _ = touched.insert(block) }
     }
     touched.len() > 0
@@ -207,16 +213,25 @@ priv fn strided_loop_header(
         if !(b.f.op(next) is .ZeroExtend | .SignExtend) || b.f.width(next) != b.f.width(carrier) { return .None }
         next = b.f.arg(next, 0)
     }
-    let (stride, descending) = counter_stride(b.f, index, next)?
     let width = b.f.width(index)
     let mask = gutted.ir.mask_of(width)
-    if lower != descending || b.f.width(bound) != width || (b.f.constant(bound) ?? 0) > mask ||
+    if b.f.width(bound) != width || (b.f.constant(bound) ?? 0) > mask ||
         !is_fixed(b.f, members, home, bound) { return .None }
 
-    let (low, high, least, greatest) = b.f.integer_limits(bound)?
     let signed = op is .SignedLess | .SignedLessEqual
+    let dynamic_step: Option<gutted.ir.ValueId> = .None
+    let (stride, descending) = if counter_stride(b.f, index, next) is .Some(step) { step } else {
+        let amount = other_addend(b.f, next, index)?
+        if lower || b.f.width(amount) != width || !is_fixed(b.f, members, home, amount) { return .None }
+        let (minimum, maximum, least, greatest) = b.f.integer_limits(amount)?
+        let positive = if signed { least > 0 } else { minimum > 0 }
+        if !positive { return .None }
+        dynamic_step = .Some(amount)
+        (if signed { greatest.to_u64() } else { maximum }, false)
+    }
     let sign = gutted.ir.sign_of(width)
-    if signed && stride >= sign { return .None }
+    if lower != descending || signed && stride >= sign { return .None }
+    let (low, high, least, greatest) = b.f.integer_limits(bound)?
     // Flipping the sign bit makes signed order an unsigned distance from its
     // minimum. In either order we need room to shift and to take the exit step.
     let edge = if signed { ((if descending { least } else { greatest }).to_u64() & mask) ^ sign }
@@ -228,7 +243,7 @@ priv fn strided_loop_header(
 
     let origin = b.f.values[stays.index].origin
     let delta = if descending { 0u64.wrapping_sub(stride) } else { stride }
-    let amount = b.constant(width, delta, gutted.ir.NOWHERE)
+    let amount = dynamic_step ?? b.constant(width, delta, gutted.ir.NOWHERE)
     let shifted = b.make(.Add, width, [bound, amount], 0, gutted.ir.NOWHERE)
     .Some(b.make(op, 1, if descending { [shifted, index] } else { [index, shifted] }, 0, origin))
 }

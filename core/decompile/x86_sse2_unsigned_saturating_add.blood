@@ -1,0 +1,87 @@
+namespace gutted.decompile
+
+/// Check that a lane-sized arm is exactly the low bits of this widened sum.
+priv fn x86_sse2_sat_low_sum(
+    f: gutted.ir.Function, value: gutted.ir.ValueId, sum: gutted.ir.ValueId,
+    a: gutted.ir.ValueId, b: gutted.ir.ValueId, lane: u8,
+) -> bool {
+    if value == sum { return true }
+    if f.width(value) != lane || f.args(value).len() == 0 { return false }
+    if f.op(value) == .Truncate && f.args(value).len() == 1 { return f.arg(value, 0) == sum }
+    if f.op(value) != .Add || f.args(value).len() != 2 { return false }
+    let (left, right) = (f.arg(value, 0), f.arg(value, 1))
+    left == a && right == b || left == b && right == a
+}
+
+/// The lower clamp on a sum of zero-extended lanes is unreachable.
+priv fn x86_sse2_sat_lower_sum(
+    f: gutted.ir.Function, value: gutted.ir.ValueId, sum: gutted.ir.ValueId,
+    a: gutted.ir.ValueId, b: gutted.ir.ValueId, lane: u8,
+) -> bool {
+    if x86_sse2_sat_low_sum(f, value, sum, a, b, lane) { return true }
+    if f.op(value) != .Select || f.args(value).len() != 3 { return false }
+    let flag = f.arg(value, 0)
+    if f.width(flag) != 1 || f.args(flag).len() != 2 { return false }
+    let (left, right) = (f.arg(flag, 0), f.arg(flag, 1))
+    if f.width(left) != f.width(sum) || f.width(right) != f.width(sum) { return false }
+    if f.op(flag) is .SignedLess | .Less && left == sum && f.constant(right) == .Some(0) {
+        return f.constant(f.arg(value, 1)) == .Some(0) && x86_sse2_sat_low_sum(f, f.arg(value, 2), sum, a, b, lane)
+    }
+    if f.op(flag) is .SignedLessEqual | .LessEqual && f.constant(left) == .Some(0) && right == sum {
+        return x86_sse2_sat_low_sum(f, f.arg(value, 1), sum, a, b, lane) && f.constant(f.arg(value, 2)) == .Some(0)
+    }
+    false
+}
+
+/// Recover only the exact unsigned-byte or unsigned-word saturating sum.
+priv fn x86_sse2_unsigned_saturating_add(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let result_width = f.width(id)
+    if !(result_width is 1 | 2 | 4 | 8) { return .None }
+    let root = if f.op(id) == .Truncate && f.args(id).len() == 1 { f.arg(id, 0) } else { id }
+    if f.op(root) != .Select || f.args(root).len() != 3 { return .None }
+    let flag = f.arg(root, 0)
+    if f.width(flag) != 1 || f.args(flag).len() != 2 { return .None }
+    // Packing can widen the select to a machine word. The comparison
+    // still uses twice the original lane width.
+    let wide = f.width(f.arg(flag, 0))
+    if !(wide is 2 | 4) { return .None }
+    let lane = wide / 2
+    if result_width < lane || root != id && (result_width != lane || f.width(root) != wide) { return .None }
+    let limit = gutted.ir.mask_of(lane)
+    let (sum, rest, upper): (gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) =
+        if f.op(flag) is .SignedLess | .Less && f.constant(f.arg(flag, 0)) == .Some(limit) && f.constant(f.arg(root, 1)) == .Some(limit) {
+            (f.arg(flag, 1), f.arg(root, 2), f.arg(root, 1))
+        } else if f.op(flag) is .SignedLessEqual | .LessEqual && f.constant(f.arg(flag, 1)) == .Some(limit) && f.constant(f.arg(root, 2)) == .Some(limit) {
+            (f.arg(flag, 0), f.arg(root, 1), f.arg(root, 2))
+        } else { return .None }
+    if f.width(f.arg(flag, 1)) != wide || f.width(upper) != f.width(root) ||
+        f.width(rest) != f.width(root) || f.width(sum) != wide || f.op(sum) != .Add || f.args(sum).len() != 2 { return .None }
+    let left = f.arg(sum, 0)
+    let right = f.arg(sum, 1)
+    if f.op(left) != .ZeroExtend || f.op(right) != .ZeroExtend || f.width(left) != wide || f.width(right) != wide ||
+        f.args(left).len() != 1 || f.args(right).len() != 1 { return .None }
+    let a = f.arg(left, 0)
+    let b = f.arg(right, 0)
+    let low = if f.op(rest) == .ZeroExtend && f.args(rest).len() == 1 && f.width(f.arg(rest, 0)) == lane {
+        f.arg(rest, 0)
+    } else { rest }
+    if f.width(a) != lane || f.width(b) != lane || !x86_sse2_sat_lower_sum(f, low, sum, a, b, lane) ||
+        !e.scalar_slot(id, result_width, false) || !e.scalar_slot(a, lane, false) || !e.scalar_slot(b, lane, false) ||
+        !e.scalar_slot(sum, wide, false) || !x86_sse2_weighted_argument_safe(e, sum) { return .None }
+    let int_type = CType.integer(4, true)
+    // Reuse a materialized sum so neither of its producers runs twice.
+    let added = e.tree.express(.Cast(e.read(sum)), int_type, f.values[sum.index].origin)
+    let ceiling = e.tree.express(.Number(limit), int_type, f.values[upper.index].origin)
+    let bounded = e.tree.express(.Call { name: "__builtin_elementwise_min", at: .None, arguments: [added, ceiling] }, int_type, f.values[root.index].origin)
+    let result = e.tree.express(.Cast(bounded), CType.integer(result_width, false), f.values[id.index].origin)
+    e.projected_origins.push((result, [f.values[flag.index].origin, f.values[sum.index].origin, f.values[rest.index].origin]))
+    e.projected_origins.push((result, [f.values[left.index].origin, f.values[right.index].origin, f.values[upper.index].origin]))
+    e.projected_origins.push((result, [f.values[f.arg(flag, 0).index].origin, f.values[f.arg(flag, 1).index].origin, gutted.ir.NOWHERE]))
+    if f.op(rest) == .Select {
+        let lower = f.arg(rest, 0)
+        e.projected_origins.push((result, [f.values[lower.index].origin, f.values[f.arg(rest, 1).index].origin, f.values[f.arg(rest, 2).index].origin]))
+        e.projected_origins.push((result, [f.values[f.arg(lower, 0).index].origin, f.values[f.arg(lower, 1).index].origin, gutted.ir.NOWHERE]))
+    }
+    .Some(result)
+}

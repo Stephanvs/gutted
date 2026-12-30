@@ -1,0 +1,87 @@
+namespace gutted.decompile
+
+/// Recognize the complete decoder p-code for a register CMP immediately before MRS.
+priv fn aarch64_nzcv_compare(p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, address: gutted.pcode.Address, flags: [gutted.pcode.Varnode], bytes: [u8]) -> bool {
+    if first < 9 || address.offset < 4 || flags.len() != 4 || bytes.len() < 4 { return false }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    if word & 0x7fe0_fc1f != 0x6b00_001f { return false }
+    let rn = (word >> 5) & 31
+    let rm = (word >> 16) & 31
+    if rn == 31 || rm == 31 { return false }
+    let width: u32 = if word & 0x8000_0000 == 0 { 4 } else { 8 }
+    let left = p.register_named(if width == 4 { "w$rn" } else { "x$rn" }) ?? return false
+    let right = p.register_named(if width == 4 { "w$rm" } else { "x$rm" }) ?? return false
+    let start = first - 9
+    for i in 0u64..9 {
+        let op = code.ops[start + i]
+        if op.address.space != address.space || op.address.offset != address.offset - 4 || op.index.to_u64() != i { return false }
+    }
+    let carry = code.ops[start]
+    let overflow = code.ops[start + 1]
+    let difference = code.ops[start + 2]
+    let negative = code.ops[start + 3]
+    let zero = code.ops[start + 4]
+    let value = difference.output ?? return false
+    let args = code.inputs(difference)
+    let spaces = p.spaces()
+    if difference.opcode != .IntSub || args != [left, right] || value.size != width || args[0].size != value.size || args[1].size != value.size ||
+        value.space.index >= spaces.len() || spaces[value.space.index].kind != .Unique { return false }
+    for arg in args {
+        if arg.space.index >= spaces.len() || spaces[arg.space.index].kind != .Register { return false }
+        for flag in flags {
+            if arg.space == flag.space && flag.offset >= arg.offset && flag.offset - arg.offset < arg.size.to_u64() { return false }
+        }
+    }
+    let literal = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: value.size }
+    if carry.opcode != .IntLessEqual || code.inputs(carry) != [args[1], args[0]] ||
+        overflow.opcode != .IntSignedBorrow || code.inputs(overflow) != args ||
+        negative.opcode != .IntSignedLess || code.inputs(negative) != [value, literal] ||
+        zero.opcode != .IntEqual || code.inputs(zero) != [value, literal] { return false }
+    let calculators = [negative, zero, carry, overflow]
+    for (calculator, name) in [(carry, "tmpCY"), (overflow, "tmpOV"), (negative, "tmpNG"), (zero, "tmpZR")] {
+        if calculator.output != p.register_named(name) { return false }
+    }
+    for i in 0u64..4 {
+        let computed = calculators[i].output ?? return false
+        let store = code.ops[start + 5 + i]
+        if store.opcode != .Copy || store.output != .Some(flags[i]) || code.inputs(store) != [computed] { return false }
+    }
+    true
+}
+
+/// Lower only MRS NZCV immediately after a complete decoded register CMP.
+priv fn lower_aarch64_read_nzcv(p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64, bytes: [u8], compare: [u8], straight_line: bool) {
+    if !straight_line || bytes.len() < 4 || first >= code.ops.len() || code.ops.len() - first != 1 { return }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    if word & 0xffff_ffe0 != 0xd53b_4200 { return }
+    let field = word & 31
+    if field == 31 { return }
+    let dest = p.register_named("x$field") ?? return
+    let system = p.register_named("nzcv") ?? return
+    let op = code.ops[first]
+    if op.index != 0 || op.opcode != .Copy || op.output != .Some(dest) || code.inputs(op) != [system] || dest.size != 8 || system.size != 8 { return }
+    let spaces = p.spaces()
+    let unique = spaces.find_index({ space => space.kind == .Unique }) ?? return
+    if dest.space.index >= spaces.len() || spaces[dest.space.index].kind != .Register { return }
+    let flags: Vec<gutted.pcode.Varnode> = []
+    for name in ["NG", "ZR", "CY", "OV"] {
+        let flag = p.register_named(name) ?? return
+        if flag.size != 1 || flag.space.index >= spaces.len() || spaces[flag.space.index].kind != .Register || flags.contains(flag) { return }
+        if flag.space == dest.space && flag.offset >= dest.offset && flag.offset - dest.offset < dest.size.to_u64() { return }
+        flags.push(flag)
+    }
+    if !aarch64_nzcv_compare(p, code, first, op.address, flags, compare) { return }
+    let tmp = gutted.pcode.Varnode { space: gutted.pcode.SpaceId { index: unique.to_u32() }, offset: 0, size: 8 }
+    let bit = gutted.pcode.Varnode { size: 1, ..tmp }
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 0, size: 1 }
+    let address = op.address
+    code.truncate(first)
+    for i in 0u64..4 {
+        let distance = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: 31 - i, size: 8 }
+        code.push(.IntNotEqual, address, (code.ops.len() - first).to_u32(), .Some(bit), [flags[i], zero])
+        code.push(.IntZeroExtend, address, (code.ops.len() - first).to_u32(), .Some(tmp), [bit])
+        code.push(.IntLeft, address, (code.ops.len() - first).to_u32(), .Some(tmp), [tmp, distance])
+        if i == 0 { code.push(.Copy, address, (code.ops.len() - first).to_u32(), .Some(dest), [tmp]) }
+        else { code.push(.IntOr, address, (code.ops.len() - first).to_u32(), .Some(dest), [dest, tmp]) }
+    }
+}

@@ -234,8 +234,13 @@ priv fn infer_types(
         let id = variables.values[at][0]
         let _ = writable_record_formals.remove(id.index)
         if model_type(resolved, 0, pointer_size) is .Ok(of) && of.size() > 0 {
-            t.declare(id, of, .{ kind: .LocalType, value: id, local: .Some(local) })
             let locked = signature_type(resolved, pointer_size)
+            // A qualified scalar pointer is representable without inferring a layout.
+            let local_type = if locked != of && f.width(id) == pointer_size {
+                let reviewed = representation(mut lens, mut aliases, chosen, true) ?? chosen
+                if checked_pointer_type(reviewed, pointer_size).0 == .Some(locked) { locked } else { of }
+            } else { of }
+            t.declare(id, local_type, .{ kind: .LocalType, value: id, local: .Some(local) })
             for value in variables.values[at] { local_locks.insert(value, locked) }
         }
         if record_target(resolved) is .Some(tag) && (records.lookup(id.index) ?? tag) == tag {
@@ -421,6 +426,7 @@ priv fn infer_types(
     if trusted && known is .Some(signature) && signature.result is .Integer { size: 4, signed: false } && result is .Some(id) {
         unsigned_returned_sum(mut t, plan, live, id)
     }
+    declare_consistent_const_arguments(f, mut t, live, calls, local_locks)
     t
 }
 
@@ -1105,11 +1111,12 @@ priv struct CallTyping {
     result: CType
     parameters: Vec<CType>
     source: IrTypeEvidence<gutted.ir.ValueId>
+    const_arguments: Vec<Option<CType>> = []
     proves_pointer: bool = false
     pointer_result: bool = false
 }
 
-priv fn call_pointer_type(of: gutted.model.Type, pointer_size: u8) -> (Option<CType>, bool) {
+priv fn checked_pointer_type(of: gutted.model.Type, pointer_size: u8) -> (Option<CType>, bool) {
     let pointer = signature_type(of, pointer_size)
     if !pointer.is_pointer() { return (.None, false) }
     if pointer.stars == 1 && pointer.target().size() > 0 {
@@ -1139,11 +1146,26 @@ priv fn call_typing(
         site.x87_result.is_none() && site.forced_parameter.is_none() && authoritative_declaration(strength) {
         let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
         if representation(mut lens, mut aliases, raw.result, true) is .Some(of) {
-            call_pointer_type(of, pointer_size)
+            checked_pointer_type(of, pointer_size)
         } else {
-            call_pointer_type(raw.result, pointer_size)
+            checked_pointer_type(raw.result, pointer_size)
         }
     } else { (.None, false) }
+    let const_arguments: Vec<Option<CType>> = []
+    if authoritative_declaration(strength) && !site.is_jump && site.forced_parameter.is_none() {
+        let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
+        for at in 0..std.num.min(f.args(id).len(), raw.parameters.len()) {
+            let const_type: Option<CType> = .None
+            if !site.is_double_argument(at) && !call_pointer_choice_arms(f, f.settled(f.arg(id, at.to_u32()))).is_empty() {
+                let of = raw.parameters[at].of
+                let exact = representation(mut lens, mut aliases, of, true) ?? of
+                if checked_pointer_type(exact, pointer_size).0 is .Some(checked) && checked.points_to_const && !checked.points_to_volatile {
+                    const_type = .Some(checked)
+                }
+            }
+            const_arguments.push(const_type)
+        }
+    }
     let prototype = resolve_prototype(mut lens, move raw)
     let result = signature_type(prototype.result, pointer_size)
     let parameters = [from_model(prototype.parameters[i].of, pointer_size)
@@ -1152,7 +1174,7 @@ priv fn call_typing(
     // Preserve the generic pointer treatment of opaque call results.
     .Some(CallTyping {
         result: if result.is_void_pointer() { CType.any_pointer(pointer_size) } else { result },
-        parameters: move parameters, source: observation, proves_pointer: reviewed == .Some(result),
+        parameters: move parameters, source: observation, const_arguments: move const_arguments, proves_pointer: reviewed == .Some(result),
         pointer_result: returns_pointer && result.is_pointer(),
     })
 }
@@ -1174,6 +1196,73 @@ priv fn declare_call_types(
         } else {
             t.declare(value, of, observation)
         }
+    }
+}
+
+priv fn call_pointer_choice_arms(f: gutted.ir.Function, id: gutted.ir.ValueId) -> [gutted.ir.ValueId] {
+    let args = f.args(id)
+    if f.op(id) == .Phi && args.len() >= 2 { return args }
+    if f.op(id) == .Select && args.len() == 3 { return args[1..] }
+    args[..0]
+}
+
+/// A choice that only forwards a pointer to agreeing const parameters can
+/// keep that qualifier in the source variable and in its input type class.
+priv fn declare_consistent_const_arguments(
+    f: gutted.ir.Function, mut t: Typing, live: [bool], calls: Map<gutted.ir.ValueId, CallTyping>,
+    locks: Map<gutted.ir.ValueId, CType>,
+) {
+    let candidates: Set<u32> = Set.new()
+    for call in calls.keys_view() {
+        let signature = calls.get_view(call) ?? continue
+        for at in 0..signature.const_arguments.len() {
+            if signature.const_arguments[at].is_none() { continue }
+            let class = t.find(f.settled(f.arg(call, at.to_u32())))
+            if t.facts[class].call_argument_only { let _ = candidates.insert(class) }
+        }
+    }
+    if candidates.is_empty() { return }
+    let rejected: Set<u32> = Set.new()
+    let uses: Map<u32, Vec<IrTypeEvidence<gutted.ir.ValueId>>> = Map.new()
+    for index in 0u32..f.values.len().to_u32() {
+        if !live[index] { continue }
+        let id = gutted.ir.ValueId { index }
+        let class = t.find(id)
+        let op = f.op(id)
+        let args = f.args(id)
+        if candidates.contains(class) {
+            let arms = call_pointer_choice_arms(f, id)
+            let compatible = op == .Input || !arms.is_empty() && arms.all({ arg =>
+                let arm = f.settled(arg)
+                f.width(arm) == t.pointer_size && (t.find(arm) == class || f.constant(arm) == .Some(0))
+            })
+            if !compatible || locks.contains(id) || t.parameter_types.contains(id) || f.width(id) != t.pointer_size {
+                let _ = rejected.insert(class)
+            }
+        }
+        for at in 0..args.len() {
+            let value = f.settled(args[at])
+            let input = t.find(value)
+            let internal = input == class && (op == .Phi || op == .Select && at > 0)
+            if !candidates.contains(input) || rejected.contains(input) || internal { continue }
+            if calls.get_view(id) is .Some(signature) && at < signature.const_arguments.len() &&
+                signature.const_arguments[at] is .Some(of) {
+                uses.push_entry(input, .{ kind: .CallArgument, value, parameter: .Some(at), proposed: .Some(of), ..signature.source })
+            } else { let _ = rejected.insert(input) }
+        }
+    }
+    for block in f.blocks {
+        if block.end.reads() is .Some(id) { let _ = rejected.insert(t.find(f.settled(id))) }
+    }
+    for class in uses.keys_view() {
+        if rejected.contains(class) { continue }
+        let arguments = uses.get_view(class) ?? continue
+        if arguments.len() < 2 { continue }
+        let of = arguments[0].proposed ?? continue
+        let plain = CType { points_to_const: false, ..of }
+        if t.facts[class].declared != .Some(plain) || !arguments.all({ argument => argument.proposed == .Some(of) }) { continue }
+        t.facts[class].declared = .None
+        for argument in arguments { t.declare(argument.value, of, argument) }
     }
 }
 

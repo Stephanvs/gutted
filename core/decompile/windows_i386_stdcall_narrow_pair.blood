@@ -1,0 +1,110 @@
+namespace gutted.decompile
+
+/// Check both complete declared stack payloads, including signedness.
+priv fn windows_i386_narrow_pair_signature(
+    mut lens: gutted.model.Lens, address: u64, bound: BoundSignature,
+) -> Option<(Vec<(u8, bool)>, bool)> {
+    if bound.arguments.len() != 2 || bound.arguments[0].0 != gutted.ir.Input.Stack(4) ||
+        bound.arguments[1].0 != gutted.ir.Input.Stack(8) { return .None }
+    let (known, strength) = lens.prototype_declaration_at(gutted.model.Address.new(address))?
+    if !authoritative_declaration(strength) { return .None }
+    let known = resolve_prototype(mut lens, move known, true)
+    if !windows_i386_leaf_signature(known, .Stdcall) || known.parameters.len() != 2 { return .None }
+    let result_signed = if known.result is .Integer { size: 4, signed } { signed } else { return .None }
+    let widths: Vec<(u8, bool)> = []
+    for i in 0u64..2 {
+        let pair = if known.parameters[i].of is .Integer { size: width, signed } && (width is 1 | 2 | 4) && width == bound.arguments[i].1 {
+            (width, signed)
+        } else { return .None }
+        widths.push(pair)
+    }
+    .Some((move widths, result_signed))
+}
+
+/// A trusted local leaf must use the same two argument types and callee cleanup.
+priv fn windows_i386_narrow_pair_callee(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    entry: u64, end: u64, target: u64, widths: [(u8, bool)], result_signed: bool,
+) -> Option<BoundSignature> {
+    if target >= entry && target < end { return .None }
+    let at = gutted.model.Address.new(target)
+    if !lens.function_at(at) || lens.import_at(at).is_some() || lens.thunk_at(at).is_some() ||
+        never_returns(mut lens, target) { return .None }
+    let (known, strength) = lens.prototype_declaration_at(at)?
+    if !authoritative_declaration(strength) { return .None }
+    let known = resolve_prototype(mut lens, move known, true)
+    if !windows_i386_leaf_signature(known, .Stdcall) || known.parameters.len() != 2 || widths.len() != 2 ||
+        !(known.result is .Integer { size: 4, signed } && signed == result_signed) { return .None }
+    for i in 0u64..2 {
+        let (width, signed) = widths[i]
+        if !(known.parameters[i].of is .Integer { size: actual, signed: actual_signed } &&
+            actual == width && actual_signed == signed) { return .None }
+    }
+    let .Ok(bound) = move bind_signature(abi, known, .Callee) else { return .None }
+    let mode: LiftMode = if target < entry {
+        .Decompile(.Some(InstructionRanges { first: gutted.model.Extent.new(at, entry - target)? }))
+    } else { .Decompile(.None) }
+    if !windows_i386_leaf(mut lens, p, target, mode, bound, .Stdcall) { return .None }
+    .Some(move bound)
+}
+
+/// Forward two declared stack arguments in right-to-left order without reading padding.
+priv fn windows_i386_stdcall_narrow_pair(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    address: u64, mode: LiftMode, bound: BoundSignature,
+) -> Option<WindowsI386StdcallCall> {
+    if !(mode is .Decompile(_)) || address > std.u32.MAX.to_u64() { return .None }
+    let (widths, result_signed) = windows_i386_narrow_pair_signature(mut lens, address, bound)?
+    let at = address
+    let site = 0u64
+    let target: Option<u64> = .None
+    let bytes: [u8; 15] = [0; 15]
+    let instruction = gutted.processors.Instruction.new()
+    let targets: Vec<gutted.pcode.Address> = []
+    for stage in 0u64..6 {
+        if !lens.step() { return .None }
+        let count = fetch_instruction_bytes(mode, mut lens, at, mut bytes)
+        if count == 0 || !(try p.decode(bytes[..count], at, p.default_context(at), mut instruction)).is_ok() { return .None }
+        let length = instruction.length().to_u64()
+        if length == 0 || length > count { return .None }
+        let next = at + length
+        if next - 1 > std.u32.MAX.to_u64() { return .None }
+        let code = bytes[..length]
+        let flow = p.flow(mut instruction, mut targets)
+        if flow.delay_slot != .None || !instruction.changes().is_empty() { return .None }
+        if stage == 5 {
+            if flow.kind != .End || code != b"\xc2\x08\x00" || flow.next.is_some() || !targets.is_empty() ||
+                !immutable_leaf_code(mut lens, address, next - address, 1) ||
+                lens.file_address(gutted.model.Address.new(address)).is_none() ||
+                lens.file_address(gutted.model.Address.new(next - 1)).is_none() { return .None }
+            let dest = target?
+            let callee = windows_i386_narrow_pair_callee(mut lens, p, abi, address, next, dest, widths, result_signed)?
+            return .Some(WindowsI386StdcallCall { instruction: site, target: dest, bound: move callee, frame_from: -8 })
+        }
+        if flow.next != .Some(next) || next > std.u32.MAX.to_u64() || outside_lifted_function(false, mut lens, address, next) { return .None }
+        if stage is 0 | 2 {
+            let (width, signed) = widths[if stage == 0 { 1u64 } else { 0u64 }]
+            let operand = if stage == 0 { 0x54u8 } else { 0x4cu8 }
+            // After the first PUSH, the first incoming slot is again ESP+8.
+            if flow.kind != .Next || !targets.is_empty() { return .None }
+            if width == 4 {
+                if code.len() != 4 || code[0] != 0x8b || code[1] != operand || code[2] != 0x24 || code[3] != 8 { return .None }
+            } else {
+                let opcode = if signed { if width == 1 { 0xbeu8 } else { 0xbfu8 } }
+                    else { if width == 1 { 0xb6u8 } else { 0xb7u8 } }
+                if code.len() != 5 || code[0] != 0x0f || code[1] != opcode ||
+                    code[2] != operand || code[3] != 0x24 || code[4] != 8 { return .None }
+            }
+        } else if stage is 1 | 3 {
+            let push = if stage == 1 { b"\x52" } else { b"\x51" }
+            if flow.kind != .Next || !targets.is_empty() || code != push { return .None }
+        } else {
+            if flow.kind != .Call || code.len() != 5 || code[0] != 0xe8 || targets.len() != 1 ||
+                targets[0].space != p.code_space() { return .None }
+            site = at
+            target = .Some(targets[0].offset)
+        }
+        at = next
+    }
+    .None
+}
