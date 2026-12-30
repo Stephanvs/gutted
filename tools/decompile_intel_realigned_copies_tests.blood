@@ -1,0 +1,116 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum IntelRealignedCopy { Private, IncomingAlias, UnknownBit, Observed }
+
+priv fn intel_realigned_copy_bytes(case: IntelRealignedCopy) -> Vec<u8> {
+    let bits: u8 = if case is .UnknownBit { 72 } else { 48 }
+    let code: Vec<u8> = [
+        0x55, 0x48, 0x89, 0xe5,       // push rbp; mov rbp, rsp
+        0x48, 0x83, 0xe4, 0xc0,       // and rsp, -64
+        0x48, 0x83, 0xec, 32,         // sub rsp, 32
+        0x48, 0x8b, 0x45, 16,         // 0x100c: mov rax, [rbp+16]
+        0x48, 0x89, 0xe2,             // mov rdx, rsp
+        0x48, 0x83, 0xca, bits,       // or rdx, bits
+    ]
+    if case is .UnknownBit { code.append_copy([0x48, 0x89, 0x02, 0x90, 0x90]) } // 0x1017: mov [rdx], rax
+    else { code.append_copy([0x48, 0x89, 0x44, 0x24, 16]) } // 0x1017: mov [rsp+16], rax
+    code.append_copy([0x48, 0x8b, 0x02]) // 0x101c: mov rax, [rdx]
+    if case is .IncomingAlias {
+        code.append_copy([
+            0x48, 0x8d, 0x4c, 0x24, 96, // lea rcx, [rsp+96]
+            0x48, 0x83, 0xc9, 8,         // or rcx, 8
+            0x48, 0x89, 0x39,            // 0x1028: mov [rcx], rdi
+        ])
+    }
+    code.append_copy([
+        0x48, 0x33, 0x45, 24,          // xor rax, [rbp+24]
+        0x48, 0x89, 0xec, 0x5d, 0xc3, // mov rsp, rbp; pop rbp; ret
+    ])
+    move code
+}
+
+priv fn intel_realigned_copy_trace(
+    f: gutted.ir.Function, abi: gutted.decompile.Convention, case: IntelRealignedCopy,
+    sp: u64, arguments: [u64], expected: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Stack(8) => arguments[6],
+        .Stack(16) => arguments[7],
+        .Register(offset) => if abi.arguments.find_index({ lane => lane == offset }) is .Some(i) { arguments[i] } else { 0x8765_4321 },
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.store(sp + 8, 8, arguments[6])
+    world.store(sp + 16, 8, arguments[7])
+    world.trace_limit = 16
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && !world.trace_overflow
+    assert world.load(sp, 8) == 0x2000
+
+    let root = (sp - 8) & ~63u64
+    let slot = if case is .UnknownBit { (root - 32) | 72 } else { root - 16 }
+    let effects: Vec<(gutted.ir.Op, u64, u64, u64)> = []
+    if !promoted {
+        effects.push((.Store, slot, arguments[6], 0x1017))
+        effects.push((.Load, slot, arguments[6], 0x101c))
+    }
+    if case is .IncomingAlias { effects.push((.Store, root + 72, arguments[0], 0x1028)) }
+    let sites: Vec<u64> = [0x1017, 0x101c, 0x1028]
+    assert [(event.op, event.address, event.value.low, event.instruction ?? 0) for event in world.trace
+        if sites.contains(event.instruction ?? 0)] == effects
+}
+
+priv fn intel_realigned_copy_check(cases: [IntelRealignedCopy]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/macos-x86_64/control_flow-O2", "")?
+    assert opened.convention.machine == .Some(.{ container: .MachO, bits: 64, number: 0x0100_0007, detail: 3 })
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word: gutted.model.Type = .Integer { signed: false, size: 8 }
+    for case in cases {
+        d.keep_unused_reads = case is .Observed
+        let code = intel_realigned_copy_bytes(case)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+                result: word.clone(), parameters: [.{ name: "value$i", of: word.clone() } for i in 0u64..8],
+            } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        if case is .Private {
+            assert after.blocks.all({ block => block.effects.is_empty() })
+            assert after.inputs.contains(.Stack(8)) && after.inputs.contains(.Stack(16))
+        } else {
+            assert !after.inputs.contains(.Stack(8)) && !after.inputs.contains(.Stack(16))
+        }
+        if case is .Observed {
+            assert after.values.any({ v => v.op == .Load && v.access == .PreserveRead &&
+                after.first_address(v.source_origin()) == .Some(0x101c) })
+        }
+
+        let arguments = [0x2345_6789_abcdef01u64, 1, 2, 3, 4, 5, 0x1234_5678_aabb_ccdd, 0x3344_5500_6677_8899]
+        // The extra stack also makes bit 6 of the copied RSP clear.
+        for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038, 0x5000_0058] {
+            let root = (sp - 8) & ~63u64
+            let second = if case is .IncomingAlias && root + 72 == sp + 16 { arguments[0] }
+                else if case is .UnknownBit && ((root - 32) | 72) == sp + 16 { arguments[6] }
+                else { arguments[7] }
+            let expected = arguments[6] ^ second
+            assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+            intel_realigned_copy_trace(before, d.convention, case, sp, arguments, expected, false)
+            intel_realigned_copy_trace(after, d.convention, case, sp, arguments, expected, case is .Private)
+        }
+    }
+}
+
+test "Intel macOS recovers a realigned spill through a copied stack pointer with fixed low bits" {
+    provide { std.sys.Host } { intel_realigned_copy_check([.Private])? }
+}
+
+test "Intel macOS retains copied realigned accesses with an argument alias, unknown bit or preserved read" {
+    provide { std.sys.Host } { intel_realigned_copy_check([.IncomingAlias, .UnknownBit, .Observed])? }
+}
