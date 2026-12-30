@@ -136,6 +136,31 @@ The second command prints decimal numbers and tightens the byte budget to 4096. 
 
 [`export settings`](../../core/requests/source_profile.blood) prints version 1 JSON with or without `--json`. The document contains analysis and display preferences. It excludes paths, project data, function selections and job counts. The [host](../../host/decompiler_settings.blood) reads a local UTF-8 file of up to 65,536 bytes on each request. A profile with a string display limit works for `decompile`. Full C export requires complete strings.
 
+### Reproduce a function without the project
+
+Run `export case` in the project that shows the problem. Choose a new local file. The second example uses the unoptimized Linux x86-64 control-flow sample. Its `gcd` needs 46 decoded bytes, so a budget of 45 produces a refusal.
+
+```sh
+gut --output gcd.json export case gcd --indent 2 --comments none
+gut --output budget.json export case gcd --max-code-bytes 45
+```
+
+With the same version of Gutted and its processor library installed, run these commands from a directory without a project.
+
+```sh
+gut replay gcd.json
+gut --json replay gcd.json
+gut --json replay budget.json
+```
+
+The first command prints C. The second includes links to instructions and any recovery warnings. The third returns the original nonzero status and writes the same reason, message and hint to standard error. Cancellation and timeouts cannot be recorded as outcomes.
+
+**Review a case before sharing it.** A case can contain machine code, data bytes, names, declarations and visible comments. Use `--comments none` to omit comments. The file excludes the original input path, project journals, unused decoder lookahead and saved answers. `--settings FILE` records the effective preferences without the profile path.
+
+[`Session.capture_function`](../../core/requests/reproduction.blood) verifies the result in a reconstructed program before returning version 1 JSON. [`replay_function`](../../core/requests/reproduction.blood) builds a fresh read-only program in memory and runs the decompiler again. It checks the inputs and the complete outcome, including links. A mismatch refuses the replay without partial source. The checksum detects changes and provides no proof of authorship.
+
+Capture needs a recognized function with decoded bytes in the main address space. A case holds up to 65,536 bytes in 256 ranges and 2,048 facts. The UTF-8 file must fit in 1 MiB. Both runs apply a limit of 8,192 instructions, 262,144 output bytes and a cooperative timeout of ten seconds. A smaller requested budget still applies. If these inputs cannot reproduce the original run, the exporter refuses to write the case.
+
 ### Review functions in batches
 
 Use [`Session.pseudocode_batch`](../../core/requests/pseudocode_batch.blood) for up to 256 names or addresses. The session resolves all places before starting work. A result stays in its requested position even if another function finishes first, the same function appears twice, or one function cannot be recovered. Check each entry for linked text and warnings, a refusal or a read limit.
@@ -159,7 +184,7 @@ For a call tree, pass one or more names or addresses to [`Session.prototype_prop
 
 To record selected suggestions, call [`Session.review_prototype_suggestions`](../../core/requests/prototype_suggestions.blood) with the roots and selected addresses. Inspect `edits()` before calling `apply_prototype_suggestions`. The batch creates one undoable suggestion. Select independent callees first, then review their callers again. An existing declaration or denial at a selected entry, or changed input, stops the batch.
 
-A [fixed declaration without a recovered function body](../../core/requests/prototype_declared_boundary_tests.blood) can supply a direct call signature for whole-program review. Each caller still needs to match that declaration at the call site. A weak, missing or variadic declaration leaves the call unresolved.
+A [fixed declaration without a recovered function body](../../core/requests/prototype_declared_boundary_tests.blood) can supply a direct call signature for whole-program review. Each caller still needs to match that declaration at the call site. A weak, missing or variadic declaration leaves the call unresolved. A resolved indirect call can also inherit its declaration through a local thunk. The [dependency review](../../core/requests/prototype_suggestion_program.blood) checks the calling instruction and recorded graph before accepting that boundary.
 
 For a blocked proposal, [`explain_prototype_dependencies`](../../core/requests/prototype_dependency_explanation.blood) shows the recorded call paths to the callees that still need review. A recursive group normally stays blocked. If a member already has a fixed, nonvariadic declaration from the loader, debug information or a person, pass its address in `recursive_boundaries`. That declaration must break the cycle. Only the other selected entries receive suggestions.
 
