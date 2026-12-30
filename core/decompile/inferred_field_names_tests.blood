@@ -192,3 +192,114 @@ test "inferred field names leave declared record members intact" {
     assert text.spans.any({ span => span.about == .Some(.Type(tag)) && span.at == .Some(at(FIELD_NAME_STORE))
         && text.text[span.from..span.to] == "stored_count" })
 }
+
+priv const FIELD_NAME_LOAD: u64 = 0x1010
+priv const FIELD_NAME_CONSUMER: u64 = 0x2000
+priv const FIELD_NAME_OBSERVER: u64 = 0x3000
+
+@derive(Copy, Eq)
+priv enum FieldCallExample { Direct, Repeated, Converted, Volatile, ConflictingWrite, UnknownWrite }
+
+priv fn field_call_fixture(example: FieldCallExample) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(FIELD_NAME_ENTRY)
+    let packet = f.input(.Register(0), 8)
+    let place = address_in_frame(mut f, packet, 8)
+    let effects: Vec<gutted.ir.ValueId> = []
+    if example is .ConflictingWrite | .UnknownWrite {
+        let value = if example == .ConflictingWrite { f.input(.Register(8), 4) } else { f.push(.Constant, 4, [], 42, gutted.ir.NOWHERE) }
+        effects.push(f.push(.Store, 0, [place, value], 0, f.one_origin(FIELD_NAME_STORE)))
+    }
+    let width: u8 = if example == .Converted { 8 } else { 4 }
+    let load = f.push(.Load, width, [place], 0, f.one_origin(FIELD_NAME_LOAD))
+    if example == .Volatile { f.values[load.index].access = .Volatile }
+    effects.push(load)
+    let value = if example == .Converted { f.push(.Truncate, 4, [load], 0, f.one_origin(FIELD_NAME_LOAD + 4)) } else { load }
+    effects.push(suggest_fixture_call(mut f, FIELD_NAME_CONSUMER, FIELD_NAME_LOAD + 8, 0, [value]))
+    if example == .Repeated {
+        let second = f.push(.Load, 4, [place], 0, f.one_origin(FIELD_NAME_LOAD + 12))
+        effects.push(second)
+        effects.push(suggest_fixture_call(mut f, FIELD_NAME_OBSERVER, FIELD_NAME_LOAD + 16, 0, [second]))
+    }
+    let tag = f.push(.Constant, 1, [], 1, gutted.ir.NOWHERE)
+    let late = address_in_frame(mut f, packet, 16)
+    effects.push(f.push(.Store, 0, [late, tag], 0, f.one_origin(FIELD_NAME_LOAD + 20)))
+    f.blocks.push(.{ effects: move effects, end: .Return { value: .None } })
+    assert f.faults().is_empty()
+    move f
+}
+
+priv fn field_call_prototype(target: u64, name: str, of: gutted.model.Type) -> gutted.model.Fact {
+    .Prototype { at: at(target), prototype: .{ result: .Void, parameters: [.{ name: name.clone(), of: of.clone() }] } }
+}
+
+priv fn field_call_program() -> gutted.model.Program {
+    let program = gutted.model.Program.new([], [("person", .Stated), ("weak", .Suggested)])
+    says(mut program, "person", 0, [
+        field_name_example_prototype("packet_count"),
+        suggest_fixture_name(FIELD_NAME_CONSUMER, "consume_sample"),
+        suggest_fixture_name(FIELD_NAME_OBSERVER, "observe_sample"),
+    ])
+    move program
+}
+
+test "inferred field names use exact scalar loads passed to declared call parameters" {
+    let program = field_call_program()
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    says(mut program, "person", 1, [
+        field_call_prototype(FIELD_NAME_CONSUMER, "sample_count", word),
+        field_call_prototype(FIELD_NAME_OBSERVER, "sample_count", word),
+    ])
+    for example in [FieldCallExample.Direct, .Repeated] {
+        let f = field_call_fixture(example)
+        let (plain_tree, plain) = field_name_fixture_tree(program, f.clone(), false)
+        let (tree, source) = field_name_fixture_tree(program, move f)
+        assert tree.records.len() == 1 && tree.records[0].declaration.is_none()
+        assert tree.records[0].field_name(8, CType.integer(4, false)) == .Some("sample_count")
+        assert plain_tree.write_c(plain).text.contains("consume_sample(packet->field_8);")
+        let shown = tree.write_c(source)
+        assert shown.text.contains("consume_sample(packet->sample_count);")
+        if example == .Repeated { assert shown.text.contains("observe_sample(packet->sample_count);") }
+        assert shown.spans.any({ span => span.at == .Some(at(FIELD_NAME_LOAD)) && span.about.is_none() &&
+            shown.text[span.from..span.to] == "sample_count" })
+        assert source.blocks[0].effects == plain.blocks[0].effects
+        let before = gutted.ir.World.new()
+        before.counted.insert(FIELD_NAME_CONSUMER, [4])
+        before.counted.insert(FIELD_NAME_OBSERVER, [4])
+        before.trace_limit = 4
+        before.store(0x4008, 4, 0xfedc_ba98)
+        let after = before.clone()
+        assert source.run([0x4000], mut after, 1) == plain.run([0x4000], mut before, 1)
+        assert after.trace == before.trace && after.calls == before.calls
+        assert after.calls[0].arguments == [0xfedc_ba98u64] && after.load(0x4010, 1) == 1
+    }
+}
+
+test "inferred field names refuse uncertain or conflicting call uses" {
+    for (example, name, author, size, observer, observer_signed) in [
+        (FieldCallExample.Direct, "arg_1", "person", 4u8, "", false),
+        (.Direct, "sample_count", "weak", 4, "", false),
+        (.Direct, "sample_count", "person", 8, "", false),
+        (.Converted, "sample_count", "person", 4, "", false),
+        (.Volatile, "sample_count", "person", 4, "", false),
+        (.Repeated, "sample_count", "person", 4, "other_count", false),
+        (.Repeated, "sample_count", "person", 4, "sample_count", true),
+        (.Repeated, "sample_count", "person", 4, "", false),
+        (.ConflictingWrite, "sample_count", "person", 4, "", false),
+        (.UnknownWrite, "sample_count", "person", 4, "", false),
+    ] {
+        let program = field_call_program()
+        let word = gutted.model.Type.Integer { size, signed: example == .ConflictingWrite }
+        says(mut program, author, 1, [field_call_prototype(FIELD_NAME_CONSUMER, name, word)])
+        if !observer.is_empty() {
+            says(mut program, "person", 2, [
+                field_call_prototype(FIELD_NAME_OBSERVER, observer, .Integer { size: 4, signed: observer_signed }),
+            ])
+        }
+        let (tree, source) = field_name_fixture_tree(program, field_call_fixture(example))
+        assert tree.records.len() == 1 && tree.records[0].names.is_empty()
+        let shown = tree.write_c(source).text
+        if example is .Repeated | .ConflictingWrite {
+            assert shown.contains("consume_sample(packet->field_8);")
+        }
+    }
+}

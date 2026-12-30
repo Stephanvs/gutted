@@ -18,3 +18,93 @@ priv fn i386_outgoing_acyclic(f: gutted.ir.Function, calls: u64 = 1) -> bool {
     }
     true
 }
+
+/// Forward a declared integer pair only when both predecessor edges have
+/// initialized both dwords. Leave the caller's actual reads and writes ordered.
+priv fn forward_i386_joined_call_words(
+    mut f: gutted.ir.Function, callees: Map<u64, BoundSignature>, resolved: Map<u64, u64>,
+) -> bool {
+    if callees.is_empty() || f.float_result.is_some() || !f.blocks.any({ block => block.before.len() == 2 }) ||
+        !f.calls.any({ site => !site.is_jump && site.target.is_some() && !resolved.contains(site.instruction) }) ||
+        !f.unmodeled.is_empty() || f.calls.any({ site => site.preserved_frame_from.is_some() }) ||
+        !i386_outgoing_acyclic(f, f.calls.len()) { return false }
+    let offsets = lift_stack_addresses(f, 4)
+    if !private_link_slot(f, offsets, []) { return false }
+    let uses = count_uses(f)
+    let budget = MOST_INSTRUCTIONS
+    let removed: Set<gutted.ir.ValueId> = Set.new()
+    for block in f.order() {
+        if f.blocks[block.index].before.len() != 2 { continue }
+        let effects = f.blocks[block.index].effects.clone()
+        for at in 0..effects.len() {
+            if budget == 0 { break }
+            let call = effects[at]
+            if f.op(call) != .Call { continue }
+            let site = f.calls[f.values[call.index].number]
+            let target = site.target ?? continue
+            if site.is_jump || site.overridden || resolved.contains(site.instruction) { continue }
+            let bound = callees.get_view(target) ?? continue
+            if bound.variadic || bound.has_float_parameters || bound.floating_result ||
+                f.args(call).len() != bound.arguments.len() { continue }
+            let arguments = f.args(call).to_vec()
+            let changed = false
+            for i in 0..arguments.len() {
+                let (.Stack(_), width) = bound.arguments[i] else { continue }
+                if width != 8 { continue }
+                let arg = arguments[i]
+                let (low, high) = i386_double_words(f, arg, uses) ?? continue
+                let before = effects[..at].find_index({ id => id == low }) ?? continue
+                if before + 1 >= at || effects[before + 1] != high || ![low, high].all({ id =>
+                    f.addresses(f.values[id.index].source_origin()) == [site.instruction]
+                }) { continue }
+                let .At(slot) = offsets[f.arg(low, 0).index] else { continue }
+                if slot < -MOST_SPILL_DISTANCE || slot > -8 || slot % 4 != 0 ||
+                    offsets[f.arg(high, 0).index] != .At(slot + 4) { continue }
+                let lower = i386_call_edge_stores(f, offsets, block, before, slot, mut budget) ?? continue
+                let upper = i386_call_edge_stores(f, offsets, block, before + 1, slot + 4, mut budget) ?? continue
+                if lower[0] == lower[1] && upper[0] == upper[1] { continue }
+
+                let origin = f.values[arg.index].origin
+                let joined = origin
+                let pairs: Vec<gutted.ir.ValueId> = []
+                for edge in 0..2u64 {
+                    let provenance = f.join_origins(f.values[lower[edge].index].source_origin(), f.values[upper[edge].index].source_origin())
+                    let provenance = f.join_origins(origin, provenance)
+                    joined = f.join_origins(joined, provenance)
+                    let lo = resized(mut f, f.arg(lower[edge], 1), 8, provenance)
+                    let hi = resized(mut f, f.arg(upper[edge], 1), 8, provenance)
+                    let shift = f.literal(8, 32, gutted.ir.NOWHERE)
+                    let upper_bits = f.push(.Shl, 8, [hi, shift], 0, provenance)
+                    pairs.push(f.push(.Or, 8, [lo, upper_bits], 0, provenance))
+                }
+                let phi = f.push(.Phi, 8, pairs, 0, joined)
+                f.blocks[block.index].phis.push(phi)
+                arguments[i] = phi
+                changed = true
+                let _ = removed.insert(low)
+                let _ = removed.insert(high)
+            }
+            if changed { f.set_args(call, arguments) }
+        }
+    }
+    if removed.is_empty() { return false }
+    for block in f.order() { f.blocks[block.index].effects.retain({ id => !removed.contains(id) }) }
+    true
+}
+
+/// Check the read's entire block prefix before looking up one definition on
+/// each incoming edge. A covering eight-byte store cannot prove either dword
+/// since the independently addressed words may wrap at different places.
+priv fn i386_call_edge_stores(
+    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, before: u64,
+    slot: i64, mut budget: u64,
+) -> Option<Vec<gutted.ir.ValueId>> {
+    let stores = reaching_stack_stores(f, offsets, block, before, slot, 4, mut budget, Set.new(), false)?
+    let edges: Vec<gutted.ir.ValueId> = []
+    for edge in f.blocks[block.index].before {
+        let write = reaching_stack_store(f, offsets, edge, f.blocks[edge.index].effects.len(), slot, 4, mut budget)?
+        if !stores.contains(write) || retains_memory_access(f, write) { return .None }
+        edges.push(write)
+    }
+    .Some(move edges)
+}

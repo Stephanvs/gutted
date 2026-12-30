@@ -1,0 +1,173 @@
+namespace gutted.decompile
+
+/// A displayed local definition in one retained render.
+@derive(Copy, Eq)
+pub struct SourceVariableSplitSelection { priv render: SourceRenderId, priv definition: ExpressionId }
+
+@derive(Copy, Eq, Show)
+pub enum SourceVariableSplitError { OtherRender, UnsafeRange, AnotherSplit, NameInUse, RenderLimit, UnavailableEvidence }
+
+priv struct SourceVariableSplit {
+    variable: VariableId
+    statement: StatementId
+    definition: ExpressionId
+    reads: Set<u32>
+    name: str
+}
+
+pub fn SourceRender.select_variable_split(render: SourceRender, offset: u64) -> Option<SourceVariableSplitSelection> {
+    let token = source_token_at(render, offset)?
+    if token.source.role != .Definition { return .None }
+    let id = token.expression?
+    .Some(.{ render: render.identity, definition: id })
+}
+
+priv fn split_variable_name(tree: Tree, id: ExpressionId) -> Option<view str> {
+    let .Some(split) = tree.variable_split else { return .None }
+    if id != split.definition && !split.reads.contains(id.index) { return .None }
+    .Some(split.name)
+}
+
+priv fn split_variable_source(render: SourceRender, source: SourceValue, width: u8) -> Option<gutted.ir.ValueId> {
+    let id = source.value
+    if source.role != .Definition || id.index >= render.live.len() || !render.live[id.index] || render.f.width(id) != width ||
+        render.f.op(id) is .Phi | .Unknown | .Input { return .None }
+    .Some(id)
+}
+
+/// A local must have two distinct, visible definitions. Neither may be
+/// reached by jumping past the declaration, or through an escaped address.
+priv fn prove_variable_split(render: SourceRender, definition: ExpressionId) -> Option<(VariableId, StatementId, Set<u32>)> {
+    let tree = render.presentation.tree
+    if definition.index >= tree.expressions.len() { return .None }
+    let .Variable(variable) = tree.expressions[definition.index].form else { return .None }
+    let local = tree.variables[variable.index]
+    let .Some(.LocalName(slot)) = local.about else { return .None }
+    let space = slot.storage.at.space
+    if space != gutted.model.Space.of("value") && space != gutted.model.Space.of("register") && space != gutted.model.Space.of("temporary") { return .None }
+    let of = local.of
+    if tree.parameters.contains(variable) || local.count.is_some() || of.stars != 0 || !(of.base is .Integer { size: 1 | 2 | 4 | 8, .. }) ||
+        tree.type_of(definition) != of { return .None }
+    let second = split_variable_source(render, expression_source(tree, definition)?, of.size())?
+    let syntax = live_syntax(tree)?
+    if syntax.references[definition.index] != 1 || syntax.expressions.any({ id => tree.expressions[id.index].form is .AddressOf(place) &&
+        addressed_object(tree, place) == .Some(variable) }) { return .None }
+
+    let start = tree.body.find_index({ id => tree.statements[id.index] is .Assign { to, .. } && to == definition })?
+    let initialization = tree.body[..start].find_index({ id => tree.statements[id.index] is .Declare { variable: declared, value: .Some(_) } &&
+        declared == variable })?
+    let initial = tree.body[initialization]
+    let statement = tree.body[start]
+    if !unique_statement_site(tree, syntax.statements, statement) || !unique_statement_site(tree, syntax.statements, initial) { return .None }
+    let first = split_variable_source(render, declaration_source(tree, initial)?, of.size())?
+    if first == second || tree.body[..start].any({ id => tree.statements[id.index] is .Return(_) }) { return .None }
+    for id in syntax.statements {
+        match tree.statements[id.index] {
+            .Label(_) | .GoTo(_) => return .None,
+            .Declare { variable: declared, .. } if declared == variable && id != initial => return .None,
+            .Assign { to, .. } if id != statement && tree.expressions[to.index].form is .Variable(other) && other == variable => return .None,
+            _ => {},
+        }
+    }
+    let reads = split_variable_reads(tree, syntax, tree.body[(start + 1)..], variable, second)?
+    if reads.is_empty() || split_read_used_before(tree, tree.body[..(start + 1)], reads) { return .None }
+    .Some((variable, statement, move reads))
+}
+
+priv fn split_variable_reads(
+    tree: Tree, syntax: LiveSyntax, tail: [StatementId], variable: VariableId, value: gutted.ir.ValueId,
+) -> Option<Set<u32>> {
+    let reads: Set<u32> = Set.new()
+    let open: Vec<ExpressionId> = []
+    let children: Vec<StatementId> = []
+    let seen: Set<u32> = Set.new()
+    let remaining = SYNTAX_ROWS
+    for i in 0..tail.len() {
+        let statement = tail[i]
+        if !seen.insert(statement.index) || hidden_source(tree, statement) { return .None }
+        match tree.statements[statement.index] {
+            .Assign { .. } | .Declare { .. } | .Do(_) => {},
+            .Return(_) if i + 1 == tail.len() => {},
+            _ => return .None,
+        }
+        statement_parts(tree, statement, mut open, mut children)
+        while open.try_pop() is .Some(id) {
+            spend_syntax(mut remaining, 1)?
+            if tree.expressions[id.index].form is .Variable(candidate) && candidate == variable {
+                if syntax.references[id.index] != 1 || expression_source(tree, id) != .Some(.{ value, role: .Read }) ||
+                    !reads.insert(id.index) { return .None }
+            }
+            spend_expression_parts(tree.expressions[id.index].form, mut remaining)?
+            expression_parts(tree, id, mut open)
+        }
+    }
+    .Some(move reads)
+}
+
+/// A shared ancestor can carry a read into an earlier statement without
+/// adding a second direct edge to the read itself.
+priv fn split_read_used_before(tree: Tree, prefix: [StatementId], reads: Set<u32>) -> bool {
+    let statements = prefix.to_vec()
+    let expressions: Vec<ExpressionId> = []
+    let visited_statements: Set<u32> = Set.new()
+    while statements.try_pop() is .Some(id) {
+        if visited_statements.insert(id.index) { statement_parts(tree, id, mut expressions, mut statements) }
+    }
+    let visited_expressions: Set<u32> = Set.new()
+    while expressions.try_pop() is .Some(id) {
+        if reads.contains(id.index) { return true }
+        if visited_expressions.insert(id.index) { expression_parts(tree, id, mut expressions) }
+    }
+    false
+}
+
+priv fn verify_variable_split_tokens(tree: Tree, text: gutted.model.Text, tokens: [SourceToken]) -> bool {
+    let .Some(split) = tree.variable_split else { return true }
+    if tree.variables[split.variable.index].name == split.name || !quick_local_name_available(tree, split.variable, split.name) { return false }
+    let printed: Set<u32> = Set.new()
+    for token in tokens {
+        let .Some(id) = token.expression else { continue }
+        if id != split.definition && !split.reads.contains(id.index) { continue }
+        let span = text.spans[token.span]
+        if !printed.insert(id.index) || text.text[span.from..span.to] != split.name { return false }
+    }
+    printed.len() == split.reads.len() + 1
+}
+
+/// Split one verified live range or restore the original spelling. The IR,
+/// expression links and original local metadata stay in the capture.
+pub fn SourceRender.set_variable_split(
+    mut render: SourceRender, selected: SourceVariableSplitSelection, enabled: bool,
+) -> Result<bool, SourceVariableSplitError> {
+    if selected.render != render.identity { return .Err(.OtherRender) }
+    let definition = selected.definition
+    let active = render.presentation.tree.variable_split.is_some()
+    if render.presentation.tree.variable_split is .Some(split) && split.definition != definition { return .Err(.AnotherSplit) }
+    if active == enabled { return .Ok(false) }
+    let proposed: Option<SourceVariableSplit> = if enabled {
+        let (variable, statement, reads) = prove_variable_split(render, definition) ?? return .Err(.UnsafeRange)
+        let tree = render.presentation.tree
+        let name = "${tree.variables[variable.index].name}_split"
+        if !quick_local_name_available(tree, variable, name) { return .Err(.NameInUse) }
+        .Some(.{ variable, statement, definition, reads: move reads, name: move name })
+    } else { .None }
+    let previous = std.mem.replace(mut render.presentation.tree.variable_split, move proposed)
+    let updated = match move reprint_variable_split(render, definition) {
+        .Ok(output) => move output,
+        .Err(reason) => {
+            render.presentation.tree.variable_split = move previous
+            return .Err(reason)
+        },
+    }
+    render.output = move updated
+    render.identity = .{ serial: std.sync.next_unique_id() }
+    .Ok(true)
+}
+
+priv fn reprint_variable_split(render: SourceRender, definition: ExpressionId) -> Result<SourceOutput, SourceVariableSplitError> {
+    let tree = render.presentation.tree
+    let printed = print_source_edit(render, tree.switch_label_modes, render.presentation.inverted_branches) ?? return .Err(.RenderLimit)
+    let output = verify_source_output(render.f, render.live, tree, move printed) ?? return .Err(.UnavailableEvidence)
+    if !output.tokens.any({ token => token.expression == .Some(definition) && token.source.role == .Definition }) { return .Err(.UnavailableEvidence) }
+    .Ok(move output)
+}

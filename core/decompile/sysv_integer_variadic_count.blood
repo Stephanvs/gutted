@@ -7,12 +7,14 @@ pub struct IntegerVariadicCount {
     pub count: u32
 }
 
-/// Restrict this first version to literal register values and a wholly unused
-/// remainder of the integer bank. No stack words or untyped floating values are guessed.
+/// Match the count to literal or declared forwarded integer registers. The
+/// remaining physical slots must still hold their untouched entry values.
 priv fn apply_integer_variadic_count(
-    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    d: Decompiler, mut lens: gutted.model.Lens,
     mut f: gutted.ir.Function, edit: IntegerVariadicCount,
 ) -> Result<(), str> {
+    let abi = d.convention
+    let p = d.processor
     if p.id != "x86:LE:64:default" || !is_sysv64(abi) || !supports_call_types(p, abi) ||
         !abi.x64_float_call_lanes { return .Err("requires validated System V x86-64") }
     let main = gutted.model.Space.main()
@@ -24,20 +26,25 @@ priv fn apply_integer_variadic_count(
     if matches.len() != 1 { return .Err("the instruction does not identify one call") }
     let index = matches[0]
     let site = f.calls[index]
-    if site.is_jump || site.overridden || site.target != .Some(edit.site.target.offset()) ||
-        site.call_type_target != site.target || !site.sysv_al_zero { return .Err("the direct call or its zero AL proof is unavailable") }
-    let (_, known, strength) = prototype_source(mut lens, edit.site.target) ?? return .Err("the target lacks a declaration")
+    if site.is_jump || site.overridden || site.double_arguments != 0 || !site.sysv_al_zero || !f.unmodeled.is_empty() ||
+        site.target != .Some(edit.site.target.offset()) || site.call_type_target != site.target {
+        return .Err("the direct call or its zero AL proof is unavailable")
+    }
+    let (known, strength) = lens.prototype_declaration_at(edit.site.target) ?? return .Err("the target lacks a declaration")
     if !authoritative_declaration(strength) || !known.variadic || known.parameters.is_empty() ||
-        known.parameters.any({ parameter => scalar_float(parameter.of).is_some() || unspecified_scalar(parameter.of) }) {
-        return .Err("the fixed prefix must have an authoritative integer declaration")
+        !(known.result is .Void || variadic_integer_word(known.result)) ||
+        known.parameters.any({ parameter => !variadic_integer_word(parameter.of) }) ||
+        !known.convention.trim().is_empty() && known.convention != abi.name ||
+        lens.thunk_at(edit.site.target).is_some() || lens.import_at(edit.site.target).is_some() {
+        return .Err("the target needs an authoritative integer-only variadic declaration for this ABI")
     }
     let name = symbol_of(mut lens, edit.site.target.offset())
     if format_prefix(name).is_some() || scan_format_position(name, known, abi.word_size).is_some() {
         return .Err("a recognized format call already has its own argument evidence")
     }
     let bound = bind_signature(abi, known, .Callee).ok() ?? return .Err("the fixed prefix cannot be bound")
-    if bound.has_float_parameters || has_wide_parameters(bound) || uses_stack_arguments(bound) ||
-        bound.integer_slots != known.parameters.len() || bound.integer_slots > abi.arguments.len() {
+    if bound.has_float_parameters || bound.floating_result || has_wide_parameters(bound) || uses_stack_arguments(bound) ||
+        bound.result_high.is_some() || bound.integer_slots != known.parameters.len() || bound.integer_slots > abi.arguments.len() {
         return .Err("the fixed prefix must use integer registers")
     }
     let fixed = known.parameters.len()
@@ -46,10 +53,27 @@ priv fn apply_integer_variadic_count(
     let live = f.data_slice_live() ?? return .Err("the call exceeds the validation limit")
     let (id, selected) = editable_call_site(f, live, instruction) ?? return .Err("the call is not uniquely editable")
     if selected != edit.site { return .Err("the decoded target changed") }
+    if lens.call_type_at(selected.key).is_some() || !trusted_source_leaf_call(d, mut lens, selected, false) {
+        return .Err("the original direct call is not available for a count override")
+    }
     let args = f.args(id).to_vec()
-    if args.len() != abi.arguments.len() || fixed + count > args.len() { return .Err("the integer register values are incomplete") }
-    for arg in args[..fixed + count] {
-        if f.constant(f.settled(arg)).is_none() { return .Err("an argument value is unresolved") }
+    if args.len() != abi.arguments.len() || bound.arguments.len() != fixed || f.width(id) != bound.width {
+        return .Err("the current call does not match the fixed integer layout")
+    }
+    let incoming = variadic_forwarding_formals(mut lens, abi, selected.key.caller)
+    for i in 0..fixed + count {
+        let value = f.settled(args[i])
+        let width = f.width(value)
+        let place = gutted.ir.Input.Register(abi.arguments[i])
+        if i < fixed && bound.arguments[i] != (place, width) || !(width is 4 | 8) {
+            return .Err("an argument width does not match the integer register layout")
+        }
+        if f.constant(value).is_some() { continue }
+        let formal = incoming.get_view(i) ?? return .Err("an argument value is unresolved")
+        if f.op(value) != .Input || f.inputs[f.values[value.index].number] != place ||
+            size_of(formal.of) != width || (i < fixed && formal.of != known.parameters[i].of) {
+            return .Err("an argument does not match its declared incoming register")
+        }
     }
     for i in fixed + count..args.len() {
         let value = f.settled(args[i])
@@ -57,9 +81,55 @@ priv fn apply_integer_variadic_count(
             return .Err("a later integer register contains additional evidence")
         }
     }
+    if !variadic_register_only_caller(mut lens, p, f) {
+        return .Err("possible stack argument stores prevent a register-only count")
+    }
     if lens.was_limited() { return .Err("the proof exceeds the validation limit") }
     args.truncate(fixed + count)
     f.set_args(id, args)
     f.calls[index].sysv_integer_tail_count = .Some(edit.count)
     .Ok(())
+}
+
+priv fn variadic_integer_word(of: gutted.model.Type) -> bool { of is .Integer { size: 4 | 8, .. } }
+
+/// A retained input can prove a forwarded integer only when the exact caller
+/// declaration binds that whole value to the same physical register.
+priv fn variadic_forwarding_formals(
+    mut lens: gutted.model.Lens, abi: Convention, caller: gutted.model.Address,
+) -> Vec<gutted.model.Parameter> {
+    let (known, strength) = lens.prototype_declaration_at(caller) ?? return []
+    if !authoritative_declaration(strength) || known.variadic ||
+        !known.convention.trim().is_empty() && known.convention != abi.name ||
+        known.parameters.len() > abi.arguments.len() || known.parameters.any({ p => !variadic_integer_word(p.of) }) {
+        return []
+    }
+    let bound = bind_signature(abi, known).ok() ?? return []
+    if has_wide_parameters(bound) || bound.has_float_parameters || bound.arguments.len() != known.parameters.len() { return [] }
+    for i in 0..bound.arguments.len() {
+        if bound.arguments[i] != (.Register(abi.arguments[i]), size_of(known.parameters[i].of)) { return [] }
+    }
+    move known.parameters
+}
+
+/// Inspect the original unpromoted stores. A direct E8's return-address
+/// push is intrinsic to the call. Other stores leave the stack tail uncertain.
+priv fn variadic_register_only_caller(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, f: gutted.ir.Function,
+) -> bool {
+    if f.instructions.is_empty() || f.instructions.len() > 256 { return false }
+    let listing = list_code(mut lens, p, f.address, Map.new(), Map.new(), .Discover(256))
+    if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.len() != f.instructions.len() { return false }
+    let owner = gutted.model.Address.new(f.address)
+    for ins in listing.instructions {
+        let at = gutted.model.Address.new(ins.address)
+        if !ins.decoded || !f.instructions.contains(ins.address) || ins.length == 0 ||
+            !unused_leaf_executable(mut lens, p, at, ins.length.to_u64(), owner, true) { return false }
+        let ops = listing.code.ops[ins.first..ins.end]
+        if !ops.any({ op => op.opcode == .Store }) { continue }
+        let byte: [u8; 1] = [0]
+        if ins.length != 5 || lens.read(at, mut byte) != 1 || byte[0] != 0xe8 ||
+            ops.is_empty() || ops[ops.len() - 1].opcode != .Call { return false }
+    }
+    !lens.was_limited()
 }

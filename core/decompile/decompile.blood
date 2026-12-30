@@ -31,6 +31,8 @@ pub struct Decompiler {
     pub argument_names: bool = false
     /// Use the declared function-pointer type at this call instruction, if proved.
     pub force_call_type: Option<u64> = .None
+    /// Display a validated user-supplied possible destination at one indirect call.
+    pub assume_indirect_target: Option<AssumedIndirectTarget> = .None
     /// Request a validated, transient exact count of integer variadic arguments.
     pub integer_variadic_count: Option<IntegerVariadicCount> = .None
     /// Substitute the proved source expression of this small helper.
@@ -92,7 +94,7 @@ priv const MOST_ROUNDS: u32 = 6
 pub enum IrStage { Lift, Simplify, Stack, Cases, Calls, Narrow, Choices, Loops, Counters, Signs, Optimized }
 
 @derive(Copy)
-priv enum Stages { Final, One(IrStage), All }
+priv enum Stages { Final, One(IrStage), All, Unreachable }
 
 priv fn checked(stage: str, f: gutted.ir.Function, mut troubles: Vec<Trouble>) -> Option<()> {
     for fault in f.faults() {
@@ -154,6 +156,7 @@ priv fn recover_stack(
     let fixed_entry = false
     let wide_stack: Vec<WideStack> = []
     let i386_stack: Vec<I386StackArgument> = []
+    let stdcall_call: Option<WindowsI386StdcallCall> = .None
     let start = gutted.model.Address.new(address)
     let declaration: Option<(gutted.model.Address, gutted.model.Prototype, gutted.model.Strength)> = if convention.windows_i386.is_some() {
         if lens.prototype_declaration_at(start) is .Some((known, strength)) {
@@ -176,9 +179,14 @@ priv fn recover_stack(
             },
             .Ok(bound) => {
                 if convention.windows_i386 is .Some(abi) && !windows_i386_leaf(mut lens, processor, address, mode, bound, abi) {
-                    let name = match abi { .Cdecl => "cdecl", .Stdcall => "stdcall", .Fastcall => "fastcall", .Thiscall => "thiscall" }
-                    troubles.push(Trouble { at: address, what: "the Windows i386 body is outside the supported $name integer leaf instructions" })
-                    return .None
+                    if abi == .Stdcall {
+                        stdcall_call = windows_i386_stdcall_wrapper(mut lens, processor, convention, address, mode, bound)
+                    }
+                    if stdcall_call.is_none() {
+                        let name = match abi { .Cdecl => "cdecl", .Stdcall => "stdcall", .Fastcall => "fastcall", .Thiscall => "thiscall" }
+                        troubles.push(Trouble { at: address, what: "the Windows i386 body is outside the supported $name integer leaf instructions" })
+                        return .None
+                    }
                 }
                 if bound.x87_result.is_some() && !authoritative_x87_result(mut lens, owner, strength) {
                     troubles.push(Trouble { at: address, what: "the x87 function result needs an authoritative prototype" })
@@ -230,13 +238,18 @@ priv fn recover_stack(
         found.clear()
         shown.clear()
         let .Some((lifted, alternatives)) = lift(mut lens, processor, convention, address, jumps, extra, mode, entry,
-            mut found, keep_unused_reads, keep_unused_divisions, resolved, Map.new(), proposal, force_call_type) else {
+            mut found, keep_unused_reads, keep_unused_divisions, resolved, Map.new(), proposal, force_call_type, stdcall_call) else {
             if switches.withdrew && mode is .Decompile(_) { note_switch_limits(switches, mut troubles) }
             troubles.append_cloned(found)
             return .None
         }
         if convention.windows_i386.is_some() {
-            if !lifted.calls.is_empty() { found.push(Trouble { at: address, what: "Windows i386 integer leaves cannot contain calls" }) }
+            let matches = if stdcall_call is .Some(verified) {
+                lifted.calls.len() == 1 && lifted.calls[0].instruction == verified.instruction &&
+                    lifted.calls[0].target == .Some(verified.target) && !lifted.calls[0].is_jump &&
+                    lifted.calls[0].preserved_frame_from == .Some(verified.frame_from)
+            } else { lifted.calls.is_empty() }
+            if !matches { found.push(Trouble { at: address, what: "the lifted Windows i386 calls do not match the verified body" }) }
             if !found.is_empty() {
                 troubles.append_cloned(found)
                 return .None
@@ -325,7 +338,13 @@ priv fn stack_stages(
     if entry is .Some(signature) { mark_volatile_stack_payloads(mut f, signature.stack_payloads) }
     checked("lift", f, mut troubles)?
     if stages is .One(.Lift) | .All { shown.push(("lift", f.clone())) }
-    f = f.simplify(rules)
+    if stages is .Unreachable {
+        f = f.simplify_observing(rules, false, { snapshot =>
+            if shown.is_empty() && unreachable_regions(snapshot).is_some() {
+                shown.push(("unreachable", snapshot.clone()))
+            }
+        })
+    } else { f = f.simplify(rules) }
     checked("simplify", f, mut troubles)?
     if stages is .One(.Simplify) | .All { shown.push(("simplify", f.clone())) }
     if is_arm32_aapcs(convention) && forward_arm32_outgoing_values(mut f) { f = f.simplify(rules) }
@@ -364,7 +383,9 @@ priv fn rewrite_source(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64, mut troubles: Vec<Trouble>,
     stages: Stages, watch: (str, gutted.ir.Function) -> (), span: Option<gutted.model.Extent> = .None,
 ) -> Option<(gutted.ir.Function, Vec<i64>)> {
-    if d.integer_variadic_count.is_some() && (stages is .One(.Lift) | .One(.Simplify) | .One(.Stack) | .One(.Cases)) {
+    let variadic_edit: Option<IntegerVariadicCount> = if d.integer_variadic_count is .Some(edit) &&
+        edit.site.key.caller.offset() == address { .Some(edit) } else { .None }
+    if variadic_edit.is_some() && (stages is .One(.Lift) | .One(.Simplify) | .One(.Stack) | .One(.Cases)) {
         troubles.push(Trouble { at: address, what: "an integer variadic count requires the calls stage or later" })
         return .None
     }
@@ -377,6 +398,11 @@ priv fn rewrite_source(
         return .Some((move early, move saved))
     }
     for stage in move shown { watch(stage.0, stage.1) }
+    if d.convention.arm64 == .Some(.Darwin) && d.convention.native_arm64_spec &&
+        forward_apple_packed_call_arguments(mut lens, mut f, d.convention) {
+        f = f.simplify(d.rules)
+        checked("packed call arguments", f, mut troubles)?
+    }
     if stages is .One(.Stack) { return .Some((move f, move saved)) }
     watch("stack", f)
     name_cases(mut lens, mut f, d.switch_size_limit)
@@ -385,8 +411,8 @@ priv fn rewrite_source(
     checked("cases", f, mut troubles)?
     if stages is .One(.Cases) { return .Some((move f, move saved)) }
     watch("cases", f)
-    if d.integer_variadic_count is .Some(edit) {
-        if apply_integer_variadic_count(mut lens, d.processor, d.convention, mut f, edit) is .Err(reason) {
+    if variadic_edit is .Some(edit) {
+        if apply_integer_variadic_count(d, mut lens, mut f, edit) is .Err(reason) {
             troubles.push(Trouble { at: edit.site.key.instruction.offset(), what: "integer variadic count refused: $reason" })
             return .None
         }
@@ -523,7 +549,7 @@ priv fn note_open_arguments(mut lens: gutted.model.Lens, convention: Convention,
         for effect in f.blocks[block.index].effects {
             if !(f.op(effect) is .Call) { continue }
             let site = f.calls[f.values[effect.index].number]
-            if site.overridden || site.sysv_integer_tail_count.is_some() { continue }
+            if site.overridden || site.forced_parameter.is_some() || site.sysv_integer_tail_count.is_some() { continue }
             let declared: Option<gutted.model.Prototype> = if site.target is .Some(to) {
                 prototype_at(mut lens, gutted.model.Address.new(to))
             } else { .None }
@@ -613,6 +639,22 @@ pub fn Decompiler.pseudocode(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64, layout: Option<gutted.types.Target> = .None,
 ) -> Decompiled {
     d.render(mut lens, address, .Final, { _, _ => {} }, .None, layout)
+}
+
+/// Render one function and retain the decoded blocks removed by an early
+/// constant branch proof, when a bounded and complete snapshot is available.
+pub fn Decompiler.pseudocode_with_unreachable(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, layout: Option<gutted.types.Target> = .None,
+) -> UnreachableCodeView {
+    let captured: Vec<RetainedUnreachableCode> = []
+    let reachable = d.render(mut lens, address, .Unreachable, { stage, f =>
+        if stage == "unreachable" && captured.is_empty() && unreachable_regions(f) is .Some((branches, blocks)) {
+            let snapshot = f.clone()
+            captured.push(.{ listing: snapshot.listing_snapshot(), branches: move branches, blocks: move blocks })
+        }
+    }, .None, layout)
+    let removed: Option<RetainedUnreachableCode> = if reachable.text.text.is_empty() { .None } else { captured.try_pop() }
+    UnreachableCodeView { reachable: move reachable, removed: move removed }
 }
 
 /// Start at the first byte of a main-memory extent. Only instructions that
@@ -850,13 +892,20 @@ priv fn render_prepared_source(
     let SourceInput { f, saved, parameters, prototype, wide_integers } = move source
     let address = f.address
     let inline_helper: Option<SourceInlineHelper> = if troubles.is_empty() { source_inline_helper(d, mut lens, f) } else { .None }
+    let assumption: Option<AssumedIndirectTarget> = if d.assume_indirect_target is .Some(request) {
+        if validate_assumed_indirect_target(d, mut lens, f, request) { .Some(request) }
+        else {
+            troubles.push(Trouble { at: request.instruction, what: "the assumed indirect target could not be validated" })
+            .None
+        }
+    } else { .None }
     let (tree, origins) = make_tree(mut lens, d.convention, d.shows_texts, saved, move f, d.argument_names,
         d.processor.id.contains(":BE:"), parameters, d.style.suggest_names, layout, d.optimizations, preserve_effects, track_source,
         d.style.string_casts && !d.style.hide_casts,
         TreeDisplay {
             containing_records: d.style.containing_records && d.style.literal.is_none(), inline_helper: move inline_helper,
-            named_pieces: d.style.named_pieces && !d.processor.is_big_endian() && !d.style.hide_casts && d.style.literal.is_none(),
-            structuring: d.structuring, retained_value,
+            named_pieces: (d.style.named_pieces || d.style.packed_variables) && !d.processor.is_big_endian() && !d.style.hide_casts && d.style.literal.is_none(),
+            structuring: d.structuring, retained_value, assumption,
         })
     tree.wide_integers = wide_integers
     if origins.float_result == .Some(10) && tree.result.is_float() && tree.result.size() is 4 | 8 &&

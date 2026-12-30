@@ -1,0 +1,134 @@
+namespace gutted.decompile
+
+priv const SYSV_FORMAT_TAIL_ENTRY: u64 = 0x1000
+priv const SYSV_FORMAT_TAIL_TARGET: u64 = 0x1040
+priv const SYSV_FORMAT_TAIL_TEXT: u64 = 0x3000
+priv const SYSV_FORMAT_TAIL_SP: u64 = 0x8008
+priv const SYSV_FORMAT_TAIL_RETURN: u64 = 0x4000
+priv const SYSV_FORMAT_TAIL_FD: u64 = 0xa5a5_a5a5_0000_0007
+priv const SYSV_FORMAT_TAIL_BITS: u64 = 0xbff8_0000_0000_0042
+
+priv fn sysv_format_tail_code(al: u8, moved_fd: bool = false) -> Vec<u8> {
+    // return __dprintf_chk(fd, 1, "%f %d", value, 17);
+    // EDI and XMM0 pass through unchanged in the ordinary sibling jump.
+    let code: Vec<u8> = [
+        0xb8, al, 0, 0, 0,                   // mov eax,vector_count
+        0xbe, 1, 0, 0, 0,                    // mov esi,1
+        0x48, 0x8d, 0x15, 0xef, 0x1f, 0, 0, // lea rdx,[rip+0x1fef] ; 0x3000
+        0xb9, 17, 0, 0, 0,                   // mov ecx,17
+    ]
+    if moved_fd { code.append_copy([0x44u8, 0x89, 0xc7]) } // mov edi,r8d: skips earlier incoming integer registers
+    let displacement = SYSV_FORMAT_TAIL_TARGET - (SYSV_FORMAT_TAIL_ENTRY + code.len() + 5)
+    code.push(0xe9)
+    for i in 0u32..4 { code.push((displacement >> (8 * i)).to_u8()) }
+    move code
+}
+
+priv fn sysv_format_tail_program(al: u8, moved_fd: bool = false, strength: gutted.model.Strength = .Loaded)
+    -> gutted.model.Program {
+    let code = sysv_format_tail_code(al, moved_fd)
+    while code.len() < SYSV_FORMAT_TAIL_TARGET - SYSV_FORMAT_TAIL_ENTRY { code.push(0x90) }
+    code.push(0xc3)
+    let size = code.len()
+    code.push_bytes("%f %d")
+    code.push(0)
+    let text_size = code.len() - size
+    let program = gutted.model.Program.new(move code, [("typed", strength), ("file", .Loaded)])
+    let target = at(SYSV_FORMAT_TAIL_TARGET)
+    let entry = at(SYSV_FORMAT_TAIL_ENTRY)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: ".text", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Region { at: at(SYSV_FORMAT_TAIL_TEXT), mapped: .{ name: ".rodata", size: text_size,
+            file_offset: size, file_size: text_size, access: .{} } },
+        .Function(entry), .Function(target),
+        .Name { at: entry, name: .{ text: "report", role: .Function } },
+        .Name { at: target, name: .{ text: "__dprintf_chk", role: .Function } },
+    ])
+    says(mut program, "typed", 0, [.Prototype { at: target, prototype: checked_output_prototype(false) }])
+    move program
+}
+
+priv fn sysv_format_tail_machine(p: gutted.processors.Processor) -> Vec<u64> fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let bytes = sysv_format_tail_code(1)
+    machine.state.write(.{ space, offset: SYSV_FORMAT_TAIL_ENTRY, size: bytes.len().to_u32() }, bytes)?
+    for (name, bits) in [("RSP", SYSV_FORMAT_TAIL_SP), ("RDI", SYSV_FORMAT_TAIL_FD), ("XMM0_Qa", SYSV_FORMAT_TAIL_BITS)] {
+        machine.state.set(p.register_named(name) ?? fail NotFound {}, bits)?
+    }
+    let saved = gutted.pcode.Varnode { space, offset: SYSV_FORMAT_TAIL_SP, size: 8 }
+    machine.state.set(saved, SYSV_FORMAT_TAIL_RETURN)?
+    machine.jump(p, SYSV_FORMAT_TAIL_ENTRY)
+    machine.finish_at(SYSV_FORMAT_TAIL_TARGET)
+    assert machine.run(p, 32) == .Finished
+    assert machine.state.get(saved) == .Some(SYSV_FORMAT_TAIL_RETURN)
+    assert machine.state.get(p.register_named("RSP") ?? fail NotFound {}) == .Some(SYSV_FORMAT_TAIL_SP)
+    assert machine.state.get(p.register_named("AL") ?? fail NotFound {}) == .Some(1)
+    let arguments: Vec<u64> = []
+    for name in ["EDI", "ESI", "RDX", "XMM0_Qa", "ECX"] {
+        arguments.push(machine.state.get(p.register_named(name) ?? fail NotFound {}) ?? fail NotFound {})
+    }
+    move arguments
+}
+
+test "System V checked formatted sibling jump recovers a forwarded double and its typed order" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        assert is_sysv64(d.convention) && d.convention.x64_float_call_lanes
+        let expected = sysv_format_tail_machine(p)?
+        assert expected == [7, 1, SYSV_FORMAT_TAIL_TEXT, SYSV_FORMAT_TAIL_BITS, 17]
+        let program = sysv_format_tail_program(1)
+        for stage in [IrStage.Lift, IrStage.Optimized] {
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), SYSV_FORMAT_TAIL_ENTRY, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1
+            let site = f.calls[0]
+            assert site.is_jump && site.target == .Some(SYSV_FORMAT_TAIL_TARGET) && site.instruction == 0x1016
+            assert site.sysv_al_min == .Some(1) && site.double_arguments == 8
+            let call = mixed_call_effect(f, site.instruction)?
+            assert f.first_address(f.values[call.index].origin) == .Some(site.instruction)
+            let widths: Vec<u8> = [4, 4, 8, 8, 4]
+            assert [f.width(arg) for arg in f.args(call)] == widths
+            let inputs = [match input {
+                .StackPointer => SYSV_FORMAT_TAIL_SP,
+                .Register(offset) if offset == d.convention.arguments[0] => SYSV_FORMAT_TAIL_FD,
+                .Register(offset) if offset == d.convention.float_arguments[0] => SYSV_FORMAT_TAIL_BITS,
+                _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.store(SYSV_FORMAT_TAIL_SP, 8, SYSV_FORMAT_TAIL_RETURN)
+            world.counted.insert(SYSV_FORMAT_TAIL_TARGET, widths)
+            let answer = f.run(inputs, mut world, 100)
+            assert world.calls.len() == 1 && world.calls[0].arguments == expected
+            assert answer == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+            assert world.load(SYSV_FORMAT_TAIL_SP, 8) == SYSV_FORMAT_TAIL_RETURN
+        }
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), SYSV_FORMAT_TAIL_ENTRY)
+        assert source.troubles.is_empty()
+        let signature = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert signature.parameters.len() == 2 && signature.parameters[0].of is .Integer { size: 4, .. }
+        assert signature.parameters[1].of == .Float(8)
+        assert source.text.text.contains("__dprintf_chk(") && source.text.text.contains(", 1, \"%f %d\", ")
+    }
+}
+
+test "System V checked formatted sibling jump requires AL and exact forwarding evidence" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        for (al, moved_fd, strength) in [(0u8, false, gutted.model.Strength.Loaded), (9, false, .Loaded),
+            (1, true, .Loaded), (1, false, .Suggested)] {
+            let program = sysv_format_tail_program(al, moved_fd, strength)
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), SYSV_FORMAT_TAIL_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty() && f.calls.len() == 1 && f.calls[0].is_jump
+            assert sysv_exact_tail_mixed_inputs(mut gutted.model.Lens.new(program), f, d.convention).is_none()
+            if al != 1 {
+                assert f.calls[0].double_arguments == 0
+                let source = d.pseudocode(mut gutted.model.Lens.new(program), SYSV_FORMAT_TAIL_ENTRY)
+                assert source.troubles.any({ issue => issue.what.contains("floating-point argument whose storage is unknown") })
+            }
+        }
+    }
+}

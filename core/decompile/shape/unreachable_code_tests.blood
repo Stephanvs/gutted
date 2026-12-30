@@ -1,0 +1,113 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum UnreachableFixture { Known, Dynamic, SharedTarget, MissingCode }
+
+priv fn unreachable_fixture(kind: UnreachableFixture) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(64)
+    f.instructions = [64, 68, 72, 76]
+    let port = f.input(.Parameter(0), 8)
+    let one = f.literal(1, 1, f.one_origin(64))
+    let condition = if kind == .Dynamic { f.input(.Parameter(1), 1) } else { one }
+    let kept = gutted.ir.BlockId { index: 1 }
+    let discarded = gutted.ir.BlockId { index: 2 }
+    let join = gutted.ir.BlockId { index: 3 }
+    let good = f.literal(4, 17, f.one_origin(68))
+    let bad = f.literal(4, 99, f.one_origin(72))
+    let store = f.push(.Store, 0, [port, bad], 0, f.one_origin(72))
+    f.mark_volatile(store)
+    let incoming: Vec<gutted.ir.ValueId> = if kind == .SharedTarget { [bad] } else { [good, bad] }
+    let result = f.push(.Phi, 4, incoming, 0, gutted.ir.NOWHERE)
+    f.blocks.push(.{ end: .Branch { condition, yes: kept, no: discarded }, end_origin: f.one_origin(64) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(if kind == .SharedTarget { discarded } else { join }), end_origin: f.one_origin(68) })
+    f.blocks.push(.{ before: if kind == .SharedTarget { [gutted.ir.ENTRY, kept] } else { [gutted.ir.ENTRY] },
+        effects: [store], end: .Jump(join), end_origin: f.one_origin(72) })
+    f.blocks.push(.{ before: if kind == .SharedTarget { [discarded] } else { [kept, discarded] },
+        phis: [result], end: .Return { value: .Some(result) }, end_origin: f.one_origin(76) })
+    if kind == .MissingCode {
+        f.drop_edge(discarded, join)
+        let origin = f.one_origin(0x500)
+        f.blocks[discarded.index] = gutted.ir.Block { before: [gutted.ir.ENTRY], end: .Stop, end_origin: origin }
+    }
+    assert f.faults() == []
+    f
+}
+
+test "unreachable code evidence preserves a dead volatile effect and leaves a shared tail reachable" {
+    let before = unreachable_fixture(.Known)
+    let (branches, blocks) = unreachable_regions(before) ?? fail NotFound {}
+    assert branches.len() == 1 && blocks.len() == 1
+    assert branches[0].block == gutted.ir.ENTRY && branches[0].instructions == [64]
+    assert branches[0].kept.index == 1 && branches[0].discarded == blocks[0].block && blocks[0].block.index == 2
+    assert blocks[0].end_instructions == [72] && blocks[0].effects.len() == 1
+    let effect = blocks[0].effects[0]
+    assert effect.instructions == [72] && before.op(effect.value) == .Store && before.is_volatile(effect.value)
+    assert before.blocks[blocks[0].block.index].end == .Jump(.{ index: 3 })
+
+    let after = before.clone().simplify(gutted.ir.Rules.new(false)?)
+    let old_world = gutted.ir.World.new()
+    let new_world = gutted.ir.World.new()
+    old_world.trace_limit = 2
+    new_world.trace_limit = 2
+    assert before.run([0x4000], mut old_world, 8) == .Returned(.Some(17))
+    assert after.run([0x4000], mut new_world, 8) == .Returned(.Some(17))
+    assert old_world.trace.is_empty() && new_world.trace.is_empty()
+}
+
+test "unreachable code evidence requires a proof and decoded instructions and excludes reachable targets" {
+    for kind in [UnreachableFixture.Dynamic, .SharedTarget, .MissingCode] {
+        let f = unreachable_fixture(kind)
+        assert unreachable_regions(f).is_none()
+    }
+}
+
+priv fn unreachable_x86_program(missing: bool) -> gutted.model.Program {
+    let bytes: Vec<u8> = if missing {
+        [0x31, 0xc0, 0x85, 0xc0, 0x75, 0x40,   // xor eax,eax; test eax,eax; jne unmapped
+            0xb8, 7, 0, 0, 0, 0xc3]             // return 7
+    } else {
+        [0x31, 0xc0, 0x85, 0xc0, 0x74, 12,    // xor eax,eax; test eax,eax; je live
+            0xc7, 0x07, 99, 0, 0, 0,            // mov dword ptr [rdi], 99
+            0xb8, 42, 0, 0, 0, 0xc3,            // dead return
+            0xb8, 7, 0, 0, 0, 0xc3]              // live return
+    }
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+    says(mut program, "file", 0x1000, [
+        .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(0x1000)),
+    ])
+    let word = gutted.model.Type.Integer { signed: false, size: 4 }
+    says(mut program, "person", 0x1000, [
+        .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "port", of: .Pointer(.Volatile(move word)) },
+        ] } },
+    ])
+    program
+}
+
+test "x86 unreachable code view retains the decoded dead block beside the same reachable C" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for missing in [false, true] {
+            let program = unreachable_x86_program(missing)
+            let plain_lens = gutted.model.Lens.new(program)
+            let plain = d.pseudocode(mut plain_lens, 0x1000)
+            let viewed_lens = gutted.model.Lens.new(program)
+            let view = d.pseudocode_with_unreachable(mut viewed_lens, 0x1000)
+            assert plain.troubles.is_empty() && view.reachable.troubles.is_empty() && view.reachable.text == plain.text
+            assert plain.text.text.contains("return 7;") && !plain.text.text.contains("99")
+            if missing {
+                assert view.removed.is_none()
+            } else {
+                let report = view.removed ?? fail NotFound {}
+                let f = report.listing.function()
+                let branch = report.branches.find_index({ branch => branch.instructions.contains(0x1004) }) ?? fail NotFound {}
+                assert report.blocks.any({ block => block.block == report.branches[branch].discarded })
+                assert report.blocks.any({ block => block.effects.any({ effect => effect.instructions.contains(0x1006) && f.op(effect.value) == .Store }) })
+                assert report.blocks.any({ block => block.end_instructions.contains(0x1011) })
+            }
+        }
+    }
+}

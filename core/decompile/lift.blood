@@ -37,7 +37,9 @@ priv struct Decoded {
     first: u32 = 0
     end: u32 = 0
     fusion: Option<ScalarFusion> = .None
+    high_narrow: Option<Aarch64HighNarrow> = .None
     widening_multiply: Option<Aarch64WideningMultiply> = .None
+    widening_shift: Option<Aarch64WideningShift> = .None
     arm_vfp_pop: Option<u64> = .None
     arm_extended_postindex: bool = false
     next: Option<u64> = .None
@@ -258,8 +260,14 @@ priv fn list_code(
         let fusion: Option<ScalarFusion> = if flow.kind is .Next && (aarch64 || x86 || riscv) {
             scalar_fusion(p, mut instruction, bytes[..count], listing.code, first)
         } else { .None }
+        let high_narrow: Option<Aarch64HighNarrow> = if aarch64 && flow.kind is .Next {
+            aarch64_high_narrow(p, listing.code, first.to_u64(), bytes[..count])
+        } else { .None }
         let widening_multiply: Option<Aarch64WideningMultiply> = if aarch64 && flow.kind is .Next {
             aarch64_widening_multiply(p, listing.code, first.to_u64(), bytes[..count])
+        } else { .None }
+        let widening_shift: Option<Aarch64WideningShift> = if aarch64 && flow.kind is .Next {
+            aarch64_widening_shift(p, listing.code, first.to_u64(), bytes[..count])
         } else { .None }
         listing.by_address.insert(at, listing.instructions.len().to_u32())
         let arm_vfp_pop: Option<u64> = if arm && flow.kind is .Next {
@@ -268,7 +276,8 @@ priv fn list_code(
         let arm_extended_postindex = if thumb { (thumb_pc_postincrement(bytes[..available]) ?? 0) > 8 }
             else { arm && count >= 4 && arm_a32_extended_pc_postincrement(arm_a32_word(bytes[..count])) }
         listing.instructions.push(Decoded { address: at, decoded: true, length: instruction.length(), first,
-            end: listing.code.ops.len().to_u32(), next: flow.next, fusion, widening_multiply, arm_vfp_pop, arm_extended_postindex })
+            end: listing.code.ops.len().to_u32(), next: flow.next, fusion, high_narrow, widening_multiply, widening_shift,
+            arm_vfp_pop, arm_extended_postindex })
         for target in targets {
             if flow.kind is .Jump | .ConditionalJump && !outside_lifted_function(mode, mut lens, address, target.offset) { open.push(target.offset) }
         }
@@ -401,6 +410,7 @@ priv struct Lifter {
     /// Validated register assignments for direct calls, keyed by target.
     callees: Map<u64, BoundSignature> = Map.new()
     forced_pointer_call: Option<ForcedPointerCall> = .None
+    stdcall_call: Option<WindowsI386StdcallCall> = .None
     /// Callee-entry SP for direct calls that require stack evidence.
     call_stacks: Map<u64, gutted.ir.ValueId> = Map.new()
     /// Low RAX before each direct variadic SysV call, keyed by call index.
@@ -418,6 +428,7 @@ priv fn lift(
     jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, mode: LiftMode, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
     keep_unused_reads: bool, keep_unused_divisions: bool, calls: Map<u64, u64>, consumed: Map<u64, I386Word> = Map.new(),
     proposal: Option<ProposedCallType> = .None, force_call_type: Option<u64> = .None,
+    stdcall_call: Option<WindowsI386StdcallCall> = .None,
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
     let call_type_abi: Option<Convention> = if mode is .Decompile(_) && supports_call_types(p, convention) {
         .Some(convention.clone())
@@ -433,13 +444,22 @@ priv fn lift(
         troubles.append_cloned(listing.troubles)
         return .None
     }
-    let try_forced: Option<Listing> = if force_call_type.is_some() && mode is .Decompile(_) &&
-        call_type_abi.is_some() && is_sysv64(convention) && listing.instructions.len() <= 512 && listing.troubles.is_empty() {
+    let i386_pointer = p.id == I386 && is_i386_cdecl(convention)
+    let try_forced: Option<Listing> = if mode is .Decompile(_) &&
+        (force_call_type.is_some() && call_type_abi.is_some() && is_sysv64(convention) || i386_pointer) &&
+        listing.instructions.len() <= 512 && listing.troubles.is_empty() {
         .Some(listing.clone())
     } else { .None }
-    let (l, link, order, exits) = lift_registers(mut lens, p, convention, address, move listing, extra, entry, mut troubles, consumed)?
+    let check_apple_tail = convention.arm64 == .Some(.Darwin) && convention.native_arm64_spec && !extra.is_empty()
+    let apple_layouts: Map<u64, VariadicLayout> = if check_apple_tail {
+        verified_apple_variadic_layouts(mut lens, p, convention, address, listing, extra, entry)
+    } else { Map.new() }
+    let (l, link, order, exits) = lift_registers(mut lens, p, convention, address, move listing,
+        if check_apple_tail { apple_layouts } else { extra }, entry, mut troubles, consumed, false, .None, stdcall_call)?
     if move try_forced is .Some(retry) {
-        if force_call_type is .Some(site) && troubles.is_empty() && lens.begin_best_effort(65_536, 16_384) {
+        let chosen: Option<u64> = if force_call_type.is_some() { force_call_type } else if i386_pointer && l.f.calls.len() == 1 &&
+            l.f.calls[0].target.is_none() && !l.f.calls[0].is_jump { .Some(l.f.calls[0].instruction) } else { .None }
+        if chosen is .Some(site) && troubles.is_empty() && lens.begin_best_effort(65_536, 16_384) {
             let typed = lift_forced_pointer_call(mut lens, p, convention, l.f, move retry, extra, entry, consumed, site)
             if lens.end_best_effort() {
                 if move typed is .Some((changed, new_link, new_order, new_exits)) {
@@ -486,6 +506,9 @@ priv fn lift(
         return .None
     }
     if mode is .Decompile(_) {
+        if p.id == I386 && is_i386_cdecl(convention) && convention.windows_i386.is_none() {
+            let _ = forward_i386_joined_call_words(mut l.f, l.callees, l.listing.calls)
+        }
         if keep_unused_reads { l.preserve_data_reads() }
         if keep_unused_reads || convention.arm32 && l.listing.instructions.any({ item => item.arm_vfp_pop.is_some() }) {
             release_register_restores(mut l, keep_unused_reads)
@@ -517,12 +540,12 @@ priv fn lift_registers(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
     move listing: Listing, extra: Map<u64, VariadicLayout>, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
     consumed: Map<u64, I386Word> = Map.new(), speculative_unknown_calls: bool = false,
-    forced_pointer_call: Option<ForcedPointerCall> = .None,
+    forced_pointer_call: Option<ForcedPointerCall> = .None, stdcall_call: Option<WindowsI386StdcallCall> = .None,
 ) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
         convention: convention.clone(), spaces: p.spaces().to_vec(), extra: extra.clone(), consumed: consumed.clone(),
-        forced_pointer_call: forced_pointer_call.clone(),
+        forced_pointer_call: forced_pointer_call.clone(), stdcall_call: stdcall_call.clone(),
         capture_sysv_al: p.id == "x86:LE:64:default" && is_sysv64(convention) &&
             convention.x64_float_call_lanes && convention.float_arguments.len() == 8
     }
@@ -742,7 +765,7 @@ priv enum Way {
     Branches { yes: Option<Point>, no: Option<Point>, instruction: u32, op: u32 }
     Switches { instruction: u32, op: u32 }
     Leaves { op: u32, returns: bool }
-    Returns
+    Returns(u64)
     NeverReturns
     Missing(u64)
 }
@@ -771,7 +794,7 @@ priv fn Lifter.walk(l: Lifter, block: gutted.ir.BlockId, mut ops: Vec<(u32, u32)
                     return .Branches { yes: l.target(at.instruction, index), no: l.after(at.instruction, at.operation), instruction: at.instruction, op: index }
                 },
                 // The RV32 decoder recognizes the return register encoding. Prove the value in it below.
-                .Return if !l.convention.rv32 && !is_arm32_aapcs(l.convention) => return .Returns,
+                .Return if !l.convention.rv32 && !is_arm32_aapcs(l.convention) => return .Returns(decoded.address),
                 .Return | .BranchIndirect => return if l.jump_points(at.instruction).is_empty() { .Leaves { op: index, returns: true } } else { .Switches { instruction: at.instruction, op: index } },
                 _ => ops.push((at.instruction, index)),
             }
@@ -821,7 +844,7 @@ priv fn Lifter.find_ends(mut l: Lifter, mut lens: gutted.model.Lens) {
                 }
                 .Switch { index: unknown, table: (l.f.tables.len() - 1).to_u32(), other: stop ?? gutted.ir.ENTRY }
             },
-            .Leaves { returns: true, .. } | .Returns => .Return { value: .None },
+            .Leaves { returns: true, .. } | .Returns(_) => .Return { value: .None },
             .Leaves { .. } | .NeverReturns => .Stop,
             .Missing(address) => {
                 l.f.blocks[at].end_origin = l.f.one_origin(address)
@@ -1225,6 +1248,17 @@ priv fn Lifter.fill(
             }
             continue
         }
+        if instruction.high_narrow is .Some(narrow) && narrow.output.space == l.convention.registers && entry.1 < narrow.end {
+            if entry.1 == instruction.first {
+                l.lift_aarch64_high_narrow(block, narrow.left, narrow.right, narrow.output, narrow.wide,
+                    narrow.arithmetic, false, origin)
+            }
+            continue
+        }
+        if instruction.widening_shift is .Some(shift) && shift.output.space == l.convention.registers && entry.1 < shift.end {
+            if entry.1 == instruction.first { l.lift_aarch64_widening_shift(block, shift, origin) }
+            continue
+        }
         if instruction.widening_multiply is .Some(product) && product.output.space == l.convention.registers && entry.1 < product.end {
             if entry.1 == instruction.first {
                 l.lift_aarch64_widening_multiply(block, product.left, product.right, product.output,
@@ -1274,7 +1308,8 @@ priv fn Lifter.fill(
             l.call(block, .None, .Some(pointer), op.address.offset, true, origin)
         }
     }
-    if way is .Returns | .Leaves { returns: true, .. } { l.read_return(block) }
+    if way is .Returns(address) { l.f.blocks[block.index].end_origin = l.f.one_origin(address) }
+    if way is .Returns(_) | .Leaves { returns: true, .. } { l.read_return(block) }
 }
 
 priv fn Lifter.lift_fusion(mut l: Lifter, block: gutted.ir.BlockId, fused: ScalarFusion, origin: gutted.ir.OriginId) {
@@ -1489,6 +1524,18 @@ priv fn Lifter.aarch64_pairwise_source(
     aarch64_pack_words(mut l.f, lower, upper, origin)
 }
 
+priv fn Lifter.lift_aarch64_widening_shift(
+    mut l: Lifter, block: gutted.ir.BlockId, shift: Aarch64WideningShift, origin: gutted.ir.OriginId,
+) {
+    // Both output words depend on the original selected half, including on an aliased source.
+    let source = l.read(block, shift.source, origin)
+    let output = shift.output
+    for i in 0u64..2 {
+        let word = aarch64_widening_shift_word(mut l.f, source, 4 * i, shift.size, shift.shift, shift.extend, origin)
+        l.write(block, .{ size: 8, offset: output.offset + 8 * i, ..output }, word, origin)
+    }
+}
+
 priv fn Lifter.lift_aarch64_widening_multiply(
     mut l: Lifter, block: gutted.ir.BlockId, left: gutted.pcode.Varnode, right: gutted.pcode.Varnode,
     output: gutted.pcode.Varnode, size: u8, extend: gutted.ir.Op, accumulation: Option<gutted.ir.Op>, origin: gutted.ir.OriginId,
@@ -1521,6 +1568,21 @@ priv fn lift_aarch64_umull(
     true
 }
 
+priv fn Lifter.lift_aarch64_high_narrow(
+    mut l: Lifter, block: gutted.ir.BlockId, left: gutted.pcode.Varnode, right: gutted.pcode.Varnode,
+    output: gutted.pcode.Varnode, wide: u8, arithmetic: gutted.ir.Op, rounded: bool, origin: gutted.ir.OriginId,
+) {
+    // Both source words are read before the destination word is written.
+    let a_low = l.read(block, .{ size: 8, ..left }, origin)
+    let b_low = l.read(block, .{ size: 8, ..right }, origin)
+    let a_high = l.read(block, .{ size: 8, offset: left.offset + 8, ..left }, origin)
+    let b_high = l.read(block, .{ size: 8, offset: right.offset + 8, ..right }, origin)
+    let low = aarch64_high_narrow_word(mut l.f, a_low, b_low, wide, arithmetic, rounded, origin)
+    let high = aarch64_high_narrow_word(mut l.f, a_high, b_high, wide, arithmetic, rounded, origin)
+    let result = aarch64_pack_words(mut l.f, low, high, origin)
+    l.write(block, output, result, origin)
+}
+
 priv fn Lifter.lift_aarch64_rounded_high(
     mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, name: str,
     inputs: [gutted.pcode.Varnode], output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
@@ -1534,18 +1596,9 @@ priv fn Lifter.lift_aarch64_rounded_high(
         !aarch64_vector_register(p, input) }) { return false }
     let lane = inputs[4]
     if lane.space != gutted.pcode.CONSTANT || lane.size != 1 || !(lane.offset is 2 | 4 | 8) { return false }
-    let wide = lane.offset.to_u8()
-    let left = inputs[2]
-    let right = inputs[3]
-    let a_low = l.read(block, .{ size: 8, ..left }, origin)
-    let b_low = l.read(block, .{ size: 8, ..right }, origin)
-    let a_high = l.read(block, .{ size: 8, offset: left.offset + 8, ..left }, origin)
-    let b_high = l.read(block, .{ size: 8, offset: right.offset + 8, ..right }, origin)
-    let low = aarch64_rounded_high_word(mut l.f, a_low, b_low, wide, arithmetic, origin)
-    let high = aarch64_rounded_high_word(mut l.f, a_high, b_high, wide, arithmetic, origin)
-    let result = aarch64_pack_words(mut l.f, low, high, origin)
     let at = output.offset + if upper { 8 } else { 0 }
-    l.write(block, .{ size: 8, offset: at, ..output }, result, origin)
+    l.lift_aarch64_high_narrow(block, inputs[2], inputs[3], .{ size: 8, offset: at, ..output },
+        lane.offset.to_u8(), arithmetic, true, origin)
     true
 }
 
@@ -1837,15 +1890,11 @@ priv fn Lifter.lift_x86_packed_saturation(
 }
 
 /// The packed matcher emits one operation per byte or word after validating the decoder's full instruction.
-priv fn Lifter.lift_x86_vex_average_lane(
+priv fn Lifter.lift_x86_vex_unsigned_lane(
     mut l: Lifter, block: gutted.ir.BlockId, name: str, inputs: [gutted.pcode.Varnode],
     output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
 ) -> bool {
-    let lane: u8 = match name {
-        "vpavgb_avx" | "vpavgb_avx2" => 1,
-        "vpavgw_avx" | "vpavgw_avx2" => 2,
-        _ => return false,
-    }
+    let (lane, operation) = x86_vex_unsigned_operation(name) ?? return false
     let size = lane.to_u32()
     let registers = l.convention.registers
     if inputs.len() != 3 || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
@@ -1855,7 +1904,7 @@ priv fn Lifter.lift_x86_vex_average_lane(
 
     let left = l.read(block, inputs[1], origin)
     let right = l.read(block, inputs[2], origin)
-    let value = x86_vex_average(mut l.f, left, right, lane, origin)
+    let value = x86_vex_unsigned_result(mut l.f, left, right, lane, operation, origin)
     l.write(block, output, value, origin)
     true
 }
@@ -2034,6 +2083,14 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
         return
     }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
+        (operation is "psllw" | "psraw") && x86_word_shift_source(p, l.convention.registers, inputs, output) is .Some(count) {
+        let data = l.read(block, output, origin)
+        let amount = if count == output { data } else { l.read(block, count, origin) }
+        let result = x86_word_shift(mut l.f, data, amount, operation == "psraw", origin)
+        l.write(block, output, result, origin)
+        return
+    }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
         x86_legacy_high_word_product(operation) is .Some(product) &&
         destructive_xmm_source(p, l.convention.registers, inputs, output) is .Some(right) {
         let a = l.read(block, output, origin)
@@ -2080,11 +2137,19 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
         l.lift_x86_packed_saturation(p, block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
-        l.lift_x86_vex_average_lane(block, operation, inputs, output, origin) { return }
+        l.lift_x86_vex_unsigned_lane(block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
         l.lift_x86_signed_pack(p, block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && (operation is "vpsadbw_avx" | "vpsadbw_avx2") &&
         op.output is .Some(output) && l.lift_x86_vex_packed_sad_word(block, inputs, output, origin) { return }
+    if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
+        x86_legacy_word_shuffle(p, l.convention.registers, operation, inputs, output) is .Some((source, high, control)) {
+        let value = l.read(block, source, origin)
+        let (lo, hi) = x86_shuffle_words(mut l.f, value, high, control, origin)
+        l.write(block, .{ size: 8, ..output }, lo, origin)
+        l.write(block, .{ offset: output.offset + 8, size: 8, ..output }, hi, origin)
+        return
+    }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && (operation is "vpshufb_avx" | "vpshufb_avx2") &&
         op.output is .Some(output) && l.lift_x86_vex_byte_shuffle_lane(block, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
@@ -2286,6 +2351,12 @@ priv fn Lifter.call_sizes(
                 if op.opcode is .CallIndirect | .BranchIndirect | .Return { untyped = true }
                 continue
             }
+            if l.stdcall_call is .Some(verified) && op.opcode == .Call &&
+                verified.instruction == op.address.offset && verified.target == target.offset() {
+                signature_accesses(l.convention, verified.bound, mut accesses)
+                l.callees.insert(verified.target, verified.bound.clone())
+                continue
+            }
             // Different calls to the same target can read different registers.
             if l.extra.get_view(op.address.offset) is .Some(layout) {
                 for (input, width) in layout.arguments {
@@ -2320,6 +2391,12 @@ priv fn Lifter.call_sizes(
             }
             if bound.x87_result.is_some() && !authoritative_x87_result(mut lens, owner, strength) {
                 troubles.push(Trouble { at: op.address.offset, what: "the x87 call result needs an authoritative prototype" })
+                return .None
+            }
+            if native_elf_arm64(l.convention) && (bound.result_high.is_some() || has_wide_parameters(bound)) &&
+                !authoritative_elf_arm64_wide_callee(mut lens, owner, l.convention, known, bound) {
+                if speculative_unknown_calls { untyped = true; continue }
+                troubles.push(Trouble { at: op.address.offset, what: "the AArch64 call pair needs an authoritative prototype and type layout" })
                 return .None
             }
             if is_arm32_aapcs(l.convention) && owner == target && authoritative_declaration(strength) {
@@ -2423,6 +2500,9 @@ priv fn Lifter.call(
             l.sysv_al.insert(l.f.calls.len(), al)
         }
         l.read_arguments(mut args, bound.arguments, block, stack, origin, bound.high)
+        if forced_parameter.is_some() && is_i386_cdecl(l.convention) {
+            for i in 1..args.len() { l.witnessed_reads.push(args[i]) }
+        }
         if bound.variadic && l.extra.get_view(instruction) is .Some(layout) &&
             prove_win64_variadic_mirrors(mut l.places, mut l.f, registers, block, layout.win64_mirrors, origin) {
             is_open = false
@@ -2448,13 +2528,20 @@ priv fn Lifter.call(
         }
     }
     let arm_bl = is_arm32_aapcs(l.convention) && (!l.listing.thumb_mode || l.listing.thumb_calls.contains(instruction))
-    if (l.listing.pending_stack_calls.contains(instruction) || l.convention.rv32 || arm_bl) &&
+    let apple_variadic_stack = l.convention.arm64 == .Some(.Darwin) && l.convention.native_arm64_spec && double_arguments != 0
+    let windows_stack_probe = native_windows_arm64(l.convention) && !l.listing.pending_stack_calls.is_empty()
+    if (l.listing.pending_stack_calls.contains(instruction) || windows_stack_probe || l.convention.rv32 || arm_bl || apple_variadic_stack) &&
         !is_last && !is_open && target.is_some() && !l.listing.calls.contains(instruction) {
         l.call_stacks.insert(l.f.calls.len(), stack)
     }
+    let (pop_bytes, preserved_frame_from): (u64, Option<i64>) = if l.stdcall_call is .Some(verified) &&
+        !is_last && pointer.is_none() && target == .Some(verified.target) && instruction == verified.instruction {
+        // The decoded CALL has already pushed its return address.
+        (4 + 4 * verified.bound.arguments.len(), .Some(verified.frame_from))
+    } else { (l.convention.popped, .None) }
     l.f.calls.push(gutted.ir.CallSite {
         target, instruction, is_jump: is_last, double_arguments, witnessed_text_word, x87_result, overridden, call_type_target,
-        forced_parameter
+        forced_parameter, preserved_frame_from
     })
     let call = ordered_effect(mut l.f, block, .Call, result, args, l.f.calls.len() - 1, origin)
     clobber_call_registers(l.convention, mut l.places, mut l.f, block)
@@ -2476,8 +2563,8 @@ priv fn Lifter.call(
         let value = resized(mut l.f, call, size.to_u8(), origin)
         write_place(mut l.places, mut l.f, block, registers, register, size, value, origin)
     }
-    if l.convention.popped > 0 && !is_last {
-        let popped = l.f.push(.Constant, word_size, [], l.convention.popped, origin)
+    if pop_bytes > 0 && !is_last {
+        let popped = l.f.push(.Constant, word_size, [], pop_bytes, origin)
         let after = l.f.push(.Add, word_size, [stack, popped], 0, origin)
         write_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), word_size.to_u32(), after, origin)
     }

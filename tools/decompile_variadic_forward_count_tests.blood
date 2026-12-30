@@ -1,0 +1,164 @@
+namespace gutted.tools.decompile
+
+priv const COUNT_CALLER: u64 = 0x1000
+priv const COUNT_WORKER: u64 = 0x1040
+priv const COUNT_OTHER: u64 = 0x1060
+
+@derive(Copy)
+priv enum ForwardedCountCase { Supported, WeakCaller, NarrowCaller, MismatchedFixed, WrongConvention, StackStore }
+
+priv fn forwarded_count_call(mut bytes: Vec<u8>) -> u64 {
+    let at = COUNT_CALLER + bytes.len()
+    let displacement = (COUNT_WORKER - at - 5).to_u8()
+    bytes.append_copy([0xe8, displacement, 0, 0, 0])
+    at
+}
+
+priv fn forwarded_count_fixture(which: ForwardedCountCase) -> (gutted.model.Program, u64, u64, Vec<u8>) fails { NotFound } {
+    let bytes: Vec<u8> = [0x48, 0x83, 0xec, 8] // sub rsp,8
+    if which is .StackStore {
+        bytes.append_copy([0x48, 0xc7, 0x04, 0x24, 17, 0, 0, 0]) // mov qword ptr [rsp],17
+    }
+    bytes.append_copy([
+        0x85, 0xd2 // test edx,edx
+        0x74, 14   // je second setup
+    ])
+    if which is .MismatchedFixed { bytes.append_copy([0x90, 0x90, 0x90, 0x90, 0x90]) }
+    else { bytes.append_copy([0xbf, 9, 0, 0, 0]) } // mov edi,9
+    bytes.append_copy([0x31, 0xc0]) // xor eax,eax
+    let first = forwarded_count_call(mut bytes)
+    bytes.append_copy([
+        0xeb, 12            // jmp epilogue
+        0xbf, 10, 0, 0, 0  // mov edi,10
+        0x31, 0xc0          // xor eax,eax
+    ])
+    let second = forwarded_count_call(mut bytes)
+    bytes.append_copy([0x48, 0x83, 0xc4, 8, 0xc3]) // add rsp,8; ret
+    while bytes.len() < COUNT_WORKER - COUNT_CALLER { bytes.push(0x90) }
+    bytes.append_copy([0x89, 0xf8, 0x48, 0x01, 0xf0, 0xc3]) // mov eax,edi; add rax,rsi; ret
+    while bytes.len() < COUNT_OTHER - COUNT_CALLER { bytes.push(0x90) }
+    bytes.append_copy([0xb8, 1, 0, 0, 0, 0xc3])
+    let size = bytes.len()
+    let machine = bytes.clone()
+    let caller = gutted.model.Address.new(COUNT_CALLER)
+    let worker = gutted.model.Address.new(COUNT_WORKER)
+    let other = gutted.model.Address.new(COUNT_OTHER)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let wide = gutted.model.Type.Integer { size: 8, signed: false }
+    let tag = gutted.model.Type.Integer { size: 4, signed: which is .MismatchedFixed }
+    let forwarded = gutted.model.Type.Integer { size: if which is .NarrowCaller { 2u8 } else { 8 }, signed: false }
+    let signature = gutted.model.Prototype { result: wide.clone(), parameters: [
+        .{ name: "spare", of: word.clone() }, .{ name: "payload", of: forwarded }, .{ name: "choose", of: word.clone() },
+    ] }
+    let program = gutted.model.Program.new(move bytes, [("fixture", .Stated), ("guess", .Suggested)])
+    let fixture = program.layer_of("fixture") ?? fail NotFound {}
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(caller))
+    facts.say(.Function(worker))
+    facts.say(.Function(other))
+    facts.say(.Name { at: worker, name: .{ text: "worker", role: .Function } })
+    facts.say(.Prototype { at: worker, prototype: .{
+        result: wide.clone(), variadic: true, parameters: [.{ name: "tag", of: tag }],
+        convention: if which is .WrongConvention { "__fastcall" } else { "" },
+    } })
+    facts.say(.Prototype { at: other, prototype: .{ result: word.clone(), parameters: [] } })
+    facts.say(.Region { at: caller, mapped: .{ name: ".text", size, file_offset: 0, file_size: size, access: .{ execute: true } } })
+    if which is .WeakCaller {
+        let guess = program.layer_of("guess") ?? fail NotFound {}
+        let draft = gutted.model.Draft.new()
+        draft.say(.Prototype { at: caller, prototype: move signature })
+        let _ = program.absorb(guess, .Whole, move draft)
+    } else { facts.say(.Prototype { at: caller, prototype: move signature }) }
+    let _ = program.absorb(fixture, .Whole, move facts)
+    (move program, first, second, move machine)
+}
+
+priv fn forwarded_count_machine(p: gutted.processors.Processor, bytes: [u8], payload: u64, choose: u64) -> u64
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let code = p.code_space()
+    e.state.write(.{ space: code, size: 0, offset: COUNT_CALLER }, bytes)?
+    let rax = p.register_named("RAX") ?? fail NotFound {}
+    let rsi = p.register_named("RSI") ?? fail NotFound {}
+    let rdx = p.register_named("RDX") ?? fail NotFound {}
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    e.state.set(rsi, payload)?
+    e.state.set(rdx, choose)?
+    e.state.set(rsp, 0x8008)?
+    e.state.set(.{ space: code, size: 8, offset: 0x8008 }, 0x2000)?
+    e.finish_at(0x2000)
+    e.jump(p, COUNT_CALLER)
+    assert e.run(p, 40) == .Finished
+    e.state.get(rax) ?? fail NotFound {}
+}
+
+test "native integer variadic override adds and removes a forwarded slot at one decoded call" {
+    provide { std.sys.Host } {
+        let (p, spec) = register_call_machine(false)?
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        let (program, first, second, machine) = forwarded_count_fixture(.Supported)?
+        let revision = program.revision()
+        let (ordinary, notes) = d.source_render(mut gutted.model.Lens.new(program), COUNT_CALLER).ok() ?? fail NotFound {}
+        let other = d.pseudocode(mut gutted.model.Lens.new(program), COUNT_OTHER)
+        assert notes.is_empty() && ordinary.text().text.contains("worker(9)") && ordinary.text().text.contains("worker(10)")
+        let pick = ordinary.select_call(gutted.model.Address.new(first)) ?? fail NotFound {}
+        let site = ordinary.call_site(pick)? ?? fail NotFound {}
+        let payload = 0x1_0000_0017u64
+        assert forwarded_count_machine(p, machine, payload, 1)? == payload + 9
+        assert forwarded_count_machine(p, machine, payload, 0)? == payload + 10
+        for count in [1u32, 0] {
+            d.integer_variadic_count = .Some(.{ site, count })
+            let issues: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), COUNT_CALLER, mut issues, .Calls) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty()
+            let chosen = register_call_instruction(f, first) ?? fail NotFound {}
+            let unchanged = register_call_instruction(f, second) ?? fail NotFound {}
+            assert f.calls[f.values[chosen.index].number].sysv_integer_tail_count == .Some(count)
+            assert f.calls[f.values[unchanged.index].number].sysv_integer_tail_count.is_none()
+            assert f.args(chosen).len() == 1 + count.to_u64() && f.args(unchanged).len() == 1
+            assert f.width(f.arg(chosen, 0)) == 4 && f.constant(f.arg(chosen, 0)) == .Some(9)
+            assert f.width(f.arg(unchanged, 0)) == 4 && f.constant(f.arg(unchanged, 0)) == .Some(10)
+            if count == 1 { assert f.width(f.arg(chosen, 1)) == 8 }
+            let answer = d.pseudocode(mut gutted.model.Lens.new(program), COUNT_CALLER)
+            assert answer.troubles.is_empty() && answer.text.text.contains("worker(10)")
+            assert answer.text.text.contains(if count == 1 { "worker(9, payload)" } else { "worker(9)" })
+            for choose in [0u64, 1] {
+                let inputs = [match input {
+                    .Register(offset) if offset == d.convention.arguments[1] => payload,
+                    .Register(offset) if offset == d.convention.arguments[2] => choose,
+                    .StackPointer => 0x8008u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.counted.insert(COUNT_WORKER, [4, 8])
+                let _ = f.run(inputs, mut world, 32)
+                assert world.calls.len() == 1 && world.calls[0].target == COUNT_WORKER
+                let expected: Vec<u64> = if choose == 0 { [10] } else if count == 1 { [9, payload] } else { [9] }
+                assert world.calls[0].arguments == expected
+            }
+            let unaffected = d.pseudocode(mut gutted.model.Lens.new(program), COUNT_OTHER)
+            assert unaffected.troubles == other.troubles && unaffected.text == other.text
+            assert program.revision() == revision && program.call_type_at(site.key).is_none()
+        }
+    }
+}
+
+test "native integer variadic override refuses incompatible declarations and possible stack tails" {
+    provide { std.sys.Host } {
+        let (p, spec) = register_call_machine(false)?
+        let d = gutted.decompile.Decompiler.for_convention(p, spec)?
+        for which in [ForwardedCountCase.WeakCaller, .NarrowCaller, .MismatchedFixed, .WrongConvention, .StackStore] {
+            let (program, first, _, _) = forwarded_count_fixture(which)?
+            let revision = program.revision()
+            d.integer_variadic_count = .None
+            let (ordinary, _) = d.source_render(mut gutted.model.Lens.new(program), COUNT_CALLER).ok() ?? fail NotFound {}
+            let pick = ordinary.select_call(gutted.model.Address.new(first)) ?? fail NotFound {}
+            let site = ordinary.call_site(pick)? ?? fail NotFound {}
+            d.integer_variadic_count = .Some(.{ site, count: 1 })
+            let issues: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(program), COUNT_CALLER, mut issues, .Calls).is_none()
+            assert issues.any({ issue => issue.what.contains("integer variadic count refused") })
+            assert program.revision() == revision && program.call_type_at(site.key).is_none()
+        }
+    }
+}

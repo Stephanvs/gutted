@@ -1,0 +1,106 @@
+namespace gutted.tools.decompile
+
+/// Modes use a scratch copy, overwrite the parameter before loading it,
+/// leave the second outgoing word unwritten, or write through an unknown pointer.
+priv fn i386_pointer_parameter_fixture(count: u8, mode: u8) -> (gutted.model.Program, Vec<u8>, u64) fails { NotFound } {
+    let bytes: Vec<u8> = []
+    if mode == 1 { bytes.append_copy([0xc7u8, 0x44, 0x24, 4, 0x40, 0x10, 0, 0].to_vec()) }
+    bytes.append_copy([0x8bu8, 0x44, 0x24, 4, 0x89, 0xc1].to_vec()) // mov eax,[esp+4]; mov ecx,eax
+    if mode == 3 { bytes.append_copy([0xc6u8, 0x00, 0].to_vec()) } // unknown write through callback
+    if count == 2 && mode != 2 { bytes.append_copy([0x6au8, 2].to_vec()) }
+    if count == 2 && mode == 2 { bytes.append_copy([0x83u8, 0xec, 4].to_vec()) }
+    bytes.append_copy([0x6au8, 1].to_vec())
+    let site = 0x1000 + bytes.len()
+    bytes.append_copy([0xffu8, 0xd1, 0x83, 0xc4, if count == 1 { 4u8 } else { 8 }, 0xc3].to_vec())
+    while bytes.len() < 0x40 { bytes.push(0x90) }
+    bytes.append_copy([0x8bu8, 0x44, 0x24, 4].to_vec())
+    if count == 2 { bytes.append_copy([0x03u8, 0x44, 0x24, 8].to_vec()) }
+    bytes.push(0xc3)
+    let facts = gutted.model.Draft.new()
+    let entry = gutted.model.Address.new(0x1000)
+    facts.say(.Function(entry))
+    facts.say(.Function(gutted.model.Address.new(0x1040)))
+    let integer = gutted.model.Type.Integer { size: 4, signed: false }
+    let callback_parameters: Vec<gutted.model.Parameter> = [.{ name: "a", of: integer.clone() }]
+    if count == 2 { callback_parameters.push(.{ name: "b", of: integer.clone() }) }
+    let signature = gutted.model.Prototype { result: integer.clone(), parameters: move callback_parameters }
+    let callback = gutted.model.Type.Pointer(.Function(move signature))
+    facts.say(.Prototype { at: entry, prototype: .{ result: move integer, parameters: [.{ name: "callback", of: move callback }] } })
+    let program = mapped_register_call(bytes.clone(), move facts)?
+    (move program, move bytes, site)
+}
+
+priv fn i386_pointer_parameter_execute(p: gutted.processors.Processor, bytes: [u8], count: u8)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    e.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, bytes)?
+    e.state.set(esp, 0x8000)?
+    e.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 }, 0x90000)?
+    e.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8004 }, 0x1040)?
+    e.finish_at(0x90000)
+    e.jump(p, 0x1000)
+    e.set_breakpoints([0x1040])
+    assert e.run(p, 200) == .Breakpoint(0x1040)
+    let stack = e.state.get(esp) ?? fail NotFound {}
+    for i in 0..count.to_u64() {
+        let word = gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 + 4 * i }
+        assert e.state.get(word) == .Some(i + 1)
+    }
+    e.set_breakpoints([])
+    assert e.run(p, 200) == .Finished
+    assert e.state.get(eax) == .Some(if count == 1 { 1 } else { 3 })
+}
+
+test "i386 typed callback loaded from the entry stack keeps proven outgoing words" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        for count in [1u8, 2] {
+            let (program, machine, instruction) = i386_pointer_parameter_fixture(count, 0)?
+            i386_pointer_parameter_execute(opened.processor, machine, count)?
+            for keep in [false, true] {
+                d.keep_unused_reads = keep
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Calls) ?? fail NotFound {}
+                let call = register_call_instruction(f, instruction) ?? fail NotFound {}
+                let site = f.calls[f.values[call.index].number]
+                assert f.faults() == [] && site.target.is_none() && site.forced_parameter == .Some(0)
+                assert f.args(call).len() == 1 + count.to_u64()
+                for i in 0..count.to_u64() { assert f.constant(f.arg(call, (i + 1).to_u32())) == .Some(i + 1) }
+                let world = gutted.ir.World.new()
+                world.counted.insert(0x1040, if count == 1 { [4] } else { [4, 4] })
+                world.store(0x8004, 4, 0x1040)
+                world.trace_limit = 16
+                let inputs = [match input {
+                    .StackPointer => 0x8000u64,
+                    .Stack(4) | .Parameter(0) => 0x1040u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let returned = f.run(inputs, mut world, 100)
+                assert world.calls.len() == 1 && world.calls[0].target == 0x1040
+                assert world.calls[0].arguments == (if count == 1 { [1u64] } else { [1u64, 2] })
+                assert returned == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+                if keep { assert world.trace.any({ event => event.op == .Load && event.access == .PreserveRead && event.address == 0x8004 }) }
+                let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+                assert source.troubles.is_empty()
+                assert source.tree.parameters.len() == 1
+                let callback = source.tree.parameters[0]
+                assert source.tree.variables[callback.index].name == "callback"
+                assert source.tree.expressions.any({ expression => expression.form is .Variable(name) && name == callback })
+                assert source.text.text.contains(if count == 1 { "(1)" } else { "(1, 2)" })
+            }
+        }
+        d.keep_unused_reads = false
+        for mode in [1u8, 2, 3] {
+            let (program, _, instruction) = i386_pointer_parameter_fixture(2, mode)?
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Calls) ?? fail NotFound {}
+            let call = register_call_instruction(f, instruction) ?? fail NotFound {}
+            assert f.faults() == [] && f.calls[f.values[call.index].number].forced_parameter.is_none()
+        }
+    } }
+}

@@ -1,0 +1,161 @@
+namespace gutted.decompile
+
+priv const WIN64_NARROW_TAIL_ENTRY: u64 = 0x1000
+priv const WIN64_NARROW_TAIL_WORKER: u64 = 0x1040
+priv const WIN64_NARROW_TAIL_SP: u64 = 0x8008
+priv const WIN64_NARROW_TAIL_EXIT: u64 = 0x3000
+priv const WIN64_NARROW_TAIL_STACK: [u64; 5] = [
+    WIN64_NARROW_TAIL_EXIT, 0x0102_0304_0506_0708, 0x1112_1314_1516_1718, 0x2122_2324_2526_2728, 0x3132_3334_3536_3738,
+]
+priv const WIN64_NARROW_TAIL_REGISTERS: [str; 4] = ["XMM0_Qa", "RDX", "XMM2_Qa", "R9"]
+priv const WIN64_NARROW_TAIL_WIDTHS: [u8; 4] = [4, 2, 8, 1]
+
+priv fn win64_narrow_tail_signature() -> gutted.model.Prototype {
+    .{ convention: "__cdecl", result: .Float(8), parameters: [
+        .{ name: "sample", of: .Float(4) },
+        .{ name: "count", of: .Integer { signed: false, size: 2 } },
+        .{ name: "scale", of: .Float(8) },
+        .{ name: "mode", of: .Integer { signed: true, size: 1 } },
+    ] }
+}
+
+priv fn win64_narrow_tail_code(changed: bool) -> Vec<u8> {
+    let code: Vec<u8> = if changed { [0x89, 0xd2] } else { [] } // mov edx, edx clears the high word
+    let displacement = WIN64_NARROW_TAIL_WORKER - (WIN64_NARROW_TAIL_ENTRY + code.len() + 5)
+    code.push(0xe9)
+    for i in 0u32..4 { code.push((displacement >> (8 * i)).to_u8()) }
+    while code.len() < WIN64_NARROW_TAIL_WORKER - WIN64_NARROW_TAIL_ENTRY { code.push(0x90) }
+    let worker: Vec<u8> = [0x66, 0x0f, 0x28, 0xc2, 0xc3] // movapd xmm0, xmm2; ret
+    code.append_copy(worker)
+    move code
+}
+
+priv fn win64_narrow_tail_program(changed: bool, strength: gutted.model.Strength) -> gutted.model.Program {
+    let code = win64_narrow_tail_code(changed)
+    let size = code.len()
+    let entry = at(WIN64_NARROW_TAIL_ENTRY)
+    let worker = at(WIN64_NARROW_TAIL_WORKER)
+    let program = gutted.model.Program.new(move code, [("file", .Loaded), ("typed", strength)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_size: size, file_offset: 0, access: .{ execute: true } } },
+        .Function(entry), .Function(worker),
+        .Name { at: worker, name: .{ text: "narrow_worker", role: .Function } },
+    ])
+    says(mut program, "typed", 0, [.Prototype { at: worker, prototype: win64_narrow_tail_signature() }])
+    move program
+}
+
+priv fn win64_narrow_tail_machine(
+    p: gutted.processors.Processor, code: [u8], args: [u64], changed: bool = false,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let lanes = [p.register_named(name) ?? fail NotFound {} for name in WIN64_NARROW_TAIL_REGISTERS]
+    let high_words: Vec<gutted.pcode.Varnode> = [.{ offset: lanes[i].offset + 8, ..lanes[i] } for i in [0u64, 2]]
+    let high_canary = 0xabcd_0123_5678_ffeeu64
+    machine.state.write(.{ space, offset: WIN64_NARROW_TAIL_ENTRY, size: code.len().to_u32() }, code)?
+    machine.state.set(rsp, WIN64_NARROW_TAIL_SP)?
+    for i in 0..lanes.len() { machine.state.set(lanes[i], args[i])? }
+    for high in high_words { machine.state.set(high, high_canary)? }
+    for i in 0..WIN64_NARROW_TAIL_STACK.len() {
+        machine.state.set(.{ space, offset: WIN64_NARROW_TAIL_SP + i * 8, size: 8 }, WIN64_NARROW_TAIL_STACK[i])?
+    }
+    machine.jump(p, WIN64_NARROW_TAIL_ENTRY)
+    machine.finish_at(WIN64_NARROW_TAIL_WORKER)
+    assert machine.run(p, 32) == .Finished
+    assert machine.state.get(rsp) == .Some(WIN64_NARROW_TAIL_SP)
+    for i in 0..lanes.len() {
+        let expected = if changed && i == 1 { args[i] & 0xffff_ffff } else { args[i] }
+        assert machine.state.get(lanes[i]) == .Some(expected)
+    }
+    for high in high_words { assert machine.state.get(high) == .Some(high_canary) }
+    machine.finish_at(WIN64_NARROW_TAIL_EXIT)
+    assert machine.run(p, 32) == .Finished
+    assert machine.state.get(rsp) == .Some(WIN64_NARROW_TAIL_SP + 8)
+    for i in 0..WIN64_NARROW_TAIL_STACK.len() {
+        assert machine.state.get(.{ space, offset: WIN64_NARROW_TAIL_SP + i * 8, size: 8 }) == .Some(WIN64_NARROW_TAIL_STACK[i])
+    }
+    machine.state.get(lanes[0]) ?? fail NotFound {}
+}
+
+priv fn win64_narrow_tail_inputs(f: gutted.ir.Function, places: [gutted.ir.Input], bits: [u64]) -> Vec<u64> {
+    [if input == .StackPointer { WIN64_NARROW_TAIL_SP }
+        else if places.find_index({ place => place == input }) is .Some(i) { bits[i] }
+        else { 0u64 } for input in f.inputs]
+}
+
+test "Windows x64 mixed tail jump recovers narrow register parameters and preserves home space" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        assert win64_scalar_alias_layout(d.convention)
+        let places: Vec<gutted.ir.Input> = [.Register((p.register_named(name) ?? fail NotFound {}).offset)
+            for name in WIN64_NARROW_TAIL_REGISTERS]
+        let program = win64_narrow_tail_program(false, .Loaded)
+        let known = win64_narrow_tail_signature()
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), WIN64_NARROW_TAIL_ENTRY)
+        let signature = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.troubles.is_empty() && source.text.text.contains("return narrow_worker(")
+        assert signature.result == known.result && [item.of.clone() for item in signature.parameters] ==
+            [item.of.clone() for item in known.parameters]
+
+        let code = win64_narrow_tail_code(false)
+        for stage in [IrStage.Lift, .Optimized] {
+            let troubles: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_NARROW_TAIL_ENTRY, mut troubles, stage) ?? fail NotFound {}
+            let worker = d.at_stage(mut gutted.model.Lens.new(program), WIN64_NARROW_TAIL_WORKER, mut troubles, stage) ?? fail NotFound {}
+            assert troubles.is_empty() && f.faults().is_empty() && worker.faults().is_empty()
+            assert f.calls.len() == 1 && f.calls[0].is_jump && f.calls[0].target == .Some(WIN64_NARROW_TAIL_WORKER)
+            assert f.calls[0].instruction == WIN64_NARROW_TAIL_ENTRY && f.float_result == .Some(8)
+            for scale in [0x8000_0000_0000_0000u64, 0x7ff8_0000_0000_0123] {
+                let bits = [0xa1b2_c3d4_3fc0_0000u64, 0xfedc_ba98_7654_f123, scale, 0xa5a5_a5a5_a5a5_ff82]
+                let observed = win64_narrow_tail_machine(p, code, bits)?
+                assert observed == scale
+                let world = gutted.ir.World.new()
+                world.trace_limit = 16
+                world.counted.insert(WIN64_NARROW_TAIL_WORKER, WIN64_NARROW_TAIL_WIDTHS.to_vec())
+                for i in 0..WIN64_NARROW_TAIL_STACK.len() { world.store(WIN64_NARROW_TAIL_SP + i * 8, 8, WIN64_NARROW_TAIL_STACK[i]) }
+                let returned = f.run(win64_narrow_tail_inputs(f, places, bits), mut world, 32)
+                assert world.calls.len() == 1 && world.calls[0].target == WIN64_NARROW_TAIL_WORKER
+                assert world.calls[0].arguments == [0x3fc0_0000u64, 0xf123, scale, 0x82]
+                assert returned == .Returned(.Some(world.calls[0].answer))
+                assert !world.trace_overflow && !world.trace.any({ event => event.op is .Load | .Store })
+                let worker_world = gutted.ir.World.new()
+                assert worker.run(win64_narrow_tail_inputs(worker, places, world.calls[0].arguments), mut worker_world, 32) ==
+                    .Returned(.Some(observed))
+            }
+        }
+        let troubles: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_NARROW_TAIL_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+        let layout = recover_float_inputs(mut gutted.model.Lens.new(program), f, d.convention) ?? fail NotFound {}
+        assert layout.places == places && layout.floating.len() == 2
+    }
+}
+
+test "Windows x64 narrow tail inference requires an authoritative declaration and an unmodified jump" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for (changed, strength) in [(true, gutted.model.Strength.Loaded), (false, .Suggested)] {
+            let program = win64_narrow_tail_program(changed, strength)
+            let troubles: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_NARROW_TAIL_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+            assert f.faults().is_empty() && f.calls.len() == 1 && f.calls[0].is_jump
+            assert recover_float_inputs(mut gutted.model.Lens.new(program), f, d.convention).is_none()
+        }
+
+        let code = win64_narrow_tail_code(true)
+        let bits = [0xa1b2_c3d4_3fc0_0000u64, 0xfedc_ba98_7654_f123, 0x8000_0000_0000_0000, 0xa5a5_a5a5_a5a5_ff82]
+        assert win64_narrow_tail_machine(p, code, bits, true)? == bits[2]
+        let program = win64_narrow_tail_program(false, .Loaded)
+        let troubles: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_NARROW_TAIL_ENTRY, mut troubles, .Optimized) ?? fail NotFound {}
+        let foreign = d.convention.clone()
+        foreign.stack_arguments = 8
+        assert recover_float_inputs(mut gutted.model.Lens.new(program), f, foreign).is_none()
+        foreign.stack_arguments = 40
+        foreign.x64_float_call_lanes = false
+        assert recover_float_inputs(mut gutted.model.Lens.new(program), f, foreign).is_none()
+    }
+}

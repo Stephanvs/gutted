@@ -1,0 +1,144 @@
+namespace gutted
+
+priv const WINDOWS_I386_WRAPPER_CALLEE: u64 = WINDOWS_I386_ADD + 0x10
+
+priv fn windows_i386_wrapper_session(
+    caller: [u8], callee: [u8], words: u64, move declaration: Option<gutted.model.Prototype>,
+) -> Session needs { std.sys.Fs, gutted.model.Library } fails { Refusal, std.sys.IoError } {
+    assert caller.len() <= 0x10
+    let bytes = caller.to_vec()
+    while bytes.len() < 0x10 { bytes.push(0xcc) }
+    bytes.push_bytes(callee)
+    let session = windows_i386_leaf_session(.Some(windows_i386_stdcall_prototype(words)), .Some((0, move bytes)))?
+    let target = at(WINDOWS_I386_WRAPPER_CALLEE)
+    let facts = session.journal.draft()
+    facts.say(.Function(target))
+    if move declaration is .Some(known) { facts.say(.Prototype { at: target, prototype: move known }) }
+    tell(mut session, PERSON, move facts)
+    session
+}
+
+priv fn windows_i386_wrapper_ir_run(
+    f: gutted.ir.Function, words: [u64], outgoing: [u64], result: u64,
+) -> Vec<gutted.ir.MemoryEvent> {
+    let stack = WINDOWS_I386_MACHINE_STACK
+    let inputs = [match input {
+        .Stack(4) => words[0],
+        .Stack(8) => words[1],
+        .Parameter(i) => words[i.to_u64()],
+        .StackPointer => stack,
+        .Register(12) => 0x1111u64,
+        .Register(20) => 0x2222u64,
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.trace_limit = 64
+    world.store(stack, 4, WINDOWS_I386_MACHINE_RETURN)
+    for i in 0..words.len() { world.store(stack + 4 + 4 * i, 4, words[i]) }
+    // Count each outgoing word to verify the lifted call's arguments and their order.
+    let exact = world.clone()
+    world.counted.insert(WINDOWS_I386_WRAPPER_CALLEE, Vec.filled(outgoing.len(), 4u8))
+    let outcome = f.run(inputs, mut world, 100)
+    assert world.calls.len() == 1 && world.calls[0].target == WINDOWS_I386_WRAPPER_CALLEE
+    assert world.calls[0].arguments == outgoing.to_vec()
+    assert outcome == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+
+    // For the small fixture results the uncounted first call returns seed + target.
+    assert result < (1u64 << 29)
+    exact.seed = result.wrapping_sub(WINDOWS_I386_WRAPPER_CALLEE)
+    assert f.run(inputs, mut exact, 100) == .Returned(.Some(result))
+    move world.trace
+}
+
+test "Windows i386 stdcall wrapper preserves frame and stack around a verified local call" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // The leaf uses EBX and returns its input plus seven, restoring EBX itself.
+        let callee = b"\x53\x8b\x44\x24\x08\x89\xc3\x8b\xc3\x83\xc0\x07\x5b\xc2\x04\x00"
+        for (caller, saved, immediate) in [
+            // push ebp; mov ebp,esp; push [ebp+8]; call leaf; pop ebp; ret 4.
+            (b"\x55\x8b\xec\xff\x75\x08\xe8\x05\x00\x00\x00\x5d\xc2\x04\x00".to_vec(), true, false),
+            // push ebx; push [esp+8]; call leaf; pop ebx; ret 4.
+            (b"\x53\xff\x74\x24\x08\xe8\x06\x00\x00\x00\x5b\xc2\x04\x00".to_vec(), true, false),
+            // push -2; call leaf; ret 4.
+            (b"\x6a\xfe\xe8\x09\x00\x00\x00\xc2\x04\x00".to_vec(), false, true),
+        ] {
+            let session = windows_i386_wrapper_session(caller, callee, 1, .Some(windows_i386_stdcall_prototype(1)))?
+            let (_, leaf, leaf_warnings) = inspect_ir(session, "0x401540", .Optimized)?
+            let (_, raw, raw_warnings) = inspect_ir(session, "0x401530", .Lift)?
+            let (_, optimized, warnings) = inspect_ir(session, "0x401530", .Optimized)?
+            assert leaf_warnings.is_empty() && raw_warnings.is_empty() && warnings.is_empty()
+            for word in [9u64, 0xffff_fffc] {
+                let sent = if immediate { 0xffff_fffeu64 } else { word }
+                let result = (sent + 7) & 0xffff_ffff
+                assert windows_i386_machine_run(session, 0x10 + callee.len(), false, [word])? == (result, 8)
+                assert windows_i386_machine_ir_run(leaf, false, [sent]) == .Returned(.Some(result))
+                let _ = windows_i386_wrapper_ir_run(optimized, [word], [sent], result)
+                let trace = windows_i386_wrapper_ir_run(raw, [word], [sent], result)
+                let ret = WINDOWS_I386_ADD + caller.len() - 3
+                assert trace.any({ access => access.op == .Load && access.instruction == .Some(ret) &&
+                    access.address == WINDOWS_I386_MACHINE_STACK && access.width == 4 })
+                if saved {
+                    assert trace.any({ access => access.op == .Load && access.instruction == .Some(ret - 1) &&
+                        access.address == WINDOWS_I386_MACHINE_STACK - 4 && access.width == 4 })
+                }
+            }
+        }
+    } }
+}
+
+test "Windows i386 stdcall wrapper keeps the declared order of two outgoing words" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // Both pushes use ESP+8 as ESP moves. The leaf subtracts the second word from the first.
+        let caller = b"\xff\x74\x24\x08\xff\x74\x24\x08\xe8\x03\x00\x00\x00\xc2\x08\x00"
+        let callee = b"\x8b\x44\x24\x04\x2b\x44\x24\x08\xc2\x08\x00"
+        let session = windows_i386_wrapper_session(caller, callee, 2, .Some(windows_i386_stdcall_prototype(2)))?
+        let (_, f, warnings) = inspect_ir(session, "0x401530", .Optimized)?
+        assert warnings.is_empty() && f.calls.len() == 1
+        for (a, b, expected) in [(12u64, 7u64, 5u64), (0x8000_0007, 0x8000_0003, 4)] {
+            let words: Vec<u64> = [a, b]
+            assert windows_i386_machine_run(session, 0x10 + callee.len(), false, words)? == (expected, 12)
+            let _ = windows_i386_wrapper_ir_run(f, words, words, expected)
+        }
+    } }
+}
+
+test "Windows i386 stdcall wrapper refuses unsupported stack arguments and restores" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let callee = b"\x8b\x44\x24\x04\xc2\x04\x00"
+        for caller in [
+            b"\x53\xff\x74\x24\x04\xe8\x06\x00\x00\x00\x5b\xc2\x04\x00".to_vec(), // PUSH reads the return address.
+            b"\x53\xff\x74\x24\x08\xe8\x06\x00\x00\x00\x5f\xc2\x04\x00".to_vec(), // POP restores a different register.
+            b"\x53\xff\x74\x24\x08\xe8\x06\x00\x00\x00\xc2\x04\x00".to_vec(), // EBX remains on the stack.
+            b"\x53\xff\x74\x24\x08\xe8\x06\x00\x00\x00\x5b\xc2\x08\x00".to_vec(), // Wrapper cleanup exceeds its declaration.
+            b"\xff\x74\x24\x04\xe8\x07\x00\x00\x00\x83\xc4\x04\xc2\x04\x00".to_vec(), // The callee already removed the outgoing word.
+            b"\x50\xe8\x0a\x00\x00\x00\xc2\x04\x00".to_vec(), // The outgoing EAX value is unbound.
+            b"\xff\x74\x24\x04\xff\xd0\xc2\x04\x00".to_vec(), // No direct call target.
+        ] {
+            let session = windows_i386_wrapper_session(caller, callee, 1, .Some(windows_i386_stdcall_prototype(1)))?
+            windows_i386_leaf_refusal(mut session, "supported stdcall integer leaf instructions", caller.len())?
+        }
+    } }
+}
+
+test "Windows i386 stdcall wrapper requires an exact local leaf and declaration" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let caller = b"\xff\x74\x24\x04\xe8\x07\x00\x00\x00\xc2\x04\x00"
+        let callee = b"\x8b\x44\x24\x04\xc2\x04\x00"
+        let declarations: Vec<Option<gutted.model.Prototype>> = [
+            .None, .Some(windows_i386_stdcall_prototype(2)), .Some(windows_i386_stdcall_prototype(1, "__cdecl")),
+        ]
+        for declaration in declarations {
+            let session = windows_i386_wrapper_session(caller, callee, 1, declaration.clone())?
+            windows_i386_leaf_refusal(mut session, "supported stdcall integer leaf instructions", caller.len())?
+        }
+        for body in [
+            b"\x8b\x44\x24\x04\xc2\x08\x00".to_vec(), // Excess callee cleanup.
+            b"\x8b\x44\x24\x04\xc3".to_vec(), // The callee leaves its argument on the stack.
+            b"\x8b\x5c\x24\x04\x8b\xc3\xc2\x04\x00".to_vec(), // The callee clobbers EBX.
+            b"\xe8\x00\x00\x00\x00\x8b\x44\x24\x04\xc2\x04\x00".to_vec(), // The callee makes a nested call.
+        ] {
+            let session = windows_i386_wrapper_session(caller, body, 1, .Some(windows_i386_stdcall_prototype(1)))?
+            windows_i386_leaf_refusal(mut session, "supported stdcall integer leaf instructions", caller.len())?
+        }
+    } }
+}

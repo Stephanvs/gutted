@@ -1,0 +1,214 @@
+namespace gutted.decompile
+
+/// One pointer read in a particular revision of a retained function.
+@derive(Copy, Eq)
+pub struct SourcePointerCastSelection { priv render: SourceRenderId, priv expression: ExpressionId }
+
+@derive(Copy, Eq, Show)
+pub enum SourcePointerCastError { OtherRender, UnavailableExpression, SharedExpression, InvalidPointer, IncompatiblePointer, RenderLimit, UnavailableEvidence }
+
+priv fn verify_pointer_cast_tokens(tree: Tree, tokens: [SourceToken]) -> bool {
+    if tree.source_pointer_casts.is_empty() { return true }
+    let seen: Set<u32> = Set.new()
+    for token in tokens {
+        if token.expression is .Some(id) && tree.source_pointer_casts.contains(id.index) {
+            if token.source.role != .Read || !seen.insert(id.index) { return false }
+        }
+    }
+    seen.len() == tree.source_pointer_casts.len()
+}
+
+priv fn pointer_cast_operand(render: SourceRender, token: SourceToken) -> Option<(ExpressionId, VariableId)> {
+    let id = token.expression?
+    let tree = render.presentation.tree
+    if token.source.role != .Read || token.source.value.index >= render.live.len() || !render.live[token.source.value.index] { return .None }
+    let .Variable(variable) = tree.expressions[id.index].form else { return .None }
+    let of = tree.type_of(id)
+    let binding = tree.variables[variable.index]
+    let .Some(.LocalName(local)) = binding.about else { return .None }
+    let span = render.output.text.spans[token.span]
+    if of.stars != 1 || !(of.pointer_size is 2 | 4 | 8) || of != binding.of || binding.count.is_some() ||
+        render.f.width(token.source.value) != of.pointer_size || local.storage.size != of.pointer_size.to_u32() ||
+        local.function != gutted.model.Address.new(render.f.address) || span.about != binding.about { return .None }
+    .Some((id, variable))
+}
+
+pub fn SourceRender.select_pointer_cast(render: SourceRender, offset: u64) -> Option<SourcePointerCastSelection> {
+    let token = source_token_at(render, offset)?
+    let (id, _) = pointer_cast_operand(render, token)?
+    .Some(.{ render: render.identity, expression: id })
+}
+
+/// Only direct value uses with a known receiving pointer can be overlaid.
+/// Pointer arithmetic and lvalues would interpret the replacement type.
+priv fn pointer_cast_destination(tree: Tree, syntax: LiveSyntax, id: ExpressionId) -> Option<CType> {
+    for statement in syntax.statements {
+        match tree.statements[statement.index] {
+            .Return(.Some(value)) if value == id => return .Some(tree.result),
+            .Declare { variable, value: .Some(value) } if value == id => {
+                let variable = tree.variables[variable.index]
+                if variable.count.is_none() { return .Some(variable.of) }
+            },
+            .Assign { to, value } if value == id => {
+                if tree.expressions[to.index].form is .Variable(variable) && tree.variables[variable.index].count.is_none() &&
+                    tree.variables[variable.index].of == tree.type_of(to) { return .Some(tree.type_of(to)) }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn cast_record_index(tree: Tree, tag: gutted.model.TypeId) -> Option<u32> {
+    let found: Option<u32> = .None
+    for i in 0..tree.records.len().to_u32() {
+        let record = tree.records[i]
+        if record.declaration != .Some(tag) { continue }
+        if found.is_some() || !gutted.types.source_identifier(record.name) || reserved(record.name) { return .None }
+        found = .Some(i)
+    }
+    let index = found?
+    let label = tree.records[index].name
+    for i in 0..tree.records.len().to_u32() {
+        if i != index && tree.records[i].name == label { return .None }
+    }
+    .Some(index)
+}
+
+priv fn cast_pointee(tree: Tree, of: gutted.model.Type, pointer: CType, depth: u8 = 0) -> Option<CType> {
+    if depth > 2 { return .None }
+    match of {
+        .Const(inner) if !pointer.points_to_const =>
+            cast_pointee(tree, inner, CType { points_to_const: true, ..pointer }, depth + 1),
+        .Volatile(inner) if !pointer.points_to_volatile =>
+            cast_pointee(tree, inner, CType { points_to_volatile: true, ..pointer }, depth + 1),
+        .Named(tag) => .Some(CType { base: .Record(cast_record_index(tree, tag)?), ..pointer }),
+        .Void | .Character(1) | .Integer { size: 1 | 2 | 4 | 8, .. } | .Float(4 | 8) =>
+            .Some(CType { base: model_type(of, 0).ok()?.base, ..pointer }),
+        _ => .None,
+    }
+}
+
+priv fn pointer_cast_type(tree: Tree, of: gutted.model.Type, width: u8) -> Option<CType> {
+    let .Pointer(target) = of else { return .None }
+    cast_pointee(tree, target, CType.any_pointer(width))
+}
+
+priv fn keeps_pointer_qualifiers(from: CType, to: CType) -> bool {
+    (!from.points_to_const || to.points_to_const) && (!from.points_to_volatile || to.points_to_volatile)
+}
+
+priv fn pointer_cast_fits(from: CType, to: CType, sink: CType) -> bool {
+    if sink.stars != 1 || sink.pointer_size != from.pointer_size || !keeps_pointer_qualifiers(from, to) ||
+        !keeps_pointer_qualifiers(to, sink) { return false }
+    if !(from.is_void_pointer() || sink.is_void_pointer() || from.base == sink.base) ||
+        !(to.is_void_pointer() || sink.is_void_pointer() || to.base == sink.base) { return false }
+    // A cast cannot impose a stronger alignment merely because the source
+    // happens to use pointer-width bits.
+    if from.base == to.base || to.base is .Void | .Character { return true }
+    if from.base is .Integer { size: a, .. } && to.base is .Integer { size: b, .. } { return a == b }
+    false
+}
+
+priv fn pointer_read_token(tokens: [SourceToken], id: ExpressionId) -> Result<SourceToken, SourcePointerCastError> {
+    let found: Option<SourceToken> = .None
+    for token in tokens {
+        if token.expression != .Some(id) { continue }
+        if found.is_some() { return .Err(.SharedExpression) }
+        found = .Some(token)
+    }
+    if found is .Some(token) { .Ok(token) } else { .Err(.UnavailableExpression) }
+}
+
+priv fn store_pointer_cast(mut casts: Map<u32, CType>, id: ExpressionId, of: Option<CType>) {
+    if of is .Some(pointer) { casts.insert(id.index, pointer) }
+    else { let _ = casts.remove(id.index) }
+}
+
+/// Insert or remove a display cast for this read. The function, bindings
+/// and actual operand type are retained; only this occurrence is reprinted.
+pub fn SourceRender.set_pointer_cast(
+    mut render: SourceRender, selected: SourcePointerCastSelection, of: Option<gutted.model.Type>,
+) -> Result<bool, SourcePointerCastError> {
+    if selected.render != render.identity { return .Err(.OtherRender) }
+    let id = selected.expression
+    let tree = render.presentation.tree
+    let token = match pointer_read_token(render.output.tokens, id) {
+        .Ok(token) => token,
+        .Err(reason) => return .Err(reason),
+    }
+    let (_, variable) = pointer_cast_operand(render, token) ?? return .Err(.UnavailableExpression)
+    let binding = tree.variables[variable.index].about
+    for i in 0..tree.variables.len().to_u32() {
+        if i != variable.index && tree.variables[i].about == binding { return .Err(.SharedExpression) }
+    }
+    let syntax = live_syntax(tree) ?? return .Err(.UnavailableEvidence)
+    if syntax.references[id.index] != 1 { return .Err(.SharedExpression) }
+    let sink = pointer_cast_destination(tree, syntax, id) ?? return .Err(.UnavailableExpression)
+    let original = tree.type_of(id)
+    let previous = tree.source_pointer_casts.lookup(id.index)
+    let target: Option<CType> = if of is .Some(requested) {
+        let cast = pointer_cast_type(tree, requested, original.pointer_size) ?? return .Err(.InvalidPointer)
+        if !pointer_cast_fits(original, cast, sink) { return .Err(.IncompatiblePointer) }
+        .Some(cast)
+    } else { .None }
+    if previous == target { return .Ok(false) }
+    store_pointer_cast(mut render.presentation.tree.source_pointer_casts, id, target)
+    let changed = match move reprint_pointer_cast(render, token, previous, target) {
+        .Ok(output) => move output,
+        .Err(error) => {
+            store_pointer_cast(mut render.presentation.tree.source_pointer_casts, id, previous)
+            return .Err(error)
+        },
+    }
+    render.output = move changed
+    render.identity = .{ serial: std.sync.next_unique_id() }
+    .Ok(true)
+}
+
+@derive(Copy)
+priv struct PointerCastWindow { from: u64, to: u64, type_spans: u64 }
+
+priv fn pointer_cast_window(tree: Tree, text: gutted.model.Text, span_index: u64, cast: Option<CType>) -> Option<PointerCastWindow> {
+    let span = text.spans[span_index]
+    let .Some(of) = cast else { return .Some(.{ from: span.from, to: span.to, type_spans: 0 }) }
+    let type_name = syntax_type(tree, of)
+    let prefix = "((${type_name})"
+    if span.from < prefix.len() || span.to >= text.text.len() || text.text.byte(span.to) != ')' { return .None }
+    let from = span.from - prefix.len()
+    if !text.text.is_char_boundary(from) || text.text[from..span.from] != prefix { return .None }
+    let first = text.spans.view_of().partition_point { token => token.to <= from }
+    if first >= span_index || text.spans[first].from < from { return .None }
+    .Some(.{ from, to: span.to + 1, type_spans: span_index - first })
+}
+
+priv fn reprint_pointer_cast(
+    render: SourceRender, selected: SourceToken, previous: Option<CType>, target: Option<CType>,
+) -> Result<SourceOutput, SourcePointerCastError> {
+    let tree = render.presentation.tree
+    let printed = print_source_edit(render, tree.switch_label_modes, render.presentation.inverted_branches) ?? return .Err(.RenderLimit)
+    let output = verify_source_output(render.f, render.live, tree, move printed) ?? return .Err(.UnavailableEvidence)
+    let id = selected.expression ?? return .Err(.UnavailableEvidence)
+    let .Ok(current) = pointer_read_token(output.tokens, id) else { return .Err(.UnavailableEvidence) }
+    let before = render.output
+    let a = pointer_cast_window(tree, before.text, selected.span, previous) ?? return .Err(.UnavailableEvidence)
+    let b = pointer_cast_window(tree, output.text, current.span, target) ?? return .Err(.UnavailableEvidence)
+    let name_a = before.text.spans[selected.span]
+    let name_b = output.text.spans[current.span]
+    if before.text.slice(0, a.from) != output.text.slice(0, b.from) ||
+        before.text.slice(name_a.from, name_a.to) != output.text.slice(name_b.from, name_b.to) ||
+        before.text.slice(a.to, before.text.text.len()) != output.text.slice(b.to, output.text.text.len()) ||
+        before.tokens.len() != output.tokens.len() || before.field_tokens.len() != output.field_tokens.len() ||
+        before.union_fields.len() != output.union_fields.len() || before.switches.len() != output.switches.len() ||
+        before.branches.len() != output.branches.len() || before.memory_accesses.len() != output.memory_accesses.len() {
+        return .Err(.UnavailableEvidence)
+    }
+    for i in 0..before.tokens.len() {
+        let left = before.tokens[i]
+        let right = output.tokens[i]
+        let normalized_a = if left.span >= selected.span { left.span - a.type_spans } else { left.span }
+        let normalized_b = if right.span >= current.span { right.span - b.type_spans } else { right.span }
+        if normalized_a != normalized_b || left.source != right.source || left.expression != right.expression { return .Err(.UnavailableEvidence) }
+    }
+    .Ok(move output)
+}

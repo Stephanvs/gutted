@@ -87,7 +87,7 @@ def verify(folder, executable):
     check.assertEqual(phi["inputs"][1]["value"], phi["definition"])
     check.assertEqual(phi["users"].count({"Operand": phi["inputs"][1]}), 1)
 
-    for word, kind, site in [("if", "Branch", "0x1001f4e"), ("return", "Return", None)]:
+    for word, kind, site in [("if", "Branch", "0x1001f4e"), ("return", "Return", "0x1001f6d")]:
         row = re.search(rf"  {word} (v\d+)\b", gcd["text"])
         block, _ = block_of(gcd["text"], row[0])
         check.assertEqual(uses("gcd", row[1])["users"], [{kind: {"block": block, "at": site}}])

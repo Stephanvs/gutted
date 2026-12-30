@@ -1,0 +1,109 @@
+namespace gutted.decompile
+
+priv struct WindowsI386StdcallCall {
+    instruction: u64
+    target: u64
+    bound: BoundSignature
+    frame_from: i64
+}
+
+priv fn windows_i386_stdcall_callee(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    entry: u64, end: u64, target: u64, arguments: u64,
+) -> Option<BoundSignature> {
+    if target >= entry && target < end { return .None }
+    let at = gutted.model.Address.new(target)
+    if !lens.function_at(at) || lens.import_at(at).is_some() || lens.thunk_at(at).is_some() ||
+        never_returns(mut lens, target) { return .None }
+    let (known, strength) = lens.prototype_declaration_at(at)?
+    if !authoritative_declaration(strength) { return .None }
+    let known = resolve_prototype(mut lens, move known, true)
+    if !windows_i386_leaf_signature(known, .Stdcall) || known.parameters.len() != arguments { return .None }
+    let .Ok(bound) = move bind_signature(abi, known, .Callee) else { return .None }
+    let mode: LiftMode = if target < entry {
+        .Decompile(.Some(gutted.model.Extent.new(at, entry - target)?))
+    } else { .Decompile(.None) }
+    if !windows_i386_leaf(mut lens, p, target, mode, bound, .Stdcall) { return .None }
+    .Some(move bound)
+}
+
+/// A wrapper pushes only declared input words or immediates, calls one local leaf,
+/// restores its own frame, and returns the callee's EAX.
+priv fn windows_i386_stdcall_wrapper(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    address: u64, mode: LiftMode, bound: BoundSignature,
+) -> Option<WindowsI386StdcallCall> {
+    if !(mode is .Decompile(_)) || address > std.u32.MAX.to_u64() { return .None }
+    let at = address
+    let frame = WindowsI386Frame.Start
+    let saved = 0u8
+    let arguments = 0u64
+    let call: Option<(u64, u64, i64)> = .None
+    let bytes: [u8; 15] = [0; 15]
+    let instruction = gutted.processors.Instruction.new()
+    let targets: Vec<gutted.pcode.Address> = []
+    for _ in 0u64..16 {
+        if !lens.step() { return .None }
+        let count = fetch_instruction_bytes(mode, mut lens, at, mut bytes)
+        if count == 0 || !(try p.decode(bytes[..count], at, p.default_context(at), mut instruction)).is_ok() { return .None }
+        let width = instruction.length().to_u64()
+        if width == 0 || width > count { return .None }
+        let next = at + width
+        if next - 1 > std.u32.MAX.to_u64() { return .None }
+        let code = bytes[..width]
+        let flow = p.flow(mut instruction, mut targets)
+        if flow.delay_slot != .None || !instruction.changes().is_empty() { return .None }
+
+        if flow.kind == .End {
+            let (site, target, frame_from) = call?
+            let words = bound.arguments.len()
+            let bare = code == b"\xc3" && words == 0
+            let pop = code.len() == 3 && code[0] == 0xc2 && (code[1].to_u64() | code[2].to_u64() << 8) == 4 * words
+            if !(bare || pop) || !(frame is .Frameless | .Restored) || saved != 0 ||
+                flow.next.is_some() || !targets.is_empty() || !immutable_leaf_code(mut lens, address, next - address, 1) ||
+                lens.file_address(gutted.model.Address.new(address)).is_none() ||
+                lens.file_address(gutted.model.Address.new(next - 1)).is_none() { return .None }
+            let callee = windows_i386_stdcall_callee(mut lens, p, abi, address, next, target, arguments)?
+            return .Some(WindowsI386StdcallCall { instruction: site, target, bound: move callee, frame_from })
+        }
+        if flow.next != .Some(next) || next > std.u32.MAX.to_u64() || outside_lifted_function(mode, mut lens, address, next) { return .None }
+
+        let frame_bytes = if frame == .Established { 4u64 } else { 0u64 }
+        let saved_bytes = if saved != 0 { 4u64 } else { 0u64 }
+        if flow.kind == .Call {
+            if call.is_some() || arguments == 0 || !(frame is .Frameless | .Established) ||
+                width != 5 || code[0] != 0xe8 || targets.len() != 1 || targets[0].space != p.code_space() { return .None }
+            // Callee pushes stay below its return address and the outgoing stack words.
+            call = .Some((at, targets[0].offset, -(frame_bytes + saved_bytes + 4 * arguments).to_i64()))
+        } else if flow.kind != .Next || !targets.is_empty() {
+            return .None
+        } else if call.is_some() {
+            if saved != 0 {
+                if code.len() != 1 || code[0] != saved + 8 { return .None }
+                saved = 0
+            } else if frame == .Established && code == b"\x5d" {
+                frame = .Restored
+            } else { return .None }
+        } else if frame == .Start && code == b"\x55" {
+            frame = .Pushed
+        } else if frame == .Pushed {
+            if !(code == b"\x89\xe5" || code == b"\x8b\xec") { return .None }
+            frame = .Established
+        } else if arguments == 0 && saved == 0 && code.len() == 1 && (code[0] is 0x53 | 0x56 | 0x57) {
+            saved = code[0]
+            if frame == .Start { frame = .Frameless }
+        } else {
+            if arguments == 4 { return .None }
+            let immediate = width == 2 && code[0] == 0x6a || width == 5 && code[0] == 0x68
+            if !immediate {
+                if code[0] != 0xff || width < 2 || code[1] & 0x38 != 0x30 { return .None }
+                let esp_base = 4 + frame_bytes + saved_bytes + 4 * arguments
+                let _ = windows_i386_leaf_stack_slot(code[1..], frame == .Established, bound.arguments.len(), .Some(esp_base))?
+            }
+            arguments += 1
+            if frame == .Start { frame = .Frameless }
+        }
+        at = next
+    }
+    .None
+}

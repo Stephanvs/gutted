@@ -1,0 +1,100 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum RedZoneEquality { Guarded, Unguarded, DifferentIndex, Escaped, Observed }
+
+priv const RED_ZONE_EQUALITY_VALUE: u64 = 0xcafe_beef_cab0_5e71
+priv const RED_ZONE_EQUALITY_REPLACEMENT: u64 = 0x1234_5678_aabb_ccdd
+priv const RED_ZONE_EQUALITY_DESTINATION: u64 = 0x8000
+
+priv fn red_zone_equality_bytes(which: RedZoneEquality) -> Vec<u8> {
+    let sib: u8 = if which is .DifferentIndex { 0xc8 } else { 0xf8 }
+    let skip: u8 = if which is .Unguarded { 0 } else { 14 }
+    let code: Vec<u8> = [
+        0x48, 0x89, 0x74, 0x24, 0xd8, // 0x1000: mov [rsp-40], rsi
+        0x4c, 0x8d, 0x44, 0x24, 0xd0, // lea r8, [rsp-48]
+    ]
+    if which is .Escaped { code.append_copy([0x4d, 0x89, 0x01]) } // 0x100a: mov [r9], r8
+    else { code.append_copy([0x90, 0x90, 0x90]) }
+    code.append_copy([
+        0x48, 0x83, 0xff, 2,         // cmp rdi, 2
+        0x75, skip,                 // jne 0x1021, or fall through without a guard
+        0x49, 0x89, 0x14, sib,       // 0x1013: mov [r8+index*8], rdx
+        0x48, 0x8b, 0x44, 0x24, 0xd8, // 0x1017: mov rax, [rsp-40]
+        0x49, 0x33, 0x04, sib,       // 0x101c: xor rax, [r8+index*8]
+        0xc3,                       // ret
+        0x31, 0xc0, 0xc3,           // 0x1021: xor eax, eax; ret
+    ])
+    move code
+}
+
+priv fn red_zone_equality_check(which: RedZoneEquality) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    d.keep_unused_reads = which is .Observed
+    let code = red_zone_equality_bytes(which)
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let program = code_fragment(code.clone(), [
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "index", of: word.clone() },
+            .{ name: "value", of: word.clone() },
+            .{ name: "replacement", of: word.clone() },
+            .{ name: "other_index", of: word.clone() },
+            .{ name: "unused", of: word.clone() },
+            .{ name: "destination", of: .Pointer(.Pointer(word.clone())) },
+        ] } },
+    ])
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+    let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+    assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty() && after.calls.is_empty()
+    assert !after.inputs.any({ input => input is .Stack(_) })
+    let promoted = which is .Guarded
+    assert after.blocks.all({ block => block.effects.is_empty() }) == promoted
+
+    let sp = 0x5000_0008u64
+    for (guard, other) in [(0u64, 1u64), (1, 2), (2, 0), (2, 1), (2, 2), (3, 2)] {
+        let executes = which is .Unguarded || guard == 2
+        let index = if which is .DifferentIndex { other } else { guard }
+        let indexed = sp - 48 + 8 * index
+        let left = if indexed == sp - 40 { RED_ZONE_EQUALITY_REPLACEMENT } else { RED_ZONE_EQUALITY_VALUE }
+        let expected = if executes { left ^ RED_ZONE_EQUALITY_REPLACEMENT } else { 0u64 }
+        let arguments = [guard, RED_ZONE_EQUALITY_VALUE, RED_ZONE_EQUALITY_REPLACEMENT, other, 0, RED_ZONE_EQUALITY_DESTINATION, 0, 0]
+        assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+        assert x64_realigned_stage_run(before, d.convention, sp, arguments) == .Returned(.Some(expected))
+        let inputs = [match input {
+            .StackPointer => sp,
+            .Register(offset) => if d.convention.arguments.find_index({ lane => lane == offset }) is .Some(i) { arguments[i] } else { 0u64 },
+            _ => 0u64,
+        } for input in after.inputs]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 16
+        assert after.run(inputs, mut world, 12) == .Returned(.Some(expected)) && !world.trace_overflow
+        let effects: Vec<(gutted.ir.Op, u64, u64, Option<u64>)> = []
+        if !promoted {
+            effects.push((.Store, sp - 40, RED_ZONE_EQUALITY_VALUE, .Some(0x1000)))
+            if which is .Escaped { effects.push((.Store, RED_ZONE_EQUALITY_DESTINATION, sp - 48, .Some(0x100a))) }
+            if executes {
+                effects.push((.Store, indexed, RED_ZONE_EQUALITY_REPLACEMENT, .Some(0x1013)))
+                effects.push((.Load, sp - 40, left, .Some(0x1017)))
+                effects.push((.Load, indexed, RED_ZONE_EQUALITY_REPLACEMENT, .Some(0x101c)))
+            }
+        }
+        assert [(event.op, event.address, event.value.low, event.instruction) for event in world.trace] == effects
+        if which is .Observed && executes {
+            assert world.trace.any({ event => event.instruction == .Some(0x101c) && event.access == .PreserveRead })
+        }
+    }
+}
+
+test "System V x64 promotes disjoint red-zone slots under an exact index guard" {
+    provide { std.sys.Host } { red_zone_equality_check(.Guarded)? }
+}
+
+test "System V x64 requires a matching guard and private ordinary red-zone accesses" {
+    provide { std.sys.Host } {
+        for which in [RedZoneEquality.Unguarded, .DifferentIndex, .Escaped, .Observed] { red_zone_equality_check(which)? }
+    }
+}

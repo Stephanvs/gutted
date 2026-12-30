@@ -1,0 +1,138 @@
+namespace gutted.decompile
+
+priv const ASSUMED_ENTRY: u64 = 0x1000
+priv const ASSUMED_TARGET: u64 = 0x1040
+priv const ASSUMED_ACTUAL: u64 = 0x7770
+priv const ASSUMED_INPUT: u64 = 0xa5a5_a5a5_8765_4321
+
+@derive(Copy)
+priv enum AssumedCallCase { Forwarded, Immediate, WrongSignature, Memory, Patched }
+
+priv fn assumed_call_fixture(strength: gutted.model.Strength, which: AssumedCallCase = .Forwarded)
+    -> (gutted.model.Program, u64, u64) {
+    // Save the callback in RBX and pass the 32-bit input to the first call.
+    let code: Vec<u8> = [0x53, 0x48, 0x89, 0xfb, 0x48, 0x89, 0xd8]
+    if which is .Immediate { code.append_copy([0xbfu8, 7, 0, 0, 0]) } // mov edi,7
+    else { code.append_copy([0x89u8, 0xf7]) } // mov edi,esi
+    let first = ASSUMED_ENTRY + code.len()
+    // The second call receives the full 64-bit result of the first call.
+    let one: Vec<u8> = [0xff, if which is .Memory { 0x10u8 } else { 0xd0 }, 0x48, 0x89, 0xc7, 0x48, 0x89, 0xd8]
+    code.append_copy(one)
+    let second = ASSUMED_ENTRY + code.len()
+    let tail: Vec<u8> = [0xff, 0xd0, 0x5b, 0xc3]
+    code.append_copy(tail)
+    while code.len() < ASSUMED_TARGET - ASSUMED_ENTRY { code.push(0x90) }
+    code.push(0xc3)
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("typed", strength), ("file", .Loaded), ("person", .Stated)])
+    let entry = at(ASSUMED_ENTRY)
+    let target = at(ASSUMED_TARGET)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_size: size, file_offset: 0, access: .{ execute: true } } },
+        .Function(entry), .Function(target),
+        .Name { at: target, name: .{ text: "worker", role: .Function } },
+        .Prototype { at: entry, prototype: .{ result: .Integer { signed: false, size: 8 },
+            parameters: [.{ name: "callback", of: .Pointer(.Void) }, .{ name: "input", of: .Integer { signed: false, size: 4 } }] } },
+    ])
+    let parameters: Vec<gutted.model.Parameter> = [.{ name: "number", of: .Integer { signed: false, size: 4 } }]
+    if which is .WrongSignature { parameters.push(.{ name: "extra", of: .Integer { signed: false, size: 8 } }) }
+    says(mut program, "typed", 0, [.Prototype { at: target, prototype: .{ result: .Integer { signed: false, size: 8 }, parameters: move parameters } }])
+    if which is .Patched { says(mut program, "person", 0, [.Byte { at: at(first), value: 0xff }]) }
+    (move program, first, second)
+}
+
+priv fn assumed_call_run(f: gutted.ir.Function, abi: Convention) -> (gutted.ir.Outcome, Vec<gutted.ir.Called>) {
+    let inputs = [match input {
+        .StackPointer => 0x8008u64,
+        .Register(offset) if offset == abi.arguments[0] => ASSUMED_ACTUAL,
+        .Register(offset) if offset == abi.arguments[1] => ASSUMED_INPUT,
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(0x8008, 8, 0x3000)
+    let widths: Vec<u8> = [8]
+    world.counted.insert(ASSUMED_ACTUAL, widths)
+    let result = f.run(inputs, mut world, 100)
+    (result, move world.calls)
+}
+
+test "System V indirect target assumption annotates only the chosen call and preserves IR execution" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let (program, first, second) = assumed_call_fixture(.Loaded)
+        let issues: Vec<Trouble> = []
+        let plain = d.at_stage(mut gutted.model.Lens.new(program), ASSUMED_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+        let first_call = unique_indirect_effect(plain, first) ?? fail NotFound {}
+        let second_call = unique_indirect_effect(plain, second) ?? fail NotFound {}
+        assert [plain.width(arg) for arg in plain.args(first_call)] == [8u8, 4]
+        assert [plain.width(arg) for arg in plain.args(second_call)] == [8u8, 8]
+        let baseline = d.pseudocode(mut gutted.model.Lens.new(program), ASSUMED_ENTRY)
+        assert !baseline.text.text.contains("assumed target:")
+        d.assume_indirect_target = .Some(.{ caller: ASSUMED_ENTRY, instruction: first, target: ASSUMED_TARGET })
+        let changed = d.at_stage(mut gutted.model.Lens.new(program), ASSUMED_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+        assert issues.is_empty() && plain.faults().is_empty() && changed.faults().is_empty()
+        assert plain.calls == changed.calls && plain.values == changed.values && plain.inputs == changed.inputs
+        let (before_result, before_calls) = assumed_call_run(plain, d.convention)
+        let (after_result, after_calls) = assumed_call_run(changed, d.convention)
+        assert before_result == after_result && before_calls == after_calls && before_calls.len() == 2
+        assert before_calls.all({ call => call.target == ASSUMED_ACTUAL })
+        assert before_calls[0].arguments == [ASSUMED_INPUT & 0xffff_ffff]
+        assert before_calls[1].arguments == [before_calls[0].answer]
+        let result = d.pseudocode(mut gutted.model.Lens.new(program), ASSUMED_ENTRY)
+        assert !result.troubles.any({ issue => issue.what.contains("assumed indirect target") })
+        assert result.text.text.contains("/* assumed target: 0x1040 */")
+        let annotations = [span for span in result.text.spans if span.ink == .Comment && span.about == .Some(.Prototype(at(ASSUMED_TARGET)))]
+        assert annotations.len() == 1 && annotations[0].at == .Some(at(first)) && annotations[0].at != .Some(at(second))
+        assert program.call_type_at(call_type_key(ASSUMED_ENTRY, first)).is_none()
+    }
+}
+
+test "System V indirect target assumptions refuse mismatched weak patched and memory calls" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        for (strength, which) in [
+            (gutted.model.Strength.Suggested, AssumedCallCase.Forwarded), (.Loaded, .WrongSignature),
+            (.Loaded, .Memory), (.Loaded, .Patched),
+        ] {
+            let (program, first, _) = assumed_call_fixture(strength, which)
+            let revision = program.revision()
+            d.assume_indirect_target = .Some(.{ caller: ASSUMED_ENTRY, instruction: first, target: ASSUMED_TARGET })
+            let output = d.pseudocode(mut gutted.model.Lens.new(program), ASSUMED_ENTRY)
+            assert !output.text.text.contains("assumed target:")
+            assert output.troubles.any({ issue => issue.at == first && issue.what.contains("assumed indirect target could not be validated") })
+            assert program.revision() == revision && program.call_type_at(call_type_key(ASSUMED_ENTRY, first)).is_none()
+        }
+        let (program, first, second) = assumed_call_fixture(.Loaded)
+        for edit in [
+            AssumedIndirectTarget { caller: ASSUMED_ENTRY + 1, instruction: first, target: ASSUMED_TARGET },
+            .{ caller: ASSUMED_ENTRY, instruction: first + 1, target: ASSUMED_TARGET },
+            .{ caller: ASSUMED_ENTRY, instruction: first, target: ASSUMED_TARGET + 1 },
+            .{ caller: ASSUMED_ENTRY, instruction: second, target: ASSUMED_TARGET },
+        ] {
+            d.assume_indirect_target = .Some(edit)
+            let output = d.pseudocode(mut gutted.model.Lens.new(program), ASSUMED_ENTRY)
+            assert !output.text.text.contains("assumed target:")
+            assert output.troubles.any({ issue => issue.what.contains("assumed indirect target could not be validated") })
+        }
+    }
+}
+
+test "System V indirect target assumption refuses a literal with an unproved argument width" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let (program, first, _) = assumed_call_fixture(.Loaded, .Immediate)
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), ASSUMED_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+        let call = unique_indirect_effect(f, first) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.args(call).len() == 2
+        let value = f.arg(call, 1)
+        assert f.constant(value) == .Some(7) && f.width(value) == 8
+        d.assume_indirect_target = .Some(.{ caller: ASSUMED_ENTRY, instruction: first, target: ASSUMED_TARGET })
+        let output = d.pseudocode(mut gutted.model.Lens.new(program), ASSUMED_ENTRY)
+        assert !output.text.text.contains("assumed target:")
+        assert output.troubles.any({ issue => issue.at == first && issue.what.contains("assumed indirect target could not be validated") })
+    }
+}

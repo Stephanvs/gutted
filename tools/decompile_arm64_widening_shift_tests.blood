@@ -1,0 +1,162 @@
+namespace gutted.tools.decompile
+
+priv const AARCH64_WIDENING_SHIFT_AT: u64 = 0x1010
+
+priv fn aarch64_widening_shift_decode(p: gutted.processors.Processor, bytes: [u8]) -> gutted.pcode.Code {
+    let at = AARCH64_WIDENING_SHIFT_AT
+    let instruction = gutted.processors.Instruction.new()
+    assert (try p.decode(bytes, at, p.default_context(at), mut instruction)).is_ok()
+    assert instruction.length() == 4
+    let code = gutted.pcode.Code.new()
+    p.write_pcode(mut instruction, mut code)
+    move code
+}
+
+priv fn aarch64_widening_shift_fixture(opcode: [u8; 4], half: u64) -> gutted.model.Program {
+    let bytes: Vec<u8> = [
+        0x00, 0x00, 0x67, 0x9e, // fmov d0,x0
+        0x20, 0x1c, 0x18, 0x4e, // mov v0.d[1],x1
+        0x41, 0x00, 0x67, 0x9e, // fmov d1,x2
+        0x61, 0x1c, 0x18, 0x4e, // mov v1.d[1],x3
+    ]
+    for byte in opcode { bytes.push(byte) }
+    if half == 0 { bytes.append_copy([0x00, 0x00, 0x66, 0x9e]) } // fmov x0,d0
+    else { bytes.append_copy([0x00, 0x3c, 0x18, 0x4e]) } // mov x0,v0.d[1]
+    bytes.append_copy([0xc0, 0x03, 0x5f, 0xd6]) // ret
+    code_fragment(move bytes, [.Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+        result: .Integer { signed: false, size: 8 },
+        parameters: [.{ name: "word_$i", of: .Integer { signed: false, size: 8 } } for i in 0u64..4],
+    } }])
+}
+
+priv fn aarch64_widening_shift_reference(word: u64, size: u8, shift: u64, half: u64, signed: bool) -> u64 {
+    let bits = 8 * size.to_u64()
+    let lanes = 32 / bits
+    let factor = (1u64 << shift).to_i64()
+    let result = 0u64
+    for i in 0u64..lanes {
+        let value = word >> ((half * lanes + i) * bits)
+        let lane = if signed { gutted.ir.signed(value, size) } else { (value & gutted.ir.mask_of(size)).to_i64() }
+        let product = (lane * factor).to_u64()
+        result |= (product & gutted.ir.mask_of(2 * size)) << (2 * i * bits)
+    }
+    result
+}
+
+priv fn aarch64_widening_shift_inputs(f: gutted.ir.Function, convention: gutted.decompile.Convention, sample: [u64]) -> Vec<u64> {
+    [match input {
+        .Parameter(i) => sample[i],
+        .Register(offset) => if convention.arguments.find_index({ arg => arg == offset }) is .Some(i) && i < sample.len() { sample[i] } else { 0u64 },
+        _ => 0u64,
+    } for input in f.inputs]
+}
+
+test "AArch64 NEON widening left shifts pack both halves from the original selected source" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SHIFT_AT
+        let output = p.register_named("q0") ?? fail NotFound {}
+        for signed in [true, false] {
+            let extension: gutted.pcode.Opcode = if signed { .IntSignExtend } else { .IntZeroExtend }
+            for upper in [false, true] {
+                for size in [1u8, 2, 4] {
+                    let bits = 8 * size.to_u64()
+                    let wide = 2 * size.to_u32()
+                    for (shift, source) in [(0u64, 0u64), (1, 1), (bits - 1, 0)] {
+                        let fourth: u8 = (if upper { 0x4f } else { 0x0f }) | (if signed { 0 } else { 0x20 })
+                        let opcode: [u8; 4] = [(source << 5).to_u8(), 0xa4, (bits + shift).to_u8(), fourth]
+                        let code = aarch64_widening_shift_decode(p, opcode)
+                        let lanes = 64 / bits
+                        let copies = if upper || shift == 0 { 1u64 } else { 0u64 }
+                        assert code.ops[copies].opcode == extension
+                        let register = if upper { "q" } else { "d" }
+                        let src = p.register_named("$register$source") ?? fail NotFound {}
+                        let high = if upper { 1u64 } else { 0u64 }
+                        let selected = gutted.pcode.Varnode { size: 8, offset: src.offset + 8 * high, ..src }
+                        let first_lane = code.inputs(code.ops[copies])[0]
+                        if copies == 1 {
+                            assert code.ops[0].opcode == .Copy && code.inputs(code.ops[0]) == [selected]
+                            assert code.ops[0].output == .Some(.{ size: 8, ..first_lane })
+                        } else { assert first_lane == .{ size: size.to_u32(), ..selected } }
+                        if shift != 0 {
+                            let immediate = code.ops[copies + lanes]
+                            let constant = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: wide, offset: shift }
+                            assert immediate.opcode == .Copy && code.inputs(immediate) == [constant]
+                            assert code.ops[copies + lanes + 1].opcode == .IntLeft
+                        }
+                        let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
+                        for i in 0u64..2 {
+                            let clear = code.ops[code.ops.len() - 2 + i]
+                            let target = gutted.pcode.Varnode { size: 8, offset: output.offset + 16 + 8 * i, ..output }
+                            assert clear.opcode == .Copy && clear.output == .Some(target) && code.inputs(clear) == [zero]
+                        }
+
+                        let repeat = std.u64.MAX / gutted.ir.mask_of(size)
+                        let sign = gutted.ir.sign_of(size)
+                        let samples: [[u64; 4]; 3] = [
+                            [0x8000_ffff_8000_ff7f, 0xff80_0203_0405_7fff, 0x7fff_fffc_0000_0000, 0x0780_ffff_8123_0180],
+                            [repeat * sign, std.u64.MAX, repeat * (sign - 1), std.u64.MAX],
+                            [0, repeat, std.u64.MAX, repeat * sign],
+                        ]
+                        for half in 0u64..2 {
+                            let program = aarch64_widening_shift_fixture(opcode, half)
+                            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                                let troubles: Vec<gutted.decompile.Trouble> = []
+                                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                                assert troubles.is_empty() && f.faults().is_empty() && gutted.decompile.unmodeled_locations(f).is_empty()
+                                if stage == .Lift {
+                                    let (live, _) = f.live_values(f.order())
+                                    assert !live.any({ id => f.op(id) == .And && f.addresses(f.values[id.index].origin).contains(at) })
+                                }
+                                for sample in samples {
+                                    let inputs = aarch64_widening_shift_inputs(f, d.convention, sample)
+                                    let expected = aarch64_widening_shift_reference(sample[2 * source + high], size, shift, half, signed)
+                                    let world = gutted.ir.World.new()
+                                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "AArch64 NEON widening left shifts keep reserved and neighboring encodings separate" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-aarch64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        let at = AARCH64_WIDENING_SHIFT_AT
+        let instruction = gutted.processors.Instruction.new()
+        let reserved: [[u8; 4]; 4] = [
+            [0x20, 0xa4, 0x40, 0x0f], [0x20, 0xa4, 0x40, 0x4f],
+            [0x20, 0xa4, 0x40, 0x2f], [0x20, 0xa4, 0x40, 0x6f],
+        ]
+        for opcode in reserved {
+            assert (try p.decode(opcode, at, p.default_context(at), mut instruction)).is_err()
+        }
+
+        let neighbors: [([u8; 4], u64); 2] = [
+            ([0x20, 0xa4, 0x07, 0x0f], 0xe100_e100_e100_e100), // movi v0.4h,#0xe1,lsl #8
+            ([0x20, 0x38, 0x21, 0x2e], 0x0300_0400_ff00_8000), // shll v0.8h,v1.8b,#8
+        ]
+        for (opcode, expected) in neighbors {
+            let program = aarch64_widening_shift_fixture(opcode, 0)
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let f = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            let inputs = aarch64_widening_shift_inputs(f, d.convention, [0u64, 0, 0xffff_ffff_0304_ff80, 0])
+            let world = gutted.ir.World.new()
+            assert troubles.is_empty() && f.faults().is_empty() && f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+        }
+
+        let saturating: [u8; 4] = [0x20, 0x64, 0x0f, 0x2f] // sqshlu v0.8b,v1.8b,#7
+        let program = aarch64_widening_shift_fixture(saturating, 0)
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let found = d.unmodeled(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+        assert found.contains(gutted.ir.UnmodeledLocation { at, kind: .Named("NEON_sqshlu") })
+    }
+}

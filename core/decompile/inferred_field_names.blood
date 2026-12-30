@@ -1,17 +1,19 @@
 namespace gutted.decompile
 
 @derive(Copy)
-priv struct InferredFieldStore {
+priv struct InferredFieldAccess {
     effect: gutted.ir.ValueId
     receiver: gutted.ir.ValueId
-    total: u64
+    reads: u64
+    writes: u64
 }
 
 priv struct FieldNameClue {
-    variable: VariableId
+    variable: Option<VariableId> = .None
     name: str
     seen: u64 = 1
     total: u64
+    writes: u64 = 0
 }
 
 priv fn inferred_field_slot(tree: Tree, records: [Record], id: ExpressionId) -> Option<(u32, u64)> {
@@ -28,28 +30,30 @@ priv fn inferred_field_slot(tree: Tree, records: [Record], id: ExpressionId) -> 
     .Some((index, offset))
 }
 
-/// Remember the particular store and how many writes typing observed at its offset.
-/// A later synthetic, hidden, or volatile write cannot silently corroborate a clue.
-priv fn remember_inferred_field_store(
+/// Count accesses in typing so a synthetic, hidden, or volatile access
+/// cannot silently corroborate a naming clue.
+priv fn remember_inferred_field_access(
     mut tree: Tree, typing: Typing, place: ExpressionId, receiver: gutted.ir.ValueId, effect: gutted.ir.ValueId,
+    access: Access,
 ) {
     if tree.source_tracking.is_none() { return }
     let (record, offset) = inferred_field_slot(tree, typing.records, place) ?? return
     let facts = typing.facts[typing.find(receiver)]
     if facts.record != .Some(record) || facts.accesses.len() > 256 { return }
     let width = tree.type_of(place).size()
-    let total: u64 = 0
+    let reads: u64 = 0
+    let writes: u64 = 0
     let found = false
     for use in facts.accesses {
-        if use.is_load || use.offset < 0 || use.offset.to_u64() != offset { continue }
+        if access is .Write && use.is_load || use.offset < 0 || use.offset.to_u64() != offset { continue }
         if use.indexing != .Direct || use.size != width { return }
         found = found || use.effect == effect
-        total += 1
+        if use.is_load { reads += 1 } else { writes += 1 }
     }
     if !found { return }
     let .Some(tracking) = std.mem.replace(mut tree.source_tracking, .None) else { return }
-    if tracking.inferred_field_stores.len() < MOST_SOURCE_MARKS {
-        tracking.inferred_field_stores.insert(place.index, .{ effect, receiver, total })
+    if tracking.inferred_field_accesses.len() < MOST_SOURCE_MARKS {
+        tracking.inferred_field_accesses.insert(place.index, .{ effect, receiver, reads, writes })
     }
     tree.source_tracking = .Some(move tracking)
 }
@@ -88,20 +92,24 @@ priv fn field_name_spelling(
             || model_type(parameter.of, 0).ok() != .Some(declaration.of) { return .None }
         parameter.name.clone()
     }
-    if spelling != declaration.name || !descriptive_argument_name(spelling)
-        || spelling.starts_with("field_") || spelling.starts_with("gap_") { return .None }
+    if spelling != declaration.name || !descriptive_field_name(spelling) { return .None }
+    .Some(move spelling)
+}
+
+priv fn descriptive_field_name(spelling: str) -> bool {
+    if !descriptive_argument_name(spelling) || spelling.starts_with("field_") || spelling.starts_with("gap_") { return false }
     for prefix in ["local", "value", "temp", "tmp", "var"] {
         if !spelling.starts_with(prefix) { continue }
         let suffix = spelling[prefix.len()..]
         if suffix.is_empty() || decimal_name_suffix(suffix) ||
-            suffix.starts_with("_") && decimal_name_suffix(suffix[1..]) { return .None }
+            suffix.starts_with("_") && decimal_name_suffix(suffix[1..]) { return false }
     }
-    .Some(move spelling)
+    true
 }
 
-priv fn inferred_field_clue(
+priv fn inferred_field_store_clue(
     mut lens: gutted.model.Lens, tree: Tree, f: gutted.ir.Function, prototype: Option<gutted.model.Prototype>,
-    to: ExpressionId, value: ExpressionId, store: InferredFieldStore,
+    to: ExpressionId, value: ExpressionId, store: InferredFieldAccess,
 ) -> Option<FieldNameClue> {
     let .Field { base, .. } = tree.expressions[to.index].form else { return .None }
     let .Variable(receiver) = tree.expressions[base.index].form else { return .None }
@@ -115,12 +123,76 @@ priv fn inferred_field_clue(
     if f.width(rhs) != of.size() || expression_source(tree, value) != .Some(.{ value: rhs, role: .Read })
         || !independent_field_value(f, rhs, store.receiver) { return .None }
     let name = field_name_spelling(mut lens, tree, prototype, variable, rhs, f)?
-    .Some(.{ variable, name: move name, total: store.total })
+    .Some(.{ variable: .Some(variable), name: move name, total: store.writes })
+}
+
+priv fn merge_field_clue(mut clues: Map<(u32, u64), Option<FieldNameClue>>, key: (u32, u64), move clue: Option<FieldNameClue>) {
+    if clues.get_view(key) is .Some(.Some(prior)) {
+        if clue is .Some(next) && next.variable == prior.variable && next.name == prior.name &&
+            next.total == prior.total && next.writes == prior.writes {
+            let merged = FieldNameClue { name: prior.name.clone(), seen: prior.seen + 1, ..next }
+            clues.insert(key, .Some(move merged))
+        } else { clues.insert(key, .None) }
+    } else if !clues.contains(key) { clues.insert(key, move clue) }
+}
+
+priv fn field_call_signature(mut lens: gutted.model.Lens, target: u64) -> Option<gutted.model.Prototype> {
+    let (_, raw, strength) = raw_prototype_source(mut lens, gutted.model.Address.new(target))?
+    if !authoritative_declaration(strength) { return .None }
+    let known = resolve_prototype(mut lens, move raw, true)
+    if prototype_problem(known).is_some() { return .None }
+    .Some(move known)
+}
+
+priv fn collect_field_load_clues(
+    mut lens: gutted.model.Lens, tree: Tree, f: gutted.ir.Function, syntax: LiveSyntax,
+    accesses: Map<u32, InferredFieldAccess>, mut clues: Map<(u32, u64), Option<FieldNameClue>>,
+) -> bool {
+    let signatures: Map<u64, Option<gutted.model.Prototype>> = Map.new()
+    let effects: Set<gutted.ir.ValueId> = Set.new()
+    for id in syntax.expressions {
+        let .Call { at: .Some(target), arguments, .. } = tree.expressions[id.index].form else { continue }
+        let call_source = expression_source(tree, id) ?? continue
+        let call = call_source.value
+        if call_source.role != .Call || syntax.references[id.index] != 1 ||
+            tree.call_types.contains(id.index) || f.op(call) != .Call { continue }
+        let site = f.calls[f.values[call.index].number]
+        if site.target != .Some(target) || site.overridden || site.is_jump || site.forced_parameter.is_some() ||
+            f.args(call).len() != arguments.len() { continue }
+        for i in 0..std.num.min(arguments.len(), MOST_PARAMETERS) {
+            let argument = arguments[i]
+            let load = accesses.lookup(argument.index) ?? continue
+            let key = inferred_field_slot(tree, tree.records, argument) ?? continue
+            let .Field { base, .. } = tree.expressions[argument.index].form else { continue }
+            let value = f.values[load.effect.index]
+            let of = tree.type_of(argument)
+            if !(tree.expressions[base.index].form is .Variable(_)) || syntax.references[argument.index] != 1 ||
+                value.op != .Load || value.access != .Ordinary || value.width != of.size() ||
+                load.effect != f.arg(call, i.to_u32()) || site.is_double_argument(i) ||
+                tree.expressions[argument.index].origin != value.effect_origin ||
+                f.first_address(value.effect_origin).is_none() { continue }
+            if !signatures.contains(target) {
+                if signatures.len() >= MOST_NAMING_CALLEES || lens.is_exhausted() { return false }
+                signatures.insert(target, field_call_signature(mut lens, target))
+            }
+            let .Some(.Some(signature)) = signatures.get_view(target) else { continue }
+            let fixed = signature.parameters.len()
+            if arguments.len() < fixed || !signature.variadic && arguments.len() != fixed || i >= fixed { continue }
+            let parameter = signature.parameters[i]
+            if !(parameter.of is .Integer { .. } | .Character(1) | .Float(4 | 8)) ||
+                model_type(parameter.of, 0).ok() != .Some(of) || !descriptive_field_name(parameter.name) { continue }
+            let clue: Option<FieldNameClue> = if effects.insert(load.effect) {
+                .Some(FieldNameClue { name: parameter.name.clone(), total: load.reads, writes: load.writes })
+            } else { .None }
+            merge_field_clue(mut clues, key, move clue)
+        }
+    }
+    !lens.is_exhausted()
 }
 
 priv fn suggest_inferred_field_names(mut lens: gutted.model.Lens, mut tree: Tree, f: gutted.ir.Function) {
     let .Some(tracking) = tree.source_tracking else { return }
-    if tracking.inferred_field_stores.is_empty() || lens.is_exhausted() { return }
+    if tracking.inferred_field_accesses.is_empty() || lens.is_exhausted() { return }
     let syntax = live_syntax(tree) ?? return
     let prototype: Option<gutted.model.Prototype> =
         if raw_prototype_source(mut lens, gutted.model.Address.new(f.address)) is .Some((_, raw, strength))
@@ -133,17 +205,25 @@ priv fn suggest_inferred_field_names(mut lens: gutted.model.Lens, mut tree: Tree
         let .Assign { to, value } = tree.statements[id.index] else { continue }
         let key = inferred_field_slot(tree, tree.records, to) ?? continue
         if clues.get_view(key) is .Some(.None) { continue }
-        let clue: Option<FieldNameClue> = if tracking.inferred_field_stores.lookup(to.index) is .Some(store)
+        let clue: Option<FieldNameClue> = if tracking.inferred_field_accesses.lookup(to.index) is .Some(store)
             && !hidden_source(tree, id) && effects.insert(store.effect) {
-            inferred_field_clue(mut lens, tree, f, prototype, to, value, store)
+            inferred_field_store_clue(mut lens, tree, f, prototype, to, value, store)
         } else { .None }
         if lens.is_exhausted() { return }
-        if clues.get_view(key) is .Some(.Some(prior)) {
-            if clue is .Some(next) && next.variable == prior.variable && next.name == prior.name && next.total == prior.total {
-                let merged = FieldNameClue { name: prior.name.clone(), seen: prior.seen + 1, ..next }
-                clues.insert(key, .Some(move merged))
-            } else { clues.insert(key, .None) }
-        } else { clues.insert(key, move clue) }
+        merge_field_clue(mut clues, key, move clue)
+    }
+
+    let reads: Map<(u32, u64), Option<FieldNameClue>> = Map.new()
+    if !collect_field_load_clues(mut lens, tree, f, syntax, tracking.inferred_field_accesses, mut reads) { return }
+    for key in reads.keys_view() {
+        if reads.get_view(key) is .Some(.Some(read)) {
+            if clues.get_view(key) is .Some(.Some(write)) && read.name == write.name && read.writes == write.total { continue }
+            if !clues.contains(key) && read.writes == 0 {
+                clues.insert(key, .Some(FieldNameClue { name: read.name.clone(), seen: read.seen, total: read.total }))
+                continue
+            }
+        }
+        clues.insert(key, .None)
     }
 
     let names: Set<(u32, str)> = Set.new()

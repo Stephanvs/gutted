@@ -1,0 +1,174 @@
+namespace gutted.decompile
+
+priv const POINTER_CAST_ENTRY: u64 = 0x1000
+priv const POINTER_CAST_USE: u64 = 0x1004
+
+priv fn pointer_cast_signed() -> gutted.model.Type { .Pointer(.Integer { size: 4, signed: true }) }
+
+priv fn pointer_cast_unsigned_type() -> CType { CType.integer(4, false).pointer() }
+
+priv fn pointer_cast_fixture(
+    of: CType = pointer_cast_unsigned_type(), sink: CType = ANY_POINTER,
+    move records: Vec<Record> = [], shared: bool = false,
+) -> (Tree, gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(POINTER_CAST_ENTRY)
+    let input = f.input(.Parameter(0), of.size())
+    f.blocks.push(.{ end: .Return { value: .Some(input) } })
+    let local = gutted.model.Local {
+        function: at(POINTER_CAST_ENTRY), set_at: at(POINTER_CAST_ENTRY),
+        storage: .{ at: gutted.model.Space.of("parameter").at(0), size: of.size().to_u32() },
+    }
+    let tree = Tree {
+        name: "pick", result: sink, records: move records, source_tracking: .Some(SourceTracking {}),
+        variables: [.{ name: "sample", of, about: .Some(.LocalName(local)) }, .{ name: "copy", of: sink }],
+        parameters: [.{ index: 0 }],
+    }
+    let repeated = express_source(mut tree, .Variable(.{ index: 0 }), of, f.one_origin(POINTER_CAST_ENTRY), .{ value: input, role: .Read })
+    let selected = if shared { repeated } else {
+        express_source(mut tree, .Variable(.{ index: 0 }), of, f.one_origin(POINTER_CAST_USE), .{ value: input, role: .Read })
+    }
+    tree.body.push(tree.state(.Declare { variable: .{ index: 1 }, value: .Some(repeated) }))
+    tree.body.push(tree.state(.Return(.Some(selected))))
+    (move tree, move f, input)
+}
+
+priv fn pointer_cast_token(render: SourceRender, address: u64) -> Option<gutted.model.Span> {
+    let text = render.text()
+    let found = text.spans.find_index({ span => span.at == .Some(at(address)) && span.ink == .Name &&
+        text.text[span.from..span.to] == "sample" })?
+    .Some(text.spans[found])
+}
+
+test "source pointer cast changes one read and preserves links execution and exact undo" {
+    let (tree, source, input) = pointer_cast_fixture()
+    let values = source.values.clone()
+    let blocks = source.blocks.clone()
+    let render = source_fixture_view(move tree, move source, .{ hide_casts: true }) ?? fail NotFound {}
+    let plain = render.text().to_owned()
+    let old_id = render.id()
+    let capture = render.capture_id()
+    let earlier = pointer_cast_token(render, POINTER_CAST_ENTRY) ?? fail NotFound {}
+    let selected = pointer_cast_token(render, POINTER_CAST_USE) ?? fail NotFound {}
+    let choice = render.select_pointer_cast(selected.from) ?? fail NotFound {}
+    assert render.set_pointer_cast(choice, .None) == .Ok(false)
+    assert render.set_pointer_cast(choice, .Some(pointer_cast_signed())) == .Ok(true)
+    assert render.capture_id() == capture && render.id() != old_id
+    assert render.set_pointer_cast(choice, .None) == .Err(.OtherRender)
+    assert render.text().text.contains("void *copy = sample;")
+    assert render.text().text.contains("return ((int *)sample);")
+    assert render.text().text.count("((int *)sample)") == 1
+    assert pointer_cast_token(render, POINTER_CAST_ENTRY) == .Some(earlier)
+    let changed = pointer_cast_token(render, POINTER_CAST_USE) ?? fail NotFound {}
+    assert changed.about == selected.about && changed.at == selected.at
+    let read = render.select(changed.from) ?? fail NotFound {}
+    assert read.source() == SourceValue { value: input, role: .Read }
+    let slice = render.slice(read, false, 1)? ?? fail NotFound {}
+    assert slice.graph.nodes == [(input, 0u32)]
+    assert render.f.values == values && render.f.blocks == blocks
+    let world = gutted.ir.World.new()
+    for bits in [0u64, 0x4000, 0xFFFF_FFFF_FFFF_FFFCu64] {
+        assert render.f.run([bits], mut world, 1) == .Returned(.Some(bits))
+    }
+    let current = render.select_pointer_cast(changed.from) ?? fail NotFound {}
+    assert render.set_pointer_cast(current, .Some(pointer_cast_signed())) == .Ok(false)
+    assert render.set_pointer_cast(current, .None) == .Ok(true) && render.text() == plain
+}
+
+test "source pointer cast retains a unique record link and refuses clashing declarations" {
+    let tag = gutted.model.TypeId.of("Packet")
+    let record = Record { name: "Packet", size: 4, fields: [(0, CType.integer(4, true))], declaration: .Some(tag) }
+    for ambiguous in [false, true] {
+        let records: Vec<Record> = [record.clone()]
+        if ambiguous { records.push(Record { name: "Other", size: 4, fields: [(0, CType.integer(4, true))], declaration: .Some(tag) }) }
+        let (tree, source, _) = pointer_cast_fixture(CType { base: .Record(0) }.pointer(), ANY_POINTER.qualified(true), move records)
+        let render = source_fixture_view(move tree, move source) ?? fail NotFound {}
+        let plain = render.text().to_owned()
+        let field = pointer_cast_token(render, POINTER_CAST_USE) ?? fail NotFound {}
+        let selected = render.select_pointer_cast(field.from) ?? fail NotFound {}
+        let result = render.set_pointer_cast(selected, .Some(.Pointer(.Const(.Named(tag)))))
+        if ambiguous {
+            assert result == .Err(.InvalidPointer) && render.text() == plain
+        } else {
+            assert result == .Ok(true) && render.text().text.contains("return ((const struct Packet *)sample);")
+            let name = pointer_cast_token(render, POINTER_CAST_USE) ?? fail NotFound {}
+            let text = render.text()
+            assert text.spans.any({ span => span.to < name.from && text.text[span.to..name.from] == " *)" &&
+                span.ink == .Type && span.about == .Some(.Type(tag)) && text.text[span.from..span.to] == "Packet" })
+        }
+    }
+}
+
+test "source pointer cast rejects shared expressions illegal types qualifiers and failed reprints" {
+    let base = CType.integer(4, false).pointer()
+    for (of, sink, shared, requested, error) in [
+        (base, ANY_POINTER, true, pointer_cast_signed(), SourcePointerCastError.SharedExpression),
+        (base, ANY_POINTER, false, .Integer { size: 8, signed: false }, .InvalidPointer),
+        (base, ANY_POINTER, false, .Const(pointer_cast_signed()), .InvalidPointer),
+        (base, ANY_POINTER, false, .Pointer(.Pointer(.Void)), .InvalidPointer),
+        (base, ANY_POINTER, false, .Pointer(.Integer { size: 8, signed: false }), .IncompatiblePointer),
+        (base.qualified(true), ANY_POINTER.qualified(true), false, pointer_cast_signed(), .IncompatiblePointer),
+        (base, base, false, pointer_cast_signed(), .IncompatiblePointer),
+    ] {
+        let (tree, source, _) = pointer_cast_fixture(of, sink, [], shared)
+        let render = source_fixture_view(move tree, move source) ?? fail NotFound {}
+        let before = render.text().to_owned()
+        let revision = render.id()
+        let address = if shared { POINTER_CAST_ENTRY } else { POINTER_CAST_USE }
+        let token = pointer_cast_token(render, address) ?? fail NotFound {}
+        let choice = render.select_pointer_cast(token.from) ?? fail NotFound {}
+        assert render.set_pointer_cast(choice, .Some(requested.clone())) == .Err(error)
+        assert render.id() == revision && render.text() == before
+    }
+
+    let (tree, source, _) = pointer_cast_fixture()
+    let limit = tree.write_c(source).text.len()
+    let render = source_fixture_capture(move tree, move source, Map.new(), .{}, .Some(limit)) ?? fail NotFound {}
+    let before = render.text().to_owned()
+    let revision = render.id()
+    let token = pointer_cast_token(render, POINTER_CAST_USE) ?? fail NotFound {}
+    let choice = render.select_pointer_cast(token.from) ?? fail NotFound {}
+    assert render.set_pointer_cast(choice, .Some(pointer_cast_signed())) == .Err(.RenderLimit)
+    assert render.id() == revision && render.text() == before && render.presentation.tree.source_pointer_casts.is_empty()
+}
+
+test "source pointer cast can edit a pointer input in a production capture" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let code: Vec<u8> = [0x48, 0x89, 0xf8, 0xc3]
+        let size = code.len()
+        let program = gutted.model.Program.new(move code, [("person", .Stated), ("file", .Loaded)])
+        let entry = at(POINTER_CAST_ENTRY)
+        says(mut program, "file", 0, [
+            .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(entry),
+        ])
+        says(mut program, "person", 0, [.Prototype { at: entry, prototype: .{ result: .Pointer(.Void), parameters: [
+            .{ name: "sample", of: .Pointer(.Integer { size: 4, signed: false }) },
+        ] } }])
+        let (render, _) = d.source_render(mut gutted.model.Lens.new(program), POINTER_CAST_ENTRY).ok() ?? fail NotFound {}
+        let token = source_find_token(render.text(), "sample", .Name, 1) ?? fail NotFound {}
+        let selected = render.select_pointer_cast(token.from) ?? fail NotFound {}
+        assert render.set_pointer_cast(selected, .Some(pointer_cast_signed())) == .Ok(true)
+        assert render.text().text.contains("return ((int *)sample);")
+    }
+}
+
+test "source pointer cast refuses to reinterpret a dereference" {
+    let (tree, source, input) = pointer_cast_fixture()
+    let statement = tree.body[tree.body.len() - 1]
+    let .Return(.Some(pointer)) = tree.statements[statement.index] else { fail NotFound {} }
+    let origin = source.one_origin(POINTER_CAST_USE + 1)
+    let load = source.push(.Load, 4, [input], 0, origin)
+    source.blocks[0].effects.push(load)
+    source.blocks[0].end = .Return { value: .Some(load) }
+    tree.result = CType.integer(4, false)
+    let value = tree.express(.Follow(pointer), tree.result, origin)
+    tree.statements[statement.index] = .Return(.Some(value))
+    let render = source_fixture_view(move tree, move source) ?? fail NotFound {}
+    let token = pointer_cast_token(render, POINTER_CAST_USE) ?? fail NotFound {}
+    let selected = render.select_pointer_cast(token.from) ?? fail NotFound {}
+    let before = render.text().to_owned()
+    assert render.set_pointer_cast(selected, .Some(pointer_cast_signed())) == .Err(.UnavailableExpression)
+    assert render.text() == before
+}

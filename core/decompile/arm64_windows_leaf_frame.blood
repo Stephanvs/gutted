@@ -1,0 +1,116 @@
+namespace gutted.decompile
+
+/// Record evidence only for the tentative outgoing-argument proof. The
+/// published lift still retains the intervening call and its effects.
+priv fn windows_arm64_leaf_frames(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, offsets: [StackAddress],
+) -> Option<gutted.ir.Function> {
+    if l.f.calls.len() < 2 || l.f.calls.len() > 16 || !l.f.unmodeled.is_empty() ||
+        !lens.begin_best_effort(16_384, 4_096) { return .None }
+    let frames: Vec<(u64, i64)> = []
+    let abi = l.convention
+    let caller = gutted.model.Address.new(l.f.address)
+    for i in 0..l.f.calls.len() {
+        if !lens.step() { break }
+        let site = l.f.calls[i]
+        let target = site.target ?? continue
+        if site.is_jump || site.overridden || target == l.f.address { continue }
+        let stack = l.call_stacks.lookup(i) ?? continue
+        let .At(base) = offsets[l.f.settled(stack).index] else { continue }
+        if base >= 0 || base % 16 != 0 { continue }
+        let at = gutted.model.Address.new(site.instruction)
+        if at.offset() > std.u64.MAX - 4 || at.offset() % 4 != 0 ||
+            !arm64_unused_context(mut lens, p, at.offset()) ||
+            !unused_leaf_executable(mut lens, p, at, 4, caller, true) { continue }
+        let word = unused_leaf_word(mut lens, at) ?? continue
+        let displacement = (word << 6).to_i32().to_i64() >> 4
+        if word & 0xfc00_0000 != 0x9400_0000 || at.offset().wrapping_add(displacement.to_u64()) != target { continue }
+        if windows_arm64_register_leaf(mut lens, p, abi, target) { frames.push((i, base)) }
+    }
+    if !lens.end_best_effort() || frames.is_empty() { return .None }
+    let proof = l.f.clone()
+    for (i, base) in frames { proof.calls[i].preserved_frame_from = .Some(base) }
+    .Some(move proof)
+}
+
+priv fn windows_arm64_register_leaf(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, target: u64,
+) -> bool {
+    let entry = gutted.model.Address.new(target)
+    if target % 4 != 0 || !lens.given_function_at(entry) || lens.import_at(entry).is_some() ||
+        lens.thunk_at(entry).is_some() || lens.returns_at(entry) == .Some(false) { return false }
+    if lens.name_declaration_at(entry) is .Some((name, _)) && name.role is .Import | .Export { return false }
+    let (raw, strength) = lens.prototype_declaration_at(entry) ?? return false
+    if !authoritative_declaration(strength) || raw.variadic { return false }
+    let known = resolve_prototype(mut lens, move raw, true)
+    let bound = bind_signature(abi, known, .Callee).ok() ?? return false
+    if uses_stack_arguments(bound) { return false }
+
+    // Include volatile integer temporaries used by leaf arithmetic.
+    let registers = abi.arguments.clone()
+    for i in 9u64..18 {
+        let offset = 0x4000 + i * 8
+        if !register_is(p, abi.registers, "x$i", offset) ||
+            !register_is(p, abi.registers, "w$i", offset, 4) { return false }
+        registers.push(offset)
+    }
+
+    let listing = list_code(mut lens, p, target, Map.new(), Map.new(), .Discover(12))
+    if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.is_empty() { return false }
+    let next = target
+    let spaces = p.spaces()
+    let link = p.register_named("x30") ?? return false
+    let pc = p.register_named("pc") ?? return false
+    // ADD and SUB compute decoder scratch flags even when they leave NZCV unchanged.
+    let carry = p.register_named("tmpCY") ?? return false
+    let overflow = p.register_named("tmpOV") ?? return false
+    let negative = p.register_named("tmpNG") ?? return false
+    let zero = p.register_named("tmpZR") ?? return false
+    let scratch = [carry, overflow, negative, zero]
+    for i in 0..scratch.len() {
+        let flag = scratch[i]
+        if flag.space != abi.registers || flag.size != 1 || flag.offset != 0x105 + i { return false }
+    }
+    for i in 0..listing.instructions.len() {
+        let ins = listing.instructions[i]
+        if !lens.step() || !ins.decoded || ins.address != next || ins.length != 4 || next > std.u64.MAX - 4 ||
+            !arm64_unused_context(mut lens, p, next) { return false }
+        let word = unused_leaf_word(mut lens, gutted.model.Address.new(next)) ?? return false
+        next += 4
+        if i + 1 == listing.instructions.len() {
+            if word != 0xd65f_03c0 || ins.next.is_some() || ins.end - ins.first != 2 { return false }
+            let copy = listing.code.ops[ins.first]
+            let ret = listing.code.ops[ins.first + 1]
+            if copy.opcode != .Copy || copy.output != .Some(pc) || listing.code.inputs(copy) != [link] ||
+                ret.opcode != .Return || ret.output.is_some() || listing.code.inputs(ret) != [pc] { return false }
+            continue
+        }
+        if ins.next != .Some(next) || ins.first >= ins.end { return false }
+        for j in ins.first..ins.end {
+            let op = listing.code.ops[j]
+            let output = op.output ?? return false
+            let safe_output = match op.opcode {
+                .IntCarry | .IntLessEqual => output == carry,
+                .IntSignedCarry | .IntSignedBorrow => output == overflow,
+                .IntSignedLess => output == negative,
+                .IntEqual => output == zero || output == carry,
+                .Copy | .IntAdd | .IntSub | .IntAnd | .IntOr | .IntXor | .IntZeroExtend | .IntSignExtend |
+                    .IntLeft | .SubPiece => windows_arm64_leaf_operand(spaces, abi, registers, output),
+                _ => false,
+            }
+            if !safe_output || output.space == gutted.pcode.CONSTANT ||
+                !listing.code.inputs(op).all({ input => windows_arm64_leaf_operand(spaces, abi, registers, input) }) { return false }
+        }
+    }
+    unused_leaf_executable(mut lens, p, entry, next - target, entry, true)
+}
+
+priv fn windows_arm64_leaf_operand(
+    spaces: [gutted.pcode.Space], abi: Convention, registers: [u64], value: gutted.pcode.Varnode,
+) -> bool {
+    if !unused_leaf_varnode(spaces, abi, value) { return false }
+    if value.space == abi.registers {
+        return registers.any({ offset => value.offset >= offset && value.offset - offset + value.size.to_u64() <= 8 })
+    }
+    true
+}
