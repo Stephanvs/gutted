@@ -112,6 +112,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | **Change what is known** | | |
 | `bookmark PLACE TEXT [ALSO...] [--group NAME] [--kind KIND]` | Mark places as note, info, analysis or error | [search](search/README.md#bookmark-a-place) |
 | `remove bookmark PLACE [ALSO...]` | Remove the selected bookmarks in a single undoable change | [search](search/README.md#bookmark-a-place) |
+| `quick-rename FUNCTION VARIABLE [--apply] [--expect NAME]` | [Preview a suggested name](decompiler/README.md#review-a-suggested-name) or accept it in one undoable edit | [decompiler](decompiler/README.md) |
 | `rename-local FUNCTION VARIABLE NAME` | Rename a parameter or local variable using its current spelling in the pseudocode | [decompiler](decompiler/README.md) |
 | `comment PLACE TEXT [--position KIND] [--append]` | Set a function header or annotate an item before, beside or after it | [comments](disassembly/README.md#annotate-a-program) |
 | `list comments`, `comment-history PLACE` | Read the current notes or inspect past edits to a place | [comments](disassembly/README.md#annotate-a-program) |
@@ -277,12 +278,13 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `--string-limit N` | [Limit displayed strings](decompiler/README.md#format-pseudocode) to 1–4,096 Unicode characters in `decompile` and `export html`. The syntax tree retains the full text. |
 | `--keep-unused-reads` | [Keep discarded data reads](decompiler/README.md#keep-memory-reads-visible) in decompiled C, IR inspection and C, HTML or IR exports. |
 | `--keep-unused-divisions` | [Keep discarded x86 divisions that could divide by zero](decompiler/README.md#keep-divisions-that-could-fault) in the same source and IR views. |
+| `local-refs FUNCTION VARIABLE [--limit N]` | [List reads, writes and addresses](decompiler/README.md#follow-a-local-through-a-function) of one local with line numbers, source ranges and instruction links. |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
 | `ir FUNCTION --detail --value-numbers` | Inspect widths, origins, inputs, users and shared values in the [IR listing](decompiler/README.md#choose-an-ir-stage). |
 | `ir-comment FUNCTION` | [Read or edit notes](decompiler/README.md#save-a-comment-on-an-ir-operation) on the operations of one IR stage. |
 | `ir-types FUNCTION [VALUE]` | [Inspect a recovered type](decompiler/README.md#trace-recovered-types-across-functions) and the evidence behind it. |
 | `ir-type-users PLACE`, `ir-type-users --record NAME` | Find functions that depend on a declaration, call, instruction or stored record. |
-| `ir-structure FUNCTION [--step N]` | [Replay the grouping of blocks](decompiler/README.md#replay-control-flow-structuring) into branches, switches and loops. |
+| `ir-structure FUNCTION [--step N] [--format FORMAT]` | [Replay the grouping of blocks](decompiler/README.md#replay-control-flow-structuring) into branches, switches and loops or save a graph at any recorded step. |
 | `ir-uses FUNCTION VALUE` | [Follow a live value](decompiler/README.md#follow-an-ir-value) to its definition, ordered inputs and direct users |
 | `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Use the same `--stage` on all three commands. |
 | `discovery` | Review [accepted and rejected function entries](analysis/README.md#review-function-entry-decisions) from the leftover code pass |

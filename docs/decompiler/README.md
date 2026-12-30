@@ -794,6 +794,35 @@ In `gcd`, block 4 takes inputs from blocks 1 and 3. Its branch at `0x1001f4e` te
 
 In JSON, `IrBlock.page` gives the predecessors, operations with their direct inputs and `live` flags, terminator, successors and warnings. In `days_in_month`, `terminator.Switch` at `0x1001d81` uses `v148` to select one of twelve cases. The default destination is block 19. The case list preserves every mapping, while `successors` lists each destination once. Inspection is limited to 10,000 items and 2 MiB per block.
 
+## Follow a local through a function
+
+Use the current spelling from `gut decompile`. On the Linux x86-64 `control_flow-O0` sample, try these commands in the same project.
+
+```sh
+gut local-refs gcd b
+gut --json local-refs gcd next
+gut local-refs gcd b --limit 2
+```
+
+The first command finds three reads and a write of `b`, which enters in ESI. The second follows `next` from the remainder on line 3 to `b = next` on line 5. The decompiler introduced this temporary to preserve the old value during the loop update. Its later read has no separate machine instruction.
+
+Each row in `LocalRefs.page.occurrences` includes the source line, a one-based line number and the half-open UTF-8 byte range `[from, to)` of the name in the whole function. Subtract `line_start` to locate the name in the snippet. An update can have a read and a write on the same token. `address_taken` records a use of the local's address. `incomplete` indicates that some uses lack a reliable classification. `truncated` indicates that the occurrence limit or the 2 MiB response limit stopped the listing. Choose 1 to 4,096 occurrences with `--limit`.
+
+## Review a suggested name
+
+A trusted declaration can supply a name for the variable passed to a function. In a fresh copy of the same sample project, give the argument of `puts` a name.
+
+```sh
+gut retype puts 'int puts(const char *message)'
+gut quick-rename copy_twice v2
+gut quick-rename copy_twice v2 --apply --expect message
+gut local-refs copy_twice message
+gut undo
+gut redo
+```
+
+The preview shows `v2 -> message`. The edit keeps the identity of the local and updates every use, including `puts(message)`. With `--expect`, a different suggestion leaves the project unchanged. A missing suggestion appears as `null` in `QuickRename.proposal.suggested`. Recovery warnings prevent a checked rename. Use `rename-local` to supply a spelling yourself.
+
 ## Replay control flow structuring
 
 Use `ir-structure` to see how the decompiler groups blocks into the C function. Step zero shows the original graph for this pass. Each later step shows one placement decision, the region heads it absorbed and the remaining graph. A decision can change the shape of the C without reducing the number of blocks.
@@ -807,6 +836,16 @@ gut ir-structure gcd --work-limit 0
 ```
 
 In the Linux x86-64 `control_flow-O0` sample, the first step of `gcd` tests block 1. The next step places the loop, folds block 3 into block 1 and leaves block 2 as the exit. In `days_in_month`, twelve case values share three targets. The switch records every case and the default, even when several edges lead to the same block.
+
+To save a graph of one step, use `--format`. The graph keeps the original head block as the key of each group. Its label records the blocks it contains and the decisions made there.
+
+```sh
+gut --output before.svg ir-structure gcd --step 0 --format svg
+gut --output after.svg ir-structure gcd --step 2 --format svg
+gut ir-structure days_in_month --step 0 --format json
+```
+
+The last command shows five nodes and thirteen edges, one per case or default. The completed switch has one group. `--format json` returns the graph, while the global `--json` option without a format returns the step report. Use `--layout` with SVG, HTML or JSON. File output requires a new path. Blood callers can obtain the same groups with [`Session.ir_structure_graph`](../../core/requests/ir_structure_graph.blood).
 
 In `IrStructure.page`, `recorded` counts available steps. `steps` ends at the selected step. Each item in `regions` lists the original blocks and the distinct successor heads. The identifiers come from the IR used to prepare the C. Other stages can assign different block numbers. A jump records both the original edge target and the label used after empty blocks were skipped.
 
@@ -1235,7 +1274,7 @@ The first command finds the two calls in `copy_twice` and the declaration in the
 
 `find pseudocode` includes comments and declarations. It accepts the same [wildcards, word boundaries and case options](../search/README.md#names-comments-and-instructions) as a name search. A match stays within one line. Each matching line appears once.
 
-`find local` looks up one parameter or local variable by its current exact name. It needs `--function`. On the sample it returns five lines for `b`, including the declaration. After `gut rename-local gcd b divisor`, use `gut find local divisor --function gcd`. The search follows the same variable through its uses and ignores unrelated text in comments or other identifiers. It does not distinguish reads from writes.
+`find local` looks up one parameter or local variable by its current exact name. It needs `--function`. On the sample it returns five lines for `b`, including the declaration. After `gut rename-local gcd b divisor`, use `gut find local divisor --function gcd`. The search follows the same variable through its uses and ignores unrelated text in comments or other identifiers. For reads, writes and address uses, see [Follow a local through a function](#follow-a-local-through-a-function).
 
 In JSON, `SourceMatches.table` holds the rows and the `more` cursor. The last cell keeps the [token spans](#export-pseudocode) from the decompiler, with UTF-8 byte offsets relative to the line. `SourceMatches.diagnostics` reports incomplete or skipped functions separately. Read those diagnostics before concluding that a search found every use. A request for a single function fails if the decompiler cannot recover it.
 
