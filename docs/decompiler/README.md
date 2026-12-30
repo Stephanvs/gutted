@@ -1268,7 +1268,7 @@ gut export html main --callees --syntax --hide-casts --show-convention --line-co
 | `--align-assignments` | Align adjacent assignment signs, including compound assignments. |
 | `--width N` | Wrap at spaces near columns 20 through 256. The default, 0, leaves lines intact. Long tokens, comments and quoted strings can exceed the margin. |
 | `--single-line-prototype` | Exempt the function declaration from wrapping. |
-| `--suggest-names` | Suggest names from trusted parameter declarations, return values and types. Explicit local names take precedence. |
+| `--suggest-names` | Suggest names from trusted declarations, return values, types and [dynamic symbol lookups](#name-a-function-pointer-from-a-lookup). Explicit local names take precedence. |
 | `--variable-locations` | Add register names or entry stack offsets to declarations where known. Mark variables whose address is taken. |
 | `--register-inputs` | Show possible extra arguments in selected x64 and AArch64 registers. Keep the entry warnings. |
 | `--hide-casts` | Hide integer and pointer casts for reading. Keep conversions to floating-point types and the parentheses needed to group operands. |
@@ -1290,6 +1290,12 @@ For a single switch in a retained Blood tree, call [`Tree.set_switch_label_forma
 To print just the zero in `gcd` as hexadecimal, run `gut decompile gcd --literal 1=hex`. The condition reads `while (b != 0x0)`. Omit `--literal` to restore the usual formatting. Choose `--literal 1=natural` to use the writer's default for that token even when `--numbers` specifies another base.
 
 For a longer function, run `gut --json decompile NAME --numbers decimal` and count the `Number` spans in order. This shows the numeric body that `--literal` uses before automatic enum naming. Each switch label counts once. Two occurrences of the same value count separately. A signed minimum written as a subtraction still occupies one span. Digits inside names, comments and quoted strings do not count. An index beyond the last span produces an error with the available count.
+
+### Name a function pointer from a lookup
+
+Run `gut decompile NAME --suggest-names` when a function looks up another function by name. For example, a local initialized by `dlsym(NULL, "target_proc")` can appear as `target_proc` at its declaration and at the indirect call. The [lookup tests](../../core/decompile/lookup_result_display_tests.blood) cover both immediate calls and pointers used again afterwards.
+
+Gutted checks the declaration of `dlsym` or `GetProcAddress` and the read-only string at the address passed to it. An ordinal, a writable string, a conflicting name or a reassigned pointer leaves the original name in place. The suggestion does not save a rename. In a retained source view, select the pointer to inspect its value or the opening parenthesis of the argument list to inspect the call.
 
 ### Give a literal a symbolic meaning
 
