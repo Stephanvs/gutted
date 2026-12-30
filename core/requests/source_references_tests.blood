@@ -1,0 +1,148 @@
+namespace gutted
+
+priv fn check_reference_line(row: SourceReferenceRow, text: str) {
+    assert row.from >= row.line_start && row.from < row.to && row.to <= text.len()
+    assert row.line == text[..row.from].count("\n") + 1
+    assert row.source == text[row.line_start..row.line_start + row.source.len()] && !row.source.contains("\n")
+    assert row.line_start == 0 || text.byte(row.line_start - 1) == '\n'
+}
+
+test "source refs reports statements and their exact source windows through CLI and JSON" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let before = session.program.revision()
+        let request = cli.parse<Request>(["source-refs", "gcd", "--statement", "return"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("returns"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .SourceRefs(page) = reply.answer else { fail NotFound {} }
+        let shown = session.source_render("gcd")?
+        let text = shown.view.text().text
+        assert page.at == shown.at && page.query == .Statement { kind: .Return }
+        assert page.occurrences.len() == 1 && !page.incomplete && !page.truncated
+        assert page.definition.is_none() && page.field.is_none()
+        let hit = page.occurrences[0]
+        check_reference_line(hit, text)
+        assert hit.role == .Statement && text[hit.from..hit.to].starts_with("return")
+        assert reply.answer.to_text().contains("return ") && reply.answer.to_text().contains("line ${hit.line}")
+        let assignments = session.source_references("gcd", .Statement { kind: .Assignment })?
+        assert assignments.occurrences.len() > 1
+        for row in assignments.occurrences {
+            check_reference_line(row, text)
+            for address in row.instructions { assert shown.view.structure_ir().instructions.contains(address.offset()) }
+        }
+        let first = session.source_references("gcd", .Statement { kind: .Assignment }, 1)?
+        assert first.truncated && first.occurrences == assignments.occurrences[..1]
+        assert session.source_references("gcd", .Statement { kind: .Loop })?.occurrences.len() == 1
+        assert session.source_references("gcd", .Statement { kind: .Call })?.occurrences.is_empty()
+        assert session.program.revision() == before
+    } }
+}
+
+test "source refs keeps the definition beside jumps in an explicit flow render" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let shown = session.source_render("gcd", .{ structuring: .{ work_limit: .Some(0) } })?
+        let text = shown.view.text()
+        let first = text.spans.find_index({ span => span.ink == .LabelRef }) ?? fail NotFound {}
+        let span = text.spans[first]
+        let label = text.text[span.from..span.to].clone()
+        let request = cli.parse<Request>(["source-refs", "gcd", "--label", label.clone(), "--work-limit", "0", "--limit", "1"])?
+        let reply = session.ask(request, asker("jumps"))?
+        let .SourceRefs(page) = reply.answer else { fail NotFound {} }
+        let definition = page.definition ?? fail NotFound {}
+        check_reference_line(definition, text.text)
+        assert definition.role == .Definition && text.text[definition.from..definition.to] == label
+        assert text.span_at(definition.from) is .Some(named) && named.ink == .Label
+        assert page.occurrences.len() == 1 && page.occurrences[0].role == .GoTo
+        assert page.occurrences[0].from == span.from && page.occurrences[0].to == span.to
+        assert reply.answer.to_text().contains("Definition") && reply.answer.to_text().contains("GoTo")
+        let jumps = session.source_references("gcd", .Statement { kind: .Jump }, 256, .Some(0))?
+        assert jumps.occurrences.any({ hit => hit.source.contains("goto $label;") })
+        assert (try session.source_references("gcd", .Label { name: label.clone() })).is_err()
+    } }
+}
+
+test "source refs follows the current field name through a saved rename and undo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = session_field_rename_fixture()?
+        let before = session.program.revision()
+        let request = cli.parse<Request>(["source-refs", "read_first", "--field", "value", "--owner", "SessionPacket"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("references"))?
+        let .SourceRefs(page) = reply.answer else { fail NotFound {} }
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let tag = gutted.model.TypeId.of("SessionPacket")
+        assert page.field == .Some(.{ tag, owner: "SessionPacket", offset: 0, bits: .None })
+        assert page.occurrences.len() == 1 && !page.truncated && !page.incomplete
+        let hit = page.occurrences[0]
+        let report = session.source_render_for_field_rename("read_first")?
+        let text = report.view.text().text
+        check_reference_line(hit, text)
+        assert hit.role == .Read && hit.instructions == [at(0x1000)] && text[hit.from..hit.to] == "value"
+        assert reply.answer.to_text().contains("SessionPacket.value") && session.program.revision() == before
+        let selected = session_checked_member(report, "value")?
+        let _ = session.rename_source_field(report, selected, "reading", asker("edit"))?
+        assert (try session.source_references("read_first", page.query)).is_err()
+        let changed = session.source_references("read_first", .Field { name: "reading" })?
+        assert changed.field == page.field && changed.occurrences[0].instructions == hit.instructions
+        let _ = session.ask(.Undo, asker("restore"))?
+        assert session.source_references("read_first", page.query)? == page
+    } }
+}
+
+priv fn shared_field_name_session() -> Session needs { std.sys.Fs, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks }
+    fails { std.sys.IoError, Refusal } {
+    let file = tiny()
+    // Copy p->value to q->value, then replace p->value with 7.
+    file.push_bytes(b"\x8b\x47\x04\x89\x46\x04\xc7\x47\x04\x07\x00\x00\x00\xc3")
+    let entry = at(0x1000)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let layout = gutted.model.Shape.Struct { size: 8, fields: [
+        .{ name: "prefix", offset: 0, of: word.clone() }, .{ name: "value", offset: 4, of: move word },
+    ] }
+    let saved = Saved { journal: journal_with([
+        .Say(.Region { at: entry, mapped: .{ name: ".text", access: .{ execute: true }, size: 14, file_offset: 64, file_size: 14 } }),
+        .Say(.Function(entry)), .Say(.Body { part: .{ at: entry, function: entry }, size: 14 }),
+        .Say(.Type(.{ name: "Packet", shape: layout.clone() })), .Say(.Type(.{ name: "Reply", shape: move layout })),
+        .Say(.Prototype { at: entry, prototype: .{ result: .Void, parameters: [
+            .{ name: "p", of: .Pointer(.Named(gutted.model.TypeId.of("Packet"))) },
+            .{ name: "q", of: .Pointer(.Named(gutted.model.TypeId.of("Reply"))) },
+        ] } }),
+    ]) }
+    Session.open(move file, saved)?
+}
+
+test "source refs requires an owner for equally named fields and keeps read and write sites separate" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = shared_field_name_session()?
+        let before = session.program.revision()
+        assert (try session.source_references("0x1000", .Field { name: "value" })).err() is .Some(why) && why.reason == .Ambiguous
+        let packet = session.source_references("0x1000", .Field { name: "value", owner: .Some("Packet") })?
+        let other = session.source_references("0x1000", .Field { name: "value", owner: .Some("Reply") })?
+        assert packet.occurrences.len() == 2 && packet.occurrences[0].role == .Read && packet.occurrences[1].role == .Write
+        assert packet.occurrences[0].instructions == [at(0x1000)] && packet.occurrences[1].instructions == [at(0x1006)]
+        assert other.occurrences.len() == 1 && other.occurrences[0].role == .Write && other.occurrences[0].instructions == [at(0x1003)]
+        assert other.occurrences[0].line == packet.occurrences[0].line && other.occurrences[0].from < packet.occurrences[0].from
+        assert session.source_references("0x1000", packet.query, 1)?.truncated
+        assert session.program.revision() == before
+    } }
+}
+
+test "source refs refuses incompatible selectors missing items bad limits and cancellation" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let before = session.program.revision()
+        let requests: Vec<Request> = [
+            .SourceRefs { place: "gcd" }, .SourceRefs { place: "gcd", label: .Some("b") },
+            .SourceRefs { place: "gcd", field: .Some("x"), statement: .Some(.Branch) },
+            .SourceRefs { place: "gcd", label: .Some("next"), owner: .Some("Packet") },
+            .SourceRefs { place: "gcd", statement: .Some(.Return), limit: 0 },
+            .SourceRefs { place: "gcd", statement: .Some(.Return), limit: 257 },
+            .SourceRefs { place: "gcd", field: .Some("") }, .SourceRefs { place: "gcd", field: .Some("b") },
+        ]
+        for request in requests { assert (try session.ask(request, asker("invalid query"))).is_err() }
+        provide { Monitor.Stopping } {
+            assert (try session.source_references("gcd", .Statement { kind: .Return })).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert session.program.revision() == before
+    } }
+}

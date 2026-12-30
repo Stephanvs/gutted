@@ -1,0 +1,120 @@
+namespace gutted.decompile
+
+test "decoded field references navigate a read and write without a homonymous owner" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let entry = 0x1000u64
+        let bytes: Vec<u8> = [
+            0x8b, 0x47, 4,             // mov eax,[rdi+4]
+            0x89, 0x46, 4,             // mov [rsi+4],eax
+            0xc7, 0x47, 4, 7, 0, 0, 0, // mov dword [rdi+4],7
+            0xc3,
+        ]
+        let size = bytes.len()
+        let program = gutted.model.Program.new(move bytes, [("elf", .Loaded), ("debug", .Debug)])
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        let packet = gutted.model.TypeId.of("Packet")
+        let reply = gutted.model.TypeId.of("Reply")
+        let layout = gutted.model.Shape.Struct { size: 8, fields: [
+            .{ name: "prefix", offset: 0, of: word.clone() }, .{ name: "value", offset: 4, of: move word },
+        ] }
+        says(mut program, "debug", 0, [
+            .Type(.{ name: "Packet", shape: layout.clone() }), .Type(.{ name: "Reply", shape: move layout }),
+            .Prototype { at: at(entry), prototype: .{ result: .Void, parameters: [
+                .{ name: "p", of: .Pointer(.Named(packet)) }, .{ name: "q", of: .Pointer(.Named(reply)) },
+            ] } },
+        ])
+        says(mut program, "elf", 0, [
+            .Region { at: at(entry), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(at(entry)),
+        ])
+        let lens = gutted.model.Lens.new(program)
+        for stage in [IrStage.Lift, .Optimized] {
+            let warnings: Vec<Trouble> = []
+            let f = d.at_stage(mut lens, entry, mut warnings, stage) ?? fail NotFound {}
+            assert warnings.is_empty()
+            let args: Vec<u64> = [match input {
+                .Parameter(0) => 0x2000u64, .Parameter(1) => 0x3000u64,
+                .Register(register) if register == d.convention.arguments[0] => 0x2000u64,
+                .Register(register) if register == d.convention.arguments[1] => 0x3000u64,
+                .StackPointer => 0x8000u64,
+                _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.store(0x2004, 4, 23)
+            // The raw return exposes EAX until the declared void result is applied.
+            let expected: Option<u64> = if stage == .Lift { .Some(23) } else { .None }
+            assert f.run(args, mut world, 4) == .Returned(expected)
+            assert world.load(0x2004, 4) == 7 && world.load(0x3004, 4) == 23
+        }
+        let (render, warnings) = d.source_render(mut lens, entry).ok() ?? fail NotFound {}
+        assert warnings.is_empty()
+        let read = field_token(render, packet, "value", entry) ?? fail NotFound {}
+        let write = field_token(render, packet, "value", entry + 6) ?? fail NotFound {}
+        let other = field_token(render, reply, "value", entry + 3) ?? fail NotFound {}
+        let picked = render.select_field(read.from) ?? fail NotFound {}
+        let full = render.local_field_references(picked)? ?? fail NotFound {}
+        assert full.render == render.id() && full.owner == packet && full.offset == 4 && full.bits.is_none()
+        assert [hit.kind for hit in full.occurrences] == [.Some(SourceLocalReferenceKind.Read), .Some(.Write)]
+        assert full.occurrences[0].bytes == SourceWindow { from: read.from, to: read.to }
+        assert full.occurrences[1].bytes == SourceWindow { from: write.from, to: write.to }
+        assert full.occurrences[0].instructions == [at(entry)] && full.occurrences[1].instructions == [at(entry + 6)]
+        let limited = render.local_field_references(picked, 1)? ?? fail NotFound {}
+        assert limited.truncated && limited.occurrences == [full.occurrences[0].clone()]
+
+        let different = render.select_field(other.from) ?? fail NotFound {}
+        let outside = render.local_field_references(different)? ?? fail NotFound {}
+        assert outside.owner == reply && outside.occurrences.len() == 1 && outside.occurrences[0].kind == .Some(.Write)
+        assert render.rename_field(picked, "amount") == .Ok(true)
+        assert (try render.local_field_references(picked)) is .Err(.OtherRender)
+        let renamed = field_token(render, packet, "amount", entry) ?? fail NotFound {}
+        let current = render.select_field(renamed.from) ?? fail NotFound {}
+        let fresh = render.local_field_references(current)? ?? fail NotFound {}
+        assert [hit.kind for hit in fresh.occurrences] == [.Some(SourceLocalReferenceKind.Read), .Some(.Write)]
+        assert field_token(render, reply, "value", entry + 3).is_some()
+    }
+}
+
+test "local field references distinguish a checked interior address from a value use" {
+    let fixture = field_rename_fixture(false, false, true)?
+    let f = fixture.f.clone()
+    f.instructions = [65, 66, 67, 68, 69, 70]
+    let render = source_fixture_view(fixture.presentation.tree.clone(), move f) ?? fail NotFound {}
+    let packet = gutted.model.TypeId.of("Packet")
+    let use = field_token(render, packet, "other", 69) ?? fail NotFound {}
+    let address = field_token(render, packet, "other", 70) ?? fail NotFound {}
+    let picked = render.select_field(address.from) ?? fail NotFound {}
+    let full = render.local_field_references(picked)? ?? fail NotFound {}
+    assert full.owner == packet && full.offset == 4 && !full.truncated
+    assert [hit.kind for hit in full.occurrences] == [.Some(SourceLocalReferenceKind.Read), .Some(.Address)]
+    assert full.occurrences[0].bytes == SourceWindow { from: use.from, to: use.to }
+    assert full.occurrences[1].bytes == SourceWindow { from: address.from, to: address.to }
+    assert full.occurrences[0].instructions == [at(69)] && full.occurrences[1].instructions == [at(70)]
+    assert (try fixture.local_field_references(picked)) is .Err(.OtherRender)
+}
+
+test "local field references keep adjacent bit fields separate at one storage offset" {
+    let (fixture, _) = hover_bitfield_fixture()?
+    let f = fixture.f.clone()
+    f.instructions = [65]
+    let tree = fixture.presentation.tree.clone()
+    let finish = tree.body[0]
+    let .Return(.Some(mode)) = tree.statements[finish.index] else { fail NotFound {} }
+    let .BitField { base, .. } = tree.expressions[mode.index].form else { fail NotFound {} }
+    let of = tree.type_of(mode)
+    let origin = f.one_origin(65)
+    let flag = tree.express(.BitField { base, index: 1 }, of, origin)
+    let check = tree.state(.Do(flag))
+    tree.body = [check, finish]
+    let render = source_fixture_view(move tree, move f) ?? fail NotFound {}
+    let owner = gutted.model.TypeId.of("HoverBits")
+    let named = field_token(render, owner, "mode", 65) ?? fail NotFound {}
+    let neighbor = field_token(render, owner, "flag", 65) ?? fail NotFound {}
+    let picked = render.select_field(named.from) ?? fail NotFound {}
+    let references = render.local_field_references(picked)? ?? fail NotFound {}
+    assert references.offset == 0 && references.bits == .Some(gutted.model.Bits { first: 0, count: 3 })
+    assert references.occurrences.len() == 1 && references.occurrences[0].kind == .Some(.Read)
+    assert references.occurrences[0].bytes == SourceWindow { from: named.from, to: named.to }
+    assert neighbor.to < named.from && references.occurrences[0].instructions == [at(65)]
+}

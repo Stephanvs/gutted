@@ -1,0 +1,111 @@
+namespace gutted.decompile
+
+priv const INDEXED_STORE_ENTRY: u64 = 0x1000
+
+priv fn indexed_store_prototype(read_only: bool = false) -> gutted.model.Prototype {
+    let element = gutted.model.Type.Integer { size: 4, signed: false }
+    let volatile_type = gutted.model.Type.Volatile(element.clone())
+    let pointee_type: gutted.model.Type = if read_only { .Const(move volatile_type) } else { move volatile_type }
+    let pointer = gutted.model.Type.Pointer(move pointee_type)
+    .{ result: pointer.clone(), parameters: [
+        .{ name: "buffer", of: move pointer },
+        .{ name: "slot", of: .Integer { size: 2, signed: false } },
+        .{ name: "value", of: move element },
+    ] }
+}
+
+priv fn indexed_store_program() -> gutted.model.Program {
+    // movzx esi,si; lea rax,[rdi+rsi*4]; mov [rax],edx; ret.
+    let bytes: Vec<u8> = [0x0f, 0xb7, 0xf6, 0x48, 0x8d, 0x04, 0xb7, 0x89, 0x10, 0xc3]
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("debug", .Debug), ("file", .Loaded)])
+    let entry = at(INDEXED_STORE_ENTRY)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    says(mut program, "debug", 0, [.Prototype { at: entry, prototype: indexed_store_prototype() }])
+    program
+}
+
+test "shared indexed store addresses keep the declared volatile element type in x64 source" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = first_global_array_decompiler(processor)?
+        let program = indexed_store_program()
+        let issues: Vec<Trouble> = []
+        let typed = d.ir_types(mut gutted.model.Lens.new(program), INDEXED_STORE_ENTRY, mut issues) ?? fail NotFound {}
+        let listing = typed.listing()
+        let f = listing.function()
+        let store: Option<gutted.ir.ValueId> = .None
+        for effect in f.blocks[0].effects {
+            if f.op(effect) == .Store { store = .Some(effect) }
+        }
+        let write = store ?? fail NotFound {}
+        let address = f.arg(write, 0)
+        let of = CType { points_to_volatile: true, ..CType.integer(4, false).pointer() }
+        let pointer = class_of(typed, address)?
+        let witness = listing.operation(address) ?? fail NotFound {}
+        assert pointer.values[0].of == of && pointer.values[0].basis == .DeclaredType
+        assert pointer.evidence.any({ fact => fact.kind == .IndexedPointer && fact.width == .Some(4) &&
+            fact.source == .Some(witness) && fact.proposed == .Some(of) })
+
+        let rendered = d.pseudocode(mut gutted.model.Lens.new(program), INDEXED_STORE_ENTRY)
+        assert rendered.text.text.contains("buffer + ") && rendered.text.text.contains(" = value;")
+        assert rendered.tree.variables.any({ variable => variable.name != "buffer" && variable.of == of })
+
+        let base = 0x2000u64
+        let changed = 0xc987_0123u64
+        let destination = base + 12
+        for stage in [IrStage.Lift, .Optimized] {
+            let problems: Vec<Trouble> = []
+            let source = d.at_stage(mut gutted.model.Lens.new(program), INDEXED_STORE_ENTRY, mut problems, stage) ?? fail NotFound {}
+            let inputs = [match input {
+                .Parameter(0) => base, .Parameter(1) => 3u64, .Parameter(2) => changed,
+                .Register(offset) if offset == d.convention.arguments[0] => base,
+                .Register(offset) if offset == d.convention.arguments[1] => 3u64,
+                .Register(offset) if offset == d.convention.arguments[2] => changed,
+                .StackPointer => 0x9000u64, _ => 0u64,
+            } for input in source.inputs]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 8
+            world.store(destination - 4, 4, 0xe7d3_4102)
+            assert source.run(inputs, mut world, 8) == .Returned(.Some(destination))
+            assert world.load(destination, 4) == changed && world.load(destination - 4, 4) == 0xe7d3_4102
+            let writes = [(event.address, event.width, event.access) for event in world.trace if event.op == .Store]
+            assert writes == [(destination, 4u8, gutted.ir.MemoryAccess.Volatile)]
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum IndexedStoreRefusal { Const, Partial, Ordinary, Weak, WrongScale }
+
+test "indexed stores refuse conflicting widths offsets or storage qualifiers" {
+    for example in [IndexedStoreRefusal.Const, .Partial, .Ordinary, .Weak, .WrongScale] {
+        let f = gutted.ir.Function.new(64)
+        let strength: gutted.model.Strength = if example == .Weak { .Guess } else { .Debug }
+        let program = gutted.model.Program.new([], [("types", strength)])
+        says(mut program, "types", 0, [.Prototype {
+            at: at(f.address), prototype: indexed_store_prototype(example == .Const),
+        }])
+        let base = f.input(.Register(0), 8)
+        let slot = f.input(.Register(1), 2)
+        let value = f.input(.Register(2), 4)
+        let wide = f.push(.ZeroExtend, 8, [slot], 0, gutted.ir.NOWHERE)
+        let shift = f.literal(8, if example == .WrongScale { 1 } else { 2 }, gutted.ir.NOWHERE)
+        let delta = f.push(.Shl, 8, [wide, shift], 0, f.one_origin(68))
+        let address = f.push(.Add, 8, [base, delta], 0, f.one_origin(72))
+        let stored = if example == .Partial { f.push(.Truncate, 2, [value], 0, gutted.ir.NOWHERE) } else { value }
+        let store = f.push(.Store, 0, [address, stored], 0, f.one_origin(76))
+        if example != .Ordinary { f.mark_volatile(store) }
+        f.blocks.push(.{ effects: [store], end: .Return { value: .Some(address) } })
+        assert f.faults().is_empty()
+        let view = formal_pointer_choice_view(program, move f, 8)?
+        let pointer = class_of(view, address)?
+        assert !pointer.evidence.any({ fact => fact.kind == .IndexedPointer })
+        let listing = view.listing()
+        assert listing.function().args(store) == [address, stored]
+        assert listing.function().is_volatile(store) == (example != .Ordinary)
+    }
+}

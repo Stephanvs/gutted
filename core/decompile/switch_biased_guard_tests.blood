@@ -1,0 +1,106 @@
+namespace gutted.decompile
+
+priv fn biased_guard_switch(reflected: bool, rejoins: bool) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x40)
+    let selector = f.input(.Register(0), 4)
+    let port = f.input(.Register(8), 8)
+    let bound = f.literal(4, 14, gutted.ir.NOWHERE)
+    let bias = f.literal(4, if reflected { 0x10e } else { 0xffff_ff00 }, gutted.ir.NOWHERE)
+    let biased = if reflected { f.push(.Sub, 4, [bias, selector], 0, f.one_origin(0x40)) }
+        else { f.push(.Add, 4, [selector, bias], 0, f.one_origin(0x40)) }
+    let guard = if reflected { f.push(.Less, 1, [bound, biased], 0, f.one_origin(0x42)) }
+        else { f.push(.LessEqual, 1, [biased, bound], 0, f.one_origin(0x42)) }
+
+    let dispatch = gutted.ir.BlockId { index: 1 }
+    let outside = gutted.ir.BlockId { index: 2 }
+    let hit = gutted.ir.BlockId { index: 3 }
+    let other = gutted.ir.BlockId { index: 4 }
+    let tail = gutted.ir.BlockId { index: 5 }
+    f.tables.push(.{ values: [255, 256, 258, 270, 271, 512], targets: [hit, hit, other, hit, other, tail] })
+    let effects: Vec<gutted.ir.ValueId> = []
+    for (number, instruction) in [(11u64, 0x48u64), (22, 0x4c), (33, 0x50)] {
+        let marker = f.literal(4, number, f.one_origin(instruction))
+        let write = f.push(.Store, 0, [port, marker], 0, f.one_origin(instruction))
+        f.mark_volatile(write)
+        effects.push(write)
+    }
+    let hit_result = f.literal(4, 17, gutted.ir.NOWHERE)
+    let other_result = f.literal(4, 29, gutted.ir.NOWHERE)
+    let tail_result = f.literal(4, 99, gutted.ir.NOWHERE)
+    let bypass_result = f.literal(4, 41, gutted.ir.NOWHERE)
+    let args: Vec<gutted.ir.ValueId> = if rejoins { [tail_result] } else { [tail_result, bypass_result] }
+    let result = f.push(.Phi, 4, args, 0, gutted.ir.NOWHERE)
+
+    f.blocks.push(.{ end: .Branch { condition: guard, yes: if reflected { outside } else { dispatch },
+        no: if reflected { dispatch } else { outside } }, end_origin: f.one_origin(0x44) })
+    f.blocks.push(.{ before: if rejoins { [gutted.ir.ENTRY, outside] } else { [gutted.ir.ENTRY] },
+        end: .Switch { index: selector, table: 0, other }, end_origin: f.one_origin(0x46) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [effects[2]], end: .Jump(if rejoins { dispatch } else { tail }) })
+    f.blocks.push(.{ before: [dispatch], effects: [effects[0]], end: .Return { value: .Some(hit_result) } })
+    f.blocks.push(.{ before: [dispatch], effects: [effects[1]], end: .Return { value: .Some(other_result) } })
+    f.blocks.push(.{ before: if rejoins { [dispatch] } else { [dispatch, outside] }, phis: [result],
+        end: .Return { value: .Some(result) } })
+    f
+}
+
+priv fn check_biased_guard_switch(f: gutted.ir.Function, n: u64, result: u64, writes: [u64]) {
+    let world = gutted.ir.World.new()
+    world.trace_limit = 3
+    assert f.run([n, 0x4000], mut world, 8) == .Returned(.Some(result))
+    assert [event.value.low for event in world.trace] == writes.to_vec()
+    assert world.trace.all({ event => event.op == .Store && event.width == 4 && event.access == .Volatile && event.address == 0x4000 })
+}
+
+test "switch prunes cases excluded by a wrapping biased guard and preserves shared destinations" {
+    for reflected in [false, true] {
+        let original = biased_guard_switch(reflected, false)
+        assert original.faults() == []
+        let f = original.clone()
+        assert prune_dead_switch_cases(mut f)
+        assert f.faults() == []
+        let .Switch { index, table, other } = f.blocks[1].end else { fail NotFound {} }
+        assert f.op(index) == .Input && f.width(index) == 4 && other.index == 4
+        assert f.tables[table].values == [256, 258, 270] && [target.index for target in f.tables[table].targets] == [3, 4, 3]
+        assert f.blocks[3].before == [.{ index: 1 }] && f.blocks[other.index].before == [.{ index: 1 }]
+        assert f.blocks[5].before == [.{ index: 2 }] && f.constant(f.arg(f.blocks[5].phis[0], 0)) == .Some(41)
+        assert f.addresses(f.blocks[1].end_origin) == [0x46]
+        let paths: Vec<(u64, u64, Vec<u64>)> = [
+            (0u64, 41u64, [33]), (255, 41, [33]), (256, 17, [11]), (257, 29, [22]),
+            (258, 29, [22]), (270, 17, [11]), (271, 41, [33]), (512, 41, [33]), (0xffff_ffff, 41, [33]),
+        ]
+        for (n, expected, writes) in paths {
+            check_biased_guard_switch(original, n, expected, writes)
+            check_biased_guard_switch(f, n, expected, writes)
+        }
+
+        let program = gutted.model.Program.new([], [("debug", .Debug)])
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        says(mut program, "debug", 0, [
+            .Prototype { at: at(0x40), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "selector", of: word.clone() }, .{ name: "port", of: .Pointer(.Volatile(move word)) },
+            ] } },
+        ])
+        let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+        let text = tree.write_c(source)
+        assert text.text.contains("case 256: case 270:") && text.text.contains("default:")
+        assert !text.text.contains("case 255:") && !text.text.contains("case 512:")
+        let matched = source_find_token(text, "11", .Number) ?? fail NotFound {}
+        let fallback = source_find_token(text, "22", .Number) ?? fail NotFound {}
+        assert matched.at == .Some(at(0x48)) && fallback.at == .Some(at(0x4c))
+    }
+}
+
+test "a biased guard cannot prune a switch reached by its opposite edge" {
+    let original = biased_guard_switch(false, true)
+    assert original.faults() == []
+    let f = original.clone()
+    assert !prune_dead_switch_cases(mut f) && f.blocks == original.blocks && f.tables == original.tables
+    let paths: Vec<(u64, u64, Vec<u64>)> = [
+        (255u64, 17u64, [33, 11]), (256, 17, [11]), (257, 29, [22]), (271, 29, [33, 22]), (512, 99, [33]),
+    ]
+    for (n, expected, writes) in paths {
+        check_biased_guard_switch(original, n, expected, writes)
+        check_biased_guard_switch(f, n, expected, writes)
+    }
+}

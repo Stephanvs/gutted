@@ -1,0 +1,240 @@
+namespace gutted
+
+@derive(Eq, std.Json)
+pub enum SourceReferenceQuery {
+    Statement { kind: gutted.decompile.SourceStatementKind }
+    Label { name: str }
+    Field { name: str, owner: Option<str> = .None }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum SourceReferenceRole { Statement, Definition, GoTo, Read, Write, ReadWrite, Address, Unknown }
+
+@derive(Eq, std.Json)
+pub struct SourceReferenceRow {
+    pub role: SourceReferenceRole
+    pub line: u64
+    pub line_start: u64
+    pub source: str
+    /// Half-open UTF-8 byte range in the recovered function.
+    pub from: u64
+    pub to: u64
+    pub instructions: Vec<gutted.model.Address>
+}
+
+@derive(Eq, std.Json)
+pub struct SourceReferenceField {
+    pub tag: gutted.model.TypeId
+    pub owner: str
+    pub offset: u64
+    pub bits: Option<gutted.model.Bits>
+}
+
+@derive(Eq, std.Json)
+pub struct SourceReferencesPage {
+    pub at: gutted.model.Address
+    pub query: SourceReferenceQuery
+    pub field: Option<SourceReferenceField> = .None
+    /// Kept separately so a forward jump cannot displace the definition.
+    pub definition: Option<SourceReferenceRow> = .None
+    pub occurrences: Vec<SourceReferenceRow> = []
+    pub incomplete: bool = false
+    pub truncated: bool = false
+    pub warnings: Vec<gutted.decompile.Trouble>
+}
+
+priv fn source_query(
+    statement: Option<gutted.decompile.SourceStatementKind>, label: Option<str>,
+    field: Option<str>, owner: Option<str>,
+) -> SourceReferenceQuery fails { Refusal } {
+    match (statement, label, field, owner) {
+        (.Some(kind), .None, .None, .None) => .Statement { kind },
+        (.None, .Some(name), .None, .None) => .Label { name: name.clone() },
+        (.None, .None, .Some(name), _) => .Field { name: name.clone(), owner: owner.clone() },
+        _ => fail Refusal.bad_input("Choose exactly one of --statement, --label or --field.", "Use --owner only with --field."),
+    }
+}
+
+priv fn source_reference_limit() -> Refusal {
+    Refusal.bad_input("Source references exceed the inspection limit.", "Use a smaller function or request fewer occurrences.")
+}
+
+priv fn source_spelling(name: str) fails { Refusal } {
+    if name.is_empty() || name.len() > 8192 { fail Refusal.bad_input("Expected a name of 1 to 8192 bytes.", "") }
+}
+
+priv fn source_reference_row(
+    mut lines: ReferenceLines, text: str, role: SourceReferenceRole, bytes: gutted.decompile.SourceWindow,
+    instructions: [gutted.model.Address],
+) -> SourceReferenceRow needs { gutted.analysis.Monitor } fails { Refusal } {
+    let (line, start, end) = locate_reference_line(mut lines, text, bytes.from)?
+    if bytes.to <= bytes.from || bytes.to > text.len() || !text.is_char_boundary(bytes.to) ||
+        end - start > MAX_STORED_OUTPUT || instructions.len() > 65_536 { fail source_reference_limit() }
+    SourceReferenceRow {
+        role, line, line_start: start, source: text[start..end].clone(), from: bytes.from, to: bytes.to,
+        instructions: instructions.to_vec(),
+    }
+}
+
+priv fn append_source_reference(
+    mut page: SourceReferencesPage, mut size: u64, move row: SourceReferenceRow,
+) -> bool fails { Refusal } {
+    size += std.json.encode(row).len() + 1
+    if size > MAX_STORED_OUTPUT {
+        if page.occurrences.is_empty() { fail source_reference_limit() }
+        page.truncated = true
+        return false
+    }
+    page.occurrences.push(move row)
+    true
+}
+
+priv fn statement_references(
+    mut page: SourceReferencesPage, render: gutted.decompile.SourceRender,
+    kind: gutted.decompile.SourceStatementKind, limit: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let sites = render.statement_sites(kind, .None, limit) ?? fail source_reference_limit()
+    page.truncated = sites.truncated
+    page.incomplete = sites.incomplete
+    let size = std.json.encode(page).len()
+    let text = render.text()
+    let lines = ReferenceLines {}
+    let decoded = render.structure_ir().instructions.view_of()
+    let steps = 1_000_000u64
+    for bounds in sites.occurrences {
+        let origins: Vec<gutted.model.Address> = []
+        let first = text.spans.view_of().partition_point { span => span.to <= bounds.from }
+        for i in first..text.spans.len() {
+            let span = text.spans[i]
+            if span.from >= bounds.to { break }
+            if steps == 0 { fail source_reference_limit() }
+            steps -= 1
+            if steps % 1024 == 0 { check_source_render_cancelled()? }
+            if span.from < bounds.from || span.to > bounds.to || span.ink is .Comment | .Warning { continue }
+            let .Some(at) = span.at else { continue }
+            if at.space != gutted.model.Space.main() { continue }
+            let index = decoded.partition_point { address => address < at.offset() }
+            if index < decoded.len() && decoded[index] == at.offset() { origins.push(at) }
+        }
+        origins.sort()
+        origins.dedup()
+        let row = source_reference_row(mut lines, text.text, .Statement, bounds, origins)?
+        if !append_source_reference(mut page, mut size, move row)? { break }
+    }
+}
+
+priv fn label_references_in_source(
+    mut page: SourceReferencesPage, render: gutted.decompile.SourceRender, name: str, limit: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let text = render.text()
+    let index = text.spans.find_index({ span => span.ink == .Label && text.text[span.from..span.to] == name }) ??
+        fail Refusal.not_found("label $name")
+    let ambiguous = Refusal { reason: .Ambiguous, message: "This label has no unique definition in the function." }
+    let selected = render.select_label(text.spans[index].from) ?? fail ambiguous
+    let refs = (render.label_references(selected, limit) catch { _ => fail ambiguous }) ?? fail ambiguous
+    let def = refs.definition
+    page.definition = .Some(source_reference_row(mut ReferenceLines {}, text.text, .Definition, def.bytes, def.instructions)?)
+    page.truncated = refs.truncated
+    let lines = ReferenceLines {}
+    let size = std.json.encode(page).len()
+    for jump in refs.jumps {
+        let row = source_reference_row(mut lines, text.text, .GoTo, jump.bytes, jump.instructions)?
+        if !append_source_reference(mut page, mut size, move row)? { break }
+    }
+}
+
+priv fn field_references_in_source(
+    mut page: SourceReferencesPage, session: Session, render: gutted.decompile.SourceRender,
+    name: str, owner: Option<str>, limit: u64,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let text = render.text()
+    let wanted: Option<gutted.model.TypeId> = if owner is .Some(spelling) { .Some(gutted.model.TypeId.of(spelling)) } else { .None }
+    let found: Option<(gutted.model.TypeId, gutted.decompile.SourceFieldSelection)> = .None
+    for i in 0..text.spans.len() {
+        if i % 1024 == 0 { check_source_render_cancelled()? }
+        let span = text.spans[i]
+        if span.ink != .Name || text.text[span.from..span.to] != name { continue }
+        let .Some(.Type(tag)) = span.about else { continue }
+        if wanted.is_some() && wanted != .Some(tag) { continue }
+        let selected = render.select_field(span.from) ?? continue
+        if found is .Some((other, _)) && other != tag {
+            fail Refusal { reason: .Ambiguous, message: "Several types use this field name in the function.",
+                hint: "Pass --owner with the exact declaration name." }
+        }
+        if found.is_none() { found = .Some((tag, selected)) }
+    }
+    let missing = Refusal.not_found("declared field $name")
+    let (tag, selected) = found ?? fail missing
+    let declaration = session.program.declaration(tag) ?? fail missing
+    if owner is .Some(spelling) && declaration.value.name != spelling { fail missing }
+    let refs = (render.local_field_references(selected, limit) catch { _ => fail missing }) ?? fail source_reference_limit()
+    if refs.owner != tag { fail missing }
+    page.field = .Some(.{ tag, owner: declaration.value.name.clone(), offset: refs.offset, bits: refs.bits })
+    page.incomplete = refs.incomplete
+    page.truncated = refs.truncated
+    let lines = ReferenceLines {}
+    let size = std.json.encode(page).len()
+    for hit in refs.occurrences {
+        let role: SourceReferenceRole = match hit.kind {
+            .Some(.Read) => .Read, .Some(.Write) => .Write, .Some(.ReadWrite) => .ReadWrite,
+            .Some(.Address) => .Address, .None => .Unknown,
+        }
+        let row = source_reference_row(mut lines, text.text, role, hit.bytes, hit.instructions)?
+        if !append_source_reference(mut page, mut size, move row)? { break }
+    }
+}
+
+/// Search the current recovered function. Do not retain selection IDs across renders.
+pub fn Session.source_references(
+    session: Session, place: str, query: SourceReferenceQuery, limit: u64 = 256, work_limit: Option<u64> = .None,
+) -> SourceReferencesPage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_source_render_cancelled()?
+    if limit == 0 || limit > 256 { fail Refusal.bad_input("--limit must be between 1 and 256 occurrences.", "") }
+    match query {
+        .Label { name } => source_spelling(name)?,
+        .Field { name, owner } => {
+            source_spelling(name)?
+            if owner is .Some(spelling) { source_spelling(spelling)? }
+        },
+        _ => {},
+    }
+    let report = session.source_render(place, .{ structuring: .{ work_limit } })?
+    let page = SourceReferencesPage { at: report.at, query: query.clone(), warnings: move report.warnings }
+    match query {
+        .Statement { kind } => statement_references(mut page, report.view, kind, limit)?,
+        .Label { name } => label_references_in_source(mut page, report.view, name, limit)?,
+        .Field { name, owner } => field_references_in_source(mut page, session, report.view, name, owner, limit)?,
+    }
+    check_source_render_cancelled()?
+    if std.json.encode(page).len() > MAX_STORED_OUTPUT { fail source_reference_limit() }
+    check_source_render_cancelled()?
+    move page
+}
+
+priv fn write_source_reference(mut out: str, row: SourceReferenceRow) {
+    let role = std.json.encode(row.role).replace("\"", "")
+    out.push("  line ${row.line}  $role  [${row.from}, ${row.to})")
+    for at in row.instructions { out.push("  $at") }
+    out.push("\n    ${escape_control_characters(row.source.trim())}\n")
+}
+
+priv fn source_references_text(page: SourceReferencesPage) -> str {
+    let out = warning_text(page.warnings)
+    match page.query {
+        .Statement { kind } => out.push("${std.json.encode(kind).replace("\"", "")} statements"),
+        .Label { name } => out.push("Label ${escape_control_characters(name)}"),
+        .Field { name, .. } => {
+            if page.field is .Some(member) {
+                out.push("${escape_control_characters(member.owner)}.${escape_control_characters(name)}  offset ${member.offset}")
+                if member.bits is .Some(bits) { out.push("  bit ${bits.first}  width ${bits.count}") }
+            }
+        },
+    }
+    out.push(" in ${page.at}\n")
+    if page.definition is .Some(definition) { write_source_reference(mut out, definition) }
+    for hit in page.occurrences { write_source_reference(mut out, hit) }
+    if page.occurrences.is_empty() { out.push("No matching occurrences.\n") }
+    if page.incomplete { out.push("Some source links or access roles could not be established.\n") }
+    if page.truncated { out.push("Reference list truncated.\n") }
+    out
+}
