@@ -1,0 +1,94 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct Aarch64PairwiseLongD {
+    source: gutted.pcode.Varnode
+    output: gutted.pcode.Varnode
+    size: u8
+    extend: gutted.ir.Op
+    accumulate: bool
+    end: u32
+}
+
+/// Check the adjacent lane pairs and accumulation of 64-bit ADDLP and ADALP.
+priv fn aarch64_pairwise_long_d(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
+) -> Option<Aarch64PairwiseLongD> {
+    if bytes.len() < 4 || first >= code.ops.len() || p.is_big_endian() { return .None }
+    let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
+    let accumulate = match word & 0xdf3f_fc00 {
+        0x0e20_2800 => false,
+        0x0e20_6800 => true,
+        _ => return .None,
+    }
+    let size = 1u32 << (word >> 22 & 3)
+    if size > 4 { return .None }
+    let signed = word & 0x2000_0000 == 0
+    let extension: gutted.pcode.Opcode = if signed { .IntSignExtend } else { .IntZeroExtend }
+    let extend: gutted.ir.Op = if signed { .SignExtend } else { .ZeroExtend }
+    let rd = word & 31
+    let rn = word >> 5 & 31
+    let output = p.register_named("d$rd")?
+    let source = p.register_named("d$rn")?
+    let scratch = p.register_named("TMPD1")?
+    for register in [output, source, scratch] {
+        if register.size != 8 || register.space != output.space || register.offset % 32 != 0 { return .None }
+    }
+    if scratch == source || scratch == output { return .None }
+
+    let wide = 2 * size
+    let pairs = 8 / wide.to_u64()
+    let copied = size < 4
+    let prepare = if copied { 2u64 } else { 1u64 }
+    let group = 2 * prepare + 1
+    let updates = 1 + pairs * group
+    let end = updates + if accumulate { pairs } else { 0u64 }
+    if !aarch64_narrow_register_clears(code, first, end, 3, output) { return .None }
+    let zero = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 8, offset: 0 }
+    let saved = if accumulate { zero } else { source }
+    if !matches_aarch64_lane_op(code, first, 0, .Copy, scratch, [saved]) { return .None }
+    let from = if accumulate { source } else { scratch }
+    let sums = if accumulate { scratch } else { output }
+    for i in 0u64..pairs {
+        let byte = i * wide.to_u64()
+        let at = 1 + group * i
+        let even = gutted.pcode.Varnode { size, offset: from.offset + byte, ..from }
+        let odd = gutted.pcode.Varnode { offset: even.offset + size.to_u64(), ..even }
+        let a = aarch64_widening_element(p, code, first, at, copied, even, extension)?
+        let b = aarch64_widening_element(p, code, first, at + prepare, copied, odd, extension)?
+        let odd_first = code.ops[first + at + prepare].output?
+        if aarch64_compare_overlap(a, odd_first) || aarch64_compare_overlap(a, b) { return .None }
+        let result = gutted.pcode.Varnode { size: wide, offset: sums.offset + byte, ..sums }
+        if !matches_aarch64_lane_op(code, first, at + 2 * prepare, .IntAdd, result, [a, b]) { return .None }
+        if accumulate {
+            let previous = gutted.pcode.Varnode { size: wide, offset: output.offset + byte, ..output }
+            if !matches_aarch64_lane_op(code, first, updates + i, .IntAdd, previous, [previous, result]) { return .None }
+        }
+    }
+    .Some(Aarch64PairwiseLongD { source, output, size: size.to_u8(), extend, accumulate, end: (first + end).to_u32() })
+}
+
+/// Accumulate within each widened lane before packing the D result.
+priv fn aarch64_pairwise_long_d_word(
+    mut f: gutted.ir.Function, source: gutted.ir.ValueId, accumulator: Option<gutted.ir.ValueId>,
+    size: u8, extend: gutted.ir.Op, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let wide = 2 * size
+    let result = f.push(.Constant, 8, [], 0, origin)
+    for i in 0u64..8 / wide.to_u64() {
+        let byte = i * wide.to_u64()
+        let a = aarch64_lane_slice(mut f, source, byte, size, origin)
+        let b = aarch64_lane_slice(mut f, source, byte + size.to_u64(), size, origin)
+        let even = f.push(extend, wide, [a], 0, origin)
+        let odd = f.push(extend, wide, [b], 0, origin)
+        let sum = f.push(.Add, wide, [even, odd], 0, origin)
+        let lane = if accumulator is .Some(word) {
+            let previous = aarch64_lane_slice(mut f, word, byte, wide, origin)
+            f.push(.Add, wide, [previous, sum], 0, origin)
+        } else { sum }
+        let shift = f.push(.Constant, 8, [], 8 * byte, origin)
+        let part = f.push(.Shl, 8, [resized(mut f, lane, 8, origin), shift], 0, origin)
+        result = f.push(.Or, 8, [result, part], 0, origin)
+    }
+    result
+}

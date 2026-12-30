@@ -131,14 +131,16 @@ priv fn join_counters(mut b: gutted.ir.Builder) {
             let args = if pace == 1 { [first, initial] } else { [initial, first] }
             b.make(.Sub, first_width, args, 0, b.f.values[first.index].origin)
         } else { first }
+        let extend = if word is .Some(bounded) && bounded.signed_progress { gutted.ir.Op.SignExtend } else { gutted.ir.Op.ZeroExtend }
         for counter in counters {
             if counter.0 == first { continue }
             let width = b.f.width(counter.0)
             if width > first_width && !widening { continue }
             let origin = b.f.values[counter.0.index].origin
-            let current = b.make(if width > first_width { .ZeroExtend } else { .Truncate }, width, [elapsed], 0, origin)
+            let current = b.make(if width > first_width { extend } else { .Truncate }, width, [elapsed], 0, origin)
             let rounds = if word is .Some(bounded) && (bounded.start != 0 || bounded.descending) {
-                let initial = b.constant(width, bounded.start, gutted.ir.NOWHERE)
+                let bits = if bounded.signed_progress { gutted.ir.signed(bounded.start, first_width).to_u64() } else { bounded.start }
+                let initial = b.constant(width, bits, gutted.ir.NOWHERE)
                 let args = if bounded.descending { [initial, current] } else { [current, initial] }
                 b.make(.Sub, width, args, 0, origin)
             } else { current }
@@ -218,10 +220,10 @@ priv fn live_counter_distances(f: gutted.ir.Function, order: [gutted.ir.BlockId]
 }
 
 @derive(Copy)
-priv struct BoundedWordCounter { at: u64, start: u64, pace: u64, descending: bool }
+priv struct BoundedWordCounter { at: u64, start: u64, pace: u64, descending: bool, signed_progress: bool }
 
 /// A fixed word bound can prove the index's full progress fits its width.
-/// A descending index, nonzero start, or non-unit step needs a strict unsigned
+/// A descending index, nonzero start, or non-unit step needs a strict ordered
 /// test. A non-unit step also needs room for its final update past the bound.
 priv fn bounded_word_counter(
     mut b: gutted.ir.Builder, parents: [u32], l: SimpleLoop, members: [u32], home: [u32],
@@ -232,6 +234,7 @@ priv fn bounded_word_counter(
     if stays == members.any({ at => at == no.index }) { return .None }
     let op = b.f.op(condition)
     if !(op is .Eq | .Ne | .Less | .SignedLess | .LessEqual | .SignedLessEqual) { return .None }
+    let signed = op is .SignedLess | .SignedLessEqual
     let (x, y) = (b.f.arg(condition, 0), b.f.arg(condition, 1))
     let mask = gutted.ir.mask_of(4)
     for at in 0..counters.len() {
@@ -241,7 +244,8 @@ priv fn bounded_word_counter(
         let descending = gutted.ir.signed(delta, 4) < 0
         let pace = if descending { 0u64.wrapping_sub(delta) & mask } else { delta }
         let .Some(start) = b.f.constant(initial) else { continue }
-        if pace == 0 || pace > 64 || start > mask || (descending || start != 0 || pace != 1) && !(op is .Less | .LessEqual) { continue }
+        if pace == 0 || pace > 64 || start > mask || (descending || start != 0 || pace != 1) && (op is .Eq | .Ne) { continue }
+        if signed && pace == 1 && (descending || start != 0) { continue }
         let limit = if op is .Eq | .Ne {
             if (op is .Ne) != stays { continue }
             if x == phi { y } else if y == phi { x } else { continue }
@@ -252,22 +256,27 @@ priv fn bounded_word_counter(
         }
         if b.f.width(limit) != 4 || !is_fixed(b.f, members, home, limit) { continue }
         if pace > 1 && (!counter_steps_fit(b.f, counters, pace) ||
-            !unsigned_loop_step_fits(mut b, parents, l, limit, pace, descending)) { continue }
-        return .Some(BoundedWordCounter { at, start, pace, descending })
+            !bounded_loop_step_fits(mut b, parents, l, limit, pace, descending, signed)) { continue }
+        let signed_progress = signed && (descending || gutted.ir.signed(start, 4) < 0)
+        return .Some(BoundedWordCounter { at, start, pace, descending, signed_progress })
     }
     .None
 }
 
 /// A strict loop test leaves at most `stride - 1` units of overshoot.
 /// The caller has proved that the bound is invariant through the loop.
-priv fn unsigned_loop_step_fits(
-    mut b: gutted.ir.Builder, parents: [u32], l: SimpleLoop, limit: gutted.ir.ValueId, stride: u64, descending: bool,
+priv fn bounded_loop_step_fits(
+    mut b: gutted.ir.Builder, parents: [u32], l: SimpleLoop, limit: gutted.ir.ValueId, stride: u64, descending: bool, signed: bool,
 ) -> bool {
     let width = b.f.width(limit)
+    let mask = gutted.ir.mask_of(width)
+    let sign = if signed { gutted.ir.sign_of(width) } else { 0u64 }
     let margin = stride - 1
-    let edge = if descending { margin } else { gutted.ir.mask_of(width) - margin }
-    if b.f.integer_limits(limit) is .Some((lowest, highest, _, _)) {
-        let fits = if descending { lowest >= edge } else { highest <= edge }
+    let edge = if descending { margin } else { mask - margin }
+    if b.f.integer_limits(limit) is .Some((lowest, highest, least, greatest)) {
+        let low = if signed { (least.to_u64() & mask) ^ sign } else { lowest }
+        let high = if signed { (greatest.to_u64() & mask) ^ sign } else { highest }
+        let fits = if descending { low >= edge } else { high <= edge }
         if fits { return true }
     }
 
@@ -283,8 +292,9 @@ priv fn unsigned_loop_step_fits(
         at = gutted.ir.BlockId { index: parent }
     }
     if tests.is_empty() { return false }
-    let boundary = b.constant(width, edge, gutted.ir.NOWHERE)
-    let condition = b.make(.LessEqual, 1, if descending { [boundary, limit] } else { [limit, boundary] }, 0, gutted.ir.NOWHERE)
+    let boundary = b.constant(width, edge ^ sign, gutted.ir.NOWHERE)
+    let condition = b.make(if signed { .SignedLessEqual } else { .LessEqual }, 1,
+        if descending { [boundary, limit] } else { [limit, boundary] }, 0, gutted.ir.NOWHERE)
     compare_in_range(mut b, condition, tests) is .Some(known) && b.f.constant(known) == .Some(1)
 }
 

@@ -1,0 +1,115 @@
+namespace gutted
+
+test "IR storage follows loop carried writes to each stack read and back in the same capture" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let before = session.program.revision()
+        let request = cli.parse<Request>(["ir-storage", "gcd", "--stack", "sp-15"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(request))?, asker("storage"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .IrStorage(page) = reply.answer else { fail NotFound {} }
+        assert page.at == session.place("gcd")? && page.stage == .Lift && page.next_after.is_none()
+        assert page.rows.len() >= 4 && page.computed_accesses == 0
+        let snapshot = session.ir_snapshot("gcd")?
+        let same = snapshot.storage(.Stack(-16))?
+        assert page == same
+        let index = page.rows.find_index({ row => row.definition.op == "load" }) ?? fail NotFound {}
+        let load = page.rows[index]
+        let pointer = load.storage.memory ?? fail NotFound {}
+        assert pointer.direction == .Read && pointer.location == .Stack { offset: -16 } && pointer.width == 4
+        let writers = load.storage.writers.clone() ?? fail NotFound {}
+        assert writers.len() == 2 && writers[0] != writers[1]
+        for writer in writers {
+            let item = page.rows.find_index({ row => row.definition.id == writer }) ?? fail NotFound {}
+            let write = page.rows[item]
+            assert write.storage.readers.contains(load.definition.id)
+            let .Some(access) = write.storage.memory else { fail NotFound {} }
+            let .Write { value } = access.direction else { fail NotFound {} }
+            let picked = snapshot.listing().select_value(.{ index: writer }) ?? fail NotFound {}
+            assert snapshot.storage(.Value(picked))?.rows == [write.clone()]
+            let .IrUses { definition, inputs, .. } = snapshot.uses(picked)? else { fail NotFound {} }
+            assert definition == write.definition && inputs[0].value.id == access.pointer && inputs[1].value.id == value
+        }
+        let text = reply.answer.to_text()
+        assert text.contains("stack -16") && text.contains("reaching stores v") && text.contains("proved reads v")
+        assert session.program.revision() == before && session.journal.entries().is_empty()
+    } }
+}
+
+test "IR storage pages preserve live value IDs and stage specific register overlap" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let all = session.ask(.IrStorage { place: "gcd", accesses: true }, asker("all"))?.answer
+        let .IrStorage(full) = all else { fail NotFound {} }
+        assert full.next_after.is_none() && full.rows.len() > 3 && full.rows.all({ row => row.storage.memory.is_some() })
+        let first = cli.parse<Request>(["ir-storage", "gcd", "--accesses", "--limit", "3"])?
+        let .IrStorage(part) = session.ask(first, asker("first"))?.answer else { fail NotFound {} }
+        let last = part.next_after ?? fail NotFound {}
+        assert part.rows == full.rows[..3] && last == part.rows[2].definition.id
+        let more = cli.parse<Request>(["ir-storage", "gcd", "--accesses", "--after", "v$last"])?
+        let .IrStorage(rest) = session.ask(more, asker("next"))?.answer else { fail NotFound {} }
+        assert rest.rows == full.rows[3..] && rest.next_after.is_none()
+        let .IrStorage(final_page) = session.ask(.IrStorage { place: "gcd", accesses: true, stage: .Optimized }, asker("optimized"))?.answer else { fail NotFound {} }
+        assert final_page.rows.is_empty() && final_page.stage == .Optimized
+        for reg in ["RDI", "EDI", "DI", "DIL"] {
+            let cmd = cli.parse<Request>(["ir-storage", "gcd", "--stage", "optimized", "--register", reg.clone()])?
+            let .IrStorage(inputs) = session.ask(cmd, asker("register"))?.answer else { fail NotFound {} }
+            assert inputs.rows.len() == 1 && inputs.rows[0].register_name == .Some("EDI")
+            let row = inputs.rows[0]
+            assert row.storage.result == .Register { offset: 56 } && row.definition.width == 4
+        }
+        let .IrStorage(stack) = session.ask(.IrStorage { place: "gcd", register: .Some("RSP") }, asker("pointer"))?.answer else { fail NotFound {} }
+        assert stack.rows.len() == 1 && stack.rows[0].storage.result == .StackPointer
+    } }
+}
+
+test "IR storage validates filters and read bounds and rejects selections from a different capture" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let first = session.ir_snapshot("main")?
+        let second = session.ir_snapshot("main")?
+        let .Ir { constants, .. } = ir_listing(session, "main", false)? else { fail NotFound {} }
+        let literal = constants[constants.find_index({ item => item.number == 84 }) ?? fail NotFound {}]
+        let selection = first.listing().select_value(.{ index: literal.value }) ?? fail NotFound {}
+        let page = first.storage(.Value(selection))?
+        assert page.rows.len() == 1 && page.rows[0].storage.result == .Constant { number: 84 }
+        assert (try second.storage(.Value(selection))).err() is .Some(why) && why.reason == .BadInput
+        assert (try second.storage(.All, 3, .Some(selection))).err() is .Some(why) && why.reason == .BadInput
+        for input in ["sp", "0", "sp+0", "-0"] { assert storage_offset(input)? == 0 }
+        for invalid in ["", "+1", "sp+", "sp--8", "sp+-4", "sp -1", "0x1234", "9223372036854775808"] {
+            assert (try storage_offset(invalid)).is_err()
+        }
+        let bad: Vec<Request> = [
+            .IrStorage { place: "gcd", register: .Some("bad register") },
+            .IrStorage { place: "gcd", value: .Some("v9999999") },
+            .IrStorage { place: "gcd", value: .Some("v0"), after: .Some("v0") },
+            .IrStorage { place: "gcd", stack: .Some("-8"), accesses: true },
+            .IrStorage { place: "gcd", limit: 0 },
+            .IrStorage { place: "gcd", limit: 257 },
+        ]
+        for query in bad { assert (try session.ask(query, asker("bad"))).is_err() }
+        provide { Monitor.Stopping } {
+            assert (try first.storage()).err() is .Some(why) && why.reason == .Cancelled
+            assert (try session.ask(.IrStorage { place: "gcd" }, asker("stop"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+    } }
+}
+
+test "IR storage filters exact byte ranges across pointer wrap without leaking between address spaces" {
+    assert ir_memory_contains(0xffff_fffe, 1, 4, 4) && !ir_memory_contains(0xffff_fffe, 2, 4, 4)
+    assert !ir_memory_contains(0xffff_fffe, 0x1_0000_0001, 4, 4)
+    assert ir_memory_contains(std.u64.MAX, 0, 2, 8) && !ir_memory_contains(std.u64.MAX, 1, 2, 8)
+    let f = gutted.ir.Function.new(0)
+    let ptr = f.literal(8, 0x2000, f.one_origin(0))
+    let source = f.input(.Parameter(2), 4)
+    let store = f.push(.Store, 0, [ptr, source], 0, f.one_origin(0))
+    f.blocks.push(.{ effects: [store], end: .Return { value: .Some(source) } })
+    let view = IrSnapshot { at: at(0), listing: gutted.ir.Function.listing_snapshot(move f), stage: .Lift, warnings: [] }
+    provide { gutted.analysis.Monitor.Silent } {
+        assert view.storage(.Stack(0x2000))?.rows.is_empty() && view.storage(.Absolute(at(0x2004)))?.rows.is_empty()
+        let hit = view.storage(.Absolute(at(0x2003)))?
+        assert hit.rows.len() == 1 && hit.rows[0].definition.id == store.index
+        let input = view.storage(.Parameter(2))?
+        assert input.rows.len() == 1 && input.rows[0].definition.id == source.index
+    }
+}

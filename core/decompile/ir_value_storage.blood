@@ -1,0 +1,178 @@
+namespace gutted.decompile
+
+/// Where an SSA definition originates. A load produces a temporary and
+/// independently reads its memory operand. A store has no result.
+@derive(Copy, Eq, std.Json)
+pub enum IrStorageKind {
+    Constant { number: u64 }
+    Register { offset: u64 }
+    StackPointer
+    Stack { offset: i64 }
+    Parameter { index: u32 }
+    Temporary
+    Unknown
+    NoResult
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum IrMemoryLocation {
+    Stack { offset: i64 }
+    Absolute { address: u64 }
+    Computed
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum IrMemoryDirection { Read, Write { value: u32 } }
+
+@derive(Copy, Eq, std.Json)
+pub struct IrMemoryOperand {
+    pub direction: IrMemoryDirection
+    /// The SSA address remains selectable even for computed addresses.
+    pub pointer: u32
+    pub pointer_width: u8
+    pub location: IrMemoryLocation
+    pub width: u8
+}
+
+@derive(Eq, std.Json)
+pub struct IrValueStorage {
+    pub result: IrStorageKind
+    /// A derived address is distinct from a read of the pointed-to slot.
+    pub stack_address: Option<i64> = .None
+    pub memory: Option<IrMemoryOperand> = .None
+    /// For an ordinary stack read, the last covering stores across all
+    /// incoming paths. None means no complete reaching-store proof.
+    pub writers: Option<Vec<u32>> = .None
+    /// Only loads which also name this store as a proved writer.
+    pub readers: Vec<u32> = []
+}
+
+pub struct IrStorageMap {
+    /// Indexed by SSA value ID. Unreachable and unused values have no row.
+    pub entries: Vec<Option<IrValueStorage>>
+    pub unresolved_stack_reads: u64 = 0
+    pub computed_accesses: u64 = 0
+}
+
+priv fn storage_result(f: gutted.ir.Function, id: gutted.ir.ValueId) -> IrStorageKind {
+    let v = f.values[id.index]
+    match v.op {
+        .Input => match f.inputs[v.number] {
+            .Parameter(index) => .Parameter { index },
+            .StackPointer => .StackPointer,
+            .Stack(offset) => .Stack { offset },
+            .Register(offset) => .Register { offset },
+        },
+        .Constant => .Constant { number: v.number },
+        .Unknown => .Unknown,
+        _ if v.width == 0 => .NoResult,
+        _ => .Temporary,
+    }
+}
+
+priv fn storage_memory(
+    f: gutted.ir.Function, id: gutted.ir.ValueId, offsets: [StackAddress],
+) -> Option<IrMemoryOperand> {
+    let direction: IrMemoryDirection = match f.op(id) {
+        .Load => .Read,
+        .Store => .Write { value: f.arg(id, 1).index },
+        _ => return .None,
+    }
+    let pointer = f.arg(id, 0)
+    let width = if f.op(id) == .Load { f.width(id) } else { f.width(f.arg(id, 1)) }
+    let location: IrMemoryLocation = if offsets[pointer.index] is .At(offset) { .Stack { offset } }
+        else if f.constant(pointer) is .Some(address) { .Absolute { address } }
+        else { .Computed }
+    .Some(.{ direction, pointer: pointer.index, pointer_width: f.width(pointer), location, width })
+}
+
+/// Preserve effect order. A partial overwrite, an unknown alias or a call
+/// without an appropriate preservation proof invalidates the entire chain.
+priv fn storage_writers(
+    f: gutted.ir.Function, offsets: [StackAddress], block: gutted.ir.BlockId, position: u64, read: gutted.ir.ValueId,
+    offset: i64, mut budget: u64,
+) -> Option<Vec<u32>> {
+    let width = f.width(read)
+    let pointer_width = f.width(f.arg(read, 0))
+    if !f.unmodeled.is_empty() || f.is_volatile(read) || width == 0 || !(pointer_width is 4 | 8) ||
+        offset > std.i64.MAX - width.to_i64() || pointer_width == 4 && offset + width.to_i64() > I386_FRAME_LIMIT { return .None }
+    let stores = reaching_stack_stores(f, offsets, block, position, offset, width, mut budget, Set.new(), true)?
+    let result: Vec<u32> = []
+    for store in stores {
+        if f.is_volatile(store) || f.width(f.arg(store, 0)) != pointer_width { return .None }
+        result.push(store.index)
+    }
+    result.sort()
+    result.dedup()
+    .Some(move result)
+}
+
+/// Analyze one complete stage. Storage never crosses a function or stage
+/// boundary. Bound the total graph, work and links before exposing any row.
+pub fn ir_storage_map(f: gutted.ir.Function, interrupted: () -> bool) -> Option<IrStorageMap> {
+    if interrupted() || f.blocks.is_empty() || f.blocks.len() > 4096 || f.values.len() > 65_536 { return .None }
+    let work = 262_144u64
+    let word = 0u8
+    for index in 0..f.values.len().to_u32() {
+        let v = f.values[index]
+        let n = f.args(.{ index }).len()
+        if n > work { return .None }
+        work -= n
+        if v.op == .Input && f.inputs.get_view(v.number) is .Some(.StackPointer) {
+            if word != 0 && word != v.width { return .None }
+            word = v.width
+        }
+    }
+    for block in f.blocks {
+        let edges = block.before.len() + block.phis.len() + block.effects.len()
+        if edges > work { return .None }
+        work -= edges
+    }
+    for table in f.tables {
+        if table.targets.len() > work { return .None }
+        work -= table.targets.len()
+    }
+    if interrupted() || !f.faults().is_empty() { return .None }
+    let order = f.order()
+    let (values, live) = f.live_values(order)
+    let offsets = if word is 4 | 8 { lift_stack_addresses(f, word) } else { Vec.filled(f.values.len(), StackAddress.Other) }
+    let map = IrStorageMap { entries: Vec.filled(f.values.len(), .None) }
+    let readers: Map<u32, Vec<u32>> = Map.new()
+    let sources: Map<u32, Vec<u32>> = Map.new()
+    let budget = 262_144u64
+    let links = 65_536u64
+    for block in order {
+        if interrupted() { return .None }
+        let effects = f.blocks[block.index].effects
+        for position in 0..effects.len() {
+            let read = effects[position]
+            if f.op(read) != .Load || !live[read.index] { continue }
+            let .At(offset) = offsets[f.arg(read, 0).index] else { continue }
+            let writers = storage_writers(f, offsets, block, position, read, offset, mut budget) ?? {
+                map.unresolved_stack_reads += 1
+                continue
+            }
+            if writers.len() > links { return .None }
+            links -= writers.len()
+            for writer in writers {
+                if !live[writer] { return .None }
+                readers.push_entry(writer, read.index)
+            }
+            sources.insert(read.index, move writers)
+        }
+    }
+    for id in values {
+        if interrupted() { return .None }
+        let info = IrValueStorage { result: storage_result(f, id), memory: storage_memory(f, id, offsets) }
+        info.writers = sources.remove(id.index)
+        if readers.remove(id.index) is .Some(loads) {
+            loads.sort()
+            info.readers = move loads
+        }
+        if offsets[id.index] is .At(offset) { info.stack_address = .Some(offset) }
+        if info.memory is .Some(access) && access.location is .Computed { map.computed_accesses += 1 }
+        map.entries[id.index] = .Some(move info)
+    }
+    if interrupted() { return .None }
+    .Some(move map)
+}

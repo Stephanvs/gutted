@@ -1,0 +1,124 @@
+namespace gutted.decompile
+
+priv fn bitfield_step_example(
+    op: gutted.ir.Op, amount: u64, example: str = "exact", reverse: bool = false, storage: u8 = 1,
+)
+    -> (Plan, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let origin = gutted.ir.NOWHERE
+    let address = f.input(.Parameter(0), 8)
+    let other = f.input(.Parameter(1), 8)
+    let width: u8 = if example == "wide load" { 2 } else { storage }
+    let load = f.push(.Load, width, [if example == "other address" { other } else { address }], 0, origin)
+    let old = if width == storage { load } else { f.push(.Truncate, storage, [load], 0, origin) }
+    let unit = f.literal(storage, amount, origin)
+    let value = f.push(op, storage, if reverse { [unit, old] } else { [old, unit] }, 0, origin)
+    let effects: Vec<gutted.ir.ValueId> = [load]
+    if example == "intervening write" { effects.push(f.push(.Store, 0, [address, unit], 0, origin)) }
+    let store = f.push(.Store, 0, [address, value], 0, origin)
+    effects.push(store)
+    if example == "volatile load" { f.mark_volatile(load) }
+    if example == "volatile store" { f.mark_volatile(store) }
+    if example == "preserve read" { f.preserve_reads() }
+    let result: Option<gutted.ir.ValueId> = if example == "shared load" { .Some(load) } else { .None }
+    f.blocks.push(.{ effects: move effects, end: .Return { value: result } })
+    assert f.faults().is_empty()
+    (new_plan(move f, Set.new()), store, load)
+}
+
+test "high unsigned bitfield steps preserve the lower bits and wrap" {
+    for (op, amount, reverse, operator) in [(gutted.ir.Op.Add, 0x20u64, true, Operator.Add),
+        (.Add, 0xE0, false, .Subtract), (.Sub, 0x20, false, .Subtract), (.Sub, 0xE0, false, .Add)] {
+        let (plan, store, load) = bitfield_step_example(op, amount, "exact", reverse)
+        assert bitfield_step(plan, bitfield_predecessors(plan.f), store, 5, 3) == .Some((load, operator))
+        let world = gutted.ir.World.new()
+        world.trace_limit = 4
+        for old in 0u64..256 {
+            world.store(16, 1, old)
+            world.trace.clear()
+            assert plan.f.run([16, 32], mut world, 1) == .Returned(.None)
+            let field = old >> 5
+            let updated = if operator == .Add { field + 1 } else { field.wrapping_sub(1) }
+            assert world.load(16, 1) == ((old & 31) | ((updated & 7) << 5))
+            let events = [(event.op, event.address, event.width) for event in world.trace]
+            assert events == [(gutted.ir.Op.Load, 16u64, 1u8), (.Store, 16, 1)]
+        }
+    }
+}
+
+test "high bitfield steps refuse carry into neighbors and changed accesses" {
+    let (word, word_store, word_load) = bitfield_step_example(.Add, 4, "exact", false, 4)
+    assert bitfield_step(word, bitfield_predecessors(word.f), word_store, 2, 30) == .Some((word_load, .Add))
+    let (overflow, overflow_store, _) = bitfield_step_example(.Add, 2, "exact", false, 4)
+    assert bitfield_step(overflow, bitfield_predecessors(overflow.f), overflow_store, 1, 31).is_none()
+    let (plan, store, _) = bitfield_step_example(.Add, 0x20)
+    let previous = bitfield_predecessors(plan.f)
+    for (first, count) in [(5u8, 2u8), (4, 4), (6, 2), (5, 0)] {
+        assert bitfield_step(plan, previous, store, first, count).is_none()
+    }
+    let (wrong, wrong_store, _) = bitfield_step_example(.Add, 0x21)
+    assert bitfield_step(wrong, bitfield_predecessors(wrong.f), wrong_store, 5, 3).is_none()
+    let (reversed, reversed_store, _) = bitfield_step_example(.Sub, 0x20, "exact", true)
+    assert bitfield_step(reversed, bitfield_predecessors(reversed.f), reversed_store, 5, 3).is_none()
+    for example in ["wide load", "other address", "intervening write", "volatile load", "volatile store", "preserve read", "shared load"] {
+        let (unsafe_plan, unsafe_store, _) = bitfield_step_example(.Add, 0x20, example)
+        assert bitfield_step(unsafe_plan, bitfield_predecessors(unsafe_plan.f), unsafe_store, 5, 3).is_none()
+    }
+}
+
+priv fn bitfield_step_program(opcode: u8, address: u64, example: str) -> gutted.model.Program {
+    // mov al,[rdi]; add/sub al,32; mov [rdi],al; ret.
+    let code: Vec<u8> = [0x8a, 0x07, opcode, 0x20, 0x88, 0x07, 0xc3]
+    let entry = at(address)
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("debug", .Debug), ("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let tag = gutted.model.TypeId.of("SteppedControls")
+    let receiver: gutted.model.Type = match example {
+        "const" => .Const(.Named(tag)), "volatile" => .Volatile(.Named(tag)), _ => .Named(tag),
+    }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let fields: Vec<gutted.model.Field> = [
+        .{ name: "state", offset: 0, of: word.clone(), bits: .Some(.{ first: 0, count: 5 }) },
+        .{ name: "mode", offset: 0, of: .Integer { size: 4, signed: example == "signed" },
+            bits: .Some(.{ first: 5, count: if example == "neighbor" { 2 } else { 3 } }) },
+    ]
+    if example == "neighbor" {
+        fields.push(.{ name: "last", offset: 0, of: word.clone(), bits: .Some(.{ first: 7, count: 1 }) })
+    }
+    fields.push(.{ name: "tail", offset: 4, of: move word })
+    says(mut program, "debug", 0, [
+        .Prototype { at: entry, prototype: .{ result: .Void, parameters: [
+            .{ name: "p", of: .Pointer(move receiver) },
+        ] } },
+        .Type(.{ name: "SteppedControls", shape: .Struct { size: 8, fields: move fields } }),
+    ])
+    move program
+}
+
+test "x86 high bitfield steps link increments and decrements of writable unsigned members" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let address = 0x1000u64
+        let write = address + 4
+        let tag = gutted.model.TypeId.of("SteppedControls")
+        for (opcode, suffix) in [(0x04u8, "++"), (0x2c, "--")] {
+            for example in ["exact", "neighbor", "signed", "const", "volatile"] {
+                let program = bitfield_step_program(opcode, address, example)
+                let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+                assert warnings.is_empty()
+                if example != "exact" {
+                    assert field_token(render, tag, "mode", write).is_none()
+                    continue
+                }
+                assert render.text().text.contains("p->mode${suffix};")
+                let link = field_token(render, tag, "mode", write) ?? fail NotFound {}
+                assert link.ink == .Name && link.at == .Some(at(write)) && link.about == .Some(.Type(tag))
+            }
+        }
+    }
+}

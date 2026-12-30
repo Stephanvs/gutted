@@ -1,0 +1,121 @@
+namespace gutted.decompile
+
+priv const SYSV_RESULT_CAST_ENTRY: u64 = 0x1000
+priv const SYSV_RESULT_CAST_CALL: u64 = SYSV_RESULT_CAST_ENTRY + 4
+priv const SYSV_RESULT_CAST_OP: u64 = SYSV_RESULT_CAST_CALL + 5
+priv const SYSV_RESULT_CAST_TARGET: u64 = SYSV_RESULT_CAST_ENTRY + 0x20
+priv const SYSV_RESULT_CAST_SP: u64 = 0x8008
+priv const SYSV_RESULT_CAST_EXIT: u64 = 0x3000
+
+priv fn sysv_result_cast_program(input_width: u8, bits: u64, other_lane: bool) -> gutted.model.Program {
+    let prefix: u8 = if input_width == 4 { 0xf3 } else { 0xf2 }
+    let code: Vec<u8> = [
+        0x48, 0x83, 0xec, 8,                           // sub rsp,8
+        0xe8, 0x17, 0, 0, 0,                          // call get_measurement
+        prefix, 0x0f, 0x5a, if other_lane { 0xc8u8 } else { 0xc0 }, // cvtss2sd or cvtsd2ss
+        0x48, 0x83, 0xc4, 8, 0xc3,                     // add rsp,8; ret
+    ]
+    code.resize_u8(SYSV_RESULT_CAST_TARGET - SYSV_RESULT_CAST_ENTRY, 0x90)
+    code.append_copy([prefix, 0x0f, 0x10, 0x05, 1, 0, 0, 0, 0xc3]) // movss or movsd xmm0,[rip+1]; ret
+    for byte in 0u32..input_width.to_u32() { code.push((bits >> (8 * byte)).to_u8()) }
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    let entry = at(SYSV_RESULT_CAST_ENTRY)
+    let target = at(SYSV_RESULT_CAST_TARGET)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: ".text", size, file_size: size, file_offset: 0, access: .{ execute: true } } },
+        .Function(entry), .Function(target),
+        .Name { at: entry, name: .{ text: "read_measurement", role: .Function } },
+        .Name { at: target, name: .{ text: "get_measurement", role: .Function } },
+        .Prototype { at: target, prototype: .{ result: .Float(input_width), parameters: [] } },
+    ])
+    move program
+}
+
+priv fn sysv_result_cast_machine(
+    p: gutted.processors.Processor, code: [u8], output_width: u8, other_lane: bool, converted: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let saved = gutted.pcode.Varnode { space, offset: SYSV_RESULT_CAST_SP, size: 8 }
+    let xmm0 = p.register_named("XMM0_Qa") ?? fail NotFound {}
+    machine.state.write(.{ space, offset: SYSV_RESULT_CAST_ENTRY, size: code.len().to_u32() }, code)?
+    machine.state.set(rsp, SYSV_RESULT_CAST_SP)?
+    machine.state.set(saved, SYSV_RESULT_CAST_EXIT)?
+    machine.jump(p, SYSV_RESULT_CAST_ENTRY)
+    machine.finish_at(SYSV_RESULT_CAST_TARGET)
+    assert machine.run(p, 32) == .Finished && machine.state.get(rsp) == .Some(SYSV_RESULT_CAST_SP - 16)
+    assert machine.state.get(.{ offset: SYSV_RESULT_CAST_SP - 16, ..saved }) == .Some(SYSV_RESULT_CAST_OP)
+    machine.finish_at(SYSV_RESULT_CAST_EXIT)
+    assert machine.run(p, 32) == .Finished && machine.state.get(rsp) == .Some(SYSV_RESULT_CAST_SP + 8)
+    assert machine.state.get(saved) == .Some(SYSV_RESULT_CAST_EXIT)
+    if other_lane {
+        let xmm1 = p.register_named("XMM1_Qa") ?? fail NotFound {}
+        assert machine.state.get(xmm1) == .Some(converted)
+    }
+    (machine.state.get(xmm0) ?? fail NotFound {}) & gutted.ir.mask_of(output_width)
+}
+
+priv fn check_sysv_result_cast(
+    d: Decompiler, input_width: u8, input: u64, converted: u64, other_lane: bool = false,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let program = sysv_result_cast_program(input_width, input, other_lane)
+    let output_width: u8 = if other_lane { input_width } else if input_width == 4 { 8 } else { 4 }
+    let observed = sysv_result_cast_machine(d.processor, program.file, output_width, other_lane, converted)?
+    assert observed == (if other_lane { input } else { converted })
+    for stage in [IrStage.Lift, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), SYSV_RESULT_CAST_ENTRY, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.float_result == .Some(output_width)
+        assert f.calls.len() == 1 && !f.calls[0].is_jump && f.calls[0].target == .Some(SYSV_RESULT_CAST_TARGET)
+        let call = mixed_call_effect(f, SYSV_RESULT_CAST_CALL)?
+        assert f.width(call) == input_width && f.args(call).is_empty()
+        if !other_lane && stage == .Optimized {
+            let order = f.order()
+            assert order.len() == 1
+            let body = f.blocks[order[0].index]
+            let .Return { value: .Some(result) } = body.end else { fail NotFound {} }
+            assert body.effects == [call, result] && f.op(result) == .FloatFromFloat && f.arg(result, 0) == call
+            assert f.first_address(f.values[result.index].origin) == .Some(SYSV_RESULT_CAST_OP)
+        }
+        let world = gutted.ir.World.new()
+        // Invert the synthetic answer's xor-shift for a zero-argument first call.
+        world.seed = (input ^ (input >> 29) ^ (input >> 58)).wrapping_sub(SYSV_RESULT_CAST_TARGET)
+        world.store(SYSV_RESULT_CAST_SP, 8, SYSV_RESULT_CAST_EXIT)
+        let inputs: Vec<u64> = [if place is .StackPointer { SYSV_RESULT_CAST_SP } else { 0 } for place in f.inputs]
+        assert f.run(inputs, mut world, 32) == .Returned(.Some(observed))
+        assert world.calls.len() == 1 && world.calls[0].target == SYSV_RESULT_CAST_TARGET && world.calls[0].answer == input
+    }
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), SYSV_RESULT_CAST_ENTRY)
+    assert source.troubles.is_empty() && source.text.text.contains("get_measurement(")
+    let signature = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+    assert signature.result == .Float(output_width) && signature.parameters.is_empty()
+    let result_name = if output_width == 8 { "double" } else { "float" }
+    assert source.text.text.contains("$result_name read_measurement(")
+    if !other_lane { assert source.text.text.contains("($result_name)") }
+}
+
+test "System V direct call result widens from float to double" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        check_sysv_result_cast(d, 4, 0xbfc0_0000, 0xbff8_0000_0000_0000)?
+    }
+}
+
+test "System V direct call result narrows and rounds from double to float" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        check_sysv_result_cast(d, 8, 0x3ff0_0000_1800_0000, 0x3f80_0001)?
+    }
+}
+
+test "System V direct call result keeps float when widening writes XMM1" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        check_sysv_result_cast(d, 4, 0xbfc0_0000, 0xbff8_0000_0000_0000, true)?
+    }
+}

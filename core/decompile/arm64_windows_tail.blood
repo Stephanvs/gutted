@@ -3,18 +3,21 @@ namespace gutted.decompile
 /// The two banks cannot establish source order on their own. A direct wrapper
 /// that forwards every argument and the result can use its target's order.
 priv fn windows_arm64_forwarding_inputs(mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention) -> Option<InputLayout> {
-    if f.calls.len() != 1 || !f.unmodeled.is_empty() { return .None }
-    let site = f.calls[0]
+    if !(f.calls.len() is 1 | 2) || !f.unmodeled.is_empty() { return .None }
+    let setup = f.calls.len() == 2
+    let site = f.calls[f.calls.len() - 1]
     if site.overridden || site.double_arguments != 0 { return .None }
     let destination = site.target?
     if site.is_jump {
-        if f.instructions != [f.address] || site.instruction != f.address { return .None }
+        if setup || f.instructions != [f.address] || site.instruction != f.address { return .None }
     } else if site.call_type_target != .Some(destination) || f.instructions.len() > 16 { return .None }
     let target = gutted.model.Address.new(destination)
     let (raw, strength) = lens.prototype_declaration_at(target)?
     if raw.variadic || !authoritative_declaration(strength) { return .None }
     let known = resolve_prototype(mut lens, move raw, true)
     let bound = bind_signature(abi, known, .Callee).ok()?
+    if setup && (bound.arguments.len() != 2 || uses_stack_arguments(bound) ||
+        !windows_arm64_saved_forwarder(mut lens, f, abi, f.calls[0], site)) { return .None }
     if bound.floating_result {
         if f.float_result != .Some(bound.width) { return .None }
     } else {
@@ -25,13 +28,24 @@ priv fn windows_arm64_forwarding_inputs(mut lens: gutted.model.Lens, f: gutted.i
     let payloads = if uses_stack_arguments(bound) { declared_stack_payloads(mut lens, abi, known, bound) } else { [] }
 
     let order = f.order()
-    let calls = alternative_scalar_calls(f, order)?
+    let void_sites: Set<u64> = Set.new()
+    if setup { let _ = void_sites.insert(0) }
+    let calls = alternative_scalar_calls(f, order, void_sites)?
     let call = calls[0]
     if f.width(call) != bound.width { return .None }
+    let pending_setup = setup
     for block in order {
         let body = f.blocks[block.index]
-        if body.effects == [call] && body.end is .Return { value: .Some(result) } && result == call { continue }
-        if !body.effects.is_empty() || !(body.end is .Jump(_)) { return .None }
+        let start = 0u64
+        if pending_setup && !body.effects.is_empty() {
+            let first = body.effects[0]
+            if f.op(first) != .Call || f.values[first.index].number != 0 || !f.args(first).is_empty() { return .None }
+            start = 1
+            pending_setup = false
+        }
+        let effects = body.effects[start..]
+        if effects == [call] && body.end is .Return { value: .Some(result) } && result == call { continue }
+        if !effects.is_empty() || !(body.end is .Jump(_)) { return .None }
     }
 
     let args = f.args(call)
@@ -54,4 +68,65 @@ priv fn windows_arm64_forwarding_inputs(mut lens: gutted.model.Lens, f: gutted.i
     }
     if layout.floating.is_empty() || layout.floating.len() == args.len() { return .None }
     .Some(move layout)
+}
+
+/// Verify the paired integer/link save and scalar FP save around the two
+/// calls. The SSA check independently proves the exact values at the worker.
+priv fn windows_arm64_saved_forwarder(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention, setup: gutted.ir.CallSite, worker: gutted.ir.CallSite,
+) -> bool {
+    let count = 11u64
+    let direct = setup.target ?? return false
+    if !native_windows_arm64(abi) || setup.overridden || setup.is_jump || setup.double_arguments != 0 ||
+        setup.call_type_target != .Some(direct) || direct == f.address ||
+        f.instructions.len() != count || f.address % 4 != 0 || f.address > std.u64.MAX - count * 4 ||
+        setup.instruction != f.address + 16 || worker.instruction != f.address + 28 { return false }
+    let (raw, strength) = lens.prototype_declaration_at(gutted.model.Address.new(direct)) ?? return false
+    if !authoritative_declaration(strength) || raw.variadic || !raw.parameters.is_empty() { return false }
+    let known = resolve_prototype(mut lens, move raw, true)
+    if !(known.result is .Void) || !bind_signature(abi, known, .Callee).is_ok() { return false }
+
+    let entry = gutted.model.Address.new(f.address)
+    let span = gutted.model.Extent.new(entry, count * 4) ?? return false
+    let mapped = lens.region_at(entry) ?? return false
+    if !mapped.value.access.execute || mapped.value.access.write || !mapped.extent.contains(span.last()) ||
+        !lens.fixups_in(span).is_empty() || lens.functions_in(span).any({ address => address != entry }) { return false }
+    let words: Vec<u32> = []
+    for i in 0..count {
+        let address = f.address + i * 4
+        if f.instructions[i] != address { return false }
+        for byte in 0u64..4 {
+            let at = gutted.model.Address.new(address + byte)
+            let current = lens.region_at(at) ?? return false
+            if current.extent != mapped.extent || current.value != mapped.value || lens.has_byte_patch(at) { return false }
+        }
+        words.push(unused_leaf_word(mut lens, gutted.model.Address.new(address)) ?? return false)
+    }
+
+    // STP Xn, X30, [SP, #-frame]! and LDP Xn, X30, [SP], #frame.
+    let pair_save = words[0]
+    let pair_restore = words[9]
+    let integer = pair_save & 31
+    let frame = pair_restore >> 15 & 127
+    if pair_save & 0xffc0_7fe0 != 0xa980_7be0 || pair_restore & 0xffc0_7fe0 != 0xa8c0_7be0 ||
+        pair_restore & 31 != integer || integer < 19 || integer > 28 ||
+        frame < 4 || frame > 62 || frame % 2 != 0 || (pair_save >> 15 & 127) + frame != 128 { return false }
+
+    // STR/LDR Dn use the same aligned slot, separate from the integer pair.
+    let fp_save = words[1]
+    let floating = fp_save & 31
+    let slot = fp_save >> 10 & 4095
+    if fp_save & 0xffc0_03e0 != 0xfd00_03e0 || words[8] != (fp_save | 0x0040_0000) ||
+        floating < 8 || floating > 15 || slot < 2 || slot >= frame { return false }
+    if !preserves_register(abi, abi.arguments[0] + integer.to_u64() * 8, 8) ||
+        !preserves_register(abi, abi.float_arguments[0] + floating.to_u64() * 32, 8) { return false }
+
+    let save_x = 0xaa00_03e0 | integer
+    let save_d = 0x1e60_4000 | floating
+    let load_x = 0xaa00_03e0 | integer << 16
+    let load_d = 0x1e60_4000 | floating << 5
+    (words[2..4] == [save_x, save_d] || words[2..4] == [save_d, save_x]) &&
+        (words[5..7] == [load_x, load_d] || words[5..7] == [load_d, load_x]) &&
+        words[4] & 0xfc00_0000 == 0x9400_0000 && words[7] & 0xfc00_0000 == 0x9400_0000 &&
+        words[10] == 0xd65f_03c0 && !lens.was_limited()
 }

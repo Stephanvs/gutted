@@ -1,0 +1,195 @@
+namespace gutted
+
+/// Byte queries include any definite access covering the selected byte.
+/// The register and value selectors use identities from this capture.
+@derive(Copy)
+pub enum IrStorageFilter {
+    All
+    Accesses
+    Value(gutted.ir.SnapshotValueId)
+    Stack(i64)
+    Absolute(gutted.model.Address)
+    Register(gutted.pcode.Varnode)
+    Parameter(u32)
+}
+
+@derive(Copy)
+priv struct IrRegisterLayout {
+    space: gutted.pcode.SpaceId
+    stack_pointer: u64
+}
+
+@derive(Eq, std.Json)
+pub struct IrStorageRow {
+    pub definition: IrValue
+    pub storage: gutted.decompile.IrValueStorage
+    pub register_name: Option<str> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct IrStoragePage {
+    pub at: gutted.model.Address
+    pub stage: gutted.decompile.IrStage
+    pub rows: Vec<IrStorageRow> = []
+    pub next_after: Option<u32> = .None
+    /// Whole-function counts, independent of filters and page size.
+    pub unresolved_stack_reads: u64
+    pub computed_accesses: u64
+    pub warnings: Vec<gutted.decompile.Trouble>
+}
+
+priv fn ir_storage_too_large() -> Refusal {
+    Refusal.bad_input("IR storage inspection exceeded its work or output limit.", "Choose a smaller function or reduce --limit.")
+}
+
+priv fn ir_storage_register(
+    result: gutted.decompile.IrStorageKind, layout: Option<IrRegisterLayout>,
+) -> Option<u64> {
+    match result {
+        .Register { offset } => .Some(offset),
+        .StackPointer => .Some(layout?.stack_pointer),
+        _ => .None,
+    }
+}
+
+priv fn ir_memory_contains(start: u64, byte: u64, width: u8, pointer: u8) -> bool {
+    if !(pointer is 4 | 8) { return false }
+    let mask = gutted.ir.mask_of(pointer)
+    byte <= mask && (byte.wrapping_sub(start) & mask) < width.to_u64()
+}
+
+priv fn ir_storage_matches(
+    info: gutted.decompile.IrValueStorage, width: u8, filter: IrStorageFilter, layout: Option<IrRegisterLayout>,
+) -> bool {
+    match filter {
+        .All | .Value(_) => true,
+        .Accesses => info.memory.is_some(),
+        .Parameter(index) => info.result == .Parameter { index },
+        .Register(reg) => {
+            let start = ir_storage_register(info.result, layout) ?? return false
+            if start <= reg.offset { reg.offset - start < width.to_u64() } else { start - reg.offset < reg.size.to_u64() }
+        },
+        .Stack(byte) => {
+            if info.result is .Stack { offset } {
+                return byte >= offset && byte.to_u64().wrapping_sub(offset.to_u64()) < width.to_u64()
+            }
+            let mem = info.memory ?? return false
+            let .Stack { offset } = mem.location else { return false }
+            let pointer = mem.pointer_width
+            if !(pointer is 4 | 8) || gutted.ir.signed(byte.to_u64(), pointer) != byte { return false }
+            ir_memory_contains(offset.to_u64(), byte.to_u64() & gutted.ir.mask_of(pointer), mem.width, pointer)
+        },
+        .Absolute(at) => {
+            let mem = info.memory ?? return false
+            let .Absolute { address } = mem.location else { return false }
+            ir_memory_contains(address, at.offset(), mem.width, mem.pointer_width)
+        },
+    }
+}
+
+priv fn ir_storage_id(s: IrSnapshot, selected: gutted.ir.SnapshotValueId) -> u32 fails { Refusal } {
+    let id = s.listing.resolve_value(selected) catch { error => fail snapshot_selection_refusal(error) }
+    id.index
+}
+
+/// Follow memory links within a single listing. Do not equate two unknown
+/// addresses or project input registers onto later SSA temporaries.
+pub fn IrSnapshot.storage(
+    s: IrSnapshot, filter: IrStorageFilter = .All, limit: u64 = 128, after: Option<gutted.ir.SnapshotValueId> = .None,
+) -> IrStoragePage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    if limit == 0 || limit > 256 { fail Refusal.bad_input("--limit must be between 1 and 256 values.", "") }
+    if filter is .Value(_) && after.is_some() { fail Refusal.bad_input("--after cannot follow a single value.", "") }
+    if filter is .Absolute(at) && at.space != gutted.model.Space.main() {
+        fail Refusal.bad_input("IR absolute memory needs a main-space address.", "")
+    }
+    if filter is .Register(reg) && (reg.size == 0 || s.registers is .None ||
+        s.registers is .Some(layout) && reg.space != layout.space) {
+        fail Refusal.bad_input("The register is outside this listing's register space.", "")
+    }
+    let selected: Option<u32> = if filter is .Value(id) { .Some(ir_storage_id(s, id)?) } else { .None }
+    let previous: Option<u32> = if after is .Some(id) { .Some(ir_storage_id(s, id)?) } else { .None }
+    let f = s.listing.function()
+    check_ir_size(f, s.warnings)?
+    let computed = gutted.decompile.ir_storage_map(f, { => gutted.analysis.Monitor.cancelled() })
+    check_ir_uses()?
+    let map = move computed ?? fail ir_storage_too_large()
+    if selected is .Some(id) && map.entries[id].is_none() || previous is .Some(last) && map.entries[last].is_none() {
+        fail Refusal { reason: .NotFound, message: "The IR storage selection is dead at this stage." }
+    }
+    let owners = ir_owners(f, f.order())?
+    let page = IrStoragePage { at: s.at, stage: s.stage, warnings: s.warnings.clone(),
+        unresolved_stack_reads: map.unresolved_stack_reads, computed_accesses: map.computed_accesses }
+    let size = std.json.encode(page).len() + 32
+    let start = if previous is .Some(id) { id.to_u64() + 1 } else { 0u64 }
+    for i in start..map.entries.len() {
+        if i % 256 == 0 { check_ir_uses()? }
+        if selected.is_some() && selected != .Some(i.to_u32()) { continue }
+        let .Some(info) = map.entries[i] else { continue }
+        let id = gutted.ir.ValueId { index: i.to_u32() }
+        if !ir_storage_matches(info, f.width(id), filter, s.registers) { continue }
+        if page.rows.len() == limit {
+            page.next_after = .Some(page.rows[page.rows.len() - 1].definition.id)
+            break
+        }
+        let row = IrStorageRow { definition: ir_value(f, id, owners[i])?, storage: info.clone() }
+        size += std.json.encode(row).len() + 1
+        if size > MAX_STORED_OUTPUT {
+            if page.rows.is_empty() { fail ir_storage_too_large() }
+            page.next_after = .Some(page.rows[page.rows.len() - 1].definition.id)
+            break
+        }
+        page.rows.push(move row)
+    }
+    check_ir_uses()?
+    move page
+}
+
+priv fn storage_selection(s: IrSnapshot, name: str) -> gutted.ir.SnapshotValueId fails { Refusal } {
+    let id = ir_value_id(name)?
+    s.listing.select_value(id) ?? fail Refusal.not_found("IR value $name")
+}
+
+priv fn storage_offset(text: str) -> i64 fails { Refusal } {
+    let bad = Refusal.bad_input("Invalid entry stack offset.", "Use a signed decimal byte offset such as sp-16 or 8.")
+    if text == "sp" { return 0 }
+    let digits = if text.starts_with("sp-") { text[2..] } else if text.starts_with("sp+") { text[3..] } else { text }
+    let start = if digits.starts_with("-") { 1u64 } else { 0u64 }
+    if digits.len() <= start || digits.len() > 19 + start || start == 1 && text.starts_with("sp+") { fail bad }
+    for i in start..digits.len() { if digits.byte(i) < '0' || digits.byte(i) > '9' { fail bad } }
+    std.num.parse_i64(digits) catch { _ => fail bad }
+}
+
+priv fn ir_storage_request(session: Session, request: Request) -> IrStoragePage needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_ir_uses()?
+    let .IrStorage {
+        place, value, stack, memory, register, parameter, accesses, limit, after, stage, keep_unused_reads, keep_unused_divisions,
+    } = request else { fail Refusal.bad_input("Expected an IR storage request.", "") }
+    let selected = [value.is_some(), stack.is_some(), memory.is_some(), register.is_some(), parameter.is_some(), accesses]
+    let count = 0u64
+    for active in selected { if active { count += 1 } }
+    if count > 1 {
+        fail Refusal.bad_input("Choose at most one IR storage filter.", "Use --value, --stack, --memory, --register, --parameter or --accesses.")
+    }
+    let s = session.ir_snapshot(place, stage, keep_unused_reads, keep_unused_divisions)?
+    let .Some(processor) = session.knowledge.processor else { fail no_processor() }
+    let filter: IrStorageFilter = if value is .Some(id) { .Value(storage_selection(s, id)?) }
+        else if stack is .Some(offset) { .Stack(storage_offset(offset)?) }
+        else if memory is .Some(location) { .Absolute(session.place(location)?) }
+        else if register is .Some(name) { .Register(processor.register_named(name) ?? fail Refusal.not_found("register $name")) }
+        else if parameter is .Some(index) {
+            if index > std.u32.MAX.to_u64() { fail Refusal.bad_input("Parameter index is too large.", "") }
+            .Parameter(index.to_u32())
+        } else if accesses { .Accesses } else { .All }
+    let last: Option<gutted.ir.SnapshotValueId> = if after is .Some(id) { .Some(storage_selection(s, id)?) } else { .None }
+    let page = s.storage(filter, limit, last)?
+    if s.registers is .Some(layout) {
+        for row in mut page.rows {
+            let offset = ir_storage_register(row.storage.result, s.registers) ?? continue
+            row.register_name = processor.register_name(.{ space: layout.space, offset, size: row.definition.width.to_u32() })
+        }
+    }
+    if std.json.encode(page).len() > MAX_STORED_OUTPUT { fail ir_storage_too_large() }
+    check_ir_uses()?
+    move page
+}
