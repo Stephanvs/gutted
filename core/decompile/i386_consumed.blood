@@ -37,6 +37,21 @@ priv fn i386_reused_word_runs(sites: Map<u64, I386Word>) -> bool {
     multi
 }
 
+/// A single direct call can also witness two slots when one is narrow.
+priv fn i386_mixed_word_pair(sites: Map<u64, I386Word>) -> bool {
+    if sites.len() != 1 { return false }
+    for at in sites.keys_view() {
+        let word = sites.lookup(at) ?? return false
+        let .Raw(widths) = word else { return false }
+        return widths is 0x14 | 0x24 | 0x41 | 0x42
+    }
+    false
+}
+
+priv fn i386_forwardable_word_runs(sites: Map<u64, I386Word>) -> bool {
+    i386_reused_word_runs(sites) || i386_mixed_word_pair(sites)
+}
+
 /// Positive evidence only: up to four live entry-stack inputs starting at the
 /// first word without gaps. Narrow inputs retain their original widths.
 priv fn consumed_i386_word_widths(mut lens: gutted.model.Lens, f: gutted.ir.Function) -> u16 {
@@ -266,7 +281,8 @@ priv fn i386_raw_witness(
     if recover_pair {
         // Inspect one to three selected direct calls in a complete acyclic
         // caller. Every word still needs its own exact reaching definition.
-        if !i386_reused_word_runs(sites) || indirect.is_some() || !i386_outgoing_acyclic(f, sites.len()) { return .None }
+        if !i386_forwardable_word_runs(sites) || indirect.is_some() || !f.unmodeled.is_empty() ||
+            !i386_outgoing_acyclic(f, sites.len()) { return .None }
     }
     let offsets = lift_stack_addresses(f, 4)
     if recover_pair && !private_link_slot(f, offsets, []) { return .None }
@@ -321,26 +337,32 @@ priv fn i386_raw_witness(
                     if i > 0 && previous != .Some(slot - 4) { return .None }
                     previous = .Some(slot)
                 }
+                let before = if recover_pair { effects[..at].find_index({ id => id == read }) ?? return .None } else { at }
+                if recover_pair && effects[before + 1..at].any({ id => f.op(id) is .Store | .Call | .Named }) { return .None }
+                let containing = !recover_pair || width < 4
                 let found = if barrier is .Some(proof) {
-                    reaching_stack_stores(proof, offsets, block, at, slot, width, mut budget, Set.new(), !recover_pair)
-                } else { reaching_stack_stores(f, offsets, block, at, slot, width, mut budget, Set.new(), !recover_pair) }
+                    reaching_stack_stores(proof, offsets, block, before, slot, width, mut budget, Set.new(), containing)
+                } else { reaching_stack_stores(f, offsets, block, before, slot, width, mut budget, Set.new(), containing) }
                 let stores = found ?? return .None
                 if !recover_pair && stores.len() != 1 { return .None }
                 let common: Option<gutted.ir.ValueId> = .None
                 let sources: Vec<gutted.ir.ValueId> = []
                 for store in stores {
                     if retains_memory_access(f, store) { return .None }
-                    // Separate word accesses cannot be replaced by a single
-                    // containing write across the i386 address wrap boundary.
+                    // Only the same starting address proves the low bytes.
+                    // A different 32-bit address can wrap independently.
                     let written = f.arg(store, 0)
                     if f.width(written) != 4 || offsets[written.index] != .At(slot) { return .None }
                     if recover_pair {
                         let source = f.arg(store, 1)
-                        if f.width(source) != 4 { return .None }
+                        if !(f.width(source) is 1 | 2 | 4) { return .None }
                         if common is .Some(previous_source) {
                             if previous_source != source {
-                                let bits = f.constant(previous_source) ?? return .None
-                                if f.constant(source) != .Some(bits) { return .None }
+                                // Different slot padding can hold the same low-byte payload.
+                                let mask = gutted.ir.mask_of(width)
+                                let first = f.constant(previous_source) ?? return .None
+                                let next = f.constant(source) ?? return .None
+                                if (first & mask) != (next & mask) { return .None }
                             }
                         } else { common = .Some(source) }
                         sources.push(source)
@@ -370,20 +392,22 @@ priv fn i386_raw_witness(
         // succeeded. Leave all real reads and writes in their original order.
         for (call, groups) in move replacements {
             let arguments: Vec<gutted.ir.ValueId> = []
-            for sources in move groups {
+            for i in 0..groups.len() {
+                let sources = groups[i]
                 let first = sources[0]
+                let width = f.width(f.arg(call, i.to_u32()))
                 if sources.any({ source => source != first }) {
-                    // Each distinct source was proved to be the same constant.
+                    // Each distinct constant supplied the same payload.
                     // Do not attribute the merged literal to only one branch.
-                    let bits = f.constant(first) ?? return .None
+                    let bits = (f.constant(first) ?? return .None) & gutted.ir.mask_of(width)
                     let origin = f.values[first.index].origin
                     for source in sources {
                         let part = f.values[source.index].origin
                         origin = f.join_origins(origin, part)
                     }
-                    let literal = f.literal(4, bits, origin)
+                    let literal = f.literal(width, bits, origin)
                     arguments.push(literal)
-                } else { arguments.push(first) }
+                } else { arguments.push(resized(mut f, first, width, f.values[first.index].origin)) }
             }
             f.set_args(call, arguments)
         }
@@ -437,9 +461,15 @@ priv fn lift_consumed_i386(
         mut issues, keep_reads, keep_divisions, resolved, sites)?
     if !alternatives.is_empty() || lens.is_exhausted() { return .None }
     let indirect_at: Option<u64> = if indirect is .Some((at, _)) { .Some(at) } else { .None }
-    let lifted = i386_raw_witness(mut lens, move lifted, sites, indirect_at, false)?
-    let original: Option<gutted.ir.Function> = .None
-    if indirect_at.is_none() && i386_reused_word_runs(sites) { original = .Some(lifted.clone()) }
+    let original: Option<gutted.ir.Function> = if indirect_at.is_none() && lifted.calls.len() == sites.len() && i386_forwardable_word_runs(sites) {
+        .Some(lifted.clone())
+    } else { .None }
+    let verified = i386_raw_witness(mut lens, move lifted, sites, indirect_at, false)
+    let lifted = if move verified is .Some(accepted) { move accepted } else {
+        // A mixed pair can have distinct stores agreeing on the observed payload.
+        let .Some(candidate) = std.mem.replace(mut original, .None) else { return .None }
+        i386_raw_witness(mut lens, move candidate, sites, .None, true)?
+    }
     let lift_issues = issues.clone()
     let slots: Vec<i64> = []
     let shown: Vec<(str, gutted.ir.Function)> = []

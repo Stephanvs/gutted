@@ -39,7 +39,9 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         let exchange = l.listing.arm_blx_calls.lookup(site.instruction) == .Some(target)
         let wide = prototype is .WideInteger
         let narrow = prototype is .NarrowInteger
-        if exchange && !(prototype is .Integer) || thumb && wide { continue }
+        let narrow_exchange = thumb && narrow && bound.result_extension.is_some() &&
+            bound.arguments.all({ item => item.1 == 4 })
+        if exchange && !(prototype is .Integer || narrow_exchange) || thumb && wide { continue }
         // Same-mode Thumb calls can prove a narrow result in r0. A narrow
         // argument alone still needs a narrow stack argument to enter this proof.
         if thumb && narrow && bound.result_extension.is_none() &&
@@ -189,6 +191,15 @@ priv fn arm32_word_extended(
     constant == expected
 }
 
+/// Check the physical r0 word before the typed return discards its upper bits.
+priv fn arm32_result_word_extended(
+    f: gutted.ir.Function, exit: gutted.ir.BlockId, width: u8, extension: RegisterExtension,
+) -> bool {
+    let payload = f.settled(f.blocks[exit.index].end.reads() ?? return false)
+    f.op(payload) == .Truncate && f.width(payload) == width &&
+        arm32_word_extended(f, f.arg(payload, 0), width, extension)
+}
+
 /// Index both halves of each wide instruction. Synthetic tail blocks have no bytes.
 priv fn arm32_caller_halfwords(mut lens: gutted.model.Lens, instructions: [Decoded]) -> Option<Set<u64>> {
     let occupied: Set<u64> = Set.new()
@@ -318,14 +329,14 @@ priv fn arm32_private_leaf(
     let guarded = listing.code.ops.any({ op => op.opcode == .BranchIf })
     // A verified Thumb zero branch can join before a narrow result is extended.
     if guarded && !(prototype is .Integer || thumb && bound.result_extension.is_some()) { return .None }
-    let literals: Map<u64, u64> = Map.new()
+    let literals: Map<u64, (u64, u8)> = Map.new()
     if !thumb && !guarded && prototype is .Integer {
         for item in listing.instructions {
             let operations = listing.code.ops.view_of()[item.first.to_u64()..item.end.to_u64()]
             if !operations.any({ op => op.opcode == .Load ||
-                op.opcode == .Copy && listing.code.inputs(op).any({ v => v.space == p.code_space() }) }) { continue }
-            if arm_a32_leaf_literal(mut lens, item.address, target, next) is .Some(address) {
-                literals.insert(item.address, address)
+                op.opcode is .Copy | .IntZeroExtend && listing.code.inputs(op).any({ v => v.space == p.code_space() }) }) { continue }
+            if arm_a32_leaf_literal(mut lens, p, listing.code, item, target, next) is .Some(literal) {
+                literals.insert(item.address, literal)
             }
         }
     }
@@ -344,9 +355,12 @@ priv fn arm32_private_leaf(
             if guarded && i != end - 1 && output.space == abi.registers && !arm32_predicated_leaf_register(output) { return .None }
         }
         for input in listing.code.inputs(op) {
-            // Some literal instructions decode as a copy from an absolute memory varnode.
-            if !arm32_leaf_varnode(p, input) && !(op.opcode == .Copy && input.space == p.code_space() &&
-                input.size == 4 && literals.lookup(op.address.offset) == .Some(input.offset)) { return .None }
+            // The decoder can copy or zero-extend an absolute memory operand.
+            if !arm32_leaf_varnode(p, input) {
+                let (address, width) = literals.lookup(op.address.offset)?
+                if input.space != p.code_space() || input.offset != address || input.size != width.to_u32() ||
+                    !(op.opcode == .Copy || width == 1 && op.opcode == .IntZeroExtend) { return .None }
+            }
             if guarded && i < exchange.first && input.space == abi.registers && !arm32_predicated_leaf_register(input) { return .None }
         }
     }
@@ -361,12 +375,8 @@ priv fn arm32_private_leaf(
         let value = leaf.f.blocks[exits[0].block.index].end.reads()?
         if leaf.f.width(value) != 8 { return .None }
     }
-    if bound.result_extension is .Some(extension) {
-        // Check the physical r0 word before the typed return discards its upper bits.
-        let payload = leaf.f.settled(leaf.f.blocks[exits[0].block.index].end.reads()?)
-        if leaf.f.op(payload) != .Truncate || leaf.f.width(payload) != bound.width ||
-            !arm32_word_extended(leaf.f, leaf.f.arg(payload, 0), bound.width, extension) { return .None }
-    }
+    if bound.result_extension is .Some(extension) &&
+        !arm32_result_word_extended(leaf.f, exits[0].block, bound.width, extension) { return .None }
     let stack = read_place(mut leaf.places, mut leaf.f, exits[0].block, abi.registers.index,
         abi.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE)
     close_places(mut leaf.places, mut leaf.f)
@@ -386,47 +396,93 @@ priv fn arm32_private_leaf(
     .Some(next)
 }
 
-/// Match an unconditional pre-indexed LDR word from PC with no writeback.
-priv fn arm_a32_leaf_literal(mut lens: gutted.model.Lens, instruction: u64, entry: u64, end: u64) -> Option<u64> {
+/// Match an unconditional pre-indexed LDR or LDRB literal with no writeback.
+priv fn arm_a32_leaf_literal(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, code: gutted.pcode.Code,
+    item: Decoded, entry: u64, end: u64,
+) -> Option<(u64, u8)> {
+    let instruction = item.address
     let bytes: [u8; 4] = [0; 4]
     if instruction > 0xffff_fff4 || lens.read(gutted.model.Address.new(instruction), mut bytes) != 4 { return .None }
     let word = arm_a32_word(bytes)
-    if word & 0xff7f_0000 != 0xe51f_0000 || word >> 12 & 15 == 15 { return .None }
+    let register = (word >> 12 & 15).to_u64()
+    if word & 0xff3f_0000 != 0xe51f_0000 || register == 15 { return .None }
+    let width: u8 = if word & 0x0040_0000 == 0 { 4 } else { 1 }
+    let size = width.to_u64()
     let offset = (word & 0xfff).to_i64()
     let destination = instruction.to_i64() + 8 + if word & 0x0080_0000 != 0 { offset } else { -offset }
-    if destination < 0 || !arm_a32_address(destination.to_u64()) { return .None }
+    if destination < 0 { return .None }
     let address = destination.to_u64()
-    if address >= entry && address < end { return .None }
+    if address > 0x1_0000_0000 - size || address % size != 0 || address < end && entry < address + size { return .None }
+    if width == 1 && !arm_a32_leaf_byte_extension(p, code, item, register, address) { return .None }
     let at = gutted.model.Address.new(address)
-    let span = gutted.model.Extent.new(at, 4)?
+    let span = gutted.model.Extent.new(at, size)?
     let mapping = lens.region_at(at)?
     let file = lens.file_address(at)?
     if mapping.strength != .Loaded || !mapping.value.access.read || mapping.value.access.write ||
         mapping.value.hex_pairs || !mapping.extent.contains(span.last()) || !lens.fixups_in(span).is_empty() { return .None }
-    for i in 0u64..4 {
+    for i in 0u64..size {
         let byte = at.plus(i)?
         let visible = lens.region_at(byte)?
         if visible.extent != mapping.extent || visible.strength != mapping.strength || visible.value != mapping.value ||
             lens.file_address(byte)?.since(file) != .Some(i) || lens.import_at(byte).is_some() ||
             lens.has_byte_patch(byte) || lens.cover_at(byte).is_some() || !lens.decode_kind_agrees(byte, .Data) { return .None }
     }
-    if lens.read(at, mut bytes) != 4 || lens.was_limited() { return .None }
-    .Some(address)
+    if lens.read(at, mut bytes[..size]) != size || lens.was_limited() { return .None }
+    .Some((address, width))
 }
 
-/// Verify the raw lift still reads the encoded word. Keep the load and its origin in the IR.
+/// LDRB writes a full general register with an unsigned byte and leaves flags alone.
+priv fn arm_a32_leaf_byte_extension(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, item: Decoded, register: u64, address: u64,
+) -> bool {
+    let destination = p.register_named("r$register") ?? return false
+    let operations = code.ops.view_of()[item.first.to_u64()..item.end.to_u64()]
+    if destination.size != 4 || operations.is_empty() { return false }
+    let last = operations.len() - 1
+    let tail = operations[last]
+    if tail.output != .Some(destination) { return false }
+    let widened = destination
+    if tail.opcode == .Copy {
+        let inputs = code.inputs(tail)
+        if last == 0 || inputs.len() != 1 || inputs[0].size != 4 ||
+            p.spaces()[inputs[0].space.index].kind != .Unique { return false }
+        widened = inputs[0]
+        last -= 1
+    }
+    let extension = operations[last]
+    let inputs = code.inputs(extension)
+    if extension.opcode != .IntZeroExtend || extension.output != .Some(widened) || inputs.len() != 1 || inputs[0].size != 1 { return false }
+    for op in operations[..last] {
+        let out = op.output ?? return false
+        if p.spaces()[out.space.index].kind != .Unique &&
+            !(out.space == destination.space && out.offset == 0x80 && out.size == 4) { return false }
+    }
+    let literal = gutted.pcode.Varnode { space: p.code_space(), offset: address, size: 1 }
+    if inputs[0] == literal { return true }
+    if last == 0 { return false }
+    let read = operations[last - 1]
+    if read.output != .Some(inputs[0]) { return false }
+    let args = code.inputs(read)
+    if read.opcode == .Copy { return args == [literal] }
+    read.opcode == .Load && args.len() == 2 && args[0].space == gutted.pcode.CONSTANT &&
+        args[0].offset == p.spaces()[p.code_space().index].code && args[1].size == 4
+}
+
+/// Verify the raw lift still reads the encoded bytes and retains their instruction origin.
 priv fn arm_a32_leaf_literal_reads(
-    f: gutted.ir.Function, order: [gutted.ir.BlockId], literals: Map<u64, u64>,
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], literals: Map<u64, (u64, u8)>,
 ) -> Set<gutted.ir.ValueId> {
     let reads: Set<gutted.ir.ValueId> = Set.new()
     if literals.is_empty() { return move reads }
     for block in order {
         for id in f.blocks[block.index].effects {
             let value = f.values[id.index]
-            if value.op != .Load || value.width != 4 || value.access != .Ordinary { continue }
+            if value.op != .Load || value.access != .Ordinary { continue }
             let origin = value.source_origin()
             let instruction = f.first_address(origin) ?? continue
-            let address = literals.lookup(instruction) ?? continue
+            let (address, width) = literals.lookup(instruction) ?? continue
+            if value.width != width { continue }
             let pointer = f.settled(f.arg(id, 0))
             let left = MOST_ADDRESS_PARTS
             if f.addresses(origin) == [instruction] && f.width(pointer) == 4 &&

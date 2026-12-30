@@ -1,0 +1,144 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_BLX_NARROW_RETURN: u64 = 0x100c
+priv const THUMB_BLX_NARROW_R4: u64 = 0x1357_9bdf
+
+@derive(Copy)
+priv enum ThumbBlxNarrowCase { Forward, WrongCallee, WrongCaller, AmbiguousMode, Overwrite, MissingLeafLink }
+
+priv fn thumb_blx_narrow_fixture(
+    size: u8, signed: bool, example: ThumbBlxNarrowCase,
+) -> (gutted.model.Program, Vec<u8>) fails { NotFound } {
+    let after_call = match example {
+        .WrongCaller => 0xb2c0u16, // uxtb r0,r0 replaces the sign extension of a signed byte
+        .Overwrite => 0x9001,      // str r0,[sp,#4]
+        _ => 0xbf00,              // nop
+    }
+    let bytes = arm_call_bound_thumb_bytes([
+        0xb510, // push {r4,lr}
+        0xbf00, 0xbf00, // nop
+        0xf000, 0xe81c, // blx 0x1040 from 0x1006
+        after_call,
+        0xbd10, // pop {r4,pc}
+    ])
+    let caller_size = bytes.len()
+    while bytes.len() < THUMB_BLX_TARGET - ARM_CALL_BOUND_ENTRY { bytes.push(0) }
+    bytes.append_copy(a32_real_fp_bytes([
+        a32_narrow_result_extend(size, signed != (example is .WrongCallee)),
+        if example is .MissingLeafLink { 0xe12f_ff10 } else { 0xe12f_ff1e }, // bx r0 or bx lr
+    ]))
+    let prototype = arm_call_bound_prototype(1)
+    prototype.result = .Integer { size, signed }
+    let program = a32_mode_program(bytes.clone(), [
+        a32_mode_fact(ARM_CALL_BOUND_ENTRY, 1), a32_mode_fact(THUMB_BLX_TARGET, 0),
+        thumb_test_range(ARM_CALL_BOUND_ENTRY, caller_size, .Thumb), thumb_test_range(THUMB_BLX_TARGET, 8, .A32),
+        .Prototype { at: gutted.model.Address.new(ARM_CALL_BOUND_ENTRY), prototype: prototype.clone() },
+        .Prototype { at: gutted.model.Address.new(THUMB_BLX_TARGET), prototype: move prototype },
+    ])
+    if example is .AmbiguousMode {
+        let draft = gutted.model.Draft.new()
+        draft.say(a32_mode_fact(THUMB_BLX_TARGET, 1))
+        let person = program.layer_of("person") ?? fail NotFound {}
+        let _ = program.absorb(person, .Whole, move draft)
+    }
+    (move program, move bytes)
+}
+
+priv fn thumb_blx_narrow_machine(
+    p: gutted.processors.Processor, bytes: [u8], word: u64, physical: u64, link: u64, example: ThumbBlxNarrowCase,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_CALL_BOUND_ENTRY)
+    context.set(variables[mode], 1)
+    let saved = gutted.pcode.Varnode { space, offset: ARM_CALL_BOUND_STACK - 4, size: 4 }
+    e.state.write(.{ space, offset: ARM_CALL_BOUND_ENTRY, size: bytes.len().to_u32() }, bytes)?
+    for (reg, value) in [(sp, ARM_CALL_BOUND_STACK), (lr, link), (r0, word), (r4, THUMB_BLX_NARROW_R4)] {
+        e.state.set(reg, value)?
+    }
+    e.jump_with(p, ARM_CALL_BOUND_ENTRY, context)
+    e.finish_at(THUMB_BLX_TARGET)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 0
+    assert e.state.get(r0) == .Some(word) && e.state.get(lr) == .Some(THUMB_BLX_NEXT | 1)
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - 8) && e.state.get(saved) == .Some(link)
+    e.finish_at(THUMB_BLX_NEXT)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.state.get(r0) == .Some(physical) && e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK - 8)
+    if example is .Overwrite {
+        e.finish_at(THUMB_BLX_NARROW_RETURN)
+        assert e.run(p, 32) == .Finished && e.state.get(saved) == .Some(physical)
+        return
+    }
+    e.finish_at(link & ~1u64)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(r0) == .Some(if example is .WrongCaller { physical & 0xff } else { physical })
+    assert e.state.get(sp) == .Some(ARM_CALL_BOUND_STACK) && e.state.get(r4) == .Some(THUMB_BLX_NARROW_R4)
+    assert e.state.get(saved) == .Some(link)
+}
+
+test "Thumb BLX forwards a declared narrow A32 result and restores the tagged link" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            for (size, signed) in [(1u8, true), (2, true), (1, false), (2, false)] {
+                let (program, bytes) = thumb_blx_narrow_fixture(size, signed, .Forward)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift) ?? fail NotFound {}
+                let leaf = d.at_stage(mut gutted.model.Lens.new(program), THUMB_BLX_TARGET, mut troubles, .Optimized) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty() && leaf.faults().is_empty() && f.calls.len() == 1
+                assert arm_call_bound_site(f, THUMB_BLX_SITE, THUMB_BLX_TARGET, 1, -8)
+                let call = register_call_instruction(f, THUMB_BLX_SITE) ?? fail NotFound {}
+                let exit = f.blocks.find_index({ block => block.end is .Return { .. } }) ?? fail NotFound {}
+                let returned = f.blocks[exit].end.reads() ?? fail NotFound {}
+                assert f.width(call) == size && f.width(returned) == size
+                assert f.first_address(f.blocks[exit].end_origin) == .Some(THUMB_BLX_NARROW_RETURN)
+                for (word, link) in [(0x1234_8081u64, ARM_CALL_BOUND_LINK), (0x5678_007f, ARM_CALL_BOUND_LINK & ~1u64)] {
+                    let world = gutted.ir.World.new()
+                    world.counted.insert(THUMB_BLX_TARGET, [4u8])
+                    let inputs = thumb_capture_inputs(d, f, [word], ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    let outcome = f.run(inputs, mut world, 32)
+                    assert world.calls.len() == 1 && world.calls[0].arguments == [word]
+                    let mask = gutted.ir.mask_of(size)
+                    assert outcome == .Returned(.Some(world.calls[0].answer & mask))
+                    let leaf_world = gutted.ir.World.new()
+                    let leaf_inputs = thumb_capture_inputs(d, leaf, [word], ARM_CALL_BOUND_STACK - 8,
+                        lr.offset, THUMB_BLX_NEXT | 1, mut leaf_world)
+                    assert leaf.run(leaf_inputs, mut leaf_world, 32) == .Returned(.Some(word & mask))
+                    thumb_blx_narrow_machine(p, bytes, word, a32_narrow_result_word(word, size, signed), link, .Forward)?
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb BLX refuses a narrow result with invalid mode extension or link evidence" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let word = 0x1234_8081u64
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            let (ambiguous, _) = thumb_blx_narrow_fixture(1, true, .AmbiguousMode)?
+            assert_a32_mode_refused(d, ambiguous, ARM_CALL_BOUND_ENTRY, THUMB_BLX_SITE)
+            for example in [ThumbBlxNarrowCase.WrongCallee, .WrongCaller, .Overwrite, .MissingLeafLink] {
+                let (program, bytes) = thumb_blx_narrow_fixture(1, true, example)?
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+                assert troubles == [gutted.decompile.Trouble {
+                    at: THUMB_BLX_NARROW_RETURN, what: "the ARM transfer does not have a proved return destination",
+                }]
+                if !(example is .MissingLeafLink) {
+                    let physical = if example is .WrongCallee { 0x81u64 } else { 0xffff_ff81 }
+                    thumb_blx_narrow_machine(p, bytes, word, physical, ARM_CALL_BOUND_LINK, example)?
+                }
+            }
+        }
+    } }
+}
