@@ -1,11 +1,11 @@
 namespace gutted.decompile
 
 /// A framed direct wrapper can forward narrow integers alongside other scalars
-/// by copying its contiguous incoming stack slots to their outgoing positions.
+/// through volatile registers, private spills, and exact outgoing stack slots.
 priv fn win64_direct_stack_wrapper_inputs(
     mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention,
 ) -> Option<InputLayout> {
-    if !win64_scalar_alias_layout(abi) || !(f.instructions.len() is 6 | 8 | 10) || f.calls.len() != 1 ||
+    if !win64_scalar_alias_layout(abi) || f.instructions.len() < 4 || f.instructions.len() > 16 || f.calls.len() != 1 ||
         !f.unmodeled.is_empty() || !f.faults().is_empty() { return .None }
     let site = f.calls[0]
     let target = site.target?
@@ -13,22 +13,24 @@ priv fn win64_direct_stack_wrapper_inputs(
         site.double_arguments != 0 || target == f.address { return .None }
     let at = gutted.model.Address.new(target)
     let (raw, strength) = lens.prototype_declaration_at(at)?
-    if !authoritative_declaration(strength) || raw.variadic || raw.parameters.len() < 5 || raw.parameters.len() > 7 { return .None }
+    if !authoritative_declaration(strength) || raw.variadic || raw.parameters.len() < 2 || raw.parameters.len() > 7 { return .None }
     let known = resolve_prototype(mut lens, move raw, true)
     let bound = bind_call_type(abi, known, true).ok()?
     if !bound.has_float_parameters || !(bound.width is 4 | 8) ||
-        !bound.arguments[..4].any({ item => item.0 is .Register(reg) && abi.arguments.contains(reg) }) { return .None }
+        !bound.arguments.any({ item => item.0 is .Register(reg) && abi.arguments.contains(reg) }) { return .None }
     let payloads = declared_stack_payloads(mut lens, abi, known, bound)
-    if payloads.len() != known.parameters.len() - 4 || f.instructions.len() != 4 + 2 * payloads.len() { return .None }
-    let narrow = false
+    if payloads.len() != known.parameters.len().saturating_sub(4) || f.instructions.len() < 4 + 2 * payloads.len() { return .None }
     for i in 0..payloads.len() {
         let part = payloads[i]
         if part.offset != (abi.stack_arguments + i * abi.word_size.to_u64()).to_i64() || part.volatile { return .None }
-        if part.width is 1 | 2 {
-            let .Integer { size, .. } = known.parameters[4 + i].of else { return .None }
-            if size != part.width { return .None }
-            narrow = true
-        }
+    }
+    let narrow = false
+    for i in 0..bound.arguments.len() {
+        let (_, width) = bound.arguments[i]
+        if !(width is 1 | 2) { continue }
+        let .Integer { size, .. } = known.parameters[i].of else { return .None }
+        if size != width { return .None }
+        narrow = true
     }
     if !narrow { return .None }
     let result_lane: Option<u8> = if bound.floating_result { .Some(bound.width) } else { .None }
@@ -64,7 +66,7 @@ priv fn win64_direct_stack_wrapper_frame(
     let instructions = f.instructions
     let call_index = instructions.len() - 3
     if instructions[0] != f.address || instructions[call_index] != site.instruction ||
-        f.address > std.u64.MAX - 64 || instructions.any({ address => address < f.address || address - f.address >= 64 }) { return false }
+        f.address > std.u64.MAX - 96 || instructions.any({ address => address < f.address || address - f.address >= 96 }) { return false }
     let offsets = [address - f.address for address in instructions]
     for i in 1..offsets.len() { if offsets[i] <= offsets[i - 1] { return false } }
     let transfer = offsets[call_index]
@@ -88,22 +90,38 @@ priv fn win64_direct_stack_wrapper_frame(
             if !context.is_empty() { return false }
         }
     }
-    let bytes = [0u8; 64]
+    let bytes = [0u8; 96]
     if lens.read(start, mut bytes[..length]) != length || bytes[..3] != b"\x48\x83\xec" ||
         bytes[next..next + 3] != b"\x48\x83\xc4" || bytes[next + 3] != bytes[3] || bytes[ret] != 0xc3 ||
         bytes[transfer] != 0xe8 { return false }
     let frame = bytes[3]
-    let last = payloads[payloads.len() - 1].offset.to_u8()
+    let last = if payloads.is_empty() { 0u8 } else { payloads[payloads.len() - 1].offset.to_u8() }
+    let reserved = std.num.max(4 * popped, last)
     // Include the complete final slot below entry RSP to protect the return address and caller home space.
-    if frame < last || frame > 127 - last || frame % 16 != popped { return false }
+    if frame < reserved || frame > 127 - last || frame % 16 != popped { return false }
     let displacement = (bytes[transfer + 1].to_u64() | bytes[transfer + 2].to_u64() << 8 |
         bytes[transfer + 3].to_u64() << 16 | bytes[transfer + 4].to_u64() << 24)
     if site.target != .Some((f.address + next).wrapping_add(gutted.ir.signed(displacement, 4).to_u64())) { return false }
     let written: Set<i64> = Set.new()
-    for i in 0..payloads.len() {
-        let load = offsets[1 + 2 * i]
-        let store = offsets[2 + 2 * i]
-        let end = offsets[3 + 2 * i]
+    let spills: Map<u8, u8> = Map.new()
+    let i = 1u64
+    while i < call_index {
+        let load = offsets[i]
+        let store = offsets[i + 1]
+        let instruction = bytes[load..store]
+        if win64_direct_register_copy(instruction) { i += 1; continue }
+        if win64_direct_scalar_spill(instruction) is .Some((slot, width, read)) {
+            // The outgoing home and argument slots are reserved for the callee.
+            if slot < reserved || slot % 8 != 0 || slot > frame - width { return false }
+            if spills.lookup(slot) is .Some(prior) {
+                if width != prior { return false }
+            } else if read { return false }
+            else { spills.insert(slot, width) }
+            i += 1
+            continue
+        }
+        if i + 1 >= call_index { return false }
+        let end = offsets[i + 2]
         let outgoing = bytes[end - 1]
         let slot = outgoing.to_i64() + popped.to_i64()
         let index = payloads.find_index({ part => part.offset == slot }) ?? return false
@@ -112,8 +130,41 @@ priv fn win64_direct_stack_wrapper_frame(
         let loaded = win64_direct_stack_wrapper_move(bytes[load..store], width, frame + slot.to_u8(), true) ?? return false
         let stored = win64_direct_stack_wrapper_move(bytes[store..end], width, outgoing, false) ?? return false
         if loaded != stored { return false }
+        i += 2
     }
-    !lens.was_limited()
+    written.len() == payloads.len() && !lens.was_limited()
+}
+
+/// Register copies can stage an argument in a volatile lane. The final IR
+/// still has to read exactly the original value at every outgoing position.
+priv fn win64_direct_register_copy(bytes: [u8]) -> bool {
+    if bytes.len() < 2 || bytes.len() > 4 { return false }
+    let op = bytes.len() - 2
+    let modrm = bytes[op + 1]
+    if modrm & 0xc0 != 0xc0 { return false }
+    let reg = (modrm >> 3) & 7
+    let rm = modrm & 7
+    if op >= 1 && bytes[op - 1] == 0x0f {
+        let prefix: u8 = if op == 2 { bytes[0] } else { 0 }
+        let vector = bytes[op] is 0x28 | 0x29 && (op == 1 || prefix == 0x66)
+        let scalar = bytes[op] is 0x10 | 0x11 && prefix is 0xf2 | 0xf3
+        return reg <= 5 && rm <= 5 && (vector || scalar)
+    }
+    if op > 1 || !(bytes[op] is 0x89 | 0x8b) { return false }
+    let rex: u8 = if op == 1 { bytes[0] } else { 0x40 }
+    if rex < 0x40 || rex > 0x4f { return false }
+    let first = reg + if rex & 4 != 0 { 8 } else { 0 }
+    let second = rm + if rex & 1 != 0 { 8 } else { 0 }
+    (first is 0 | 1 | 2 | 8 | 9 | 10 | 11) && (second is 0 | 1 | 2 | 8 | 9 | 10 | 11)
+}
+
+/// Legacy MOVSS/MOVSD uses an exact low scalar lane without requiring
+/// vector alignment. Only XMM0 through XMM5 are volatile on Win64.
+priv fn win64_direct_scalar_spill(bytes: [u8]) -> Option<(u8, u8, bool)> {
+    if bytes.len() != 6 || !(bytes[0] is 0xf2 | 0xf3) || bytes[1] != 0x0f || !(bytes[2] is 0x10 | 0x11) ||
+        bytes[3] & 0xc7 != 0x44 || ((bytes[3] >> 3) & 7) > 5 || bytes[4] != 0x24 || bytes[5] > 127 { return .None }
+    let width: u8 = if bytes[0] == 0xf2 { 8 } else { 4 }
+    .Some((bytes[5], width, bytes[2] == 0x10))
 }
 
 /// Match a MOVZX or MOV load and a payload-width MOV store through a volatile

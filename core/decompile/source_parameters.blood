@@ -120,7 +120,7 @@ priv fn x64_unused_parameters(
     track_incoming_bytes: bool = false,
 ) -> Option<UnusedLeafParameters> {
     let (parameters, _) = x64_register_leaf_body(d.processor, d.convention, mut lens, address, count, rendered, pristine,
-        MOST_UNUSED_LEAF_INSTRUCTIONS, .None, true, track_incoming_bytes)?
+        MOST_UNUSED_LEAF_INSTRUCTIONS, .None, true, track_incoming_bytes, is_sysv64(d.convention))?
     .Some(move parameters)
 }
 
@@ -137,6 +137,7 @@ priv fn x64_register_leaf_body(
     rendered: [u64], pristine: bool, maximum: u64, complement_width: Option<u8> = .None,
     allow_private_saves: bool = false,
     track_incoming_bytes: bool = false,
+    allow_branch: bool = false,
 ) -> Option<(UnusedLeafParameters, gutted.ir.Function)> {
     if rendered.len() > maximum { return .None }
     let start = gutted.model.Address.new(address)
@@ -148,10 +149,18 @@ priv fn x64_register_leaf_body(
     if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.is_empty() ||
         !rendered.is_empty() && listing.instructions.len() != rendered.len() { return .None }
     if complement_width.is_some() && listing.instructions.len() != 3 { return .None }
+    let branching = allow_branch && listing.code.ops.any({ op => op.opcode == .BranchIf })
+    let indices = [i for i in 0..listing.instructions.len()]
+    if branching { indices.sort_by { a, b => listing.instructions[a].address.cmp(listing.instructions[b].address) } }
+    let track_bytes = track_incoming_bytes || branching
     let next = address
     let unused = Vec.filled(count, true)
-    let incoming_bytes = Vec.filled(if track_incoming_bytes { count } else { 0 }, 0xffu8)
-    let sysv_overwrites = track_incoming_bytes && is_sysv64(abi)
+    let incoming_bytes = Vec.filled(if track_bytes { count } else { 0 }, 0xffu8)
+    let sysv_overwrites = track_bytes && is_sysv64(abi)
+    let pending: Option<(u64, Vec<u8>)> = .None
+    let saw_branch = false
+    let fallthrough = true
+    let tested = false
     let longest = if sysv_overwrites { 10u32 } else { 5 }
     let spaces = p.spaces()
     let private_saves = allow_private_saves && abi.shared_slots && abi.name == "__fastcall" && complement_width.is_none()
@@ -162,16 +171,34 @@ priv fn x64_register_leaf_body(
     // Machine encoding numbers in ABI position order. Windows uses the four
     // shared integer/FP positions, and the bound signature above admits GPRs only.
     let argument_numbers: Vec<u8> = if abi.shared_slots { [1, 2, 8, 9] } else { [7, 6, 2, 1, 8, 9] }
-    for i in 0..listing.instructions.len() {
-        let ins = listing.instructions[i]
+    for i in 0..indices.len() {
+        let ins = listing.instructions[indices[i]]
         let at = gutted.model.Address.new(ins.address)
-        let terminal = i + 1 == listing.instructions.len()
         if !lens.step() || !ins.decoded || ins.address != next || !rendered.is_empty() && ins.address != rendered[i] ||
             ins.first >= ins.end || ins.fusion.is_some() || ins.length == 0 || ins.length > longest ||
             ins.address > std.u64.MAX - ins.length.to_u64() || !lens.mode_agrees(at, "longMode", 1) { return .None }
         next = ins.address + ins.length.to_u64()
         let bytes: [u8; 10] = [0; 10]
         if lens.read(at, mut bytes[..ins.length]) != ins.length.to_u64() { return .None }
+        if pending is .Some((target, bytes_at_branch)) && ins.address >= target {
+            if ins.address != target { return .None }
+            // An incoming byte remains observable if either path retains it.
+            for p in 0..count {
+                incoming_bytes[p] = bytes_at_branch[p] | if fallthrough { incoming_bytes[p] } else { 0 }
+            }
+            pending = .None
+            fallthrough = true
+        } else if !fallthrough { return .None }
+        if branching && tested && x64_unused_branch_target(p, listing.code, ins, bytes[..ins.length]) is .Some(target) {
+            if saw_branch { return .None }
+            pending = .Some((target, incoming_bytes.clone()))
+            saw_branch = true
+            tested = false
+            continue
+        }
+        let terminal = if branching { ins.length == 1 && bytes[0] == 0xc3 } else { i + 1 == indices.len() }
+        fallthrough = !terminal
+        tested = branching && x64_unused_test(bytes[..ins.length])
         let zero_xor = false
         if terminal {
             if ins.length != 1 || bytes[0] != 0xc3 || ins.next.is_some() ||
@@ -192,9 +219,9 @@ priv fn x64_register_leaf_body(
             saw_body = true
             if complement_width is .Some(width) {
                 if !x64_inline_complement_instruction(bytes[..ins.length], i, width) { return .None }
-            } else if !sysv_overwrites ||
-                !x64_unused_immediate_write(abi, argument_numbers, listing.code, ins.first, ins.end, bytes[..ins.length]) {
-                zero_xor = x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused, track_incoming_bytes, sysv_overwrites)?
+            } else if !tested && (!sysv_overwrites ||
+                !x64_unused_immediate_write(abi, argument_numbers, listing.code, ins.first, ins.end, bytes[..ins.length])) {
+                zero_xor = x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused, track_bytes, sysv_overwrites)?
             }
         }
         for op_index in ins.first..ins.end {
@@ -228,13 +255,13 @@ priv fn x64_register_leaf_body(
                 if cancels_inputs { continue }
                 for p in 0..count {
                     let argument = abi.arguments[p]
-                    let reads_incoming = if track_incoming_bytes { incoming_bytes[p] & x64_argument_byte_mask(input, argument) != 0 }
+                    let reads_incoming = if track_bytes { incoming_bytes[p] & x64_argument_byte_mask(input, argument) != 0 }
                         else { unused_parameter_overlap(input, argument) }
                     if reads_incoming { unused[p] = false }
                 }
             }
             // Read operands first. A decoded zero-extension can then kill the upper bytes.
-            if track_incoming_bytes && op.output is .Some(output) && output.space == abi.registers {
+            if track_bytes && op.output is .Some(output) && output.space == abi.registers {
                 for p in 0..count {
                     let retained = x64_argument_byte_mask(output, abi.arguments[p]) ^ 0xffu8
                     incoming_bytes[p] = incoming_bytes[p] & retained
@@ -242,17 +269,85 @@ priv fn x64_register_leaf_body(
             }
         }
     }
+    if branching && (!saw_branch || pending.is_some() || fallthrough) { return .None }
     if !saved.is_empty() || restoring && !writes_result ||
-        !unused_leaf_executable(mut lens, p, start, next - address, start, pristine || restoring) { return .None }
+        !unused_leaf_executable(mut lens, p, start, next - address, start, pristine || restoring || branching) { return .None }
 
     let widths = [item.1 for item in bound.arguments]
     let issues: Vec<Trouble> = []
     let (leaf, _, order, exits) = lift_registers(mut lens, p, abi, address, move listing, Map.new(), .Some(bound), mut issues)?
     if lens.was_limited() || !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() ||
-        !exits.is_empty() || order.len() != 2 || !(leaf.f.blocks[order[1].index].end is .Return { .. }) ||
-        !leaf.f.faults().is_empty() { return .None }
+        !exits.is_empty() || !leaf.f.faults().is_empty() { return .None }
+    if branching {
+        if !x64_unused_branch_ir(leaf.f, order, abi, unused) { return .None }
+    } else if order.len() != 2 || !(leaf.f.blocks[order[1].index].end is .Return { .. }) { return .None }
     if restoring && (!leaf.f.unmodeled.is_empty() || !(leaf.f.blocks[order[1].index].end is .Return { value: .Some(_) })) { return .None }
     .Some((UnusedLeafParameters { unused: move unused, widths: move widths }, move leaf.f))
+}
+
+/// The bounded branch proof currently accepts a single short forward JE or
+/// JNE following a dword self-TEST. Both successors stay in the same leaf.
+priv fn x64_unused_test(bytes: [u8]) -> bool {
+    if bytes.len() != 2 || bytes[0] != 0x85 { return false }
+    let modrm = bytes[1]
+    modrm & 0xc0 == 0xc0 && (modrm >> 3 & 7) == (modrm & 7)
+}
+
+priv fn x64_unused_branch_target(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, ins: Decoded, bytes: [u8],
+) -> Option<u64> {
+    if bytes.len() != 2 || !(bytes[0] is 0x74 | 0x75) || bytes[1] == 0 || bytes[1] >= 0x80 || ins.tail.is_some() {
+        return .None
+    }
+    let next = ins.next?
+    let displacement = bytes[1].to_u64()
+    if next != ins.address + 2 || next > std.u64.MAX - displacement { return .None }
+    let target = next + displacement
+    let zf = p.register_named("ZF")?
+    let condition = zf
+    if bytes[0] == 0x75 {
+        if ins.end - ins.first != 2 { return .None }
+        let invert = code.ops[ins.first]
+        condition = invert.output?
+        let spaces = p.spaces()
+        if invert.opcode != .BoolNot || code.inputs(invert) != [zf] || condition.size != 1 ||
+            condition.space.index >= spaces.len() || spaces[condition.space.index].kind != .Unique { return .None }
+    } else if ins.end - ins.first != 1 { return .None }
+    let op = code.ops[ins.end - 1]
+    let destination = gutted.pcode.Varnode { space: p.code_space(), offset: target, size: 8 }
+    if op.opcode != .BranchIf || op.output.is_some() || code.inputs(op) != [destination, condition] { return .None }
+    .Some(target)
+}
+
+priv fn x64_unused_branch_ir(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], abi: Convention, unused: [bool],
+) -> bool {
+    if !f.unmodeled.is_empty() ||
+        !order.any({ id => f.blocks[id.index].end is .Branch { .. } }) { return false }
+    for id in order {
+        let block = f.blocks[id.index]
+        if !(block.end is .Jump(_) | .Branch { .. } | .Return { value: .Some(_) }) { return false }
+        // The raw pass admits loads only in the canonical RET instruction.
+        if block.effects.any({ effect => !(block.end is .Return { .. }) ||
+            f.op(effect) != .Load || f.values[effect.index].access != .Ordinary ||
+            f.width(effect) != abi.word_size || f.op(f.arg(effect, 0)) != .Input ||
+            f.inputs[f.values[f.arg(effect, 0).index].number] != .StackPointer }) { return false }
+    }
+    let (live, _) = f.live_values(order)
+    // A dword write merges with the old high half before its explicit
+    // zero-extension. Ignore the old bytes only if no exit or effect sees them.
+    let observed = seen_bits(f, order, live)
+    for id in live {
+        if observed[id.index] == 0 { continue }
+        let value = f.values[id.index]
+        if value.op == .Unknown { return false }
+        if value.op != .Input { continue }
+        if f.inputs[value.number] == .StackPointer { continue }
+        let .Register(offset) = f.inputs[value.number] else { return false }
+        let position = abi.arguments[..unused.len()].find_index({ register => register == offset }) ?? return false
+        if unused[position] { return false }
+    }
+    true
 }
 
 /// A canonical full-register push/pop must use only the private RSP slot.

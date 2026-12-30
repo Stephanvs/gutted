@@ -1,0 +1,114 @@
+namespace gutted.decompile
+
+/// Render a native leaf returning one complete 64-bit C field in each
+/// result register, with each assignment linked to its final register copy.
+pub fn Decompiler.linux_arm64_register_result_source(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64,
+) -> Option<gutted.model.Text> {
+    let storage = d.linux_arm64_c_result_storage(mut lens, address)?
+    let .Registers { declaration, pieces, .. } = storage else { return .None }
+    if pieces.len() < 2 { return .None }
+    let writes = linux_arm64_register_result_writes(d, mut lens, address, declaration, pieces)?
+    let view = linux_arm64_result_assignments(d, mut lens, address, declaration, writes)?
+    .Some(move view.text)
+}
+
+priv fn linux_arm64_register_result_writes(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, declaration: gutted.model.TypeId, pieces: [LinuxArm64ResultPiece],
+) -> Option<Vec<LinuxArm64ResultFieldWrite>> {
+    if address % 4 != 0 || !pieces.all({ piece => piece.size == 8 }) { return .None }
+    let entry = gutted.model.Address.new(address)
+    if lens.thunk_at(entry).is_some() || lens.import_at(entry).is_some() || lens.returns_at(entry) == .Some(false) { return .None }
+    let (raw, _) = lens.prototype_declaration_at(entry)?
+    let known = resolve_prototype(mut lens, move raw, true)
+    known.result = .Void
+    let abi = d.convention
+    let bound = bind_signature(abi, known).ok()?
+    if has_wide_parameters(bound) || uses_stack_arguments(bound) { return .None }
+    let values: Map<u64, (u32, Option<u64>)> = Map.new()
+    for i in 0..bound.arguments.len() {
+        let (.Register(offset), 8) = bound.arguments[i] else { continue }
+        values.insert(offset, (i.to_u32(), .None))
+    }
+
+    let p = d.processor
+    let listing = list_code(mut lens, p, address, Map.new(), Map.new(), .Discover(17))
+    if listing.mode_refused || listing.exceeded_limit || !listing.troubles.is_empty() || listing.instructions.len() < 2 { return .None }
+    let next = address
+    for i in 0..listing.instructions.len() {
+        let ins = listing.instructions[i]
+        if !lens.step() || !ins.decoded || ins.address != next || ins.length != 4 ||
+            ins.first >= ins.end || ins.fusion.is_some() || ins.tail.is_some() ||
+            next > std.u64.MAX - 4 || !arm64_unused_context(mut lens, p, next) { return .None }
+        let word = unused_leaf_word(mut lens, gutted.model.Address.new(next))?
+        next += 4
+        if i + 1 == listing.instructions.len() {
+            if word != 0xd65f_03c0 || ins.next.is_some() || listing.code.ops[ins.end - 1].opcode != .Return { return .None }
+            continue
+        }
+        if ins.next != .Some(next) { return .None }
+        let (from, to) = linux_arm64_register_result_copy(p, abi, word)?
+        let copied = listing.code.ops[ins.first]
+        if copied.opcode != .Copy || copied.output != .Some(to) || listing.code.inputs(copied) != [from] { return .None }
+        for j in (ins.first + 1)..ins.end {
+            let extra = listing.code.ops[j]
+            let output = extra.output?
+            let args = listing.code.inputs(extra)
+            if to.offset < abi.float_arguments[0] || extra.opcode != .Copy || output.space != abi.registers ||
+                output.offset < to.offset + 8 ||
+                output.offset >= to.offset + 32 || output.size.to_u64() > to.offset + 32 - output.offset ||
+                args.len() != 1 || args[0].space != gutted.pcode.CONSTANT || args[0].offset != 0 { return .None }
+        }
+        let (parameter, _) = values.lookup(from.offset)?
+        values.insert(to.offset, (parameter, .Some(ins.address)))
+    }
+    if !unused_leaf_executable(mut lens, p, entry, next - address, entry, true) { return .None }
+
+    let aliases = linux_arm64_c_field_aliases(mut lens, declaration)?
+    let record = lens.declaration_view(declaration)?
+    let .Struct { fields, .. } = record.shape else { return .None }
+    if fields.len() != pieces.len() { return .None }
+    let ordered: Vec<(u64, u64, u32)> = []
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        let field = fields[i]
+        if field.offset != piece.offset { return .None }
+        let (parameter, written) = values.lookup(piece.register.offset)?
+        let instruction = written?
+        let expected = known.parameters[parameter].of
+        if field.of is .Named(id) {
+            if aliases.get_view(id)? != expected { return .None }
+        } else if field.of != expected { return .None }
+        ordered.push((instruction, field.offset, parameter))
+    }
+    if lens.was_limited() { return .None }
+    ordered.sort()
+    .Some([LinuxArm64ResultFieldWrite { offset, size: 8, parameter, instruction } for (instruction, offset, parameter) in ordered])
+}
+
+priv fn linux_arm64_register_result_copy(
+    p: gutted.processors.Processor, abi: Convention, word: u32,
+) -> Option<(gutted.pcode.Varnode, gutted.pcode.Varnode)> {
+    let (source, from_fp, to_fp): (u32, bool, bool) = if word & 0xffe0_ffe0 == 0xaa00_03e0 {
+        (word >> 16 & 31, false, false) // MOV Xd, Xn
+    } else {
+        let index = word >> 5 & 31
+        match word & 0xffff_fc00 {
+            0x1e60_4000 => (index, true, true), // FMOV Dd, Dn
+            0x9e66_0000 => (index, true, false), // FMOV Xd, Dn
+            0x9e67_0000 => (index, false, true), // FMOV Dd, Xn
+            _ => return .None,
+        }
+    }
+    let destination = word & 31
+    if to_fp && destination >= 8 && destination < 16 || !to_fp && destination > 17 { return .None }
+    let from = p.register_named(if from_fp { "d$source" } else { "x$source" })?
+    let to = p.register_named(if to_fp { "d$destination" } else { "x$destination" })?
+    let from_bank = if from_fp { abi.float_arguments } else { abi.arguments }
+    let to_bank = if to_fp { abi.float_arguments } else { abi.arguments }
+    let from_offset = from_bank[0] + source.to_u64() * (from_bank[1] - from_bank[0])
+    let to_offset = to_bank[0] + destination.to_u64() * (to_bank[1] - to_bank[0])
+    if from.space != abi.registers || from.size != 8 || from.offset != from_offset ||
+        to.space != abi.registers || to.size != 8 || to.offset != to_offset { return .None }
+    .Some((from, to))
+}

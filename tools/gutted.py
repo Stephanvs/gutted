@@ -30,6 +30,22 @@ class Gutted(CliClient):
             ),
         )
 
+    def replay(self, file: str) -> JsonValue:
+        (
+            'Replay one local function reproduction without opening a project\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'file\n'
+            '    Local reproduction file'
+        )
+        return self._invoke(
+            'replay',
+            positionals=(
+                ('file', 'str', file),
+            ),
+        )
+
     def processors(self) -> JsonValue:
         'List the installed processor variants and their definitions'
         return self._invoke('processors')
@@ -1301,6 +1317,8 @@ class Gutted(CliClient):
         count: int | None = None,
         bytes: bool = False,
         source: bool = False,
+        pcode: str | None = None,
+        intrinsics: bool = False,
         address: str | None = None,
         address_width: int | None = None,
         uppercase: bool = False,
@@ -1322,6 +1340,10 @@ class Gutted(CliClient):
             '    Print the bytes too\n'
             'source\n'
             '    Print source locations from debug information\n'
+            'pcode\n'
+            '    Show processor operations below each instruction (named or raw)\n'
+            'intrinsics\n'
+            '    Show checked SSE, AVX, NEON and barrier intrinsics below their instructions\n'
             'address\n'
             '    Address style (absolute, qualified, function, file, rva or block)\n'
             'address_width\n'
@@ -1347,6 +1369,8 @@ class Gutted(CliClient):
                 ('count', 'Option<u64>', count),
                 ('bytes', 'bool', bytes),
                 ('source', 'bool', source),
+                ('pcode', 'Option<ListingPcode>', pcode),
+                ('intrinsics', 'bool', intrinsics),
                 ('address', 'AddressFormat', address),
                 ('address_width', 'u64', address_width),
                 ('uppercase', 'bool', uppercase),
@@ -1357,12 +1381,61 @@ class Gutted(CliClient):
             ),
         )
 
+    def preload(
+        self,
+        functions: Sequence[str] = (),
+        *,
+        limit: int | None = None,
+        after: str | None = None,
+        jobs: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> JsonValue:
+        (
+            'Prepare default pseudocode in the private session cache without printing C\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'functions\n'
+            '    Up to 64 names or addresses (default a project page)\n'
+            'limit\n'
+            '    Number of functions in a project page (1 to 64, default 20)\n'
+            'after\n'
+            '    Start a project page after this name or address\n'
+            'jobs\n'
+            '    Functions to prepare at once (1 to 16, default 4)\n'
+            "    CLI default is '4'.\n"
+            'timeout_ms\n'
+            '    Milliseconds to spend on each missing result (0 expires immediately)'
+        )
+        return self._invoke(
+            'preload',
+            positionals=(
+                ('functions', 'Vec<str>', functions),
+            ),
+            options=(
+                ('limit', 'Option<u64>', limit),
+                ('after', 'Option<str>', after),
+                ('jobs', 'u64', jobs),
+                ('timeout_ms', 'Option<u64>', timeout_ms),
+            ),
+        )
+
     def decompile(
         self,
         place: str,
         *,
         entry: bool = False,
         size: int | None = None,
+        range: Sequence[str] = (),
+        settings: str | None = None,
+        timeout_ms: int | None = None,
+        max_output_bytes: int | None = None,
+        max_instructions: int | None = None,
+        max_code_bytes: int | None = None,
+        max_stack_depth: int | None = None,
+        max_frame_bytes: int | None = None,
+        max_missing: int | None = None,
+        work_limit: int | None = None,
         keep_unused_reads: bool = False,
         keep_unused_divisions: bool = False,
         argument_names: bool = False,
@@ -1400,6 +1473,26 @@ class Gutted(CliClient):
             '    Start exactly here, even outside a known function (up to 65536 bytes)\n'
             'size\n'
             '    Decode only this many bytes starting here (1 to 65536, implies --entry)\n'
+            'range\n'
+            '    Additional PLACE:LENGTH of executable code (repeat with --size, 32 ranges and 65536 bytes total)\n'
+            'settings\n'
+            '    Read a version 1 decompiler settings file before applying explicit options\n'
+            'timeout_ms\n'
+            '    Milliseconds per C recovery (0 expires immediately)\n'
+            'max_output_bytes\n'
+            '    Maximum bytes per C rendering stage (1 to 8388608)\n'
+            'max_instructions\n'
+            '    Maximum reachable instruction starts per function (1 to 200000)\n'
+            'max_code_bytes\n'
+            '    Maximum total decoded bytes per pass (at least 1)\n'
+            'max_stack_depth\n'
+            '    Maximum fixed memory access depth in bytes below entry SP\n'
+            'max_frame_bytes\n'
+            '    Maximum known decrease of the stack pointer below its entry value, in bytes\n'
+            'max_missing\n'
+            '    Maximum distinct unavailable instruction sites after simplification\n'
+            'work_limit\n'
+            '    Limit control flow structuring work. Zero uses explicit jumps\n'
             'keep_unused_reads\n'
             '    Preserve memory reads whose results are unused\n'
             'keep_unused_divisions\n'
@@ -1459,6 +1552,16 @@ class Gutted(CliClient):
             options=(
                 ('entry', 'bool', entry),
                 ('size', 'Option<u64>', size),
+                ('range', 'Vec<str>', range),
+                ('settings', 'Option<str>', settings),
+                ('timeout_ms', 'Option<u64>', timeout_ms),
+                ('max_output_bytes', 'Option<u64>', max_output_bytes),
+                ('max_instructions', 'Option<u64>', max_instructions),
+                ('max_code_bytes', 'Option<u64>', max_code_bytes),
+                ('max_stack_depth', 'Option<u64>', max_stack_depth),
+                ('max_frame_bytes', 'Option<u64>', max_frame_bytes),
+                ('max_missing', 'Option<u64>', max_missing),
+                ('work_limit', 'Option<u64>', work_limit),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
                 ('argument_names', 'bool', argument_names),
@@ -1492,6 +1595,9 @@ class Gutted(CliClient):
         place: str,
         *,
         constant_origins: bool = False,
+        detail: bool = False,
+        value_numbers: bool = False,
+        without_comments: bool = False,
         stage: str | None = None,
         keep_unused_reads: bool = False,
         keep_unused_divisions: bool = False,
@@ -1505,6 +1611,12 @@ class Gutted(CliClient):
             '    A function name or address inside it\n'
             'constant_origins\n'
             '    Mark each constant with its introducing instruction or ? when unknown\n'
+            'detail\n'
+            '    Include operand widths, phi predecessors, instruction addresses and reverse uses\n'
+            'value_numbers\n'
+            '    Mark equivalent expressions with a shared number\n'
+            'without_comments\n'
+            '    Omit saved operation comments\n'
             'stage\n'
             '    IR stage: lift (default), simplify, stack, cases, calls, narrow, choices, loops, counters, signs or optimized\n'
             'keep_unused_reads\n'
@@ -1519,9 +1631,180 @@ class Gutted(CliClient):
             ),
             options=(
                 ('constant_origins', 'bool', constant_origins),
+                ('detail', 'bool', detail),
+                ('value_numbers', 'bool', value_numbers),
+                ('without_comments', 'bool', without_comments),
                 ('stage', 'gutted.decompile.IrStage', stage),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
+            ),
+        )
+
+    def ir_comment(
+        self,
+        place: str,
+        value: str | None = None,
+        *,
+        text: str | None = None,
+        block: bool = False,
+        clear: bool = False,
+        stage: str | None = None,
+        keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
+    ) -> JsonValue:
+        (
+            'List, edit or remove comments on operations in one IR stage\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'value\n'
+            '    Operation row from gut ir (v12 or 12), omit to list all comments\n'
+            'text\n'
+            '    Save a comment, replacing any comment on that row\n'
+            'block\n'
+            '    Put --text above the operation as a block comment\n'
+            'clear\n'
+            '    Remove the saved comment on this row\n'
+            'stage\n'
+            '    Use the same stage as gut ir (default lift)\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused'
+        )
+        return self._invoke(
+            'ir-comment',
+            positionals=(
+                ('place', 'str', place),
+                ('value', 'Option<str>', value),
+            ),
+            options=(
+                ('text', 'Option<str>', text),
+                ('block', 'bool', block),
+                ('clear', 'bool', clear),
+                ('stage', 'gutted.decompile.IrStage', stage),
+                ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
+            ),
+        )
+
+    def ir_types(self, place: str, value: str | None = None) -> JsonValue:
+        (
+            'Show source IR types and the evidence behind them\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'value\n'
+            '    Show one class using an ID from ir-types (v12 or 12)'
+        )
+        return self._invoke(
+            'ir-types',
+            positionals=(
+                ('place', 'str', place),
+                ('value', 'Option<str>', value),
+            ),
+        )
+
+    def ir_type_users(
+        self,
+        place: str | None = None,
+        *,
+        record: str | None = None,
+        limit: int | None = None,
+        after: str | None = None,
+    ) -> JsonValue:
+        (
+            'Find functions whose source typing uses an address or a declared record\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    Prototype, call, local definition, data or instruction address\n'
+            'record\n'
+            '    Search for a named struct or union instead of an address\n'
+            'limit\n'
+            '    Maximum functions to examine, 1 to 128\n'
+            "    CLI default is '25'.\n"
+            'after\n'
+            '    Continue after the last examined function address'
+        )
+        return self._invoke(
+            'ir-type-users',
+            positionals=(
+                ('place', 'Option<str>', place),
+            ),
+            options=(
+                ('record', 'Option<str>', record),
+                ('limit', 'u64', limit),
+                ('after', 'Option<str>', after),
+            ),
+        )
+
+    def ir_unreachable(self, place: str, *, listing: bool = False) -> JsonValue:
+        (
+            'Show which blocks a constant transfer or earlier branch made unreachable\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'listing\n'
+            '    Include the full IR snapshot taken before the removal'
+        )
+        return self._invoke(
+            'ir-unreachable',
+            positionals=(
+                ('place', 'str', place),
+            ),
+            options=(
+                ('listing', 'bool', listing),
+            ),
+        )
+
+    def ir_structure(
+        self,
+        place: str,
+        *,
+        step: int | None = None,
+        limit: int | None = None,
+        work_limit: int | None = None,
+        format: str | None = None,
+        layout: str | None = None,
+    ) -> JsonValue:
+        (
+            'Follow the source structurer as it groups blocks or emits explicit jumps\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'step\n'
+            '    Inspect the graph after N decisions, zero for the original graph\n'
+            'limit\n'
+            '    Retain up to 4096 decisions\n'
+            "    CLI default is '4096'.\n"
+            'work_limit\n'
+            '    Bound graph work, zero for a direct layout with explicit jumps\n'
+            'format\n'
+            '    Export the graph after the selected step in this format\n'
+            'layout\n'
+            '    Lay out SVG, HTML or JSON graph output'
+        )
+        return self._invoke(
+            'ir-structure',
+            positionals=(
+                ('place', 'str', place),
+            ),
+            options=(
+                ('step', 'Option<u64>', step),
+                ('limit', 'u64', limit),
+                ('work_limit', 'Option<u64>', work_limit),
+                ('format', 'Option<GraphFormat>', format),
+                ('layout', 'Option<GraphLayout>', layout),
             ),
         )
 
@@ -1569,6 +1852,7 @@ class Gutted(CliClient):
         value: str,
         *,
         forward: bool = False,
+        stack_links: bool = False,
         depth: int | None = None,
         stage: str | None = None,
         keep_unused_reads: bool = False,
@@ -1585,6 +1869,8 @@ class Gutted(CliClient):
             '    Value ID from gut ir (v12 or 12)\n'
             'forward\n'
             '    Follow uses and exits instead of inputs\n'
+            'stack_links\n'
+            '    Include proved stack store-to-load links as separate edges\n'
             'depth\n'
             '    Maximum number of edges from the root (0 to 256)\n'
             "    CLI default is '64'.\n"
@@ -1603,7 +1889,114 @@ class Gutted(CliClient):
             ),
             options=(
                 ('forward', 'bool', forward),
+                ('stack_links', 'bool', stack_links),
                 ('depth', 'u64', depth),
+                ('stage', 'gutted.decompile.IrStage', stage),
+                ('keep_unused_reads', 'bool', keep_unused_reads),
+                ('keep_unused_divisions', 'bool', keep_unused_divisions),
+            ),
+        )
+
+    def ir_registers(
+        self,
+        place: str,
+        register: str,
+        *,
+        access: int | None = None,
+        after: int | None = None,
+        limit: int | None = None,
+    ) -> JsonValue:
+        (
+            'Follow decoded reads and writes of a register and its overlapping aliases\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'register\n'
+            '    Register name in the current processor, such as RAX\n'
+            'access\n'
+            '    Select just one numbered access, including its incoming and outgoing links\n'
+            'after\n'
+            '    Continue after the last access number in the previous page\n'
+            'limit\n'
+            '    Maximum accesses per page (1 to 256)\n'
+            "    CLI default is '128'."
+        )
+        return self._invoke(
+            'ir-registers',
+            positionals=(
+                ('place', 'str', place),
+                ('register', 'str', register),
+            ),
+            options=(
+                ('access', 'Option<u64>', access),
+                ('after', 'Option<u64>', after),
+                ('limit', 'u64', limit),
+            ),
+        )
+
+    def ir_storage(
+        self,
+        place: str,
+        *,
+        value: str | None = None,
+        stack: str | None = None,
+        memory: str | None = None,
+        register: str | None = None,
+        parameter: int | None = None,
+        accesses: bool = False,
+        limit: int | None = None,
+        after: str | None = None,
+        stage: str | None = None,
+        keep_unused_reads: bool = False,
+        keep_unused_divisions: bool = False,
+    ) -> JsonValue:
+        (
+            'Find live IR storage, memory accesses and proved stack transfers\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'value\n'
+            '    Select one value from this IR stage\n'
+            'stack\n'
+            '    Select a byte relative to entry SP, such as sp-16 or 8\n'
+            'memory\n'
+            '    Select an absolute memory byte by name or address\n'
+            'register\n'
+            '    Select incoming register bytes overlapping this register\n'
+            'parameter\n'
+            '    Select a synthetic parameter by zero-based index\n'
+            'accesses\n'
+            '    Only list loads and stores\n'
+            'limit\n'
+            '    Maximum live values per page (1 to 256)\n'
+            "    CLI default is '128'.\n"
+            'after\n'
+            '    Continue after the last value ID from this stage\n'
+            'stage\n'
+            '    Select the same stage as gut ir\n'
+            'keep_unused_reads\n'
+            '    Preserve memory reads whose results are unused\n'
+            'keep_unused_divisions\n'
+            '    Preserve integer divisions whose results are unused'
+        )
+        return self._invoke(
+            'ir-storage',
+            positionals=(
+                ('place', 'str', place),
+            ),
+            options=(
+                ('value', 'Option<str>', value),
+                ('stack', 'Option<str>', stack),
+                ('memory', 'Option<str>', memory),
+                ('register', 'Option<str>', register),
+                ('parameter', 'Option<u64>', parameter),
+                ('accesses', 'bool', accesses),
+                ('limit', 'u64', limit),
+                ('after', 'Option<str>', after),
                 ('stage', 'gutted.decompile.IrStage', stage),
                 ('keep_unused_reads', 'bool', keep_unused_reads),
                 ('keep_unused_divisions', 'bool', keep_unused_divisions),
@@ -1801,6 +2194,16 @@ class Gutted(CliClient):
         functions: Sequence[str] = (),
         *,
         callees: bool = False,
+        jobs: int | None = None,
+        settings: str | None = None,
+        timeout_ms: int | None = None,
+        max_output_bytes: int | None = None,
+        max_instructions: int | None = None,
+        max_code_bytes: int | None = None,
+        max_stack_depth: int | None = None,
+        max_frame_bytes: int | None = None,
+        max_missing: int | None = None,
+        work_limit: int | None = None,
         bookmark_group: str | None = None,
         globals: bool = False,
         bookmarks: bool = False,
@@ -1845,11 +2248,31 @@ class Gutted(CliClient):
             'Parameters\n'
             '----------\n'
             'kind\n'
-            '    What to write\n'
+            '    What to write: c, listing, html, ir, settings or case\n'
             'functions\n'
             '    Names or addresses, in order (default all functions)\n'
             'callees\n'
             '    Include local functions called by the selection, callees first\n'
+            'jobs\n'
+            '    C functions to recover at once (1 to 16, default 1)\n'
+            'settings\n'
+            '    Read a version 1 decompiler settings file before applying explicit options\n'
+            'timeout_ms\n'
+            '    Milliseconds per C recovery (0 expires immediately)\n'
+            'max_output_bytes\n'
+            '    Maximum bytes per C rendering stage (1 to 8388608)\n'
+            'max_instructions\n'
+            '    Maximum reachable instruction starts per function (1 to 200000)\n'
+            'max_code_bytes\n'
+            '    Maximum total decoded bytes per pass (at least 1)\n'
+            'max_stack_depth\n'
+            '    Maximum fixed memory access depth in bytes below entry SP\n'
+            'max_frame_bytes\n'
+            '    Maximum known decrease of the stack pointer below its entry value, in bytes\n'
+            'max_missing\n'
+            '    Maximum distinct unavailable instruction sites after simplification\n'
+            'work_limit\n'
+            '    Limit control flow structuring work. Zero uses explicit jumps\n'
             'bookmark_group\n'
             '    Export only functions whose entry bookmark has this exact group\n'
             'globals\n'
@@ -1933,6 +2356,16 @@ class Gutted(CliClient):
             ),
             options=(
                 ('callees', 'bool', callees),
+                ('jobs', 'Option<u64>', jobs),
+                ('settings', 'Option<str>', settings),
+                ('timeout_ms', 'Option<u64>', timeout_ms),
+                ('max_output_bytes', 'Option<u64>', max_output_bytes),
+                ('max_instructions', 'Option<u64>', max_instructions),
+                ('max_code_bytes', 'Option<u64>', max_code_bytes),
+                ('max_stack_depth', 'Option<u64>', max_stack_depth),
+                ('max_frame_bytes', 'Option<u64>', max_frame_bytes),
+                ('max_missing', 'Option<u64>', max_missing),
+                ('work_limit', 'Option<u64>', work_limit),
                 ('bookmark_group', 'Option<str>', bookmark_group),
                 ('globals', 'bool', globals),
                 ('bookmarks', 'bool', bookmarks),
@@ -2315,6 +2748,116 @@ class Gutted(CliClient):
             options=(
                 ('limit', 'u64', limit),
                 ('after', 'Option<str>', after),
+            ),
+        )
+
+    def source_refs(
+        self,
+        place: str,
+        *,
+        work_limit: int | None = None,
+        statement: str | None = None,
+        instruction: str | None = None,
+        label: str | None = None,
+        field: str | None = None,
+        owner: str | None = None,
+        limit: int | None = None,
+    ) -> JsonValue:
+        (
+            'Find statements, jumps, declared field uses or source linked to an instruction\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address\n'
+            'work_limit\n'
+            '    Limit control flow structuring work. Zero uses explicit jumps\n'
+            'statement\n'
+            '    Select statements of this kind\n'
+            'instruction\n'
+            '    Find the statements linked to this decoded instruction address\n'
+            'label\n'
+            '    Select a label and the jumps to it by its exact printed name\n'
+            'field\n'
+            '    Select a field by its exact printed name\n'
+            'owner\n'
+            '    Restrict --field to this declared type\n'
+            'limit\n'
+            '    Maximum occurrences, excluding the label definition (1 to 256)\n'
+            "    CLI default is '256'."
+        )
+        return self._invoke(
+            'source-refs',
+            positionals=(
+                ('place', 'str', place),
+            ),
+            options=(
+                ('work_limit', 'Option<u64>', work_limit),
+                ('statement', 'Option<gutted.decompile.SourceStatementKind>', statement),
+                ('instruction', 'Option<str>', instruction),
+                ('label', 'Option<str>', label),
+                ('field', 'Option<str>', field),
+                ('owner', 'Option<str>', owner),
+                ('limit', 'u64', limit),
+            ),
+        )
+
+    def local_refs(self, place: str, variable: str, *, limit: int | None = None) -> JsonValue:
+        (
+            "Show a local's storage, source lines and decoded read, write and address uses\n"
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address\n'
+            'variable\n'
+            '    The local as printed by decompile\n'
+            'limit\n'
+            '    Maximum number of occurrences (1 to 4096)\n'
+            "    CLI default is '4096'."
+        )
+        return self._invoke(
+            'local-refs',
+            positionals=(
+                ('place', 'str', place),
+                ('variable', 'str', variable),
+            ),
+            options=(
+                ('limit', 'u64', limit),
+            ),
+        )
+
+    def quick_rename(
+        self,
+        place: str,
+        variable: str,
+        *,
+        apply: bool = False,
+        expect: str | None = None,
+    ) -> JsonValue:
+        (
+            'Preview or accept a suggested name for a local or parameter\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address\n'
+            'variable\n'
+            '    The local as printed by decompile\n'
+            'apply\n'
+            '    Save the current suggestion as one undoable edit\n'
+            'expect\n'
+            '    Only apply this previously reviewed spelling'
+        )
+        return self._invoke(
+            'quick-rename',
+            positionals=(
+                ('place', 'str', place),
+                ('variable', 'str', variable),
+            ),
+            options=(
+                ('apply', 'bool', apply),
+                ('expect', 'Option<str>', expect),
             ),
         )
 

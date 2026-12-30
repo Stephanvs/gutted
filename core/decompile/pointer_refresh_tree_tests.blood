@@ -1,0 +1,127 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum PointerRefreshTreeCase { Compatible, Qualifier, Nonzero, IntegerInput, OverBudget }
+
+priv fn pointer_refresh_tree_fixture(
+    width: u8, example: PointerRefreshTreeCase,
+) -> (gutted.model.Program, gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let word = gutted.model.Type.Integer { size: 2, signed: false }
+    let pointer = gutted.model.Type.Pointer(.Const(.Volatile(word.clone())))
+    let alternate: gutted.model.Type = if example == .Qualifier { .Pointer(.Const(move word)) } else { pointer.clone() }
+    let program = gutted.model.Program.new([], [("debug", .Debug), ("person", .Stated)])
+    says(mut program, "debug", 0, [.Prototype { at: at(f.address), prototype: .{ result: pointer.clone(), parameters: [
+        .{ name: "left", of: pointer.clone() }, .{ name: "right", of: move pointer },
+        .{ name: "replacement", of: move alternate }, .{ name: "mode", of: .Integer { size: 1, signed: false } },
+    ] } }])
+    let left = f.input(.Register(0), width)
+    let right = f.input(.Register(1), width)
+    let replacement = f.input(.Register(2), width)
+    let mode = f.input(.Register(3), 1)
+    let one = f.literal(1, 1, gutted.ir.NOWHERE)
+    let two = f.literal(1, 2, gutted.ir.NOWHERE)
+    let three = f.literal(1, 3, gutted.ir.NOWHERE)
+    let zero = f.literal(1, 0, gutted.ir.NOWHERE)
+    let left_first = f.push(.Eq, 1, [mode, one], 0, f.one_origin(68))
+    let replace = f.push(.Eq, 1, [mode, two], 0, f.one_origin(72))
+    let clear = f.push(.Eq, 1, [mode, three], 0, f.one_origin(76))
+    let seed = f.push(.Select, width, [left_first, left, right], 0, f.one_origin(80))
+    let current = f.push(.Phi, width, [], 0, f.one_origin(84))
+    let again = f.push(.Phi, 1, [one, zero], 0, f.one_origin(84))
+    let inner = f.push(.Select, width, [replace, replacement, current], 0, f.one_origin(88))
+    let fallback = match example {
+        .Nonzero => f.literal(width, 5, f.one_origin(92)),
+        .IntegerInput => f.push(.ZeroExtend, width, [mode], 0, f.one_origin(92)),
+        _ => f.literal(width, 0, f.one_origin(92)),
+    }
+    let next = f.push(.Select, width, [clear, fallback, inner], 0, f.one_origin(96))
+    if example == .OverBudget {
+        for _ in 0u32..MOST_POINTER_REFRESH_VALUES {
+            next = f.push(.Select, width, [clear, fallback, next], 0, gutted.ir.NOWHERE)
+        }
+    }
+    f.set_args(current, [seed, next])
+
+    // Keep the seed and intermediate update independently visible to the C tree.
+    let observed_inner = f.push(.Load, 2, [inner], 0, f.one_origin(100))
+    let observed_current = f.push(.Load, 2, [current], 0, f.one_origin(104))
+    let observed_seed = f.push(.Load, 2, [seed], 0, f.one_origin(108))
+    for read in [observed_inner, observed_current, observed_seed] { f.mark_volatile(read) }
+    let head = gutted.ir.BlockId { index: 1 }
+    let body = gutted.ir.BlockId { index: 2 }
+    let exit = gutted.ir.BlockId { index: 3 }
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, body], phis: [current, again], end: .Branch { condition: again, yes: body, no: exit } })
+    f.blocks.push(.{ before: [head], effects: [observed_inner, observed_current], end: .Jump(head) })
+    f.blocks.push(.{ before: [head], effects: [observed_seed], end: .Return { value: .Some(current) } })
+    (move program, move f, current, inner, next)
+}
+
+test "nested loop refreshes render qualified pointer reads and retain null alternatives" {
+    for width in [4u8, 8] {
+        let (program, f, current, inner, next) = pointer_refresh_tree_fixture(width, .Compatible)
+        assert f.faults().is_empty()
+        let view = null_choice_report(program, f.clone(), width)?
+        let pointer = CType { points_to_const: true, points_to_volatile: true, ..CType.integer(2, false).pointer_with_size(width) }
+        for value in [current, inner, next] {
+            let inferred = class_of(view, value)?
+            assert inferred.values[0].of == pointer && inferred.values[0].basis == .DeclaredType
+            assert inferred.evidence.any({ fact => fact.kind == .LoopPointerChoice && fact.proposed == .Some(pointer) })
+        }
+        let header = class_of(view, current)?
+        assert header.evidence.any({ fact => fact.kind == .NullPointerChoice && fact.at == .Some(at(92)) && fact.width == .Some(width) })
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), null_choice_abi(width), false, [], move f)
+        assert tree.expressions.any({ expression => expression.form is .Follow(address) && tree.type_of(address) == pointer &&
+            source.first_address(expression.origin) == .Some(104) })
+        let text = tree.write_c(source).text
+        assert text.contains("const volatile uint16_t *")
+
+        let left = if width == 4 { 0x2100u64 } else { 0x1_0000_2100u64 }
+        let right = left + 0x400
+        let replacement = left + 0x800
+        for (mode, seed, observed, expected) in [(0u64, right, right, right), (1, left, left, left),
+            (2, right, replacement, replacement), (3, right, right, 0)] {
+            let world = gutted.ir.World.new()
+            world.trace_limit = 4
+            assert view.listing().function().run([left, right, replacement, mode], mut world, 6) == .Returned(.Some(expected))
+            assert [event.address for event in world.trace] == [observed, seed, seed]
+            assert world.trace.all({ event => event.width == 2 && event.access == .Volatile })
+        }
+    }
+}
+
+test "nested loop refreshes refuse conflicting alternatives and exhausted proof budgets" {
+    for example in [PointerRefreshTreeCase.Qualifier, .Nonzero, .IntegerInput, .OverBudget] {
+        let (program, f, current, inner, next) = pointer_refresh_tree_fixture(8, example)
+        assert f.faults().is_empty()
+        let view = null_choice_report(program, move f, 8)?
+        let header = class_of(view, current)?
+        assert header.values[0].basis != .DeclaredType
+        for value in [current, inner, next] {
+            let inferred = class_of(view, value)?
+            assert !inferred.evidence.any({ fact => fact.kind is .LoopPointerChoice | .NullPointerChoice })
+        }
+    }
+}
+
+test "a type lock on a nested refresh prevents typing the whole recurrence" {
+    let (program, f, current, inner, next) = pointer_refresh_tree_fixture(8, .Compatible)
+    let abi = null_choice_abi(8)
+    let known = raw_prototype_source(mut gutted.model.Lens.new(program), at(f.address)) ?? fail NotFound {}
+    let declared: Option<gutted.model.Prototype> = .Some(known.1.clone())
+    let parameters = find_parameters(f, abi, declared, InputLayout {})
+    let (_, variables, slots) = source_plan(mut gutted.model.Lens.new(program), f.clone(), parameters, false, .Some(inner))
+    let variable = variables.of[inner.index] ?? fail NotFound {}
+    let local = slots[variable.index].current
+    says(mut program, "person", 0, [.LocalType { local, of: .Integer { signed: false, size: 8 } }])
+
+    let view = null_choice_report(program, move f, 8, .Some(inner))?
+    let explicit = class_of(view, inner)?
+    assert explicit.values[0].of == CType.integer(8, false) && explicit.values[0].basis == .DeclaredType
+    assert explicit.evidence.any({ fact => fact.kind == .LocalType && fact.local == .Some(local) })
+    for value in [current, next] {
+        let inferred = class_of(view, value)?
+        assert !inferred.evidence.any({ fact => fact.kind is .LoopPointerChoice | .NullPointerChoice })
+    }
+}

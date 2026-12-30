@@ -1,0 +1,163 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum WindowsWordFrame { Words, Double, LongInteger, Overlap, WrongWidth }
+
+priv fn windows_word_frame_code(form: WindowsWordFrame, integer_width: u8, fp_width: u8) -> Vec<u8> {
+    let (integer_slot, fp_slot): (u32, u32) = match form {
+        .Words | .WrongWidth => (16, 20),
+        .Double => (24, 16),
+        .LongInteger => (16, 24),
+        .Overlap => (20, 16),
+    }
+    let gp_opcode: u32 = if form == .WrongWidth || integer_width == 4 { 0xb900_03e0 } else { 0xf900_03e0 }
+    let fp_opcode: u32 = if fp_width == 4 { 0xbd00_03e0 } else { 0xfd00_03e0 }
+    let gp_scale = if form == .WrongWidth { 4u32 } else { integer_width.to_u32() }
+    let save_gp = gp_opcode | (integer_slot / gp_scale) << 10
+    let save_fp = fp_opcode | (fp_slot / fp_width.to_u32()) << 10
+    let code: Vec<u8> = []
+    for instruction in [
+        0xa9be_7bfdu32, // stp x29, x30, [sp, #-32]!
+        0x9100_03fd, // mov x29, sp
+        save_gp, save_fp,
+        0x9400_0014, // bl prepare_saved_inputs
+        save_fp | 0x0040_0000, save_gp | 0x0040_0000,
+        0x9400_0009, // bl mix_saved_inputs
+        0xa8c2_7bfd, // ldp x29, x30, [sp], #32
+        0xd65f_03c0, // ret
+    ] {
+        code.append_copy([instruction.to_u8(), (instruction >> 8).to_u8(), (instruction >> 16).to_u8(), (instruction >> 24).to_u8()])
+    }
+    code.resize_u8(WINDOWS_SAVED_WORKER - WINDOWS_SAVED_ENTRY, 0)
+    if integer_width == 4 { code.append_copy([0xe0, 0x03, 0x00, 0x2a]) } // mov w0, w0
+    if fp_width == 4 { code.append_copy([0x01, 0x00, 0x26, 0x1e]) } // fmov w1, s0
+    else { code.append_copy([0x01, 0x00, 0x66, 0x9e]) } // fmov x1, d0
+    code.append_copy([0x00, 0x00, 0x01, 0xca, 0xc0, 0x03, 0x5f, 0xd6]) // eor x0, x0, x1; ret
+    code.resize_u8(WINDOWS_SAVED_SETUP - WINDOWS_SAVED_ENTRY, 0)
+    let original = windows_saved_forwarder_code(.Exact)
+    code.append_copy(original[WINDOWS_SAVED_SETUP - WINDOWS_SAVED_ENTRY..].to_vec())
+    move code
+}
+
+priv fn windows_word_frame_machine(
+    p: gutted.processors.Processor, code: [u8], bits: u64, integer: u64,
+) -> (Vec<u64>, u64) fails { NotFound, gutted.emulate.MemoryFull } {
+    let emu = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    emu.state.write(.{ space, offset: WINDOWS_SAVED_ENTRY, size: code.len().to_u32() }, code)?
+    for (reg, value) in [(x0, integer), (d0, bits), (fp, WINDOWS_FRAME_SPILL_FP),
+        (sp, WINDOWS_SAVED_SP), (link, WINDOWS_SAVED_EXIT)] { emu.state.set(reg, value)? }
+    emu.jump(p, WINDOWS_SAVED_ENTRY)
+    emu.finish_at(WINDOWS_SAVED_SETUP_CALL + 4)
+    assert emu.run(p, 32) == .Finished && emu.state.get(x0) == .Some(42) && emu.state.get(d0) == .Some(0)
+    emu.finish_at(WINDOWS_SAVED_WORKER)
+    assert emu.run(p, 32) == .Finished && emu.state.get(sp) == .Some(WINDOWS_SAVED_SP - 32)
+    assert emu.state.get(link) == .Some(WINDOWS_SAVED_WORKER_CALL + 4)
+    let arguments: Vec<u64> = [emu.state.get(d0) ?? fail NotFound {}, emu.state.get(x0) ?? fail NotFound {}]
+    emu.finish_at(WINDOWS_SAVED_EXIT)
+    assert emu.run(p, 32) == .Finished && emu.state.get(sp) == .Some(WINDOWS_SAVED_SP)
+    assert emu.state.get(fp) == .Some(WINDOWS_FRAME_SPILL_FP) && emu.state.get(link) == .Some(WINDOWS_SAVED_EXIT)
+    let result = emu.state.get(x0) ?? fail NotFound {}
+    (move arguments, result)
+}
+
+priv fn check_windows_word_frame(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, form: WindowsWordFrame,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    assert d.convention.arm64 == .Some(.Windows) && d.convention.native_arm64_spec
+    let integer_width: u8 = if form is .LongInteger | .WrongWidth { 8 } else { 4 }
+    let fp_width: u8 = if form is .Double | .Overlap { 8 } else { 4 }
+    let signature = gutted.model.Prototype { result: .Integer { signed: false, size: 8 }, parameters: [
+        .{ name: "sample", of: .Float(fp_width) },
+        .{ name: "integer", of: .Integer { signed: integer_width == 4, size: integer_width } },
+    ] }
+    let code = windows_word_frame_code(form, integer_width, fp_width)
+    let program = windows_saved_forwarder_program(code.clone(), signature.clone())
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY)
+    let expected = [parameter.of.clone() for parameter in signature.parameters]
+    let accepts = !(form is .Overlap | .WrongWidth)
+    assert source.text.text.contains("prepare_saved_inputs();") && source.text.text.contains("mix_saved_inputs(")
+    if accepts {
+        assert source.troubles.is_empty() && source.text.text.contains("return mix_saved_inputs(")
+        let recovered = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert recovered.result == signature.result && [parameter.of.clone() for parameter in recovered.parameters] == expected
+    } else if source.tree.recovered_prototype().ok() is .Some(recovered) {
+        assert [parameter.of.clone() for parameter in recovered.parameters] != expected
+    }
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let issues: Vec<gutted.decompile.Trouble> = []
+        let wrapper = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY, mut issues, stage) ?? fail NotFound {}
+        let worker = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_WORKER, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && wrapper.faults().is_empty() && worker.faults().is_empty()
+        let call = register_call_instruction(wrapper, WINDOWS_SAVED_WORKER_CALL) ?? fail NotFound {}
+        assert wrapper.addresses(wrapper.values[call.index].source_origin()) == [WINDOWS_SAVED_WORKER_CALL]
+        assert [wrapper.width(arg) for arg in wrapper.args(call)] == [fp_width, integer_width]
+        for (bits, integer) in [(0x7ff8_1234_8000_0000u64, 0xfedc_ba98_7654_3210u64), (0x8000_1234_7fc0_1234, 0x0102_0304_0506_0708)] {
+            let (arguments, answer) = windows_word_frame_machine(p, code, bits, integer)?
+            let scalar = if form == .Overlap { bits >> 32 } else if form == .WrongWidth { integer & 0xffff_ffff }
+                else { integer & gutted.ir.mask_of(integer_width) }
+            let floating = bits & gutted.ir.mask_of(fp_width)
+            assert arguments == [floating, scalar] && answer == (floating ^ scalar)
+            let inputs = [match input {
+                .StackPointer => WINDOWS_SAVED_SP,
+                .Register(reg) if reg == x0.offset => integer,
+                .Register(reg) if reg == d0.offset => bits,
+                .Register(reg) if reg == fp.offset => WINDOWS_FRAME_SPILL_FP,
+                .Register(reg) if reg == link.offset => WINDOWS_SAVED_EXIT,
+                _ => 0u64,
+            } for input in wrapper.inputs]
+            let world = gutted.ir.World.new()
+            world.counted.insert(WINDOWS_SAVED_WORKER, [fp_width, integer_width])
+            let outcome = wrapper.run(inputs, mut world, 32)
+            assert [item.target for item in world.calls] == [WINDOWS_SAVED_SETUP, WINDOWS_SAVED_WORKER]
+            assert world.calls[1].arguments == arguments && outcome == .Returned(.Some(world.calls[1].answer))
+            let worker_inputs = [match input {
+                .Register(reg) if reg == x0.offset => scalar,
+                .Register(reg) if reg == d0.offset => floating,
+                _ => 0u64,
+            } for input in worker.inputs]
+            assert worker.run(worker_inputs, mut gutted.ir.World.new(), 16) == .Returned(.Some(answer))
+        }
+    }
+}
+
+test "Windows ARM64 recovers typed signed word and float inputs from frame spills" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_word_frame(opened.processor, d, .Words)?
+    }
+}
+
+test "Windows ARM64 recovers mixed four and eight byte frame spills in either bank" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        for form in [WindowsWordFrame.Double, .LongInteger] { check_windows_word_frame(opened.processor, d, form)? }
+    }
+}
+
+test "Windows ARM64 refuses a word spill overwritten by an overlapping double spill" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_word_frame(opened.processor, d, .Overlap)?
+    }
+}
+
+test "Windows ARM64 refuses a word reload for a declared eight byte integer argument" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_word_frame(opened.processor, d, .WrongWidth)?
+    }
+}

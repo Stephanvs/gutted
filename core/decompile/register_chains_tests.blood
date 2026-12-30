@@ -1,0 +1,155 @@
+namespace gutted.decompile
+
+priv fn register_chain_program(code: [u8]) -> gutted.model.Program {
+    let program = gutted.model.Program.new(code.to_vec(), [("elf", .Loaded)])
+    says(mut program, "elf", 0x1000, [
+        .Region { at: at(0x1000), mapped: .{
+            name: "code", size: code.len(), file_size: code.len(), file_offset: 0, access: .{ execute: true },
+        } },
+        .Function(at(0x1000)),
+        .Function(at(0x1040)),
+    ])
+    move program
+}
+
+priv fn register_chain_rows(d: Decompiler, code: [u8], name: str) -> RegisterChains fails { NotFound } {
+    let program = register_chain_program(code)
+    let selected = d.processor.register_named(name) ?? fail NotFound {}
+    let issues: Vec<Trouble> = []
+    let result = d.register_chains(mut gutted.model.Lens.new(program), 0x1000, selected, mut issues, { => false }) ?? fail NotFound {}
+    assert issues.is_empty()
+    for row in result.rows {
+        for link in row.writers {
+            let other = result.rows[link.access]
+            assert row.input.is_some() && other.input.is_none()
+            assert other.readers.contains(RegisterLink { access: row.id, bytes: link.bytes })
+        }
+        for link in row.readers {
+            let other = result.rows[link.access]
+            assert other.writers.contains(RegisterLink { access: row.id, bytes: link.bytes })
+        }
+    }
+    move result
+}
+
+test "register chains split an overwritten high byte and preserve both remaining ranges" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        // mov rax,rdi; mov ah,18; mov rcx,rax; ret
+        let code = b"\x48\x89\xf8\xb4\x12\x48\x89\xc1\xc3"
+        let r = register_chain_rows(d, code, "RAX")?
+        assert r.rows.len() == 3 && r.barriers == 0
+        assert r.rows[0].name == .Some("RAX") && r.rows[1].name == .Some("AH")
+        assert r.rows[1].at == at(0x1003) && r.rows[1].bytes == RegisterSpan { start: 1, size: 1 }
+        let read = r.rows[2]
+        assert read.input == .Some(0) && read.at == at(0x1005) && read.opcode == "COPY"
+        assert read.incoming.is_empty() && read.unknown.is_empty()
+        assert read.writers == [
+            RegisterLink { access: 0, bytes: .{ start: 0, size: 1 } },
+            RegisterLink { access: 0, bytes: .{ start: 2, size: 6 } },
+            RegisterLink { access: 1, bytes: .{ start: 1, size: 1 } },
+        ]
+        let high = register_chain_rows(d, code, "AH")?
+        assert high.rows.len() == 3 && high.rows[0].readers.is_empty()
+        assert high.rows[2].writers == [RegisterLink { access: 1, bytes: .{ start: 0, size: 1 } }]
+        let low = register_chain_rows(d, code, "AL")?
+        assert low.rows.len() == 2 && low.rows[1].writers[0].access == 0
+    }
+}
+
+test "register chains link the dword copy before zero extension and preserve repeated input slots" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        // mov eax,edi; test rax,rax; ret
+        let trace = register_chain_rows(d, b"\x89\xf8\x48\x85\xc0\xc3", "RAX")?
+        let rows = trace.rows
+        assert rows.len() == 5 && rows[0].size == 4 && rows[1].opcode == "INT_ZEXT"
+        assert rows[1].operation == 1 && rows[1].writers == [RegisterLink { access: 0, bytes: .{ start: 0, size: 4 } }]
+        assert rows[2].operation == 1 && rows[2].input.is_none() && rows[2].size == 8
+        assert rows[3].at == at(0x1002) && rows[3].input == .Some(0) && rows[4].input == .Some(1)
+        assert rows[3].writers == [RegisterLink { access: 2, bytes: .{ start: 0, size: 8 } }]
+        assert rows[4].writers == rows[3].writers && rows[2].readers.len() == 2
+    }
+}
+
+test "register chains retain entry alternatives at joins and reach a later write on the backedge" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        // test esi,esi; je join; mov rax,rdi; join: mov rcx,rax; ret
+        let join = register_chain_rows(d, b"\x85\xf6\x74\x03\x48\x89\xf8\x48\x89\xc1\xc3", "RAX")?
+        let use = join.rows.find_index({ row => row.at == at(0x1007) }) ?? fail NotFound {}
+        let read = join.rows[use]
+        assert read.writers.len() == 1 && join.rows[read.writers[0].access].at == at(0x1004)
+        assert read.incoming == [RegisterSpan { start: 0, size: 8 }] && read.unknown.is_empty()
+        // mov rax,rdi; loop: add rax,rsi; test edi,edi; jne loop; ret
+        let looped = register_chain_rows(d, b"\x48\x89\xf8\x48\x01\xf0\x85\xff\x75\xf9\xc3", "RAX")?
+        let add = looped.rows.find_index({ row => row.opcode == "INT_ADD" && row.input == .Some(0) }) ?? fail NotFound {}
+        let sum = looped.rows[add]
+        assert sum.writers.len() == 2 && sum.incoming.is_empty() && sum.unknown.is_empty()
+        let first = looped.rows[sum.writers[0].access]
+        let again = looped.rows[sum.writers[1].access]
+        assert first.at == at(0x1000) && again.at == at(0x1003) && again.opcode == "INT_ADD"
+        assert again.operation == sum.operation && again.id > sum.id
+    }
+}
+
+test "register chains distinguish preserved and clobbered registers across a direct call" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        // mov rax,rdi; mov rbx,rdi; call 0x1040; mov rcx,rax; mov rcx,rbx; ret
+        let code = b"\x48\x89\xf8\x48\x89\xfb\xe8\x35\x00\x00\x00\x48\x89\xc1\x48\x89\xd9\xc3"
+        let lost = register_chain_rows(d, code, "RAX")?
+        assert lost.rows.len() == 2 && lost.barriers == 1 && lost.rows[0].readers.is_empty()
+        assert lost.rows[1].unknown == [RegisterSpan { start: 0, size: 8 }]
+        assert lost.rows[1].writers.is_empty() && lost.rows[1].incoming.is_empty()
+        let kept = register_chain_rows(d, code, "RBX")?
+        assert kept.barriers == 0 && kept.rows.len() == 2 && kept.rows[1].unknown.is_empty()
+        assert kept.rows[1].writers == [RegisterLink { access: 0, bytes: .{ start: 0, size: 8 } }]
+    }
+}
+
+test "register chains include the AArch64 link register and the decoded return input" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.new(p)?
+        let code = b"\xe0\x03\x01\xaa\xc0\x03\x5f\xd6"
+        let pc = register_chain_rows(d, code, "pc")?
+        assert pc.rows.len() == 2 && pc.rows[0].at == at(0x1004)
+        assert pc.rows[1].opcode == "RETURN" && pc.rows[1].input == .Some(0)
+        assert pc.rows[1].writers == [RegisterLink { access: 0, bytes: .{ start: 0, size: 8 } }]
+        let lr = register_chain_rows(d, code, "x30")?
+        assert lr.rows.len() == 1 && lr.rows[0].incoming == [RegisterSpan { start: 0, size: 8 }]
+        let word = register_chain_rows(d, code, "w0")?
+        assert word.rows.len() == 1 && word.rows[0].name == .Some("x0")
+        assert word.rows[0].bytes == RegisterSpan { start: 0, size: 4 }
+    }
+}
+
+test "register chains bound traversal and refuse malformed widths or interrupted captures" {
+    let full = RegisterSpan { start: 0, size: 64 }
+    assert register_span_mask(full) == std.u64.MAX && register_spans(std.u64.MAX) == [full]
+    assert register_spans(0x8000_0000_0000_0001) == [
+        RegisterSpan { start: 0, size: 1 }, RegisterSpan { start: 63, size: 1 },
+    ]
+    let probe = RegisterRead { block: 1, row: 0, before: 0, mask: 1 }
+    let parents: Vec<RegisterHistory> = [.{}, .{ parents: [0, 1] }]
+    let limited = RegisterTrace { blocks: move parents, work: 2 }
+    assert !connect_register_read(mut limited, probe, { => false })
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let reg = p.register_named("RAX") ?? fail NotFound {}
+        let program = register_chain_program(b"\x48\x89\xf8\xc3")
+        let lens = gutted.model.Lens.new(program)
+        let issues: Vec<Trouble> = []
+        assert d.register_chains(mut lens, 0x1000, reg, mut issues, { => true }).is_none()
+        assert d.register_chains(mut lens, 0x1000, .{ size: 0, ..reg }, mut issues, { => false }).is_none()
+        assert d.register_chains(mut lens, 0x1000, .{ size: 65, ..reg }, mut issues, { => false }).is_none()
+        assert d.register_chains(mut lens, 0x1000, .{ offset: std.u64.MAX, ..reg }, mut issues, { => false }).is_none()
+        assert d.register_chains(mut lens, 0x1000, .{ space: gutted.pcode.CONSTANT, ..reg }, mut issues, { => false }).is_none()
+    }
+}

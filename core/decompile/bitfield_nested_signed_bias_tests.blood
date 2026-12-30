@@ -1,0 +1,111 @@
+namespace gutted.decompile
+
+priv fn nested_signed_bias_example(
+    widen: bool, op: gutted.ir.Op = .Sar, add_bias: bool = false,
+) -> (Plan, Map<gutted.ir.ValueId, gutted.ir.ValueId>, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let (f, load) = bitfield_read_fixture(1)
+    let origin = gutted.ir.NOWHERE
+    let amount = f.literal(1, 2, origin)
+    let shifted = f.push(.Shr, 1, [load, amount], 0, origin)
+    let mask = f.literal(1, 31, origin)
+    let masked = f.push(.And, 1, [shifted, mask], 0, origin)
+    let word = f.push(.ZeroExtend, 4, [masked], 0, origin)
+    let sign = f.literal(4, 16, origin)
+    let toggled = f.push(.Xor, 4, [word, sign], 0, origin)
+    let bias = f.literal(4, if add_bias { 0xFFFF_FFF0 } else { 16 }, origin)
+    let biased = f.push(if add_bias { .Add } else { .Sub }, 4, [toggled, bias], 0, origin)
+    let drop = f.literal(4, 2, origin)
+    let slice = f.push(op, 4, [biased, drop], 0, origin)
+    let result = if widen { f.push(.SignExtend, 8, [slice], 0, origin) } else { slice }
+    let users = bitfield_read_test_users([(load, shifted), (shifted, masked), (masked, word), (word, toggled),
+        (toggled, biased), (biased, slice)])
+    if widen { users.insert(slice, result) }
+    (bitfield_read_test_plan(move f, load, result), move users, load, biased, result)
+}
+
+test "nested signed bias reads recover the narrowed member through widening" {
+    for widen in [false, true] {
+        for add_bias in [false, true] {
+            let (plan, users, load, biased, result) = nested_signed_bias_example(widen, .Sar, add_bias)
+            assert signed_bitfield_read(plan, users, load, .Some((2u8, 5u8))) == .Some((biased, 2, 5))
+            assert signed_bitfield_read(plan, users, load, .Some((4u8, 3u8))) == .Some((result, 4, 3))
+            assert signed_bitfield_read(plan, users, load, .Some((4u8, 4u8))).is_none()
+            assert signed_bitfield_read(plan, users, load, .Some((5u8, 2u8))).is_none()
+            check_signed_bitfield_samples(plan, load, result, 4, 3, 0)
+        }
+    }
+}
+
+test "nested signed bias reads refuse logical shifts and observed intermediates" {
+    let expected: Option<(u8, u8)> = .Some((4, 3))
+    let (logical, logical_users, logical_load, _, _) = nested_signed_bias_example(true, .Shr)
+    assert signed_bitfield_read(logical, logical_users, logical_load, expected).is_none()
+    let (plan, users, load, biased, _) = nested_signed_bias_example(true)
+    plan.is_shared[biased.index] = true
+    assert signed_bitfield_read(plan, users, load, expected).is_none()
+    plan.is_shared[biased.index] = false
+    plan.is_named[biased.index] = true
+    assert signed_bitfield_read(plan, users, load, expected).is_none()
+    plan.is_named[biased.index] = false
+    plan.f.mark_volatile(load)
+    assert signed_bitfield_read(plan, users, load, expected).is_none()
+}
+
+priv fn nested_signed_bias_machine_fixture(address: u64, width: u8, example: str = "exact") -> gutted.model.Program {
+    // movzx eax, byte [rdi+4]; shr eax, 2; and eax, 31; xor eax, 16;
+    // sub eax, 16; sar eax, 2; optional cdqe; ret.
+    let shift: u8 = if example == "logical" { 0xe8 } else { 0xf8 }
+    let bytes: Vec<u8> = [0x0f, 0xb6, 0x47, 4, 0xc1, 0xe8, 2, 0x83, 0xe0, 31, 0x83, 0xf0, 16, 0x83, 0xe8, 16,
+        0xc1, shift, 2]
+    if width == 8 { bytes.append_copy([0x48, 0x98]) }
+    bytes.push(0xc3)
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("debug", .Debug), ("file", .Loaded)])
+    let entry = at(address)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let named = gutted.model.Type.Named(gutted.model.TypeId.of("NestedSignedSignal"))
+    let source: gutted.model.Type = if example == "volatile" { .Volatile(move named) } else { .Const(move named) }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let first: u8 = if example == "crossing" { 5 } else { 4 }
+    let count: u8 = if example == "partial" { 4 } else { 3 }
+    says(mut program, "debug", 0, [
+        .Prototype { at: entry, prototype: .{ result: .Integer { size: width, signed: true }, parameters: [
+            .{ name: "p", of: .Pointer(move source) },
+        ] } },
+        .Type(.{ name: "NestedSignedSignal", shape: .Struct { size: 8, fields: [
+            .{ name: "header", offset: 0, of: word.clone() },
+            .{ name: "prefix", offset: 4, of: word.clone(), bits: .Some(.{ first: 0, count: first }) },
+            .{ name: "delta", offset: 4, of: .Integer { size: 4, signed: example != "unsigned" }, bits: .Some(.{ first, count }) },
+            .{ name: "suffix", offset: 4, of: move word, bits: .Some(.{ first: first + count, count: 32 - first - count }) },
+        ] } }),
+    ])
+    move program
+}
+
+test "x86 nested signed bias reads link the signed field at both return widths" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let address = 0x1000u64
+        let tag = gutted.model.TypeId.of("NestedSignedSignal")
+        for (width, spelling) in [(4u8, "return p->delta;"), (8, "return (int64_t)p->delta;")] {
+            let program = nested_signed_bias_machine_fixture(address, width)
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && render.text().text.contains(spelling)
+            let span = field_token(render, tag, "delta", address) ?? fail NotFound {}
+            let selected = render.select_field(span.from) ?? fail NotFound {}
+            let hover = render.hover_field(selected).ok() ?? fail NotFound {}
+            assert hover.parent == tag && hover.offset == 4 && hover.bits == .Some(.{ first: 4, count: 3 })
+            assert hover.of == .Integer { size: 4, signed: true }
+        }
+        for example in ["logical", "partial", "crossing", "unsigned", "volatile"] {
+            let program = nested_signed_bias_machine_fixture(address, 8, example)
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && !render.text().text.contains("p->delta")
+            assert field_token(render, tag, "delta", address).is_none()
+        }
+    }
+}

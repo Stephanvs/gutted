@@ -1,0 +1,257 @@
+namespace gutted.decompile
+
+/// Zero-based byte positions in the queried register's storage, in address order.
+@derive(Copy, Eq, std.Json)
+pub struct RegisterSpan { pub start: u32, pub size: u32 }
+
+/// A particular writer or reader can contribute more than one disjoint range.
+@derive(Copy, Eq, std.Json)
+pub struct RegisterLink { pub access: u32, pub bytes: RegisterSpan }
+
+@derive(Eq, std.Json)
+pub struct RegisterAccess {
+    pub id: u32
+    pub block: u32
+    pub at: gutted.model.Address
+    pub operation: u32
+    pub opcode: str
+    /// None is an output. Inputs are numbered from zero in the decoded operation.
+    pub input: Option<u32>
+    pub name: Option<str>
+    pub offset: u64
+    pub size: u32
+    pub bytes: RegisterSpan
+    pub writers: Vec<RegisterLink> = []
+    pub readers: Vec<RegisterLink> = []
+    /// A byte may have several possible sources on different incoming paths.
+    pub incoming: Vec<RegisterSpan> = []
+    pub unknown: Vec<RegisterSpan> = []
+}
+
+pub struct RegisterChains {
+    pub rows: Vec<RegisterAccess> = []
+    pub barriers: u64 = 0
+}
+
+priv const REGISTER_WORK: u64 = 4_000_000
+priv const REGISTER_ITEMS: u64 = 65_536
+
+/// Capture only for a register query. Each lift replaces the prior round's
+/// trace, so withdrawn jump tables cannot supply stale reaching definitions.
+priv struct RegisterCapture {
+    selected: Option<gutted.pcode.Varnode> = .None
+    trace: Option<RegisterTrace> = .None
+}
+
+@derive(Copy)
+priv struct RegisterWrite { row: Option<u32>, mask: u64 }
+
+@derive(Copy)
+priv struct RegisterRead { row: u32, block: u32, before: u64, mask: u64 }
+
+priv struct RegisterHistory {
+    parents: Vec<u32> = []
+    writes: Vec<RegisterWrite> = []
+}
+
+priv struct RegisterTrace {
+    blocks: Vec<RegisterHistory>
+    reads: Vec<RegisterRead> = []
+    result: RegisterChains = .{}
+    work: u64 = REGISTER_WORK
+    remaining: u64 = REGISTER_ITEMS
+}
+
+priv fn register_overlap(selected: gutted.pcode.Varnode, operand: gutted.pcode.Varnode) -> Option<RegisterSpan> {
+    if selected.space != operand.space || operand.size == 0 { return .None }
+    let base = std.num.max(selected.offset, operand.offset)
+    let start = base - selected.offset
+    let other = base - operand.offset
+    if start >= selected.size.to_u64() || other >= operand.size.to_u64() { return .None }
+    let size = std.num.min(selected.size.to_u64() - start, operand.size.to_u64() - other)
+    .Some(.{ start: start.to_u32(), size: size.to_u32() })
+}
+
+priv fn register_span_mask(bytes: RegisterSpan) -> u64 {
+    (std.u64.MAX >> (64 - bytes.size.to_u64())) << bytes.start.to_u64()
+}
+
+priv fn register_spans(bits: u64) -> Vec<RegisterSpan> {
+    let spans: Vec<RegisterSpan> = []
+    let left = bits
+    while left != 0 {
+        let start = left.trailing_zeros()
+        let gaps = ~(left >> start)
+        let size = if gaps == 0 { 64u64 } else { gaps.trailing_zeros() }
+        let bytes = RegisterSpan { start: start.to_u32(), size: size.to_u32() }
+        spans.push(bytes)
+        left &= ~register_span_mask(bytes)
+    }
+    move spans
+}
+
+priv fn RegisterTrace.record(
+    mut trace: RegisterTrace, p: gutted.processors.Processor, selected: gutted.pcode.Varnode,
+    block: u32, op: gutted.pcode.Op, operand: gutted.pcode.Varnode, input: Option<u32>,
+) -> bool {
+    let .Some(bytes) = register_overlap(selected, operand) else { return true }
+    if trace.result.rows.len() >= REGISTER_ITEMS { return false }
+    let id = trace.result.rows.len().to_u32()
+    trace.result.rows.push(.{
+        id, block, at: gutted.model.Address.new(op.address.offset), operation: op.index,
+        opcode: op.opcode.name(), input, name: p.register_name(operand), offset: operand.offset, size: operand.size, bytes
+    })
+    if input.is_some() {
+        trace.reads.push(.{ row: id, block, before: trace.blocks[block].writes.len(), mask: register_span_mask(bytes) })
+    } else {
+        trace.blocks[block].writes.push(.{ row: .Some(id), mask: register_span_mask(bytes) })
+    }
+    true
+}
+
+priv fn capture_register_trace(
+    l: Lifter, p: gutted.processors.Processor, selected: gutted.pcode.Varnode, order: [gutted.ir.BlockId],
+    mut lens: gutted.model.Lens, interrupted: () -> bool,
+) -> Option<RegisterTrace> {
+    if l.f.blocks.len() > REGISTER_ITEMS || l.listing.code.ops.len() > REGISTER_WORK { return .None }
+    let trace = RegisterTrace { blocks: Vec.filled(l.f.blocks.len(), RegisterHistory {}) }
+    let reachable = Vec.filled(l.f.blocks.len(), false)
+    for block in order { reachable[block.index] = true }
+    let all = register_span_mask(.{ start: 0, size: selected.size })
+    let lost = 0u64
+    for byte in 0..selected.size.to_u64() {
+        let at = selected.offset + byte
+        // A decoded call can push a return address that its callee will pop.
+        let sp = l.convention.stack_pointer
+        if at >= sp && at - sp < l.convention.word_size.to_u64() || !preserves_register(l.convention, at, 1) {
+            lost |= 1u64 << byte
+        }
+    }
+    // Present the decoded blocks in address order, independent of which
+    // successor the graph traversal happened to visit first.
+    let starts: Vec<(u64, u32, u32)> = []
+    for block in order {
+        if block == gutted.ir.ENTRY || block.index >= l.points.len() { continue }
+        let point = l.points[block.index]
+        starts.push((l.listing.instructions[point.instruction].address, point.operation, block.index))
+    }
+    starts.sort()
+    let ops: Vec<(u32, u32)> = []
+    for (_, _, index) in starts {
+        if interrupted() { return .None }
+        let block = gutted.ir.BlockId { index }
+        let parents = l.f.blocks[index].before
+        if parents.len() > trace.work { return .None }
+        trace.work -= parents.len()
+        for parent in parents {
+            if reachable[parent.index] { trace.blocks[index].parents.push(parent.index) }
+        }
+        walk_register_operations(l, block, mut ops, mut lens)
+        for (_, at) in ops {
+            if at % 256 == 0 && interrupted() { return .None }
+            let op = l.listing.code.ops[at]
+            let args = l.listing.code.inputs(op)
+            if args.len() + 1 > trace.work { return .None }
+            trace.work -= args.len() + 1
+            for i in 0..args.len() {
+                if !trace.record(p, selected, index, op, args[i], .Some(i.to_u32())) { return .None }
+            }
+            // Read-modify-write operands observe the previous definition.
+            // Treat undeclared effects as barriers, never as register writes.
+            let kill = match op.opcode {
+                .Call | .CallIndirect => lost,
+                .Unimplemented | .CallOther => all,
+                _ => 0u64,
+            }
+            if kill != 0 {
+                trace.blocks[index].writes.push(.{ row: .None, mask: kill })
+                trace.result.barriers += 1
+            }
+            if op.output is .Some(dest) && !trace.record(p, selected, index, op, dest, .None) { return .None }
+        }
+    }
+    .Some(move trace)
+}
+
+/// Revisit a block on a backedge only for bytes not already examined at its
+/// exit. The initial prefix is separate, as the same block can supply a
+/// later store from the previous iteration.
+priv fn connect_register_read(mut trace: RegisterTrace, read: RegisterRead, interrupted: () -> bool) -> bool {
+    let reached: Map<u32, u64> = Map.new()
+    let writers: Vec<u32> = []
+    let incoming = 0u64
+    let unknown = 0u64
+    let seen: Map<u32, u64> = Map.new()
+    let open: Vec<(u32, u64, u64)> = [(read.block, read.before, read.mask)]
+    while open.try_pop() is .Some((index, end, needed)) {
+        if trace.work == 0 || interrupted() { return false }
+        trace.work -= 1
+        let block = trace.blocks[index]
+        let left = needed
+        let cursor = end
+        while cursor > 0 && left != 0 {
+            if trace.work == 0 || cursor % 256 == 0 && interrupted() { return false }
+            trace.work -= 1
+            cursor -= 1
+            let write = block.writes[cursor]
+            let part = left & write.mask
+            if part == 0 { continue }
+            left &= ~part
+            if write.row is .Some(id) {
+                let prior = reached.lookup(id) ?? 0u64
+                if prior == 0 { writers.push(id) }
+                reached.insert(id, prior | part)
+            } else { unknown |= part }
+        }
+        if left == 0 { continue }
+        if index == gutted.ir.ENTRY.index { incoming |= left; continue }
+        if block.parents.is_empty() { unknown |= left; continue }
+        if block.parents.len() > trace.work { return false }
+        trace.work -= block.parents.len()
+        for parent in block.parents {
+            let previous = seen.lookup(parent) ?? 0u64
+            let new_bytes = left & ~previous
+            if new_bytes == 0 { continue }
+            seen.insert(parent, previous | new_bytes)
+            open.push((parent, trace.blocks[parent].writes.len(), new_bytes))
+        }
+    }
+    trace.result.rows[read.row].incoming = register_spans(incoming)
+    trace.result.rows[read.row].unknown = register_spans(unknown)
+    writers.sort()
+    for id in writers {
+        let mask = reached.lookup(id) ?? return false
+        for bytes in register_spans(mask) {
+            if trace.remaining == 0 { return false }
+            trace.remaining -= 1
+            trace.result.rows[read.row].writers.push(.{ access: id, bytes })
+            trace.result.rows[id].readers.push(.{ access: read.row, bytes })
+        }
+    }
+    true
+}
+
+/// Follow explicit register operands in the final decoded lift, including
+/// reads feeding indirect transfers. This does not invent implicit ABI uses.
+pub fn Decompiler.register_chains(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, register: gutted.pcode.Varnode,
+    mut troubles: Vec<Trouble>, interrupted: () -> bool,
+) -> Option<RegisterChains> {
+    if interrupted() || register.space != d.convention.registers || register.size == 0 || register.size > 64 ||
+        register.offset > std.u64.MAX - (register.size.to_u64() - 1) { return .None }
+    let jumps: Map<u64, Vec<u64>> = Map.new()
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    let capture = RegisterCapture { selected: .Some(register) }
+    let _ = recover_stack(interrupted, d.processor, d.convention, d.rules, mut lens, address, .Decompile(.None),
+        mut jumps, mut troubles, .One(.Lift), mut shown, mut capture, d.keep_unused_reads, d.keep_unused_divisions,
+        d.switch_size_limit, .None, d.force_call_type, lift_bounds(d))?
+    let (_, lifted) = shown.try_pop()?
+    if interrupted() || !check_missing_code(lifted, mut troubles, d.missing_code_limit) { return .None }
+    let trace = move capture.trace ?? return .None
+    for i in 0..trace.reads.len() {
+        let read = trace.reads[i]
+        if !connect_register_read(mut trace, read, interrupted) { return .None }
+    }
+    if interrupted() { return .None }
+    .Some(move trace.result)
+}

@@ -492,66 +492,100 @@ priv fn declared_pointer_choices(
     move choices
 }
 
+priv struct NestedPointerPhi {
+    value: gutted.ir.ValueId
+    seed: gutted.ir.ValueId
+    witnesses: Vec<gutted.ir.ValueId>
+    carries: Vec<gutted.ir.ValueId>
+}
+
+priv const MOST_POINTER_REFRESH_VALUES: u32 = 32
+
+/// A selection carries the header if either value arm can keep it. Arms
+/// independent of the header remain separate witnesses to be type-checked.
+priv fn nested_pointer_refresh(
+    f: gutted.ir.Function, phi: gutted.ir.ValueId, arm: gutted.ir.ValueId,
+    mut left: u32, mut carries: Vec<gutted.ir.ValueId>, mut witnesses: Vec<gutted.ir.ValueId>,
+) -> Option<bool> {
+    if left == 0 || f.width(arm) != f.width(phi) { return .None }
+    left -= 1
+    if arm == phi { return .Some(true) }
+    if f.op(arm) != .Select || f.args(arm).len() != 3 { return .Some(false) }
+    let (yes, no) = (f.settled(f.arg(arm, 1)), f.settled(f.arg(arm, 2)))
+    let keep_yes = nested_pointer_refresh(f, phi, yes, mut left, mut carries, mut witnesses)?
+    let keep_no = nested_pointer_refresh(f, phi, no, mut left, mut carries, mut witnesses)?
+    if keep_yes || keep_no {
+        carries.push(arm)
+        if !keep_yes { witnesses.push(yes) }
+        if !keep_no { witnesses.push(no) }
+    }
+    .Some(keep_yes || keep_no)
+}
+
 /// Keep choices independent before source variable classes can join them.
-/// Earlier phi candidates remain visible here even when their proof failed.
 priv fn isolate_nested_pointer_phis(
     f: gutted.ir.Function, mut t: Typing, order: [gutted.ir.BlockId], live: [bool],
-) -> Vec<gutted.ir.ValueId> {
-    let phis: Vec<gutted.ir.ValueId> = []
+) -> Vec<NestedPointerPhi> {
+    let phis: Vec<NestedPointerPhi> = []
     for block in order {
         for phi in f.blocks[block.index].phis {
             if !live[phi.index] || f.width(phi) != t.pointer_size || f.args(phi).len() < 2 { continue }
-            if !f.args(phi).any({ arg =>
+            if !t.facts[phi.index].declared_pointer_choice && !f.args(phi).any({ arg =>
                 let arm = f.settled(arg)
                 arm != phi && t.facts[arm.index].declared_pointer_choice
             }) { continue }
             t.facts[phi.index].declared_pointer_choice = true
+            let seed: Option<gutted.ir.ValueId> = .None
+            let witnesses: Vec<gutted.ir.ValueId> = []
+            let carries: Vec<gutted.ir.ValueId> = []
             for arg in f.args(phi) {
                 let arm = f.settled(arg)
-                if f.width(arm) == t.pointer_size && pointer_refresh_arm(f, phi, arm).is_some() {
-                    t.facts[arm.index].declared_pointer_choice = true
+                if arm == phi {
+                    carries.push(arm)
+                    continue
                 }
+                if f.op(arm) == .Select {
+                    let left = MOST_POINTER_REFRESH_VALUES
+                    let updates: Vec<gutted.ir.ValueId> = []
+                    let replacements: Vec<gutted.ir.ValueId> = []
+                    if nested_pointer_refresh(f, phi, arm, mut left, mut updates, mut replacements) == .Some(true) {
+                        for update in updates { t.facts[update.index].declared_pointer_choice = true }
+                        carries.append_copy(updates)
+                        witnesses.append_copy(replacements)
+                        continue
+                    }
+                }
+                if seed.is_none() && f.constant(arm) != .Some(0) { seed = .Some(arm) }
+                witnesses.push(arm)
             }
-            phis.push(phi)
+            let first = seed ?? continue
+            phis.push(.{ value: phi, seed: first, witnesses: move witnesses, carries: move carries })
         }
     }
     move phis
 }
 
-/// Choices already proved from declarations can seed subsequent phis.
-/// A backedge can keep the header value or select an independently proved replacement.
-priv fn declare_nested_pointer_phis(f: gutted.ir.Function, mut t: Typing, phis: [gutted.ir.ValueId]) {
-    for phi in phis {
+/// A recurrence keeps a type only when all independent values agree and
+/// every value carrying that type is free of a conflicting declaration.
+priv fn declare_nested_pointer_phis(f: gutted.ir.Function, mut t: Typing, phis: [NestedPointerPhi]) {
+    for choice in phis {
+        let phi = choice.value
         if t.trusted_pointer_values.contains(phi) { continue }
-        let args = f.args(phi)
-        let first = args.find_index({ arg =>
-            let arm = f.settled(arg)
-            arm != phi && pointer_refresh_arm(f, phi, arm).is_none() && f.constant(arm) != .Some(0)
-        }) ?? continue
-        let of = t.facts[t.find(f.settled(args[first]))].declared ?? continue
+        let of = t.facts[t.find(choice.seed)].declared ?? continue
         if of.stars != 1 || of.target().size() == 0 || of.size() != t.pointer_size { continue }
         if t.facts[t.find(phi)].declared is .Some(existing) && existing != of { continue }
-        if !args.all({ arg =>
-            let arm = f.settled(arg)
-            if f.width(arm) != t.pointer_size { return false }
-            let fresh = pointer_refresh_arm(f, phi, arm)
-            if fresh.is_some() && t.facts[t.find(arm)].declared is .Some(existing) && existing != of { return false }
-            let value = fresh ?? arm
-            f.width(value) == t.pointer_size && (value == phi || f.constant(value) == .Some(0) ||
+        if choice.carries.any({ arm => t.facts[t.find(arm)].declared is .Some(existing) && existing != of }) { continue }
+        if !choice.witnesses.all({ value =>
+            f.width(value) == t.pointer_size && (f.constant(value) == .Some(0) ||
                 t.trusted_pointer_values.contains(value) && t.facts[t.find(value)].declared == .Some(of))
         }) { continue }
-        for arg in args {
-            let arm = f.settled(arg)
-            let fresh = pointer_refresh_arm(f, phi, arm)
-            let value = fresh ?? arm
-            if value != phi {
-                let kind: IrTypeEvidenceKind = if f.constant(value) == .Some(0) { .NullPointerChoice } else { .PhiPointerChoice }
-                t.declare(phi, of, .{ kind, value: phi, source: .Some(value), width: .Some(t.pointer_size) })
-            }
-            if arm == phi || fresh.is_some() {
-                t.declare(phi, of, .{ kind: .LoopPointerChoice, value: phi, source: .Some(arm) })
-            }
-            if fresh.is_some() {
+        for value in choice.witnesses {
+            let kind: IrTypeEvidenceKind = if f.constant(value) == .Some(0) { .NullPointerChoice } else { .PhiPointerChoice }
+            t.declare(phi, of, .{ kind, value: phi, source: .Some(value), width: .Some(t.pointer_size) })
+        }
+        for arm in choice.carries {
+            t.declare(phi, of, .{ kind: .LoopPointerChoice, value: phi, source: .Some(arm) })
+            if arm != phi {
                 t.declare(arm, of, .{ kind: .LoopPointerChoice, value: arm, source: .Some(phi) })
                 let _ = t.trusted_pointer_values.insert(arm)
             }
