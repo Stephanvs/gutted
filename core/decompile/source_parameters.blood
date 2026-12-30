@@ -117,9 +117,10 @@ priv fn unused_leaf_signature(
 
 priv fn x64_unused_parameters(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64, count: u64, rendered: [u64] = [], pristine: bool = false,
+    track_incoming_bytes: bool = false,
 ) -> Option<UnusedLeafParameters> {
     let (parameters, _) = x64_register_leaf_body(d.processor, d.convention, mut lens, address, count, rendered, pristine,
-        MOST_UNUSED_LEAF_INSTRUCTIONS, .None, true)?
+        MOST_UNUSED_LEAF_INSTRUCTIONS, .None, true, track_incoming_bytes)?
     .Some(move parameters)
 }
 
@@ -135,6 +136,7 @@ priv fn x64_register_leaf_body(
     p: gutted.processors.Processor, abi: Convention, mut lens: gutted.model.Lens, address: u64, count: u64,
     rendered: [u64], pristine: bool, maximum: u64, complement_width: Option<u8> = .None,
     allow_private_saves: bool = false,
+    track_incoming_bytes: bool = false,
 ) -> Option<(UnusedLeafParameters, gutted.ir.Function)> {
     if rendered.len() > maximum { return .None }
     let start = gutted.model.Address.new(address)
@@ -148,6 +150,7 @@ priv fn x64_register_leaf_body(
     if complement_width.is_some() && listing.instructions.len() != 3 { return .None }
     let next = address
     let unused = Vec.filled(count, true)
+    let incoming_bytes = Vec.filled(if track_incoming_bytes { count } else { 0 }, 0xffu8)
     let spaces = p.spaces()
     let private_saves = allow_private_saves && abi.shared_slots && abi.name == "__fastcall" && complement_width.is_none()
     let saved: Vec<u64> = []
@@ -186,7 +189,7 @@ priv fn x64_register_leaf_body(
             saw_body = true
             if complement_width is .Some(width) {
                 if !x64_inline_complement_instruction(bytes[..ins.length], i, width) { return .None }
-            } else if !x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused) { return .None }
+            } else if !x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused, track_incoming_bytes) { return .None }
         }
         for op_index in ins.first..ins.end {
             let op = listing.code.ops[op_index]
@@ -210,7 +213,19 @@ priv fn x64_register_leaf_body(
                 if complement && (!(input.offset == abi.result || input.offset == abi.arguments[0]) ||
                     !(input.size is 4 | 8)) { return .None }
                 if !terminal && unused_parameter_overlap(input, abi.stack_pointer) { return .None }
-                for p in 0..count { if unused_parameter_overlap(input, abi.arguments[p]) { unused[p] = false } }
+                for p in 0..count {
+                    let argument = abi.arguments[p]
+                    let reads_incoming = if track_incoming_bytes { incoming_bytes[p] & x64_argument_byte_mask(input, argument) != 0 }
+                        else { unused_parameter_overlap(input, argument) }
+                    if reads_incoming { unused[p] = false }
+                }
+            }
+            // Read operands first. A decoded zero-extension can then kill the upper bytes.
+            if track_incoming_bytes && op.output is .Some(output) && output.space == abi.registers {
+                for p in 0..count {
+                    let retained = x64_argument_byte_mask(output, abi.arguments[p]) ^ 0xffu8
+                    incoming_bytes[p] = incoming_bytes[p] & retained
+                }
             }
         }
     }
@@ -405,20 +420,25 @@ priv fn unused_leaf_executable(
     !lens.was_limited()
 }
 
-/// Register-only MOV, XOR, ADD and SUB with at most one REX prefix, or MOV EAX, imm32.
-priv fn x64_unused_instruction(bytes: [u8], argument_numbers: [u8], mut unused: Vec<bool>) -> bool {
+/// Register-only MOV, XOR, ADD and SUB, or MOV EAX, imm32. The call mark also checks word copies.
+priv fn x64_unused_instruction(bytes: [u8], argument_numbers: [u8], mut unused: Vec<bool>, track_incoming_bytes: bool) -> bool {
     if bytes.len() == 5 { return bytes[0] == 0xb8 }
-    if !(bytes.len() is 2 | 3) { return false }
+    if bytes.len() < 2 || bytes.len() > 4 { return false }
     let at = bytes.len() - 2
-    let rex = if at == 1 { bytes[0] } else { 0u8 }
-    if at == 1 && (rex < 0x40 || rex > 0x4f) { return false }
+    let word_copy = track_incoming_bytes && bytes[0] == 0x66
+    let first = if word_copy { 1u64 } else { 0u64 }
+    if at < first || at - first > 1 { return false }
+    let rex = if at > first { bytes[first] } else { 0u8 }
+    if at > first && (rex < 0x40 || rex > 0x4f) { return false }
+    if word_copy && (rex & 8 != 0 || !(bytes[at] is 0x89 | 0x8b)) { return false }
     let modrm = bytes[at + 1]
     if !(bytes[at] is 0x89 | 0x8b | 0x31 | 0x33 | 0x01 | 0x03 | 0x29 | 0x2b) || modrm & 0xc0 != 0xc0 { return false }
     let reg = (modrm >> 3 & 7) + if rex & 4 != 0 { 8 } else { 0 }
     let rm = (modrm & 7) + if rex & 1 != 0 { 8 } else { 0 }
     if reg == 4 || rm == 4 { return false }
-    // Include a write-only destination as a conservative possible read.
-    for i in 0..unused.len() { if argument_numbers[i] == reg || argument_numbers[i] == rm { unused[i] = false } }
+    if !track_incoming_bytes {
+        for i in 0..unused.len() { if argument_numbers[i] == reg || argument_numbers[i] == rm { unused[i] = false } }
+    }
     true
 }
 
@@ -438,4 +458,11 @@ priv fn unused_leaf_varnode(spaces: [gutted.pcode.Space], abi: Convention, v: gu
 
 priv fn unused_parameter_overlap(v: gutted.pcode.Varnode, offset: u64) -> bool {
     v.offset < offset + 8 && offset < v.offset + v.size.to_u64()
+}
+
+priv fn x64_argument_byte_mask(v: gutted.pcode.Varnode, register: u64) -> u8 {
+    if !unused_parameter_overlap(v, register) { return 0 }
+    let first = std.num.max(v.offset, register) - register
+    let end = std.num.min(v.offset + v.size.to_u64(), register + 8) - register
+    ((1u64 << end) - (1u64 << first)).to_u8()
 }

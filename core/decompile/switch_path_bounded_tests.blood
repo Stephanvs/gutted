@@ -1,0 +1,117 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum PathBoundedTable { Truncated, BiasedMask, Alias, Outside }
+
+priv fn path_bounded_table(kind: PathBoundedTable) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x40)
+    let selector = f.input(.Register(0), 4)
+    let output = f.input(.Register(8), 8)
+    let start = f.literal(4, 0x100, gutted.ir.NOWHERE)
+    let below = f.push(.Less, 1, [selector, start], 0, f.one_origin(0x40))
+    let small = f.literal(4, 7, gutted.ir.NOWHERE)
+    let explicit = f.push(.Eq, 1, [selector, small], 0, f.one_origin(0x44))
+    let limit: u64 = match kind { .BiasedMask | .Alias => 0x200, .Outside => 0x10f, _ => 0x1ff }
+    let bound = f.literal(4, limit, gutted.ir.NOWHERE)
+    let op: gutted.ir.Op = if kind == .BiasedMask { .LessEqual } else { .Less }
+    let above = f.push(op, 1, [bound, selector], 0, f.one_origin(0x48))
+    let index = if kind == .BiasedMask {
+        // The lower end wraps, and the two case keys are on opposite sides of zero.
+        let bias = f.literal(4, 0x108, f.one_origin(0x4c))
+        let biased = f.push(.Sub, 4, [selector, bias], 0, f.one_origin(0x4e))
+        let mask = f.literal(4, 255, f.one_origin(0x50))
+        f.push(.And, 4, [biased, mask], 0, f.one_origin(0x52))
+    } else {
+        f.push(.Truncate, 1, [selector], 0, f.one_origin(0x4c))
+    }
+
+    let small_case = gutted.ir.BlockId { index: 1 }
+    let range = gutted.ir.BlockId { index: 2 }
+    let lookup = gutted.ir.BlockId { index: 3 }
+    let group = gutted.ir.BlockId { index: 4 }
+    let tail = gutted.ir.BlockId { index: 5 }
+    let other = gutted.ir.BlockId { index: 6 }
+    let keys: Vec<u64> = match kind { .BiasedMask => [0xf8, 6], .Outside => [0, 0x20], _ => [0, 0xe] }
+    f.tables.push(.{ values: move keys, targets: [group, group] })
+    let effects: Vec<gutted.ir.ValueId> = []
+    for (number, instruction) in [(11u64, 0x56u64), (22, 0x58), (33, 0x5a)] {
+        let marker = f.literal(4, number, f.one_origin(instruction))
+        let write = f.push(.Store, 0, [output, marker], 0, f.one_origin(instruction))
+        f.mark_volatile(write)
+        effects.push(write)
+    }
+    let hit = f.literal(4, 17, gutted.ir.NOWHERE)
+    let miss = f.literal(4, 29, gutted.ir.NOWHERE)
+
+    f.blocks.push(.{ end: .Branch { condition: below, yes: small_case, no: range }, end_origin: f.one_origin(0x42) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: explicit, yes: tail, no: other }, end_origin: f.one_origin(0x46) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Branch { condition: above, yes: other, no: lookup }, end_origin: f.one_origin(0x4a) })
+    f.blocks.push(.{ before: [range], end: .Switch { index, table: 0, other }, end_origin: f.one_origin(0x54) })
+    f.blocks.push(.{ before: [lookup], effects: [effects[0]], end: .Jump(tail) })
+    f.blocks.push(.{ before: [small_case, group], effects: [effects[1]], end: .Return { value: .Some(hit) } })
+    f.blocks.push(.{ before: [small_case, range, lookup], effects: [effects[2]], end: .Return { value: .Some(miss) } })
+    f
+}
+
+priv fn check_path_bounded_table(f: gutted.ir.Function, n: u64, group: bool) {
+    let world = gutted.ir.World.new()
+    world.trace_limit = 3
+    let expected: u64 = if group || n == 7 { 17 } else { 29 }
+    let writes: Vec<u64> = if group { [11, 22] } else if n == 7 { [22] } else { [33] }
+    assert f.run([n, 0x4000], mut world, 8) == .Returned(.Some(expected))
+    assert [event.value.low for event in world.trace] == writes
+    assert world.trace.all({ event => event.op == .Store && event.width == 4 && event.access == .Volatile && event.address == 0x4000 })
+}
+
+test "switch uses both range edges to recover a narrowed original selector and shared fallthrough" {
+    for kind in [PathBoundedTable.Truncated, .BiasedMask] {
+        let original = path_bounded_table(kind)
+        assert original.faults() == []
+        let f = original.clone()
+        comparison_switches(mut f)
+        assert f.faults() == []
+        let .Switch { index, table, other } = f.blocks[0].end else { fail NotFound {} }
+        assert f.op(index) == .Input && f.width(index) == 4 && other.index == 6
+        assert f.tables[table].values == [7, 256, 270] && [target.index for target in f.tables[table].targets] == [5, 4, 4]
+        let origins: Vec<u64> = if kind == .BiasedMask { [0x40, 0x42, 0x44, 0x46, 0x48, 0x4a, 0x4c, 0x4e, 0x50, 0x52, 0x54] }
+            else { [0x40, 0x42, 0x44, 0x46, 0x48, 0x4a, 0x4c, 0x54] }
+        assert f.addresses(f.blocks[0].end_origin) == origins
+        for n in [0u64, 7, 0xe, 0xff, 0x100, 0x101, 0x10e, 0x1ff, 0x200, 0x20e, 0xffff_ffff] {
+            check_path_bounded_table(original, n, n is 0x100 | 0x10e)
+            check_path_bounded_table(f, n, n is 0x100 | 0x10e)
+        }
+
+        let program = gutted.model.Program.new([], [("debug", .Debug)])
+        let word = gutted.model.Type.Integer { size: 4, signed: false }
+        says(mut program, "debug", 0, [
+            .Prototype { at: at(0x40), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "selector", of: word.clone() }, .{ name: "output", of: .Pointer(.Volatile(move word)) },
+            ] } },
+        ])
+        let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+        let text = tree.write_c(source)
+        let grouped = text.text.find("case 256: case 270:") ?? fail NotFound {}
+        let tail = text.text.find("case 7:") ?? fail NotFound {}
+        let first = source_find_token(text, "11", .Number) ?? fail NotFound {}
+        let second = source_find_token(text, "22", .Number) ?? fail NotFound {}
+        assert grouped < first.from && first.to < tail && tail < second.from
+        assert first.at == .Some(at(0x56)) && second.at == .Some(at(0x58))
+        assert !text.text[grouped..tail].contains("break;") && !text.text[grouped..tail].contains("goto ")
+    }
+}
+
+test "switch keeps the narrowed dispatch when a range aliases or a key lies outside it" {
+    for kind in [PathBoundedTable.Alias, .Outside] {
+        let original = path_bounded_table(kind)
+        assert original.faults() == []
+        let f = original.clone()
+        comparison_switches(mut f)
+        assert f.faults() == [] && f.blocks == original.blocks && f.tables == original.tables
+        for n in [7u64, 0xff, 0x100, 0x10e, 0x10f, 0x120, 0x1ff, 0x200] {
+            let group = n == 0x100 || kind == .Alias && (n is 0x10e | 0x200)
+            check_path_bounded_table(original, n, group)
+            check_path_bounded_table(f, n, group)
+        }
+    }
+}

@@ -1,0 +1,102 @@
+namespace gutted.tools.decompile
+
+priv const THUMB_SMALL_FRAME_EARLY: u64 = 0x1012
+priv const THUMB_SMALL_FRAME_LATE: u64 = 0x1018
+priv const THUMB_SMALL_FRAME_R4: u64 = 0xa55c_1573
+
+priv fn thumb_small_it_frame(remaining: u16, early: u16) -> Vec<u8> {
+    let split = remaining == 4
+    arm_call_bound_thumb_bytes([
+        0xb082, // sub sp,#8
+        0xf8cd, if split { 0xe004 } else { 0xe000 }, // str.w lr,[sp,#4 or #0]
+        if split { 0x9400 } else { 0x9401 }, // str r4,[sp,#0 or #4]
+        0x4604, 0x2c00, // mov r4,r0   cmp r4,#0
+        if split { 0x9c00 } else { 0x9c01 }, // ldr r4,[sp,#0 or #4]
+        if split { 0xb001 } else { 0xbf00 }, // add sp,#4 or nop
+        0xbf08, 0xf85d, 0xfb00 | early, // it eq   ldreq.w pc,[sp],#early
+        0x3007, 0xf85d, 0xfb00 | remaining, // adds r0,#7   ldr.w pc,[sp],#remaining
+    ])
+}
+
+priv fn thumb_small_it_machine(
+    p: gutted.processors.Processor, bytes: [u8], remaining: u64, value: u64, link: u64, expected: u64, final_stack: u64,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let condition = variables.find_index({ variable => variable.name == "condit" }) ?? fail NotFound {}
+    let context = p.default_context(ARM_CALL_BOUND_ENTRY)
+    context.set(variables[mode], 1)
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r4 = p.register_named("r4") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let saved = gutted.pcode.Varnode { space, offset: ARM_CALL_BOUND_STACK - remaining, size: 4 }
+    e.state.write(.{ space, offset: ARM_CALL_BOUND_ENTRY, size: bytes.len().to_u32() }, bytes)?
+    for (reg, input) in [(r0, value), (r4, THUMB_SMALL_FRAME_R4), (sp, ARM_CALL_BOUND_STACK), (lr, link)] {
+        e.state.set(reg, input)?
+    }
+    e.state.set(p.register_named("CY") ?? fail NotFound {}, 0)?
+    e.jump_with(p, ARM_CALL_BOUND_ENTRY, context)
+    e.finish_at(THUMB_SMALL_FRAME_EARLY)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == 1
+    assert e.context().get(variables[condition]) == 8
+    assert e.state.get(sp) == .Some(saved.offset) && e.state.get(saved) == .Some(link)
+    assert e.state.get(r4) == .Some(THUMB_SMALL_FRAME_R4)
+    e.finish_at(link & 0xffff_fffe)
+    assert e.run(p, 32) == .Finished && e.context().get(variables[mode]) == (link & 1).to_u32()
+    assert e.state.get(r0) == .Some(expected) && e.state.get(sp) == .Some(final_stack)
+    assert e.state.get(r4) == .Some(THUMB_SMALL_FRAME_R4) && e.state.get(saved) == .Some(link)
+}
+
+test "Thumb final IT restores a small split or padded callee-save frame" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let lr = p.register_named("lr") ?? fail NotFound {}
+        let r4 = p.register_named("r4") ?? fail NotFound {}
+        for remaining in [4u16, 8] {
+            let bytes = thumb_small_it_frame(remaining, remaining)
+            let program = thumb_return_program(bytes.clone())
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY)
+            assert source.troubles.is_empty() && source.text.text.contains("return ")
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty()
+                if stage is .Lift {
+                    for at in [THUMB_SMALL_FRAME_EARLY, THUMB_SMALL_FRAME_LATE] {
+                        assert f.blocks.any({ block => block.end is .Return { .. } && f.first_address(block.end_origin) == .Some(at) })
+                    }
+                }
+                for (value, expected, link) in [(0u64, 0u64, ARM_CALL_BOUND_LINK), (0xffff_fffdu64, 4u64, 0x3000u64)] {
+                    let world = gutted.ir.World.new()
+                    let inputs = thumb_capture_inputs(d, f, [value], ARM_CALL_BOUND_STACK, lr.offset, link, mut world)
+                    for i in 0..f.inputs.len() {
+                        if f.inputs[i] == .Register(r4.offset) { inputs[i] = THUMB_SMALL_FRAME_R4 }
+                    }
+                    assert f.run(inputs, mut world, 32) == .Returned(.Some(expected))
+                    if stage is .Lift {
+                        thumb_small_it_machine(p, bytes, remaining.to_u64(), value, link, expected, ARM_CALL_BOUND_STACK)?
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "Thumb final IT refuses a small reload that leaves part of the frame on stack" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        let bytes = thumb_small_it_frame(8, 4)
+        let program = thumb_return_program(bytes.clone())
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        assert d.at_stage(mut gutted.model.Lens.new(program), ARM_CALL_BOUND_ENTRY, mut troubles, .Lift).is_none()
+        assert troubles == [gutted.decompile.Trouble {
+            at: THUMB_SMALL_FRAME_EARLY, what: "the ARM transfer does not have a proved return destination",
+        }]
+        thumb_small_it_machine(p, bytes, 8, 0, ARM_CALL_BOUND_LINK, 0, ARM_CALL_BOUND_STACK - 4)?
+    } }
+}

@@ -1,0 +1,102 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum SysVFramelessRounding { Fixed, Variable, Observed }
+
+priv fn sysv_frameless_rounding_bytes(which: SysVFramelessRounding) -> Vec<u8> {
+    let mask: u8 = if which is .Variable { 0xe0 } else { 0xf0 }
+    let code: Vec<u8> = [
+        0x4c, 0x8d, 0x54, 0x24, 0xf0, // lea r10, [rsp-16]
+        0x49, 0x83, 0xe2, mask,       // and r10, -16 or -32
+        0x48, 0x89, 0x54, 0x24, 0xe8, // 0x1009: mov [rsp-24], rdx
+        0x49, 0x89, 0x3a,              // 0x100e: mov [r10], rdi
+        0x48, 0x89, 0x74, 0x24, 0xf0, // 0x1011: mov [rsp-16], rsi
+    ]
+    let update: Vec<u8> = if which is .Observed { [0x89, 0x54, 0x24, 0xec] }
+        else { [0x90, 0x90, 0x90, 0x90] } // 0x1016: mov [rsp-20], edx or four NOPs
+    let tail: Vec<u8> = [
+        0x48, 0x8b, 0x44, 0x24, 0xe8, // 0x101a: mov rax, [rsp-24]
+        0x48, 0x8b, 0x4c, 0x24, 0xf0, // 0x101f: mov rcx, [rsp-16]
+        0x48, 0x31, 0xc8, 0xc3,        // xor rax, rcx; ret
+    ]
+    code.append_copy(update)
+    code.append_copy(tail)
+    move code
+}
+
+priv fn sysv_frameless_rounding_ir(
+    f: gutted.ir.Function, which: SysVFramelessRounding, sp: u64, arguments: [u64], word: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Register(0x38) => arguments[0],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.trace_limit = 10
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(word ^ arguments[1])) && !world.trace_overflow
+    let events: Vec<(gutted.ir.Op, u64, u64, (u8, u64))> = []
+    if !promoted {
+        let cleared = if which is .Variable { 31u64 } else { 15u64 }
+        let root = (sp - 16) & (std.u64.MAX ^ cleared)
+        events.push((.Store, sp - 24, arguments[2], (8u8, 0x1009u64)))
+        events.push((.Store, root, arguments[0], (8u8, 0x100eu64)))
+        events.push((.Store, sp - 16, arguments[1], (8u8, 0x1011u64)))
+        if which is .Observed { events.push((.Store, sp - 20, arguments[2] & 0xffff_ffff, (4u8, 0x1016u64))) }
+        events.push((.Load, sp - 24, word, (8u8, 0x101au64)))
+        events.push((.Load, sp - 16, arguments[1], (8u8, 0x101fu64)))
+    }
+    let sites: Vec<u64> = [0x1009, 0x100e, 0x1011, 0x1016, 0x101a, 0x101f]
+    assert [(event.op, event.address, event.value.low, (event.width, event.instruction ?? 0)) for event in world.trace
+        if sites.contains(event.instruction ?? 0)] == events
+    if which is .Observed {
+        assert world.trace.any({ event => event.instruction == .Some(0x101a) && event.access == .PreserveRead })
+    }
+}
+
+priv fn sysv_frameless_rounding_check(cases: [SysVFramelessRounding]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let arguments = [0x1234_5678_aabb_ccddu64, 0x8765_4321_aabb_cdef, 0x3344_5566_7788_99aa, 0, 0, 0, 0, 0]
+    for which in cases {
+        d.keep_unused_reads = which is .Observed
+        let code = sysv_frameless_rounding_bytes(which)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "payload", of: word.clone() }, .{ name: "neighbor", of: word.clone() }, .{ name: "fallback", of: word.clone() },
+            ] } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        assert after.values.any({ v => v.op == .And && v.width == 8 }) == (which is .Variable)
+        if which is .Fixed {
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            let text = source.text.text
+            assert source.troubles.is_empty() && (text.contains("return payload ^ neighbor;") || text.contains("return neighbor ^ payload;"))
+        }
+        for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+            let loaded = if which is .Variable && (sp & 31) == 8 { arguments[2] }
+                else if which is .Observed { ((arguments[2] & 0xffff_ffff) << 32) | (arguments[0] & 0xffff_ffff) }
+                else { arguments[0] }
+            assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == (loaded ^ arguments[1])
+            sysv_frameless_rounding_ir(before, which, sp, arguments, loaded, false)
+            sysv_frameless_rounding_ir(after, which, sp, arguments, loaded, which is .Fixed)
+        }
+    }
+}
+
+test "System V x64 joins fixed rounded and entry stack offsets in a frameless leaf" {
+    provide { std.sys.Host } { sysv_frameless_rounding_check([.Fixed])? }
+}
+
+test "System V x64 keeps competing stack writes with variable rounding or observation" {
+    provide { std.sys.Host } { sysv_frameless_rounding_check([.Variable, .Observed])? }
+}

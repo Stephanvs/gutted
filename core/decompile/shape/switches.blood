@@ -233,9 +233,39 @@ priv fn table_zero_lane_swap(
     .Some((word?, .PromotedSwap { from }))
 }
 
-/// A contiguous low mask repeats every `kept + 1` input values. Either
-/// interval proves uniqueness if its span is smaller than that period.
-priv fn bounded_table_low_bits(f: gutted.ir.Function, input: gutted.ir.ValueId, kept: u64) -> Option<TableTransform> {
+/// The collector records each range test on the exact path to a child table.
+priv fn unsigned_table_path_range(width: u8, splits: [(CaseTest, bool)]) -> Option<(u64, u64)> {
+    if splits.is_empty() || !(width is 1 | 2 | 4 | 8) { return .None }
+    let mask = gutted.ir.mask_of(width)
+    let low = 0u64
+    let high = mask
+    for (check, taken) in splits {
+        if !(check.op is .Less | .LessEqual) || check.number > mask { continue }
+        let inclusive = (check.op == .LessEqual) == taken
+        let bound = check.number
+        if taken != check.reversed {
+            if !inclusive {
+                if bound == 0 { return .None }
+                bound -= 1
+            }
+            high = std.num.min(high, bound)
+        } else {
+            if !inclusive {
+                if bound == mask { return .None }
+                bound += 1
+            }
+            low = std.num.max(low, bound)
+        }
+    }
+    if low <= high { .Some((low, high)) } else { .None }
+}
+
+/// A contiguous low mask repeats every `kept + 1` input values. An interval
+/// proves uniqueness if its span is smaller than that period.
+priv fn bounded_table_low_bits(
+    f: gutted.ir.Function, input: gutted.ir.ValueId, kept: u64,
+    selector: gutted.ir.ValueId, path: Option<(u64, u64)>,
+) -> Option<TableTransform> {
     let from = f.width(input)
     if !(from is 1 | 2 | 4 | 8) { return .None }
     let mask = gutted.ir.mask_of(from)
@@ -244,15 +274,28 @@ priv fn bounded_table_low_bits(f: gutted.ir.Function, input: gutted.ir.ValueId, 
     let unsigned_span = high - low
     if unsigned_span <= kept { return .Some(.LowBits { kept, first: low, span: unsigned_span, from }) }
     let signed_span = greatest.to_u64().wrapping_sub(least.to_u64())
-    if signed_span > kept { return .None }
-    .Some(.LowBits { kept, first: least.to_u64() & mask, span: signed_span, from })
+    if signed_span <= kept { return .Some(.LowBits { kept, first: least.to_u64() & mask, span: signed_span, from }) }
+
+    let (start, end) = path?
+    let span = end - start
+    if span > kept { return .None }
+    let first = start
+    if input != selector {
+        let (source, step) = table_literal_step(f, input)?
+        if source != selector { return .None }
+        let .Offset(delta) = step.transform else { return .None }
+        // Translating the interval may wrap at its full width. Low bits
+        // still repeat at the same period, which divides that width's modulus.
+        first = start.wrapping_add(delta) & mask
+    }
+    .Some(.LowBits { kept, first, span, from })
 }
 
 /// Walk back to the selector through at most two transforms and one width change.
 /// The outermost operation comes first, which is the order for undoing them.
 priv fn table_steps(
     f: gutted.ir.Function, index: gutted.ir.ValueId, selector: gutted.ir.ValueId,
-    mut origins: Vec<gutted.ir.OriginId>,
+    path: Option<(u64, u64)>, mut origins: Vec<gutted.ir.OriginId>,
 ) -> Option<[Option<TableStep>; 3]> {
     let value = index
     let steps: [Option<TableStep>; 3] = [.None; 3]
@@ -267,7 +310,7 @@ priv fn table_steps(
             let from = f.width(next)
             if resized || !(width is 1 | 2 | 4 | 8) { return .None }
             let transform: TableTransform = if op is .Truncate {
-                bounded_table_low_bits(f, next, gutted.ir.mask_of(width))?
+                bounded_table_low_bits(f, next, gutted.ir.mask_of(width), selector, path)?
             } else {
                 if from >= width { return .None }
                 .Extend { signed: op is .SignExtend, from }
@@ -283,7 +326,7 @@ priv fn table_steps(
         if f.width(left) != width || f.width(right) != width { return .None }
         if op is .And {
             let (next, literal) = if f.op(left) is .Constant { (right, left) } else { (left, right) }
-            let transform = bounded_table_low_bits(f, next, f.constant(literal)?)?
+            let transform = bounded_table_low_bits(f, next, f.constant(literal)?, selector, path)?
             steps[i] = .Some(TableStep { value, width, literal: .Some(literal), transform })
             operations += 1
             value = next
@@ -386,7 +429,8 @@ priv fn Dispatch.collect(mut d: Dispatch, f: gutted.ir.Function, guarded: Set<u6
         }
         if block.end is .Switch { index, table, other } {
             let first_origin = d.extra_origins.len()
-            let .Some(steps) = table_steps(f, index, d.index, mut d.extra_origins) else {
+            let path = unsigned_table_path_range(f.width(d.index), d.splits)
+            let .Some(steps) = table_steps(f, index, d.index, path, mut d.extra_origins) else {
                 d.extra_origins.truncate(first_origin)
                 return d.miss(f, guarded, from, at)
             }
