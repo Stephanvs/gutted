@@ -1,0 +1,97 @@
+namespace gutted.decompile
+
+priv fn stack_lifetime_address(mut f: gutted.ir.Function, sp: gutted.ir.ValueId, offset: i64) -> gutted.ir.ValueId {
+    if f.width(sp) == 4 { return i386_frame_address(mut f, sp, offset) }
+    address_in_frame(mut f, sp, offset)
+}
+
+priv fn stack_lifetime_fixture(reason: str = "", pointer_width: u8 = 8) -> SourceRender fails { NotFound } {
+    let f = gutted.ir.Function.new(0x20)
+    let sp = f.input(.StackPointer, pointer_width)
+    let slot = stack_lifetime_address(mut f, sp, -8)
+    let seven = f.literal(4, 7, f.one_origin(0x24))
+    let eleven = f.literal(4, 11, f.one_origin(0x30))
+    let first = f.push(.Store, 0, [slot, seven], 0, f.one_origin(0x24))
+    let read_at = f.one_origin(0x28)
+    let read = f.push(.Load, 4, [slot], 0, if reason == "merged" { f.join_origins(read_at, f.one_origin(0x29)) } else { read_at })
+    f.values[read.index].access = .PreserveRead
+    let again = f.push(.Load, 4, [slot], 0, f.one_origin(0x2a))
+    let next = f.push(.Store, 0, [slot, eleven], 0, f.one_origin(0x30))
+    let final_read = f.push(.Load, 4, [slot], 0, f.one_origin(0x34))
+    if reason == "volatile" { f.mark_volatile(final_read) }
+    let other = if reason == "indirect" { f.input(.Register(80), pointer_width) }
+        else { stack_lifetime_address(mut f, sp, if reason == "partial" { -6 } else { -4 }) }
+    let disjoint = f.push(.Store, 0, [other, seven], 0, f.one_origin(if reason == "duplicate" { 0x28 } else { 0x2c }))
+    let effects: Vec<gutted.ir.ValueId> = []
+    if reason == "incoming" {
+        let earlier = f.push(.Load, 4, [slot], 0, f.one_origin(0x22))
+        f.values[earlier.index].access = .PreserveRead
+        effects.push(earlier)
+    }
+    effects.append_copy([first, read, again, disjoint, next, final_read])
+    let sum = f.push(.Add, 4, [read, again], 0, f.one_origin(0x36))
+    let result = f.push(.Add, 4, [sum, final_read], 0, f.one_origin(0x38))
+    let returned = if reason == "escape" { slot } else { result }
+    if reason == "conditional" {
+        let flag = f.input(.Register(80), 1)
+        f.blocks.push(.{ end: .Branch { condition: flag, yes: .{ index: 1 }, no: .{ index: 2 } } })
+        f.blocks.push(.{ effects: move effects, before: [gutted.ir.ENTRY], end: .Return { value: .Some(returned) } })
+        f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(seven) } })
+    } else {
+        f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(returned) } })
+    }
+    assert f.faults().is_empty()
+    let abi = Convention { registers: .{ index: 0 }, arguments: [], result: 0, stack_pointer: 32,
+        kept: [], popped: pointer_width.to_u64(), stack_arguments: pointer_width.to_u64(), word_size: pointer_width }
+    let program = gutted.model.Program.new([], [])
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [0], move f, false, false, .{}, false, .None, .{}, false, true)
+    source_fixture_view(move tree, move source) ?? fail NotFound {}
+}
+
+priv fn stack_lifetime_selection(render: SourceRender) -> Option<SourceLocalSelection> {
+    for span in render.text().spans {
+        if span.ink == .Name && span.about is .Some(.LocalName(local)) &&
+            local_stack_storage(local.storage) is .Some((offset, _)) && offset == -8 { return render.select_local(span.from) }
+    }
+    .None
+}
+
+test "source stack lifetimes divide writes at the exact overwrite" {
+    for pointer_width in [4u8, 8] {
+        let render = stack_lifetime_fixture("", pointer_width)?
+        let selected = stack_lifetime_selection(render) ?? fail NotFound {}
+        let text = render.text().to_owned()
+        let identity = render.id()
+        let effects = render.f.blocks[0].effects.clone()
+        let values = render.f.values.clone()
+        let result = render.stack_lifetimes(selected)? ?? fail NotFound {}
+        assert result.offset == -8 && result.width == 4
+        assert result.lifetimes == [
+            SourceStackLifetime { write: 0x24, last_read: .Some(0x2a), overwritten_by: .Some(0x30) },
+            SourceStackLifetime { write: 0x30, last_read: .Some(0x34), overwritten_by: .None },
+        ]
+        assert render.text() == text && render.id() == identity
+        assert render.f.values == values && render.f.blocks[0].effects == effects
+        let world = gutted.ir.World.new()
+        world.trace_limit = 16
+        let inputs = [match input { .StackPointer => 0x8000u64, _ => 0u64 } for input in render.f.inputs]
+        assert render.f.run(inputs, mut world, 1) == .Returned(.Some(25))
+        let slot_events = [event for event in world.trace if event.address == 0x7ff8 && (event.op is .Load | .Store)]
+        assert [event.op for event in slot_events] == [gutted.ir.Op.Store, .Load, .Load, .Store, .Load]
+        assert [event.value.low for event in slot_events] == [7u64, 7, 7, 11, 11]
+        assert [event.instruction for event in slot_events] == [.Some(0x24), .Some(0x28), .Some(0x2a), .Some(0x30), .Some(0x34)]
+        assert world.read(0x7ff8) == 11u8
+    }
+}
+
+test "source stack lifetimes reject stale conditional escaping and ambiguous storage" {
+    let first = stack_lifetime_fixture()?
+    let selected = stack_lifetime_selection(first) ?? fail NotFound {}
+    let other = stack_lifetime_fixture()?
+    assert (try other.stack_lifetimes(selected)) is .Err(.OtherRender)
+    for reason in ["conditional", "escape", "partial", "indirect", "duplicate", "merged", "incoming", "volatile"] {
+        let render = stack_lifetime_fixture(reason)?
+        let current = stack_lifetime_selection(render) ?? fail NotFound {}
+        assert render.stack_lifetimes(current)?.is_none()
+    }
+}

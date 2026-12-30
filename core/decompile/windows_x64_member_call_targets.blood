@@ -1,0 +1,147 @@
+namespace gutted.decompile
+
+/// A destination witnessed by an initialized function-pointer member.
+@derive(Eq)
+pub struct MemberCallTarget {
+    pub object: gutted.model.Address
+    pub record: gutted.model.TypeId
+    pub member: str
+    pub displacement: u64
+    pub target: gutted.model.Address
+}
+
+/// Inspect one Win64 call without replacing the indirect expression in the IR or source.
+pub fn Decompiler.member_call_target(
+    d: Decompiler, mut lens: gutted.model.Lens, caller: gutted.model.Address, instruction: gutted.model.Address,
+) -> Option<MemberCallTarget> {
+    let main = gutted.model.Space.main()
+    if caller.space != main || instruction.space != main || !(windows_x64_stack_payload_abi(d.convention) && d.convention.x64_float_call_lanes) ||
+        !supports_call_types(d.processor, d.convention) || !lens.begin_best_effort(50_000, 20_000) { return .None }
+    let proof = win64_member_call_target(d, mut lens, caller, instruction)
+    if lens.end_best_effort() { move proof } else { .None }
+}
+
+priv fn win64_member_call_target(
+    d: Decompiler, mut lens: gutted.model.Lens, caller: gutted.model.Address, instruction: gutted.model.Address,
+) -> Option<MemberCallTarget> {
+    if !lens.given_function_at(caller) || !lens.mode_agrees(instruction, "longMode", 1) ||
+        lens.call_type_at(call_type_key(caller.offset(), instruction.offset())).is_some() ||
+        lens.links_from(instruction).any({ link => link.1 is .Call | .Jump }) { return .None }
+    let troubles: Vec<Trouble> = []
+    let f = d.at_stage(mut lens, caller.offset(), mut troubles, .Simplify)?
+    if !troubles.is_empty() || !f.unmodeled.is_empty() || !f.faults().is_empty() || f.calls.len() != 1 { return .None }
+    let call = unique_indirect_effect(f, instruction.offset())?
+    let load = f.settled(f.arg(call, 0))
+    let value = f.values[load.index]
+    if value.op != .Load || value.width != 8 || value.access != .Ordinary || !member_load_before_writes(f, load) { return .None }
+    let field = f.constant(f.settled(f.arg(load, 0)))?
+    let loaded_at = f.first_address(value.effect_origin)?
+    if !member_call_encoding(mut lens, d.processor, caller, loaded_at, instruction.offset(), field) { return .None }
+    win64_initialized_member(mut lens, d, gutted.model.Address.new(field))
+}
+
+priv fn member_load_before_writes(f: gutted.ir.Function, load: gutted.ir.ValueId) -> bool {
+    for block in f.order() {
+        let body = f.blocks[block.index]
+        let index = body.effects.find_index({ id => id == load }) ?? continue
+        if block != gutted.ir.ENTRY && (body.before != [gutted.ir.ENTRY] || !f.blocks[gutted.ir.ENTRY.index].effects.is_empty()) {
+            return false
+        }
+        return !body.effects[..index].any({ id => f.op(id) is .Store | .Call | .Named })
+    }
+    false
+}
+
+/// Verify an adjacent MOV reg,[RIP+disp32] and CALL reg against the recovered load.
+priv fn member_call_encoding(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, caller: gutted.model.Address,
+    load: u64, call: u64, field: u64,
+) -> bool {
+    if load < caller.offset() || call < load || call - load != 7 { return false }
+    let start = gutted.model.Address.new(load)
+    let bytes: [u8; 7] = [0; 7]
+    if lens.read(start, mut bytes[..]) != 7 || !(bytes[0] is 0x48 | 0x4c) ||
+        bytes[1] != 0x8b || bytes[2] & 0xc7 != 5 { return false }
+    let register = (bytes[2] >> 3 & 7) + if bytes[0] == 0x4c { 8 } else { 0 }
+    let pc = gutted.model.Address.new(call)
+    let length = if register < 8 { 2u64 } else { 3u64 }
+    let invoke: [u8; 3] = [0; 3]
+    if !unused_leaf_executable(mut lens, p, start, 7 + length, caller, true) ||
+        lens.read(pc, mut invoke[..length]) != length ||
+        length == 3 && invoke[0] != 0x41 ||
+        invoke[length - 2] != 0xff || invoke[length - 1] != 0xd0 + register % 8 { return false }
+    let displacement = member_pointer_bytes(bytes[3..])
+    field == call.wrapping_add(gutted.ir.signed(displacement, 4).to_u64())
+}
+
+priv fn member_pointer_bytes(bytes: [u8]) -> u64 {
+    let result = 0u64
+    for i in 0..bytes.len() { result |= bytes[i].to_u64() << (8 * i) }
+    result
+}
+
+priv fn win64_initialized_member(mut lens: gutted.model.Lens, d: Decompiler, field: gutted.model.Address) -> Option<MemberCallTarget> {
+    if field.offset() % 8 != 0 { return .None }
+    let object = lens.cover_at(field)?
+    if !authoritative_declaration(object.strength) { return .None }
+    let .Data { size, of: .Const(.Named(tag)) } = object.value else { return .None }
+    let area = gutted.model.Extent.new(field, 8)?
+    let displacement = field.since(object.extent.start)?
+    if displacement > size || size - displacement < 8 ||
+        gutted.model.Extent.new(object.extent.start, size) != .Some(object.extent) { return .None }
+    let (member, expected) = win64_callback_member(mut lens, tag, size, object.extent.start.offset(), displacement)?
+
+    let mapping = lens.region_at(field)?
+    let file = lens.file_address(field)?
+    if mapping.strength != .Loaded || !mapping.value.access.read || mapping.value.access.write ||
+        !mapping.extent.contains(object.extent.start) || !mapping.extent.contains(object.extent.last()) ||
+        !lens.fixups_in(area).is_empty() { return .None }
+    for i in 0u64..8 {
+        let byte = field.space.at(field.offset() + i)
+        let visible = lens.region_at(byte)?
+        let cover = lens.cover_at(byte)?
+        if visible.extent != mapping.extent || visible.value != mapping.value || cover.extent != object.extent || cover.value != object.value ||
+            lens.file_address(byte)?.since(file) != .Some(i) || lens.import_at(byte).is_some() || lens.has_byte_patch(byte) { return .None }
+    }
+    let bytes: [u8; 8] = [0; 8]
+    if lens.read(field, mut bytes[..]) != 8 { return .None }
+    let target = gutted.model.Address.new(member_pointer_bytes(bytes[..]))
+    let body = lens.region_at(target)?
+    if target.offset() == 0 || body.strength != .Loaded || !lens.given_function_at(target) || lens.file_address(target).is_none() ||
+        lens.thunk_at(target).is_some() || lens.import_at(target).is_some() || !lens.mode_agrees(target, "longMode", 1) ||
+        !unused_leaf_executable(mut lens, d.processor, target, 1, target, true) { return .None }
+
+    let (actual, strength) = lens.prototype_declaration_at(target)?
+    if !authoritative_declaration(strength) || actual.result != expected.result || actual.parameters.len() != expected.parameters.len() {
+        return .None
+    }
+    for i in 0..actual.parameters.len() { if actual.parameters[i].of != expected.parameters[i].of { return .None } }
+    let signature = bind_call_type(d.convention, expected).ok()?
+    let target_signature = bind_call_type(d.convention, actual).ok()?
+    if uses_stack_arguments(signature) || signature.arguments != target_signature.arguments ||
+        signature.result != target_signature.result || signature.width != target_signature.width || lens.was_limited() { return .None }
+    .Some(MemberCallTarget { object: object.extent.start, record: tag, member: move member, displacement, target })
+}
+
+priv fn win64_callback_member(
+    mut lens: gutted.model.Lens, tag: gutted.model.TypeId, size: u64, base: u64, displacement: u64,
+) -> Option<(str, gutted.model.Prototype)> {
+    let declaration = constant_declaration(mut lens, tag)?
+    let .Struct { size: declared, fields } = declaration.shape else { return .None }
+    if declared != size || fields.len() > 64 { return .None }
+    let selected = fields.find_index({ field => field.offset == displacement })?
+    let callback = fields[selected]
+    let .Pointer(.Function(prototype)) = callback.of else { return .None }
+    let members: Vec<gutted.types.Member> = []
+    let names: Set<str> = Set.new()
+    for field in fields {
+        if field.bits.is_some() || field.name.len() > 128 || !gutted.types.source_identifier(field.name) ||
+            !names.insert(field.name.clone()) { return .None }
+        members.push(.{ name: field.name.clone(), of: field.of.clone() })
+    }
+    let sizes = gutted.types.Sizes { target: gutted.types.Target.new(8, .Microsoft, false) }
+    let natural = (try sizes.record(members, false, gutted.types.Attributes {})).ok()?
+    if natural.layout.size != size || natural.layout.alignment == 0 || base % natural.layout.alignment != 0 { return .None }
+    for i in 0..fields.len() { if natural.fields[i].offset != fields[i].offset { return .None } }
+    .Some((callback.name.clone(), prototype.clone()))
+}

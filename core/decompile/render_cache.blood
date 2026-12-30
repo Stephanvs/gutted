@@ -1,0 +1,114 @@
+namespace gutted.decompile
+
+/// Fixed limits for a cache which stores rendered C text and source spans only.
+@derive(Copy)
+pub struct CRenderCacheLimits {
+    pub entries: u64 = 32
+    /// Logical retained bytes include text and conservative span and dependency costs.
+    pub bytes: u64 = 4_194_304
+    pub render_bytes: u64 = 4_194_304
+    pub lens_steps: u64 = 4_000_000
+}
+
+pub enum CachedC {
+    Complete { text: gutted.model.Text, hit: bool, stored: bool }
+    Incomplete { text: gutted.model.Text, troubles: Vec<Trouble> }
+    Refused { troubles: Vec<Trouble> }
+    Limited
+    Cancelled
+}
+
+priv struct CRenderEntry {
+    address: u64
+    version: gutted.model.ProgramVersion
+    revision: gutted.model.Revision
+    reads: Vec<gutted.model.Area>
+    text: gutted.model.Text
+    cost: u64
+}
+
+/// The engine and target layout are owned and cannot be changed through this
+/// object. Use a separate cache for a different processor or rendering style.
+pub struct CRenderCache {
+    priv decompiler: Decompiler
+    priv layout: Option<gutted.types.Target>
+    priv limits: CRenderCacheLimits
+    priv version: Option<gutted.model.ProgramVersion> = .None
+    priv entries: Vec<CRenderEntry> = []
+    /// Program.file is public and can change without advancing its version.
+    priv file: Option<Vec<u8>> = .None
+    priv used: u64 = 0
+}
+
+/// Tightens any pre-existing render limit to the fixed cache limit.
+pub fn CRenderCache.new(move d: Decompiler, layout: Option<gutted.types.Target> = .None,
+    limits: CRenderCacheLimits = .{},
+) -> Option<CRenderCache> {
+    if limits.entries > 128 || limits.bytes > (8u64 << 20) || limits.render_bytes == 0 ||
+        limits.render_bytes > (8u64 << 20) || limits.lens_steps == 0 || limits.lens_steps > 50_000_000 { return .None }
+    d.output_limit = .Some(std.num.min(d.output_limit ?? limits.render_bytes, limits.render_bytes))
+    .Some(CRenderCache { decompiler: move d, layout, limits })
+}
+
+pub fn CRenderCache.count(cache: CRenderCache) -> u64 { cache.entries.len() }
+pub fn CRenderCache.retained_bytes(cache: CRenderCache) -> u64 { cache.used }
+pub fn CRenderCache.clear(mut cache: CRenderCache) {
+    cache.entries.clear()
+    cache.file = .None
+    cache.used = 0
+    cache.version = .None
+}
+
+/// Bounds retained data including per-span and per-dependency accounting.
+priv fn c_render_cost(text: gutted.model.Text, areas: [gutted.model.Area], budget: u64) -> Option<u64> {
+    if areas.is_empty() || areas.len() > 4096 || budget < 256 || text.text.len() > budget - 256 { return .None }
+    let cost = text.text.len() + 256
+    if text.spans.len() > (budget - cost) / 64 { return .None }
+    cost += text.spans.len() * 64
+    if areas.len() > (budget - cost) / 64 { return .None }
+    cost += areas.len() * 64
+    .Some(cost)
+}
+
+/// No error or warning result is retained. A version change clears all entries
+/// before lookup, and each hit also checks the areas observed by the render.
+/// Cancellation is checked both before lookup and after a fresh render.
+pub fn CRenderCache.render(mut cache: CRenderCache, program: gutted.model.Program, address: u64) -> CachedC
+    needs { gutted.analysis.Monitor } {
+    if gutted.analysis.Monitor.cancelled() { return .Cancelled }
+    let version = program.version()
+    let file_changed = if cache.file is .Some(bytes) { bytes != program.file } else { false }
+    if cache.version != .Some(version) || file_changed {
+        cache.entries.clear()
+        cache.file = .None
+        cache.used = 0
+        cache.version = .Some(version)
+    }
+    for entry in cache.entries {
+        if entry.address == address && entry.version == version && !program.changed_since(entry.reads, entry.revision) {
+            return .Complete { text: entry.text.clone(), hit: true, stored: true }
+        }
+    }
+    let revision = program.revision()
+    let lens = gutted.model.Lens.new(program, cache.limits.lens_steps)
+    let output = cache.decompiler.pseudocode(mut lens, address, cache.layout)
+    if gutted.analysis.Monitor.cancelled() { return .Cancelled }
+    if lens.was_limited() || program.version() != version { return .Limited }
+    if output.text.text.is_empty() { return .Refused { troubles: move output.troubles } }
+    if !output.troubles.is_empty() { return .Incomplete { text: move output.text, troubles: move output.troubles } }
+    let reads = lens.asked()
+    let size = c_render_cost(output.text, reads, cache.limits.bytes)
+    let stored = false
+    let file_cost = if cache.file.is_none() { program.file.len() } else { 0u64 }
+    if size is .Some(cost) && cache.entries.len() < cache.limits.entries &&
+        file_cost <= cache.limits.bytes - cache.used && cost <= cache.limits.bytes - cache.used - file_cost {
+        if cache.file.is_none() {
+            cache.file = .Some(program.file.clone())
+            cache.used += file_cost
+        }
+        cache.entries.push(.{ address, version, revision, reads: move reads, text: output.text.clone(), cost })
+        cache.used += cost
+        stored = true
+    }
+    .Complete { text: move output.text, hit: false, stored }
+}

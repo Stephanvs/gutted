@@ -1,0 +1,145 @@
+namespace gutted.decompile
+
+layer CacheStopped: gutted.analysis.Monitor {
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { true }
+}
+
+layer CacheStopAfterRender: gutted.analysis.Monitor {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { asked.fetch_add(1, .Relaxed) == 1 }
+}
+
+priv fn c_cache_program() -> gutted.model.Program {
+    let bytes: Vec<u8> = [
+        0xb8, 1, 0, 0, 0, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0xb8, 2, 0, 0, 0, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0xe8, 0x1b, 0, 0, 0, 0x89, 0xc8, 0xc3,
+    ]
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    says(mut program, "file", 0, [
+        .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(0x1000)), .Function(at(0x1010)), .Function(at(0x1020)),
+        .Name { at: at(0x1000), name: .{ text: "first", role: .Function } },
+        .Name { at: at(0x1010), name: .{ text: "second", role: .Function } },
+        .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [] } },
+        .Prototype { at: at(0x1010), prototype: .{ result: word.clone(), parameters: [] } },
+        .Prototype { at: at(0x1020), prototype: .{ result: word.clone(), parameters: [] } },
+        .Prototype { at: at(0x1040), prototype: .{ result: .Void, parameters: [] } },
+    ])
+    program
+}
+
+test "render cache reuses a complete capture and invalidates on program changes" {
+    provide { std.sys.SystemFs, gutted.analysis.Monitor.Silent } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let cache = CRenderCache.new(move d) ?? fail NotFound {}
+        let program = c_cache_program()
+        let .Complete { text: first, hit: false, stored: true } = cache.render(program, 0x1000) else { fail NotFound {} }
+        assert cache.count() == 1 && cache.retained_bytes() > program.file.len()
+        let .Complete { text: second, hit: true, stored: true } = cache.render(program, 0x1000) else { fail NotFound {} }
+        assert first == second
+        let independent = Decompiler.new(processor)?
+        let check_lens = gutted.model.Lens.new(program)
+        let expected = independent.pseudocode(mut check_lens, 0x1000)
+        assert expected.troubles.is_empty() && first == expected.text
+        says(mut program, "person", 1, [.Name { at: at(0x1000), name: .{ text: "renamed", role: .Function } }])
+        let .Complete { text: changed, hit: false, stored: true } = cache.render(program, 0x1000) else { fail NotFound {} }
+        assert changed.text.contains("renamed") && changed != first && cache.count() == 1
+        says(mut program, "person", 2, [.Comment { remark: .{ at: at(0x5000), place: .Before }, text: "other" }])
+        assert cache.render(program, 0x1000) is .Complete { hit: false, stored: true, .. }
+        let other = c_cache_program()
+        assert cache.render(other, 0x1000) is .Complete { hit: false, stored: true, .. }
+        cache.clear()
+        assert cache.count() == 0 && cache.retained_bytes() == 0
+    }
+}
+
+test "render cache invalidates when public file bytes change without a version change" {
+    provide { std.sys.SystemFs, gutted.analysis.Monitor.Silent } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let cache = CRenderCache.new(move d) ?? fail NotFound {}
+        let program = c_cache_program()
+        let .Complete { text: before, hit: false, stored: true } = cache.render(program, 0x1000) else { fail NotFound {} }
+        let version = program.version()
+        program.file[1] = 9
+        assert program.version() == version
+        let .Complete { text: after, hit: false, stored: true } = cache.render(program, 0x1000) else { fail NotFound {} }
+        assert before != after && cache.count() == 1
+        assert cache.render(program, 0x1000) is .Complete { hit: true, .. }
+    }
+}
+
+test "render cache does not store refused or incomplete captures" {
+    provide { std.sys.SystemFs, gutted.analysis.Monitor.Silent } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let cache = CRenderCache.new(move d) ?? fail NotFound {}
+        let program = c_cache_program()
+        assert cache.render(program, 0x5000) is .Refused { .. } && cache.count() == 0
+        assert cache.render(program, 0x5000) is .Refused { .. } && cache.count() == 0
+        assert cache.render(program, 0x1020) is .Incomplete { troubles, .. } && !troubles.is_empty()
+        assert cache.count() == 0
+        assert cache.render(program, 0x1020) is .Incomplete { .. } && cache.count() == 0
+    }
+}
+
+test "render cache enforces limits and does not keep cancelled work" {
+    provide { std.sys.SystemFs, gutted.analysis.Monitor.Silent } {
+        let processor = override_processor()?
+        let program = c_cache_program()
+        let d = Decompiler.new(processor)?
+        assert CRenderCache.new(move d, .None, .{ entries: 129 }).is_none()
+        let d = Decompiler.new(processor)?
+        let small = CRenderCache.new(move d, .None, .{ bytes: 1 }) ?? fail NotFound {}
+        assert small.render(program, 0x1000) is .Complete { hit: false, stored: false, .. } && small.count() == 0
+        let d = Decompiler.new(processor)?
+        let bounded = CRenderCache.new(move d, .None, .{ entries: 1 }) ?? fail NotFound {}
+        assert bounded.render(program, 0x1000) is .Complete { stored: true, .. }
+        assert bounded.render(program, 0x1010) is .Complete { hit: false, stored: false, .. }
+        assert bounded.count() == 1 && bounded.render(program, 0x1000) is .Complete { hit: true, .. }
+        let d = Decompiler.new(processor)?
+        let short = CRenderCache.new(move d, .None, .{ lens_steps: 1 }) ?? fail NotFound {}
+        assert short.render(program, 0x1000) is .Limited && short.count() == 0
+        let d = Decompiler.new(processor)?
+        let render_limit = CRenderCache.new(move d, .None, .{ render_bytes: 1 }) ?? fail NotFound {}
+        assert render_limit.render(program, 0x1000) is .Refused { .. } && render_limit.count() == 0
+        let d = Decompiler.new(processor)?
+        let cancelled = CRenderCache.new(move d) ?? fail NotFound {}
+        provide { CacheStopped } { assert cancelled.render(program, 0x1000) is .Cancelled }
+        assert cancelled.count() == 0
+        provide { CacheStopAfterRender } { assert cancelled.render(program, 0x1000) is .Cancelled }
+        assert cancelled.count() == 0
+        assert bounded.count() == 1
+        provide { CacheStopped } { assert bounded.render(program, 0x1000) is .Cancelled }
+        assert bounded.count() == 1
+    }
+}
+
+
+test "render caches keep independent fixed formatting and original output limits" {
+    provide { std.sys.SystemFs, gutted.analysis.Monitor.Silent } {
+        let processor = override_processor()?
+        let program = c_cache_program()
+        let narrow_engine = Decompiler.new(processor)?
+        narrow_engine.style.indent = 2
+        let narrow = CRenderCache.new(move narrow_engine) ?? fail NotFound {}
+        let wide_engine = Decompiler.new(processor)?
+        wide_engine.style.indent = 4
+        let wide = CRenderCache.new(move wide_engine) ?? fail NotFound {}
+        let .Complete { text: a, hit: false, .. } = narrow.render(program, 0x1000) else { fail NotFound {} }
+        let .Complete { text: b, hit: false, .. } = wide.render(program, 0x1000) else { fail NotFound {} }
+        assert a != b && a.text.contains("\n  return") && b.text.contains("\n    return")
+        assert narrow.render(program, 0x1000) is .Complete { hit: true, .. }
+        assert wide.render(program, 0x1000) is .Complete { hit: true, .. }
+        let restricted = Decompiler.new(processor)?
+        restricted.output_limit = .Some(1)
+        let cache = CRenderCache.new(move restricted) ?? fail NotFound {}
+        assert cache.render(program, 0x1000) is .Refused { .. } && cache.count() == 0
+    }
+}

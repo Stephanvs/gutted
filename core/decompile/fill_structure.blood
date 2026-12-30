@@ -1,0 +1,154 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq, Show)
+pub enum FillStructureError {
+    UnavailablePrototype, UnavailableStructure, InvalidName, NameInUse,
+    InvalidWidth, InvalidLayout, UnavailableFunction, AmbiguousAccess
+}
+
+/// A checked journal edit and its first machine instruction witness.
+pub struct FillStructureEdit {
+    pub instruction: gutted.model.Address
+    priv version: gutted.model.ProgramVersion
+    priv action: gutted.model.Act
+}
+
+/// Check immediately before recording; rebuild affected views after recording.
+pub fn FillStructureEdit.action_if_current(edit: FillStructureEdit, program: gutted.model.Program) -> Option<gutted.model.Act> {
+    if program.version() != edit.version { return .None }
+    .Some(edit.action.clone())
+}
+
+priv fn fill_direct_offset(f: gutted.ir.Function, address: gutted.ir.ValueId, base: gutted.ir.ValueId) -> Option<u64> {
+    if address == base { return .Some(0) }
+    if f.op(address) != .Add || f.args(address).len() != 2 || f.width(address) != f.width(base) { return .None }
+    let left = f.arg(address, 0)
+    let right = f.arg(address, 1)
+    let other = if left == base { right } else if right == base { left } else { return .None }
+    if f.width(other) != f.width(base) { return .None }
+    let offset = f.constant(other)?
+    if gutted.ir.signed(offset, f.width(base)) < 0 { return .None }
+    .Some(offset)
+}
+
+/// All live uses of this entry pointer and its direct offsets must be simple
+/// memory addresses. Reject escapes and overlapping accesses of other widths.
+priv fn fill_access_witness(
+    f: gutted.ir.Function, values: [gutted.ir.ValueId], base: gutted.ir.ValueId, offset: u64, width: u8,
+) -> Option<u64> {
+    let addresses: Set<gutted.ir.ValueId> = Set.new()
+    let _ = addresses.insert(base)
+    for id in values {
+        if f.op(id) == .Add && f.args(id).any({ arg => arg == base }) {
+            let _ = fill_direct_offset(f, id, base)?
+            let _ = addresses.insert(id)
+        }
+    }
+    let witness: Option<u64> = .None
+    let last = offset + width.to_u64()
+    for id in values {
+        let value = f.values[id.index]
+        for i in 0..f.args(id).len().to_u32() {
+            let arg = f.arg(id, i)
+            if !addresses.contains(arg) { continue }
+            if arg == base && value.op == .Add && addresses.contains(id) { continue }
+            if !(value.op is .Load | .Store) || i != 0 || value.access != .Ordinary { return .None }
+            let at = fill_direct_offset(f, arg, base)?
+            let bytes = if value.op == .Load { value.width } else { f.width(f.arg(id, 1)) }
+            if bytes == 0 { return .None }
+            let end = at.saturating_add(bytes.to_u64())
+            if at < last && offset < end {
+                if at != offset || bytes != width { return .None }
+                let instruction = f.first_address(value.source_origin())?
+                if witness.is_none() { witness = .Some(instruction) }
+            }
+        }
+    }
+    for block in f.blocks {
+        match block.end {
+            .Return { value: .Some(id) } | .Branch { condition: id, .. } | .Switch { index: id, .. } =>
+                if addresses.contains(id) { return .None },
+            _ => {},
+        }
+    }
+    witness
+}
+
+/// Prepare one unsigned scalar field from a live direct access through an
+/// authoritative named-struct pointer parameter in the final decompiler IR.
+/// No program or retained render is mutated.
+pub fn Decompiler.fill_structure_action(
+    d: Decompiler, program: gutted.model.Program, function: u64, parameter: u64,
+    offset: u64, width: u8, name: str, layout: Option<gutted.types.Target> = .None,
+) -> Result<FillStructureEdit, FillStructureError> {
+    if !(width is 1 | 2 | 4 | 8) { return .Err(.InvalidWidth) }
+    if name.is_empty() || name.len() > 256 || identifier(name) != name { return .Err(.InvalidName) }
+    let version = program.version()
+    let lens = gutted.model.Lens.new(program)
+    let entry = gutted.model.Address.new(function)
+    let (owner, prototype, strength) = raw_prototype_source(mut lens, entry) ?? return .Err(.UnavailablePrototype)
+    if owner != entry || !authoritative_declaration(strength) || prototype.variadic || parameter >= prototype.parameters.len() {
+        return .Err(.UnavailablePrototype)
+    }
+    let .Pointer(.Named(tag)) = prototype.parameters[parameter].of else { return .Err(.UnavailablePrototype) }
+    let bound = bind_signature(d.convention, prototype).ok() ?? return .Err(.UnavailablePrototype)
+    if parameter >= bound.arguments.len() || bound.high.contains(parameter) || bound.arguments[parameter].1 != d.convention.word_size {
+        return .Err(.UnavailablePrototype)
+    }
+    let place = bound.arguments[parameter].0
+    for i in 0..bound.arguments.len() {
+        if i != parameter && bound.arguments[i].0 == place { return .Err(.UnavailablePrototype) }
+    }
+    let target = source_field_target(d.convention, d.processor.id.contains(":BE:"), layout)
+    if target.pointer != d.convention.word_size || target.big_endian != d.processor.id.contains(":BE:") {
+        return .Err(.UnavailableStructure)
+    }
+    let declaration = source_field_declaration(mut lens, tag, target) ?? return .Err(.UnavailableStructure)
+    if declaration.fields.any({ field => field.name == name }) { return .Err(.NameInUse) }
+    if width.to_u64() > declaration.size || offset > declaration.size - width.to_u64() { return .Err(.InvalidLayout) }
+    let fields: Vec<gutted.model.Field> = []
+    let inserted = false
+    for field in declaration.fields {
+        if !inserted && field.offset >= offset {
+            fields.push(.{ name: name.clone(), offset, of: .Integer { size: width, signed: false } })
+            inserted = true
+        }
+        fields.push(field.clone())
+    }
+    if !inserted { fields.push(.{ name: name.clone(), offset, of: .Integer { size: width, signed: false } }) }
+    let members: Vec<gutted.types.Member> = []
+    for field in fields {
+        let bits: Option<u64> = if field.bits is .Some(range) { .Some(range.count.to_u64()) } else { .None }
+        members.push(.{ name: field.name.clone(), of: field.of.clone(), width: bits })
+    }
+    let natural = (try gutted.types.Sizes { target }.record(members, false, gutted.types.Attributes {})).ok()
+        ?? return .Err(.InvalidLayout)
+    if natural.layout.size != declaration.size || natural.fields != fields { return .Err(.InvalidLayout) }
+
+    let warnings: Vec<Trouble> = []
+    let input = source_input(d, mut lens, function, .Final, { _, _ => {} }, .None, mut warnings)
+        ?? return .Err(.UnavailableFunction)
+    if !warnings.is_empty() || lens.is_exhausted() || !input.f.unmodeled.is_empty() ||
+        input.f.values.len() > 65_536 || input.f.blocks.len() > 16_384 {
+        return .Err(.UnavailableFunction)
+    }
+    let f = input.f
+    let order = f.order()
+    let (values, _) = f.live_values(order)
+    let operands: u64 = 0
+    for id in values {
+        operands = operands.saturating_add(f.args(id).len())
+        if operands > 262_144 { return .Err(.UnavailableFunction) }
+    }
+    let base: Option<gutted.ir.ValueId> = .None
+    for id in values {
+        if f.op(id) != .Input || f.width(id) != target.pointer || f.inputs[f.values[id.index].number] != place { continue }
+        if base.is_some() { return .Err(.AmbiguousAccess) }
+        base = .Some(id)
+    }
+    let pointer = base ?? return .Err(.AmbiguousAccess)
+    let instruction = fill_access_witness(f, values, pointer, offset, width) ?? return .Err(.AmbiguousAccess)
+    let updated = gutted.model.Declaration { name: declaration.name.clone(), shape: .Struct { size: declaration.size, fields: move fields } }
+    let edits: Vec<gutted.model.Edit> = [.Say(.Type(move updated))]
+    .Ok(FillStructureEdit { instruction: gutted.model.Address.new(instruction), version, action: .Did(move edits) })
+}
