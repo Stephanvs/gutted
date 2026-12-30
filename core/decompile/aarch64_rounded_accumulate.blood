@@ -1,22 +1,27 @@
 namespace gutted.decompile
 
 @derive(Copy)
-priv struct Aarch64RoundedAccumulate {
+priv struct Aarch64ShiftAccumulate {
     output: gutted.pcode.Varnode
     source: gutted.pcode.Varnode
     size: u8
     shift: u64
     direction: gutted.ir.Op
+    rounded: bool
     end: u32
 }
 
-/// Check the shared shift counts and complete per-lane updates of SRSRA and URSRA.
-priv fn aarch64_rounded_accumulate(
+/// Check the count setup, per-lane updates and upper clears of vector shift accumulates.
+priv fn aarch64_shift_accumulate(
     p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, bytes: [u8],
-) -> Option<Aarch64RoundedAccumulate> {
+) -> Option<Aarch64ShiftAccumulate> {
     if bytes.len() < 4 || first >= code.ops.len() || p.is_big_endian() { return .None }
     let word = bytes[0].to_u32() | bytes[1].to_u32() << 8 | bytes[2].to_u32() << 16 | bytes[3].to_u32() << 24
-    if word & 0x9f80_fc00 != 0x0f00_3400 { return .None }
+    let rounded = match word & 0x9f80_fc00 {
+        0x0f00_1400 => false,
+        0x0f00_3400 => true,
+        _ => return .None,
+    }
     let immediate = (word >> 16 & 127).to_u64()
     if immediate < 8 { return .None }
     let size: u32 = if immediate >= 64 { 8 } else if immediate >= 32 { 4 } else if immediate >= 16 { 2 } else { 1 }
@@ -37,9 +42,18 @@ priv fn aarch64_rounded_accumulate(
     }
 
     let lanes = (width / size).to_u64()
-    let end = 2 + 5 * lanes
+    let prepare: u64 = if rounded { 2 } else if size >= 4 { 1 } else { 0 }
+    let end = prepare + (if rounded { 5u64 } else { 2u64 }) * lanes
     let tail = gutted.pcode.Varnode { size: 8, offset: output.offset + width.to_u64() - 8, ..output }
     if !aarch64_narrow_register_clears(code, first, end, (32 - width.to_u64()) / 8, tail) { return .None }
+    let form = Aarch64ShiftAccumulate {
+        output, source, size: size.to_u8(), shift, direction, rounded, end: (first + end).to_u32(),
+    }
+    if !rounded {
+        if !aarch64_unrounded_accumulate_ops(p, code, first, form, opcode, lanes, prepare) { return .None }
+        return .Some(form)
+    }
+
     let spaces = p.spaces()
     let count = code.ops[first].output?
     let preceding = code.ops[first + 1].output?
@@ -70,30 +84,64 @@ priv fn aarch64_rounded_accumulate(
             !matches_aarch64_lane_op(code, first, start + 3, .IntAnd, round, [before_round, low_bit]) ||
             !matches_aarch64_lane_op(code, first, start + 4, .IntAdd, dest, [sum, round]) { return .None }
     }
-    .Some(Aarch64RoundedAccumulate { output, source, size: size.to_u8(), shift, direction, end: (first + end).to_u32() })
+    .Some(form)
 }
 
-priv fn aarch64_rounded_accumulate_word(
-    mut f: gutted.ir.Function, previous: gutted.ir.ValueId, source: gutted.ir.ValueId,
-    size: u8, shift: u64, direction: gutted.ir.Op, origin: gutted.ir.OriginId,
-) -> gutted.ir.ValueId {
-    let count = f.push(.Constant, size, [], shift - 1, origin)
-    let one = f.push(.Constant, size, [], 1, origin)
-    if size == 8 {
-        let rounded = aarch64_rounded_shift_lane(mut f, source, count, one, direction, origin)
-        return f.push(.Add, 8, [previous, rounded], 0, origin)
+/// Check the lane shifts into scratch storage followed by the wrapping additions.
+priv fn aarch64_unrounded_accumulate_ops(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, first: u64, form: Aarch64ShiftAccumulate,
+    opcode: gutted.pcode.Opcode, lanes: u64, prepare: u64,
+) -> bool {
+    let scratch = p.register_named("TMPQ1") ?? return false
+    if scratch.size != 16 || scratch.space != form.output.space || scratch.offset % 32 != 0 ||
+        scratch.offset == form.output.offset || scratch.offset == form.source.offset { return false }
+    let size = form.size.to_u32()
+    let literal = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: std.num.min(size, 4), offset: form.shift }
+    let count = if prepare == 0 { literal } else {
+        let temporary = code.ops[first].output ?? return false
+        let setup: gutted.pcode.Opcode = if size == 8 { .IntZeroExtend } else { .Copy }
+        if !aarch64_lane_compare_unique(p.spaces(), temporary, size) ||
+            !matches_aarch64_lane_op(code, first, 0, setup, temporary, [literal]) { return false }
+        temporary
     }
+    for i in 0u64..lanes {
+        let byte = i * size.to_u64()
+        let input = gutted.pcode.Varnode { size, offset: form.source.offset + byte, ..form.source }
+        let dest = gutted.pcode.Varnode { size, offset: form.output.offset + byte, ..form.output }
+        let shifted = gutted.pcode.Varnode { size, offset: scratch.offset + byte, ..scratch }
+        if !matches_aarch64_lane_op(code, first, prepare + i, opcode, shifted, [input, count]) ||
+            !matches_aarch64_lane_op(code, first, prepare + lanes + i, .IntAdd, dest, [dest, shifted]) { return false }
+    }
+    true
+}
+
+priv fn aarch64_shift_accumulate_word(
+    mut f: gutted.ir.Function, previous: gutted.ir.ValueId, source: gutted.ir.ValueId,
+    size: u8, shift: u64, direction: gutted.ir.Op, rounded: bool, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let count = f.push(.Constant, size, [], if rounded { shift - 1 } else { shift }, origin)
+    let one: Option<gutted.ir.ValueId> = if rounded { .Some(f.push(.Constant, size, [], 1, origin)) } else { .None }
+    if size == 8 { return aarch64_shift_accumulate_lane(mut f, previous, source, count, one, direction, origin) }
     let packed = f.push(.Constant, 8, [], 0, origin)
     let bytes = size.to_u64()
     for i in 0u64..8 / bytes {
         let byte = i * bytes
         let lane = aarch64_lane_slice(mut f, source, byte, size, origin)
         let old = aarch64_lane_slice(mut f, previous, byte, size, origin)
-        let rounded = aarch64_rounded_shift_lane(mut f, lane, count, one, direction, origin)
-        let sum = f.push(.Add, size, [old, rounded], 0, origin)
+        let sum = aarch64_shift_accumulate_lane(mut f, old, lane, count, one, direction, origin)
         let position = f.push(.Constant, 8, [], 8 * byte, origin)
         let part = f.push(.Shl, 8, [resized(mut f, sum, 8, origin), position], 0, origin)
         packed = f.push(.Or, 8, [packed, part], 0, origin)
     }
     packed
+}
+
+priv fn aarch64_shift_accumulate_lane(
+    mut f: gutted.ir.Function, previous: gutted.ir.ValueId, source: gutted.ir.ValueId, count: gutted.ir.ValueId,
+    one: Option<gutted.ir.ValueId>, direction: gutted.ir.Op, origin: gutted.ir.OriginId,
+) -> gutted.ir.ValueId {
+    let size = f.width(source)
+    let shifted = if one is .Some(unit) { aarch64_rounded_shift_lane(mut f, source, count, unit, direction, origin) }
+        else { f.push(direction, size, [source, count], 0, origin) }
+    f.push(.Add, size, [previous, shifted], 0, origin)
 }

@@ -1,0 +1,153 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum UnitLatchGuard { Signed, Unsigned, Descending, Inclusive, Different }
+
+priv struct UnitLatchRun {
+    start: u64
+    bound: u64
+    stop: u64 = 99
+    returned: u64
+    visits: Vec<u64>
+}
+
+priv fn guarded_unit_latch_program(guard: UnitLatchGuard) -> gutted.model.Program {
+    let skip: u8 = match guard {
+        .Signed => 0x7d, .Unsigned => 0x73, .Descending => 0x7e, .Inclusive => 0x7f, .Different => 0x74,
+    }
+    let step: u8 = if guard is .Descending { 0xc8 } else { 0xc0 }
+    let bytes: Vec<u8> = [
+        0x89, 0xf8,                    // mov eax, edi
+        0x39, 0xd0, skip, 0x15,        // cmp eax, edx; jcc done
+        0xa8, 1, 0x74, 5,             // body: test al, 1; je even
+        0x89, 0x46, 4,                 // mov [rsi+4], eax
+        0xeb, 2,                       // jmp stop
+        0x89, 0x06,                    // even: mov [rsi], eax
+        0x39, 0xc8, 0x74, 6,           // stop: cmp eax, ecx; je done
+        0xff, step,                    // inc or dec eax
+        0x39, 0xd0, 0x75, 0xeb,        // cmp eax, edx; jne body
+        0xc3,                          // done: ret
+    ]
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("person", .Stated), ("file", .Loaded)])
+    says(mut program, "file", 0x1000, [
+        .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(0x1000)),
+    ])
+    let word = gutted.model.Type.Integer { signed: !(guard is .Unsigned | .Different), size: 4 }
+    says(mut program, "person", 0x1000, [
+        .Prototype { at: at(0x1000), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "start", of: word.clone() }, .{ name: "ports", of: .Pointer(.Volatile(word.clone())) },
+            .{ name: "bound", of: word.clone() }, .{ name: "stop", of: move word },
+        ] } },
+    ])
+    move program
+}
+
+priv fn check_guarded_unit_latch(
+    d: Decompiler, program: gutted.model.Program, guard: UnitLatchGuard, runs: [UnitLatchRun],
+) fails { NotFound } {
+    for stage in [IrStage.Lift, .Loops, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let lens = gutted.model.Lens.new(program)
+        let f = d.at_stage(mut lens, 0x1000, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults() == []
+        if stage is .Loops {
+            let loops = simple_loops(f)
+            assert loops.len() == 1
+            if guard is .Signed | .Descending | .Unsigned {
+                let l = loops[0]
+                let .Branch { condition, .. } = f.blocks[l.head.index].end else { fail NotFound {} }
+                let op = f.op(condition)
+                if guard is .Unsigned { assert op is .Less | .LessEqual }
+                else { assert op is .SignedLess | .SignedLessEqual }
+                assert f.args(condition).all({ arg => f.width(arg) == 4 }) &&
+                    f.args(condition).any({ arg => f.blocks[l.head.index].phis.any({ phi => phi == arg }) })
+                assert f.addresses(f.values[condition.index].origin).contains(0x1017)
+            } else {
+                assert f.blocks.any({ block => block.end is .Branch { condition, .. } &&
+                    (f.op(condition) is .Eq | .Ne) && f.addresses(f.values[condition.index].origin).contains(0x1017) })
+            }
+        }
+        for sample in runs {
+            let inputs: Vec<u64> = [match input {
+                .Parameter(0) => sample.start, .Parameter(1) => 0x4000u64, .Parameter(2) => sample.bound, .Parameter(3) => sample.stop,
+                .Register(offset) if offset == d.convention.arguments[0] => sample.start,
+                .Register(offset) if offset == d.convention.arguments[1] => 0x4000u64,
+                .Register(offset) if offset == d.convention.arguments[2] => sample.bound,
+                .Register(offset) if offset == d.convention.arguments[3] => sample.stop,
+                .StackPointer => 0x8000u64,
+                _ => 0u64,
+            } for input in f.inputs]
+            let expected: Vec<(u64, u64, Option<u64>)> = [
+                if value & 1 == 0 { (0x4000u64, value, .Some(0x100fu64)) } else { (0x4004u64, value, .Some(0x100au64)) }
+                for value in sample.visits
+            ]
+            let world = gutted.ir.World.new()
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 64) == .Returned(.Some(sample.returned)) && !world.trace_overflow
+            assert [(event.address, event.value.low, event.instruction) for event in world.trace if event.op is .Store] == expected
+            assert world.trace.all({ event => event.op != .Store || event.width == 4 })
+        }
+    }
+}
+
+test "signed x64 unit latches recover first-tested loops with branching stores" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = guarded_unit_latch_program(.Signed)
+        let runs: Vec<UnitLatchRun> = [
+            .{ start: 5, bound: 5, returned: 5, visits: [] },
+            .{ start: 0xffff_fffe, bound: 2, returned: 2, visits: [0xffff_fffeu64, 0xffff_ffffu64, 0u64, 1u64] },
+            .{ start: 0xffff_fffe, bound: 2, stop: 0xffff_ffff, returned: 0xffff_ffff, visits: [0xffff_fffeu64, 0xffff_ffffu64] },
+        ]
+        check_guarded_unit_latch(d, program, .Signed, runs)?
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty()
+        let text = source.text.text
+        assert (text.contains("for (") || text.contains("while (")) && !text.contains("do {")
+    }
+}
+
+test "unsigned x64 unit latches recover across the sign bit" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = guarded_unit_latch_program(.Unsigned)
+        let runs: Vec<UnitLatchRun> = [
+            .{ start: 0x8000_0004, bound: 7, returned: 0x8000_0004, visits: [] },
+            .{ start: 0x7fff_fffe, bound: 0x8000_0001, returned: 0x8000_0001, visits: [0x7fff_fffeu64, 0x7fff_ffffu64, 0x8000_0000u64] },
+        ]
+        check_guarded_unit_latch(d, program, .Unsigned, runs)?
+    }
+}
+
+test "signed x64 unit countdown latches recover to a runtime lower bound" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let program = guarded_unit_latch_program(.Descending)
+        let runs: Vec<UnitLatchRun> = [
+            .{ start: 1, bound: 0xffff_fffe, returned: 0xffff_fffe, visits: [1u64, 0u64, 0xffff_ffffu64] },
+            .{ start: 1, bound: 0xffff_fffe, stop: 0, returned: 0, visits: [1u64, 0u64] },
+        ]
+        check_guarded_unit_latch(d, program, .Descending, runs)?
+    }
+}
+
+test "x64 unit latches keep equality when entry admits equality or wrapping" {
+    provide { std.sys.SystemFs } {
+        let processor = override_processor()?
+        let d = Decompiler.new(processor)?
+        let inclusive = guarded_unit_latch_program(.Inclusive)
+        let equal: Vec<UnitLatchRun> = [.{ start: 7, bound: 7, stop: 9, returned: 9, visits: [7u64, 8u64, 9u64] }]
+        check_guarded_unit_latch(d, inclusive, .Inclusive, equal)?
+        let different = guarded_unit_latch_program(.Different)
+        let wraps: Vec<UnitLatchRun> = [
+            .{ start: 0xffff_fffe, bound: 1, returned: 1, visits: [0xffff_fffeu64, 0xffff_ffffu64, 0u64] },
+        ]
+        check_guarded_unit_latch(d, different, .Different, wraps)?
+    }
+}

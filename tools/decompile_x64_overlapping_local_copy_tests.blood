@@ -1,0 +1,116 @@
+namespace gutted.tools.decompile
+
+priv fn x64_overlapping_copy_bytes(shifted_tail: bool) -> Vec<u8> {
+    let tail: u8 = if shifted_tail { 0xe6 } else { 0xe7 }
+    [
+        0x48, 0x89, 0x7c, 0x24, 0xe0, // 0x1000: mov [rsp-32], rdi
+        0x48, 0x89, 0x74, 0x24, 0xe7, // 0x1005: mov [rsp-25], rsi
+        0x48, 0x8b, 0x44, 0x24, 0xe0, // 0x100a: mov rax, [rsp-32]
+        0x48, 0x89, 0x44, 0x24, 0xf0, // 0x100f: mov [rsp-16], rax
+        0x48, 0x8b, 0x44, 0x24, tail, // 0x1014: mov rax, [rsp-25 or rsp-26]
+        0x48, 0x89, 0x44, 0x24, 0xf7, // 0x1019: mov [rsp-9], rax
+        0x83, 0xfa, 14, 0x77, 0x0f,   // cmp edx, 14; ja 0x1032
+        0x89, 0xd0,                   // mov eax, edx
+        0x0f, 0xb6, 0x4c, 0x04, 0xe0, // 0x1025: movzx ecx, byte [rsp+rax-32]
+        0x0f, 0xb6, 0x44, 0x04, 0xf0, // 0x102a: movzx eax, byte [rsp+rax-16]
+        0x01, 0xc8, 0xc3,             // add eax, ecx; ret
+        0x31, 0xc0, 0xc3,             // 0x1032: xor eax, eax; ret
+    ]
+}
+
+priv fn x64_overlapping_copy_byte(head: u64, tail: u64, index: u64) -> u64 {
+    let bits = if index < 7 { head >> (8 * index) } else { tail >> (8 * (index - 7)) }
+    bits & 255
+}
+
+priv fn x64_overlapping_copy_ir(
+    f: gutted.ir.Function, shifted_tail: bool, sp: u64, arguments: [u64], expected: u64,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Register(0x38) => arguments[0],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.trace_limit = 16
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && !world.trace_overflow
+    let from = sp - 32
+    let to = sp - 16
+    let head = arguments[0]
+    let tail = arguments[1]
+    let first = (head & 0x00ff_ffff_ffff_ffff) | ((tail & 255) << 56)
+    let second = if shifted_tail { (tail << 8) | ((head >> 48) & 255) } else { tail }
+    let second_source = if shifted_tail { from + 6 } else { from + 7 }
+    let events: Vec<(gutted.ir.Op, u64, u64, (u8, u64))> = [
+        (.Store, from, head, (8, 0x1000)),
+        (.Store, from + 7, tail, (8, 0x1005)),
+        (.Load, from, first, (8, 0x100a)),
+        (.Store, to, first, (8, 0x100f)),
+        (.Load, second_source, second, (8, 0x1014)),
+        (.Store, to + 7, second, (8, 0x1019)),
+    ]
+    let index = arguments[2].to_u32().to_u64()
+    if index < 15 {
+        let source = x64_overlapping_copy_byte(head, tail, index)
+        let dest_index = if shifted_tail && index >= 7 { index - 1 } else { index }
+        let destination = x64_overlapping_copy_byte(head, tail, dest_index)
+        events.push((.Load, from + index, source, (1, 0x1025)))
+        events.push((.Load, to + index, destination, (1, 0x102a)))
+    }
+    assert [(event.op, event.address, event.value.low, (event.width, event.instruction ?? 0)) for event in world.trace
+        if event.address >= from && event.address < sp] == events
+}
+
+priv fn x64_overlapping_copy_check(shifted_tail: bool) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let index_type = gutted.model.Type.Integer { signed: false, size: 4 }
+    let code = x64_overlapping_copy_bytes(shifted_tail)
+    let program = code_fragment(code.clone(), [
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: index_type.clone(), parameters: [
+            .{ name: "head", of: word.clone() }, .{ name: "tail", of: move word }, .{ name: "index", of: move index_type },
+        ] } },
+    ])
+    let troubles: Vec<gutted.decompile.Trouble> = []
+    let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+    let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+    assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty() && source.troubles.is_empty()
+    let text = source.text.text
+    assert text.contains("__builtin_memcpy(local_16, local_32, 15);") == !shifted_tail
+    if shifted_tail {
+        assert source.text.spans.any({ span => span.at == .Some(gutted.model.Address.new(0x1014)) })
+    } else {
+        assert source.text.spans.any({ span => span.at == .Some(gutted.model.Address.new(0x100f)) &&
+            text[span.from..span.to] == "local_16" })
+        assert source.text.spans.any({ span => span.at == .Some(gutted.model.Address.new(0x100a)) &&
+            text[span.from..span.to] == "local_32" })
+    }
+    let head = 0xfedc_ba98_7654_3210u64
+    let tail = 0x1122_3344_aabb_ccddu64
+    let sp = 0x5000_0008u64
+    for index in 0u64..16 {
+        let expected = if index >= 15 { 0u64 } else {
+            let dest_index = if shifted_tail && index >= 7 { index - 1 } else { index }
+            x64_overlapping_copy_byte(head, tail, index) + x64_overlapping_copy_byte(head, tail, dest_index)
+        }
+        let arguments = [head, tail, index, 0, 0, 0, 0, 0]
+        assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+        x64_overlapping_copy_ir(before, shifted_tail, sp, arguments, expected)
+        x64_overlapping_copy_ir(after, shifted_tail, sp, arguments, expected)
+    }
+}
+
+test "System V x64 copies a local buffer with a matching overlapping tail transfer" {
+    provide { std.sys.Host } { x64_overlapping_copy_check(false)? }
+}
+
+test "System V x64 keeps a local buffer tail copied from a different offset" {
+    provide { std.sys.Host } { x64_overlapping_copy_check(true)? }
+}

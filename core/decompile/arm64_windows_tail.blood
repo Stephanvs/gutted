@@ -89,13 +89,14 @@ priv fn windows_arm64_saved_forwarder(
     let count = f.instructions.len()
     let cleanup = cleanup_result.is_some()
     let stack = arguments.any({ item => item.0 is .Stack(_) })
-    let supported_count = if stack { cleanup && count == 12 } else if cleanup { count is 8 | 10 } else { count is 10 | 11 | 12 }
-    let helper_index = if stack { 7u64 } else if count == 12 || cleanup && count == 10 { 5u64 } else { 4u64 }
-    let worker_index = if stack { 5u64 } else if count == 8 { 2u64 } else if cleanup { 3u64 } else { helper_index + 3 }
+    let supported_count = if stack { cleanup && (count is 12 | 14) } else if cleanup { count is 8 | 10 } else { count is 10 | 11 | 12 }
+    if !supported_count { return false }
+    let helper_index = if stack { count - 5 } else if count == 12 || cleanup && count == 10 { 5u64 } else { 4u64 }
+    let worker_index = if stack { helper_index - 2 } else if count == 8 { 2u64 } else if cleanup { 3u64 } else { helper_index + 3 }
     let direct = helper.target ?? return false
     if !native_windows_arm64(abi) || helper.overridden || helper.is_jump || helper.double_arguments != 0 ||
         helper.call_type_target != .Some(direct) || direct == f.address ||
-        !supported_count || f.address % 4 != 0 || f.address > std.u64.MAX - count * 4 ||
+        f.address % 4 != 0 || f.address > std.u64.MAX - count * 4 ||
         helper.instruction != f.address + helper_index * 4 ||
         worker.instruction != f.address + worker_index * 4 { return false }
     let (raw, strength) = lens.prototype_declaration_at(gutted.model.Address.new(direct)) ?? return false
@@ -122,7 +123,7 @@ priv fn windows_arm64_saved_forwarder(
 
     if words[helper_index] & 0xfc00_0000 != 0x9400_0000 || words[worker_index] & 0xfc00_0000 != 0x9400_0000 ||
         words[count - 1] != 0xd65f_03c0 || lens.was_limited() { return false }
-    if count == 12 {
+    if count is 12 | 14 {
         let (frame, record) = windows_arm64_offset_frame_record(words) ?? return false
         if stack {
             let (width, floating) = cleanup_result ?? return false
@@ -196,34 +197,44 @@ priv fn windows_arm64_cleanup_result(words: [u32], frame: u32, abi: Convention, 
 
 /// Read the allocation size and the offset of a balanced FP/LR record.
 priv fn windows_arm64_offset_frame_record(words: [u32]) -> Option<(u32, u32)> {
+    let end = words.len()
     let allocation = words[0]
     let frame = allocation >> 10 & 4095
     // SUB SP, SP, #frame and ADD SP, SP, #frame use the same immediate.
-    if allocation & 0xffc0_03ff != 0xd100_03ff || words[10] != (allocation ^ 0x4000_0000) ||
+    if allocation & 0xffc0_03ff != 0xd100_03ff || words[end - 2] != (allocation ^ 0x4000_0000) ||
         frame < 32 || frame % 16 != 0 { return .None }
     // STP/LDP use the same SP-relative FP/LR slot. X29 points to that slot.
     let save = words[1]
     let record = (save >> 15 & 127) * 8
     if save & 0xffc0_7fff != 0xa900_7bfd || record >= 512 || record % 16 != 0 || record + 16 > frame ||
-        words[9] != (save | 0x0040_0000) || words[2] != (0x9100_03fd | record << 10) { return .None }
+        words[end - 3] != (save | 0x0040_0000) || words[2] != (0x9100_03fd | record << 10) { return .None }
     .Some((frame, record))
 }
 
-/// Copy the first incoming stack payload into the worker's outgoing slot.
+/// Copy the first one or two incoming payloads into the corresponding outgoing slots.
 priv fn windows_arm64_cleanup_stack(
     words: [u32], frame: u32, record: u32, abi: Convention, arguments: [(gutted.ir.Input, u8)], width: u8, floating: bool,
 ) -> bool {
-    let payloads = [item.1 for item in arguments if item.0 is .Stack(_)]
-    if payloads.len() != 1 || !(payloads[0] is 4 | 8) || abi.stack_arguments != 0 || record < 8 ||
-        !arguments.any({ item => item.0 == .Stack(abi.stack_arguments.to_i64()) }) { return false }
-    let scratch = words[3] & 31
-    let opcode: u32 = if payloads[0] == 4 { 0xb940_03e0 } else { 0xf940_03e0 }
-    let incoming = (frame / payloads[0].to_u32()) << 10
-    if scratch < 9 || scratch > 17 || words[3] != (opcode | incoming | scratch) ||
-        words[4] != ((opcode ^ 0x0040_0000) | scratch) { return false }
-    let result_slot = (words[6] >> 10 & 4095) * width.to_u32()
+    let count = (words.len() - 10) / 2
+    let payloads = [(item.0, item.1) for item in arguments if item.0 is .Stack(_)]
+    let stride = abi.word_size.to_u32()
+    if payloads.len() != count || abi.stack_arguments != 0 || record < count.to_u32() * stride { return false }
+    for i in 0..count {
+        let (place, size) = payloads[i]
+        let slot = i.to_u32() * stride
+        if place != .Stack(slot.to_i64()) || !(size is 4 | 8) { return false }
+        let read = 3 + 2 * i
+        let scratch = words[read] & 31
+        let opcode: u32 = if size == 4 { 0xb940_03e0 } else { 0xf940_03e0 }
+        let incoming = ((frame + slot) / size.to_u32()) << 10
+        let outgoing = (slot / size.to_u32()) << 10
+        if scratch < 9 || scratch > 17 || words[read] != (opcode | incoming | scratch) ||
+            words[read + 1] != ((opcode ^ 0x0040_0000) | outgoing | scratch) { return false }
+    }
+    let save = words.len() - 6
+    let result_slot = (words[save] >> 10 & 4095) * width.to_u32()
     (result_slot >= record + 16 || result_slot + width.to_u32() <= record) &&
-        windows_arm64_cleanup_spill(words[6], words[8], frame, width, floating)
+        windows_arm64_cleanup_spill(words[save], words[save + 2], frame, width, floating)
 }
 
 /// Both reloads must match their exact stores in payload slots outside the frame record.

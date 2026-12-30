@@ -1,0 +1,107 @@
+namespace gutted.decompile
+
+priv fn x86_sse2_distance_fixture(
+    width: u8, relation: gutted.ir.Op, reverse: bool, mismatch: u8,
+) -> (gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let x = f.input(.Register(0), width)
+    let y = f.input(.Register(1), width)
+    let a = if reverse { y } else { x }
+    let b = if reverse { x } else { y }
+    let flag = f.push(relation, 1, [a, b], 0, f.one_origin(68))
+    let yes = f.push(.Sub, width, [b, a], 0, f.one_origin(72))
+    let no = if mismatch == 1 { yes } else {
+        let other = if mismatch == 2 { f.push(.Xor, width, [b, f.literal(width, 1, f.one_origin(73))], 0, f.one_origin(73)) } else { b }
+        f.push(.Sub, width, [a, other], 0, f.one_origin(74))
+    }
+    let result = f.push(.Select, width, [flag, yes, no], 0, f.one_origin(76))
+    (move f, result)
+}
+
+test "SSE2 unsigned lane distance renders safe absolute subtraction" {
+    for (width, high) in [(1u8, 255u64), (2u8, 65535u64)] {
+        for (relation, reversed) in [(gutted.ir.Op.Less, false), (.LessEqual, true)] {
+            let (f, result) = x86_sse2_distance_fixture(width, relation, reversed, 0)
+            f.blocks.push(.{ end: .Return { value: .Some(result) } })
+            for (a, b, expected) in [(0u64, high, high), (high, 0u64, high), (high, high, 0u64), (7u64, 2u64, 5u64)] {
+                let world = gutted.ir.World.new()
+                assert f.run([a, b], mut world, 1) == .Returned(.Some(expected))
+            }
+            let (source, id) = x86_sse2_distance_fixture(width, relation, reversed, 0)
+            let text = integer_source(move source, id, width, [])
+            assert text.contains("__builtin_abs")
+        }
+    }
+}
+
+test "SSE2 unsigned lane distance refuses signed and mismatched subtractions" {
+    for mismatch in [1u8, 2] {
+        let (f, result) = x86_sse2_distance_fixture(1, .Less, false, mismatch)
+        assert !integer_source(move f, result, 1, []).contains("__builtin_abs")
+    }
+    let (f, result) = x86_sse2_distance_fixture(2, .SignedLess, false, 0)
+    assert !integer_source(move f, result, 2, []).contains("__builtin_abs")
+}
+
+test "SSE2 unsigned lane distance preserves source effect order" {
+    let f = gutted.ir.Function.new(64)
+    f.calls.push(.{ target: .Some(80), instruction: 65, is_jump: false })
+    f.calls.push(.{ target: .Some(96), instruction: 66, is_jump: false })
+    let a = f.push(.Call, 1, [], 0, f.one_origin(65))
+    let b = f.push(.Call, 1, [], 1, f.one_origin(66))
+    let flag = f.push(.LessEqual, 1, [b, a], 0, f.one_origin(68))
+    let yes = f.push(.Sub, 1, [a, b], 0, f.one_origin(72))
+    let no = f.push(.Sub, 1, [b, a], 0, f.one_origin(74))
+    let result = f.push(.Select, 1, [flag, yes, no], 0, f.one_origin(76))
+    let text = integer_source(move f, result, 1, [a, b])
+    assert text.contains("__builtin_abs")
+    assert text.split("read_word()").len() == 2 && text.split("read_count()").len() == 2
+    assert text.find("read_word()")? < text.find("read_count()")? && text.find("read_count()")? < text.find("return ")?
+}
+
+test "SSE2 byte distance retains aliasing memory and renders ordinary C" {
+    provide { std.sys.SystemFs } {
+        let p = half_move_processor()?
+        let d = Decompiler.new(p)?
+        let pointer = 0x8000u64
+        let cases: [([u8], u64, u64, bool); 2] = [
+            (b"\x66\x0f\xf6\x06", 0x7f8u64, 28u64, true),
+            (b"\x66\x0f\xf6\xc0", 0u64, 0u64, false),
+        ]
+        for (opcode, expected_low, expected_high, memory) in cases {
+            let program = x86_unsigned_pack_fixture(opcode, opcode)
+            for stage in [IrStage.Lift, .Optimized] {
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY, mut issues, stage) ?? fail NotFound {}
+                assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+                let inputs = [match input {
+                    .Parameter(0) => 0xff00_ff00_ff00_ff00u64, .Parameter(1) => pointer,
+                    .Parameter(2) => pointer, .Parameter(3) => 0x0102_0304_0506_0708u64,
+                    .Register(offset) if offset == d.convention.arguments[0] => 0xff00_ff00_ff00_ff00u64,
+                    .Register(offset) if offset == d.convention.arguments[1] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[2] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[3] => 0x0102_0304_0506_0708u64,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                world.store(pointer, 8, 0x00ff_00ff_00ff_00ff)
+                world.store(pointer + 8, 8, 0x0101_0101_0101_0101)
+                world.trace_limit = 16
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(expected_low))
+                assert world.load(pointer, 8) == expected_low && world.load(pointer + 8, 8) == expected_high
+                assert !world.trace_overflow
+                let effects = [event for event in world.trace if event.address == pointer]
+                assert effects.len() == if memory { 2 } else { 1 }
+                if memory { assert effects[0].op is .Load && effects[0].width == 16 }
+                let written = effects[effects.len() - 1]
+                assert written.op is .Store && written.width == 16
+            }
+            if memory {
+                let shown = d.pseudocode(mut gutted.model.Lens.new(program), X86_RIGHT_ENTRY)
+                assert shown.troubles.is_empty() && shown.text.text.contains("__builtin_abs")
+                let origin = gutted.model.Address.new(X86_RIGHT_ENTRY + X86_UNSIGNED_PACK_PREFIX.len())
+                assert !shown.text.spans_for(origin).is_empty()
+            }
+        }
+    }
+}

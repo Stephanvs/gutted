@@ -1,0 +1,144 @@
+namespace gutted.decompile
+
+priv fn padded_record_index_program(address: u64, example: str = "exact", write: bool = false)
+    -> (gutted.model.Program, u64) {
+    // movsxd rsi,esi; imul rsi,rsi,104; and dl,3; movzx edx,dl.
+    let bytes: Vec<u8> = [0x48, 0x63, 0xf6, 0x48, 0x6b, 0xf6, 104, 0x80, 0xe2, 3, 0x0f, 0xb6, 0xd2]
+    let bias: Vec<u8> = if example == "sign overflow" { [0x81, 0xc2, 0xfe, 0xff, 0xff, 0x7f] } else { [0x83, 0xc2, 1] }
+    bytes.append_copy(bias)
+    if example != "zero extended" {
+        let extend: Vec<u8> = [0x48, 0x63, 0xd2] // movsxd rdx,edx
+        bytes.append_copy(extend)
+    }
+    let stride: u8 = if example == "stride" { 16 } else { 12 }
+    let scaled: Vec<u8> = [0x48, 0x6b, 0xd2, stride, 0x48, 0x01, 0xf7]
+    bytes.append_copy(scaled) // imul rdx,rdx,stride; add rdi,rsi
+    if write {
+        let aliased: Vec<u8> = [0x8b, 0x01, 0xc7, 0x01, 42, 0, 0, 0]
+        bytes.append_copy(aliased) // mov eax,[rcx]; mov dword [rcx],42
+    }
+    let instruction = address + bytes.len()
+    let op: u8 = if write { 0x89 } else { 0x8b }
+    let offset: u8 = if example == "padding" { 13 } else { 8 }
+    let end: Vec<u8> = [op, 0x44, 0x17, offset, 0xc3]
+    bytes.append_copy(end) // mov eax,[rdi+rdx+offset] or its store; ret
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("debug", .Debug), ("guess", .Suggested), ("file", .Loaded)])
+    let entry = at(address)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    let named = gutted.model.Type.Named(gutted.model.TypeId.of("PaddedBank"))
+    let source: gutted.model.Type = if example == "volatile" { .Volatile(move named) } else { move named }
+    let row = gutted.model.Type.Named(gutted.model.TypeId.of("PaddedRow"))
+    let element: gutted.model.Type = if example == "const rows" { .Const(move row) } else { move row }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let parameters: Vec<gutted.model.Parameter> = [
+        .{ name: "banks", of: .Pointer(move source) },
+        .{ name: "bank", of: .Integer { signed: true, size: 4 } },
+        .{ name: "lane", of: .Integer { signed: false, size: 1 } },
+    ]
+    if write { parameters.push(.{ name: "other", of: .Pointer(word.clone()) }) }
+    let provider = if example == "weak" { "guess" } else { "debug" }
+    says(mut program, provider, 0, [
+        .Type(.{ name: "PaddedRow", shape: .Struct { size: 12, fields: [
+            .{ name: "tag", offset: 0, of: .Character(1) },
+            .{ name: "value", offset: 4, of: word.clone() },
+            .{ name: "kind", offset: 8, of: .Character(1) },
+        ] } }),
+    ])
+    says(mut program, "debug", 1, [
+        .Prototype { at: entry, prototype: .{ result: if write { .Void } else { word.clone() }, parameters: move parameters } },
+        .Type(.{ name: "PaddedBank", shape: .Struct { size: 104, fields: [
+            .{ name: "head", offset: 0, of: word.clone() },
+            .{ name: "rows", offset: 4, of: .Array { count: 8, of: move element } },
+            .{ name: "tail", offset: 100, of: move word },
+        ] } }),
+    ])
+    (move program, instruction)
+}
+
+test "x86 padded rows recover a nonnegative biased lane across sign extension" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let address = 0x1000u64
+        let table = gutted.model.TypeId.of("PaddedBank")
+        let row = gutted.model.TypeId.of("PaddedRow")
+        for example in ["exact", "zero extended"] {
+            let (program, instruction) = padded_record_index_program(address, example)
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            let text = render.text().text
+            assert warnings.is_empty() && text.contains("banks[bank].rows[") && text.contains("& 3") &&
+                text.contains("+ 1") && text.contains("].value")
+            let rows = field_token(render, table, "rows", instruction) ?? fail NotFound {}
+            let value = field_token(render, row, "value", instruction) ?? fail NotFound {}
+            assert rows.at == .Some(at(instruction)) && value.at == .Some(at(instruction))
+
+            let trouble: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), address, mut trouble, .Optimized) ?? fail NotFound {}
+            assert trouble.is_empty() && f.faults().is_empty()
+            let extension: gutted.ir.Op = if example == "exact" { .SignExtend } else { .ZeroExtend }
+            let (values, _) = f.live_values(f.order())
+            assert values.any({ id => f.op(id) == extension && f.width(id) == 8 &&
+                f.op(f.arg(id, 0)) == .Add && f.width(f.arg(id, 0)) == 4 })
+        }
+    }
+}
+
+test "x86 padded rows refuse negative lanes and unchecked storage" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let address = 0x1000u64
+        for (example, write) in [("sign overflow", false), ("stride", false), ("padding", false),
+            ("weak", false), ("volatile", false), ("const rows", true)] {
+            let (program, instruction) = padded_record_index_program(address, example, write)
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && !render.text().text.contains("].rows[")
+            assert field_token(render, gutted.model.TypeId.of("PaddedRow"), "value", instruction).is_none()
+        }
+    }
+}
+
+test "x86 padded row stores keep the signed outer displacement and aliased effects" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let address = 0x1000u64
+        let (program, instruction) = padded_record_index_program(address, "exact", true)
+        let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+        assert warnings.is_empty() && render.text().text.contains("banks[bank].rows[")
+        let field = field_token(render, gutted.model.TypeId.of("PaddedRow"), "value", instruction) ?? fail NotFound {}
+        let text = render.text()
+        let read = text.spans.find_index({ span => span.at == .Some(at(instruction - 8)) }) ?? fail NotFound {}
+        let overwrite = text.spans.find_index({ span => span.at == .Some(at(instruction - 6)) }) ?? fail NotFound {}
+        assert text.spans[read].from < text.spans[overwrite].from && text.spans[overwrite].from < field.from
+
+        let pointer = 0x8000u64
+        let lane = 5u64
+        let destination = pointer - 104 + 8 + ((lane & 3) + 1) * 12
+        let old = 0x9876_1234u64
+        for stage in [IrStage.Lift, .Optimized] {
+            let trouble: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), address, mut trouble, stage) ?? fail NotFound {}
+            assert trouble.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+            let inputs = [match input {
+                .Parameter(0) => pointer, .Parameter(1) => 0xffff_ffffu64, .Parameter(2) => lane, .Parameter(3) => destination,
+                .Register(offset) if offset == d.convention.arguments[0] => pointer,
+                .Register(offset) if offset == d.convention.arguments[1] => 0xffff_ffffu64,
+                .Register(offset) if offset == d.convention.arguments[2] => lane,
+                .Register(offset) if offset == d.convention.arguments[3] => destination,
+                .StackPointer => 0x9000u64, _ => 0u64,
+            } for input in f.inputs]
+            let world = gutted.ir.World.new()
+            world.store(destination, 4, old)
+            world.trace_limit = 16
+            assert f.run(inputs, mut world, 32) is .Returned(_)
+            assert world.load(destination, 4) == old
+            let effects = [(event.op, event.width, event.value.low) for event in world.trace if event.address == destination]
+            assert effects == [(gutted.ir.Op.Load, 4u8, old), (.Store, 4, 42), (.Store, 4, old)]
+        }
+    }
+}
