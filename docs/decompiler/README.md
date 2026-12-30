@@ -94,6 +94,7 @@ On i386, [`x87_instruction_listing`](../../core/requests/x87_instruction_listing
 ```sh
 gut decompile gcd --timeout-ms 2000 --max-instructions 5000
 gut decompile gcd --size 64 --max-output-bytes 4096
+gut decompile gcd --max-code-bytes 46 --max-stack-depth 20 --max-missing 0
 gut --json export c gcd main --jobs 2 --timeout-ms 5000 --max-output-bytes 65536
 ```
 
@@ -103,7 +104,14 @@ These [limits](../../core/requests/recovery_limits.blood) apply separately to ea
 | --- | --- |
 | `--timeout-ms N` | Milliseconds from the start of recovery in the worker. Zero expires immediately. The engine checks between steps, so a step in progress can finish after the deadline. |
 | `--max-instructions N` | 1 to 200,000 distinct reachable instruction starts per lifting pass. Retrying a pass uses the same ceiling. |
+| `--max-code-bytes N` | Sum of the lengths of decoded instructions in each pass. Give a positive byte count. Shared starts count once. Unused ranges and gaps cost nothing. |
+| `--max-stack-depth N` | Deepest known load or store below the incoming stack pointer, in bytes. Zero allows no such accesses. The check runs before promotion to local variables. |
+| `--max-missing N` | Distinct unavailable instruction sites that remain on reachable paths after simplification. Zero requires a clean path at every exit. |
 | `--max-output-bytes N` | 1 to 8,388,608 bytes of UTF-8 C. Intermediate formatting stages and the final text after a literal edit must each fit. |
+
+In the Linux x86-64 control-flow sample built at `-O0`, `gcd` uses 46 decoded bytes and reaches 20 bytes below the incoming stack pointer. A byte budget of 45 or a stack access limit of 19 refuses this function. The [stack check](../../core/decompile/function_bounds.blood) measures fixed memory accesses. Dynamic addresses and an adjustment to the stack pointer alone have no known access depth.
+
+An undecodable first instruction always fails. For a later gap the engine stops just that path. A [branch proven impossible](../../core/requests/recovery_bounds_tests.blood) leaves no warning. Every remaining site within the allowance appears in the warnings. Architecture-specific checks such as Thumb mode validation still apply.
 
 Omit a flag to use the usual engine and page limits. The output budget excludes JSON encoding and the analysis work needed to recover the function. Cancellation takes priority over an expired deadline.
 
@@ -116,9 +124,11 @@ let settings = DecompilerSettings { style: .{ indent: 2, numbers: .Hex } }
 let rows = session.pseudocode_batch(["gcd", "main", "gcd"], settings, .{ jobs: 3 })?
 ```
 
-Provide `std.tasks.Tasks` and `gutted.analysis.Monitor` in the caller. The [engine](../../core/decompile/pseudocode_batch.blood) accepts 1 to 16 jobs and defaults to four. It checks for cancellation between groups. Cancellation or an overrun of the overall retention budget discards the entire response. A stricter per-function output limit still applies. Set `CBatchLimits.timeout_ms` and `max_instructions` for independent worker limits. A row with `TimedOut` can be retried on its own.
+Provide `std.tasks.Tasks` and `gutted.analysis.Monitor` in the caller. The [engine](../../core/decompile/pseudocode_batch.blood) accepts 1 to 16 jobs and defaults to four. It checks for cancellation between groups. Cancellation or an overrun of the overall retention budget discards the entire response. A stricter per-function output limit still applies. Set `CBatchLimits.timeout_ms`, `max_instructions`, `max_code_bytes`, `max_stack_depth` and `max_missing` for independent worker limits. When a saved limit and a batch limit both apply, the worker takes the smaller value. A row with `TimedOut` can be retried on its own.
 
 To share analysis and layout choices, save [`DecompilerSettings.export_json`](../../core/requests/decompiler_settings.blood) and use `read_decompiler_settings` in another project. Call `settings.source_options()` for an interactive capture. A saved profile excludes edit permissions and selections tied to a particular function.
+
+A profile can include `timeout_ms`, `instruction_limit`, `code_byte_limit`, `stack_depth_limit`, `missing_code_limit` and `output_limit`. To apply one to a live view, call [`document.apply_settings(session, settings)`](../../core/requests/source_document.blood). The document keeps its edit permissions and refresh mode. A successful refresh replaces the text and all links together. A failure leaves the prior text, links and settings available.
 
 For finer control of a single render, use `Decompiler.pseudocode_until` with a callback that returns `.None` to continue or a stop reason. [`pseudocode_timed`](../../core/decompile/interruption.blood) takes a millisecond budget and checks the clock and cancellation during recovery. Zero expires immediately. The deadline is cooperative, so the current pass may finish after it. An interruption returns no partial C.
 
@@ -136,9 +146,13 @@ To include the rest of a program of up to 100 functions, pass empty roots and se
 
 For a larger program, keep `whole_program` enabled and pass up to 100 selected entries at a time. Each review checks the recorded graph of up to 1,000 functions. A callee outside the selection still needs a declaration. Accept its signature in an earlier review or supply one yourself. Cycles through omitted functions still count.
 
+Once the current selection is complete, call [`pass.next_window(session)`](../../core/requests/prototype_anchored_pass.blood) to review another group at the same limit. The pass rechecks the input and call graph. It carries forward declared recursion boundaries and skips entries already examined. A window of refusals still has a report, and `.None` means no new entry is ready.
+
 For a program with up to 100 functions, [`begin_program_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_program.blood) explains which entries are ready and what blocks the others. Review the first step, then call `apply_prototype_suggestion_step` or `decline_prototype_suggestion_step`. Accepting a callee makes its declaration available when `review_prototype_suggestion_step` recovers the next caller. Declining skips callers that depend on the missing declaration. Each acceptance has its own undo entry. For a smaller selection, use [`begin_prototype_suggestion_pass`](../../core/requests/prototype_suggestion_pass.blood).
 
 [`Session.rename_locals`](../../core/requests/rename_locals.blood) changes one current local spelling in up to 32 selected functions. Each must have one matching editable local and no competing use of the new name. Undo restores all of them together.
+
+To exchange two local names without an intermediate spelling, capture source with `editable_locals` enabled. Pass the report and two local selections to [`review_local_name_swap`](../../core/requests/local_name_swap.blood). Inspect both bindings, then call `swap_local_names`. The two names change in one undoable edit. Both selections must still identify separate, unambiguous storage.
 
 To save the names the decompiler gave ordinary locals, call [`review_recovered_local_names`](../../core/requests/commit_recovered_locals.blood) at a function entry. Review `entries` and pass the result to `commit_recovered_local_names`. To keep a subset, pass `selected` with the distinct storage slots you reviewed. Omit it to keep them all. The edit keeps each spelling with its storage slot, skips parameters and existing choices, and can be undone as a group. Recovery warnings and ambiguous slots stop the review. Some temporary values have no corresponding operand in the disassembly.
 
@@ -444,7 +458,7 @@ On x86-64, legacy SSE2 [`PSADBW`](../../tools/decompile_psadbw_x86_tests.blood) 
 
 [SSE2 saturating addition and subtraction](../../tools/decompile_x86_saturation_tests.blood) clamp each byte or word to its signed or unsigned range. [VEX forms](../../tools/decompile_x86_vex_saturation_tests.blood) read two independent inputs and clear the upper register bits. [Legacy packs](../../tools/decompile_x86_sse2_pack_tests.blood) narrow signed values with saturation and put the original destination's lanes first. SSE4.1 `PACKUSDW` clamps to the unsigned range from 0 to 65,535. [VEX packs](../../tools/decompile_x86_vex_pack_tests.blood) keep each 128-bit half independent.
 
-Use [`x86_sse2_saturating_intrinsic`](../../core/decompile/x86_sse2_saturating_intrinsic.blood) to inspect one legacy XMM saturation instruction. The linked text identifies both the original and updated destination and the other register or a single 16-byte load from a base register.
+Use [`x86_sse2_saturating_intrinsic`](../../core/decompile/x86_sse2_saturating_intrinsic.blood) to inspect one legacy XMM saturation instruction. The linked text identifies both the original and updated destination and the other register or a single 16-byte load from a base register. The [SSE4.1 pack view](../../core/decompile/x86_legacy_packusdw_source_tests.blood) reports signed 32-bit inputs and unsigned 16-bit lanes. For [shared-count VEX shifts](../../tools/decompile_x86_vex_shared_shift_tests.blood), only the low 64 bits of the count affect the shift. A 16-byte memory operand is still read once.
 
 [SSE2 `PMADDWD`](../../tools/decompile_x86_pmaddwd_tests.blood) multiplies signed 16-bit integers and adds each pair of products with 32-bit wraparound. [VEX `VPMADDWD`](../../tools/decompile_x86_vpmaddwd_tests.blood) keeps each 128-bit lane independent. [SSSE3 `PMADDUBSW`](../../tools/decompile_x86_pmaddubsw_tests.blood) multiplies unsigned by signed bytes, sums adjacent products and saturates each pair to a signed 16-bit result. [`VPMADDUBSW`](../../tools/decompile_x86_vpmaddubsw_tests.blood) applies the same operation within each 128-bit lane. [SSE2 `PMULHW` and `PMULHUW`](../../tools/decompile_x86_high_word_product_tests.blood) take the high 16 bits of signed and unsigned products respectively. The [VEX versions](../../tools/decompile_x86_vpmul_high_tests.blood) also handle YMM registers. [SSSE3 `PMULHRSW`](../../tools/decompile_x86_rounded_word_product_tests.blood) rounds the scaled signed product and keeps the low 16 bits. Multiplying two minimum inputs gives `0x8000`. [VEX `VPAVGB` and `VPAVGW`](../../tools/decompile_x86_vex_average_tests.blood) average unsigned bytes or words, rounding odd sums up. These VEX rules support register operands and one 16-byte memory read. A 32-byte memory operand still falls back to the decoded operation.
 
