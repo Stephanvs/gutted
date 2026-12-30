@@ -67,7 +67,7 @@ To reuse a comment in different projects, add it to [`StockComments`](../../core
 
 To annotate several calls at once, capture a function with `editable_calls` enabled. Pass up to 16 selected direct calls to [`review_stock_call_comments`](../../core/requests/stock_comments_calls.blood), inspect `edits()`, then call `apply_stock_call_comments`. The session rechecks the selection and author before recording the group as one edit. An occupied location stops the entire group.
 
-To see why code disappeared, use [`Decompiler.pseudocode_with_unreachable`](../../core/decompile/shape/unreachable_code.blood). Its optional snapshot shows the first proved branch removals, the blocks they cut off and the original effects in those blocks. Use the snapshot's own listing to look up its block and value numbers. The C output still describes only reachable behavior.
+To [inspect removed code](#inspect-removed-code) from Blood, use [`Session.ir_unreachable`](../../core/requests/ir_unreachable.blood) or [`Decompiler.pseudocode_with_unreachable`](../../core/decompile/decompile.blood). The [retained snapshot](../../core/decompile/shape/unreachable_code.blood) keeps its own copy of the intermediate representation.
 
 For an indirect call, [`assume_indirect_target`](../../core/decompile/assumed_indirect_target.blood) annotates a checked System V x64 register call with a target you supply. It leaves the actual call indirect. On Windows x64, [`member_call_target`](../../core/decompile/windows_x64_member_call_targets.blood) can instead report evidence for a callback read from an initialized, read-only record field.
 
@@ -793,6 +793,21 @@ gut --json ir-block days_in_month 3
 In `gcd`, block 4 takes inputs from blocks 1 and 3. Its branch at `0x1001f4e` tests `v27` and goes to block 2 when true or block 3 otherwise. Each phi lists its inputs in predecessor order. Use `gut ir-uses gcd v14` to follow the live phi. The listing also shows `v51` as `(dead)`. Its result contributes nothing to the function, so `ir-uses` refuses that ID.
 
 In JSON, `IrBlock.page` gives the predecessors, operations with their direct inputs and `live` flags, terminator, successors and warnings. In `days_in_month`, `terminator.Switch` at `0x1001d81` uses `v148` to select one of twelve cases. The default destination is block 19. The case list preserves every mapping, while `successors` lists each destination once. Inspection is limited to 10,000 items and 2 MiB per block.
+
+## Inspect removed code
+
+Use `ir-unreachable` to check why a branch disappeared from the C. Give the name of a function or an address inside it. Add `--listing` to include the intermediate representation just before the first removal for which Gutted captured a complete proof.
+
+```sh
+gut ir-unreachable gcd
+gut --json ir-unreachable gcd --listing
+```
+
+The sample's `gcd` tests its second argument at run time. It shows the same C as `gut decompile gcd`, followed by `No complete removal proof was captured.` An empty report can also mean the function exceeded the snapshot limits or a discarded effect lacked a decoded instruction link.
+
+For a function with a constant branch, read the `kept` and `discarded` block numbers beside that branch. For example, the [store fixture](../../core/requests/ir_unreachable_tests.blood) always returns 7. Its unreachable block writes 99 through a volatile pointer and returns 42. The store appears in the report with its instruction address, while the recovered C contains only the reachable return. A constant switch reports the selected key, whether it matched a case or used the default, and each discarded destination once. A destination still reachable from another path stays out of the list.
+
+In JSON, `IrUnreachable.page` contains `reachable`, `warnings`, `causes`, `blocks` and an optional `listing`. Resolve its block and value numbers in that listing. Later stages may reuse those numbers for different operations. Inspection leaves the project unchanged. The reply is limited to 2 MiB. Omit `--listing` if the complete listing would exceed the limit.
 
 ## Follow a local through a function
 

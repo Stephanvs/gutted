@@ -284,6 +284,7 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `ir-comment FUNCTION` | [Read or edit notes](decompiler/README.md#save-a-comment-on-an-ir-operation) on the operations of one IR stage. |
 | `ir-types FUNCTION [VALUE]` | [Inspect a recovered type](decompiler/README.md#trace-recovered-types-across-functions) and the evidence behind it. |
 | `ir-type-users PLACE`, `ir-type-users --record NAME` | Find functions that depend on a declaration, call, instruction or stored record. |
+| `ir-unreachable PLACE [--listing]` | [Inspect removed code](decompiler/README.md#inspect-removed-code) alongside reachable C and see which branch or switch excluded each path. |
 | `ir-structure FUNCTION [--step N] [--format FORMAT]` | [Replay the grouping of blocks](decompiler/README.md#replay-control-flow-structuring) into branches, switches and loops or save a graph at any recorded step. |
 | `ir-uses FUNCTION VALUE` | [Follow a live value](decompiler/README.md#follow-an-ir-value) to its definition, ordered inputs and direct users |
 | `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Use the same `--stage` on all three commands. |
