@@ -40,9 +40,10 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         let wide = prototype is .WideInteger
         let narrow = prototype is .NarrowInteger
         if exchange && !(prototype is .Integer) || thumb && wide { continue }
-        // A same-mode Thumb call can use the full-word witness for a narrow stack argument.
-        if thumb && narrow && (bound.result_extension.is_some() ||
-            !bound.arguments.any({ item => item.0 is .Stack(_) && (item.1 is 1 | 2) })) { continue }
+        // Same-mode Thumb calls can prove a narrow result in r0. A narrow
+        // argument alone still needs a narrow stack argument to enter this proof.
+        if thumb && narrow && bound.result_extension.is_none() &&
+            !bound.arguments.any({ item => item.0 is .Stack(_) && (item.1 is 1 | 2) }) { continue }
         if thumb {
             if l.listing.thumb_calls.lookup(site.instruction) != .Some(target) { continue }
         } else if !exchange {
@@ -314,30 +315,45 @@ priv fn arm32_private_leaf(
     if !(terminal.opcode is .Return | .BranchIndirect) { return .None }
     let exchange = arm_exchange(p, listing.code, end)?
     let pointer = prototype is .Pointer(_)
-    let predicated = listing.code.ops.any({ op => op.opcode == .BranchIf })
-    if predicated && (thumb || !(prototype is .Integer)) { return .None }
+    let guarded = listing.code.ops.any({ op => op.opcode == .BranchIf })
+    // A verified Thumb zero branch can join before a narrow result is extended.
+    if guarded && !(prototype is .Integer || thumb && bound.result_extension.is_some()) { return .None }
+    let literals: Map<u64, u64> = Map.new()
+    if !thumb && !guarded && prototype is .Integer {
+        for item in listing.instructions {
+            let operations = listing.code.ops.view_of()[item.first.to_u64()..item.end.to_u64()]
+            if !operations.any({ op => op.opcode == .Load ||
+                op.opcode == .Copy && listing.code.inputs(op).any({ v => v.space == p.code_space() }) }) { continue }
+            if arm_a32_leaf_literal(mut lens, item.address, target, next) is .Some(address) {
+                literals.insert(item.address, address)
+            }
+        }
+    }
     for i in 0..listing.code.ops.len().to_u32() {
         let op = listing.code.ops[i]
         // The memory proof tracks local saves in instruction order.
-        if predicated && (op.opcode is .Load | .Store) || pointer && op.opcode == .Store { return .None }
+        if guarded && (op.opcode is .Load | .Store) || pointer && op.opcode == .Store { return .None }
         if op.opcode == .BranchIf {
-            if !arm32_leaf_guard(p, listing, i) { return .None }
+            let valid = if thumb { arm32_thumb_leaf_zero_branch(mut lens, p, listing, i) } else { arm32_leaf_guard(p, listing, i) }
+            if !valid { return .None }
             continue
         }
         if !arm32_leaf_opcode(op.opcode, i == exchange.first + 2, i == end) { return .None }
         if op.output is .Some(output) {
             if !arm32_leaf_varnode(p, output) { return .None }
-            if predicated && i != end - 1 && output.space == abi.registers && !arm32_predicated_leaf_register(output) { return .None }
+            if guarded && i != end - 1 && output.space == abi.registers && !arm32_predicated_leaf_register(output) { return .None }
         }
         for input in listing.code.inputs(op) {
-            if !arm32_leaf_varnode(p, input) { return .None }
-            if predicated && i < exchange.first && input.space == abi.registers && !arm32_predicated_leaf_register(input) { return .None }
+            // Some literal instructions decode as a copy from an absolute memory varnode.
+            if !arm32_leaf_varnode(p, input) && !(op.opcode == .Copy && input.space == p.code_space() &&
+                input.size == 4 && literals.lookup(op.address.offset) == .Some(input.offset)) { return .None }
+            if guarded && i < exchange.first && input.space == abi.registers && !arm32_predicated_leaf_register(input) { return .None }
         }
     }
     let issues: Vec<Trouble> = []
     let (leaf, link, order, exits) = lift_registers(mut lens, p, abi, target, move listing, Map.new(), .Some(bound.clone()), mut issues)?
     if !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() || leaf.f.values.len() > 8192 ||
-        leaf.f.blocks.len() > 1024 || !predicated && order.len() != 2 || exits.len() != 1 ||
+        leaf.f.blocks.len() > 1024 || !guarded && order.len() != 2 || exits.len() != 1 ||
         order.any({ block => leaf.f.blocks[block.index].end is .Stop }) ||
         !(leaf.f.blocks[exits[0].block.index].end is .Return { .. }) { return .None }
     if bound.result_high.is_some() {
@@ -364,9 +380,60 @@ priv fn arm32_private_leaf(
         let (restored, _) = incoming_links(leaf.f, register, roots, saved, false, 4)
         if !restored.contains(roots[0]) { return .None }
     }
-    if !word_leaf_effects(leaf.f, order, abi, bound, offsets, register, leaf.places, exits[0].block) { return .None }
+    let literal_reads = arm_a32_leaf_literal_reads(leaf.f, order, literals)
+    if !word_leaf_effects(leaf.f, order, abi, bound, offsets, register, leaf.places, exits[0].block, literal_reads) { return .None }
     if prototype is .Pointer(pointers) && !arm32_leaf_pointer_result(leaf.f, bound, offsets, exits[0].block, pointers) { return .None }
     .Some(next)
+}
+
+/// Match an unconditional pre-indexed LDR word from PC with no writeback.
+priv fn arm_a32_leaf_literal(mut lens: gutted.model.Lens, instruction: u64, entry: u64, end: u64) -> Option<u64> {
+    let bytes: [u8; 4] = [0; 4]
+    if instruction > 0xffff_fff4 || lens.read(gutted.model.Address.new(instruction), mut bytes) != 4 { return .None }
+    let word = arm_a32_word(bytes)
+    if word & 0xff7f_0000 != 0xe51f_0000 || word >> 12 & 15 == 15 { return .None }
+    let offset = (word & 0xfff).to_i64()
+    let destination = instruction.to_i64() + 8 + if word & 0x0080_0000 != 0 { offset } else { -offset }
+    if destination < 0 || !arm_a32_address(destination.to_u64()) { return .None }
+    let address = destination.to_u64()
+    if address >= entry && address < end { return .None }
+    let at = gutted.model.Address.new(address)
+    let span = gutted.model.Extent.new(at, 4)?
+    let mapping = lens.region_at(at)?
+    let file = lens.file_address(at)?
+    if mapping.strength != .Loaded || !mapping.value.access.read || mapping.value.access.write ||
+        mapping.value.hex_pairs || !mapping.extent.contains(span.last()) || !lens.fixups_in(span).is_empty() { return .None }
+    for i in 0u64..4 {
+        let byte = at.plus(i)?
+        let visible = lens.region_at(byte)?
+        if visible.extent != mapping.extent || visible.strength != mapping.strength || visible.value != mapping.value ||
+            lens.file_address(byte)?.since(file) != .Some(i) || lens.import_at(byte).is_some() ||
+            lens.has_byte_patch(byte) || lens.cover_at(byte).is_some() || !lens.decode_kind_agrees(byte, .Data) { return .None }
+    }
+    if lens.read(at, mut bytes) != 4 || lens.was_limited() { return .None }
+    .Some(address)
+}
+
+/// Verify the raw lift still reads the encoded word. Keep the load and its origin in the IR.
+priv fn arm_a32_leaf_literal_reads(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], literals: Map<u64, u64>,
+) -> Set<gutted.ir.ValueId> {
+    let reads: Set<gutted.ir.ValueId> = Set.new()
+    if literals.is_empty() { return move reads }
+    for block in order {
+        for id in f.blocks[block.index].effects {
+            let value = f.values[id.index]
+            if value.op != .Load || value.width != 4 || value.access != .Ordinary { continue }
+            let origin = value.source_origin()
+            let instruction = f.first_address(origin) ?? continue
+            let address = literals.lookup(instruction) ?? continue
+            let pointer = f.settled(f.arg(id, 0))
+            let left = MOST_ADDRESS_PARTS
+            if f.addresses(origin) == [instruction] && f.width(pointer) == 4 &&
+                volatile_address(f, pointer, mut left) == .Some(address) { let _ = reads.insert(id) }
+        }
+    }
+    move reads
 }
 
 /// A predicate can omit the remaining operations of its own instruction.

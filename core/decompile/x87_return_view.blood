@@ -94,7 +94,7 @@ priv fn x87_sign_operation(f: gutted.ir.Function, id: gutted.ir.ValueId) -> Opti
     .Some(operation)
 }
 
-/// Keep floating arithmetic whose exact integer result fits even the 24-bit x87 precision setting.
+/// Keep floating arithmetic on integer operands whose exact result fits even the 24-bit x87 precision setting.
 priv fn nominal_x87_arithmetic(
     f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, index: u64,
     operation: gutted.ir.Op, size: u8, origin: gutted.ir.OriginId,
@@ -125,18 +125,20 @@ priv fn nominal_x87_arithmetic(
     // Both conversions are exact. With these bounds even the largest product fits in i64.
     let (a_low, a_high) = ranges[left]
     let (b_low, b_high) = ranges[1 - left]
-    let (least, greatest) = match operation {
-        .FloatAdd => (a_low + b_low, a_high + b_high),
-        .FloatSub => (a_low - b_high, a_high - b_low),
+    let exact = match operation {
+        .FloatAdd => a_low + b_low >= -limit && a_high + b_high <= limit,
+        .FloatSub => a_low - b_high >= -limit && a_high - b_low <= limit,
         .FloatMult => {
             let a = std.num.max(a_low.unsigned_abs(), a_high.unsigned_abs())
             let b = std.num.max(b_low.unsigned_abs(), b_high.unsigned_abs())
-            let magnitude = (a * b).to_i64()
-            (-magnitude, magnitude)
+            a * b <= limit.to_u64()
         },
-        _ => return .None,
+        // A nonzero power of two only moves the exponent. The operand bounds keep
+        // every nonzero quotient between 2^-24 and 2^24 in magnitude.
+        .FloatDiv => b_low == b_high && b_low.unsigned_abs().popcount() == 1,
+        _ => false,
     }
-    if least < -limit || greatest > limit { return .None }
+    if !exact { return .None }
     view.blocks[at.index].effects.truncate(index - 2)
     let values: Vec<gutted.ir.ValueId> = []
     let origin = origin
@@ -146,6 +148,73 @@ priv fn nominal_x87_arithmetic(
         values.push(ordered_effect(mut view, at, .FloatFromInt, size, [inputs[i]], 0, part))
     }
     let value = ordered_effect(mut view, at, operation, size, [values[left], values[1 - left]], 0, origin)
+    .Some((value, origin))
+}
+
+/// Project a product followed by an add when both fit the least x87 precision.
+/// Keep each operation and the original order of the five consecutive effects.
+priv fn nominal_x87_product_sum(
+    f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, index: u64,
+    operation: gutted.ir.Op, size: u8, origin: gutted.ir.OriginId,
+) -> Option<(gutted.ir.ValueId, gutted.ir.OriginId)> {
+    if operation != .FloatAdd || index < 4 { return .None }
+    let effects = f.blocks[at.index].effects
+    let start = index - 4
+    let product = effects[index - 2]
+    let sum = effects[index]
+    let conversions = [effects[start], effects[start + 1], effects[index - 1]]
+    if f.extended_float(product) != .Some(.FloatMult) ||
+        f.float_widths.lookup(f.values[product.index].number) != .Some(.{ inputs: [10, 10], output: 10 }) ||
+        f.float_widths.lookup(f.values[sum.index].number) != .Some(.{ inputs: [10, 10], output: 10 }) { return .None }
+    if !x87_exact_storage(f, f.arg(product, 0), conversions[0]) ||
+        !x87_exact_storage(f, f.arg(product, 1), conversions[1]) ||
+        !x87_exact_storage(f, f.arg(sum, 0), product) ||
+        !x87_exact_storage(f, f.arg(sum, 1), conversions[2]) { return .None }
+
+    let inputs: Vec<(gutted.ir.ValueId, u64, u64)> = []
+    let limit: u64 = 0x0100_0000
+    for conversion in conversions {
+        if f.extended_float(conversion) != .Some(.FloatFromInt) { return .None }
+        let widths = f.float_widths.get_view(f.values[conversion.index].number)?
+        if widths.output != 10 { return .None }
+        let input = f.settled(f.arg(conversion, 0))
+        let (_, _, least, greatest) = f.integer_limits(input)?
+        let zeros = std.num.min(63u64, f.constant_domain(input)?.trailing_zeros())
+        let magnitude = std.num.max(least.unsigned_abs(), greatest.unsigned_abs()) >> zeros
+        if magnitude > limit { return .None }
+        inputs.push((input, magnitude, zeros))
+    }
+    let (a, a_magnitude, a_zeros) = inputs[0]
+    let (b, b_magnitude, b_zeros) = inputs[1]
+    let (c, c_magnitude, c_zeros) = inputs[2]
+    let product_magnitude = a_magnitude * b_magnitude
+    if product_magnitude > limit { return .None }
+    // Factor out the power of two shared by both addends before bounding
+    // their sum. Nonzero signed 64-bit inputs, their product and this sum
+    // stay in the normal binary32 exponent range.
+    if product_magnitude != 0 && c_magnitude != 0 {
+        let product_zeros = a_zeros + b_zeros
+        let zeros = std.num.min(product_zeros, c_zeros)
+        let product_shift = product_zeros - zeros
+        let c_shift = c_zeros - zeros
+        if product_shift > 24 || c_shift > 24 ||
+            (product_magnitude << product_shift) + (c_magnitude << c_shift) > limit { return .None }
+    }
+
+    view.blocks[at.index].effects.truncate(start)
+    let first = ordered_effect(mut view, at, .FloatFromInt, size, [a], 0, f.values[conversions[0].index].origin)
+    let second = ordered_effect(mut view, at, .FloatFromInt, size, [b], 0, f.values[conversions[1].index].origin)
+    let multiplied = ordered_effect(mut view, at, .FloatMult, size, [first, second], 0, f.values[product.index].origin)
+    let third = ordered_effect(mut view, at, .FloatFromInt, size, [c], 0, f.values[conversions[2].index].origin)
+    let value = ordered_effect(mut view, at, .FloatAdd, size, [multiplied, third], 0, origin)
+    let origin = origin
+    for i in start..(index + 1) {
+        let original = f.values[effects[i].index]
+        let converted = view.blocks[at.index].effects[i]
+        view.values[converted.index].effect_origin = original.effect_origin
+        origin = view.join_origins(origin, original.origin)
+    }
+    view.values[value.index].origin = origin
     .Some((value, origin))
 }
 
@@ -173,8 +242,9 @@ priv fn nominal_x87_edge(
     let wide_origin = f.values[wide.index].origin
     origin = view.join_origins(origin, wide_origin)
     let wide_operation = f.extended_float(wide)?
-    let nominal = if wide_operation is .FloatAdd | .FloatSub | .FloatMult {
-        let (value, combined) = nominal_x87_arithmetic(f, mut view, at, wide_at, wide_operation, size, origin)?
+    let nominal = if wide_operation is .FloatAdd | .FloatSub | .FloatMult | .FloatDiv {
+        let (value, combined) = nominal_x87_arithmetic(f, mut view, at, wide_at, wide_operation, size, origin) ??
+            nominal_x87_product_sum(f, mut view, at, wide_at, wide_operation, size, origin)?
         origin = combined
         value
     } else {
