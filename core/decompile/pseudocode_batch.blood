@@ -1,0 +1,101 @@
+namespace gutted.decompile
+
+/// Bounds both the width of a dispatch and the work of each independent recovery.
+@derive(Copy)
+pub struct CBatchLimits {
+    pub jobs: u64 = 4
+    pub lens_steps: u64 = 4_000_000
+    pub render_bytes: u64 = 1_048_576
+    /// Retained text and conservative allowances for spans and diagnostics.
+    pub retained_bytes: u64 = 32_000_000
+}
+
+@derive(Copy, Eq, Show)
+pub enum CBatchStop { InvalidLimits, Cancelled, OutputLimit }
+
+@derive(Eq)
+pub enum CBatchResult {
+    Rendered { text: gutted.model.Text, troubles: Vec<Trouble> }
+    Refused { troubles: Vec<Trouble> }
+    ReadLimit
+}
+
+@derive(Eq)
+pub struct CBatchEntry {
+    pub address: u64
+    pub result: CBatchResult
+}
+
+priv fn batch_entry(
+    d: Decompiler, program: gutted.model.Program, address: u64, steps: u64, layout: Option<gutted.types.Target>,
+) -> CBatchEntry {
+    let lens = gutted.model.Lens.new(program, steps)
+    let output = d.pseudocode(mut lens, address, layout)
+    let result: CBatchResult = if lens.was_limited() {
+        .ReadLimit
+    } else if output.text.text.is_empty() {
+        .Refused { troubles: move output.troubles }
+    } else {
+        .Rendered { text: move output.text, troubles: move output.troubles }
+    }
+    CBatchEntry { address, result: move result }
+}
+
+priv fn batch_trouble_cost(items: [Trouble]) -> u64 {
+    let bytes = 0u64
+    for item in items { bytes = bytes.saturating_add(64).saturating_add(item.what.len()) }
+    bytes
+}
+
+pub fn CBatchEntry.retained_bytes(entry: CBatchEntry) -> u64 {
+    let extra = match entry.result {
+        .Rendered { text, troubles } => text.text.len().saturating_add(text.spans.len() * 64).saturating_add(batch_trouble_cost(troubles)),
+        .Refused { troubles } => batch_trouble_cost(troubles),
+        .ReadLimit => 0u64,
+    }
+    extra.saturating_add(128)
+}
+
+/// Decompile up to 256 entries under one calling convention and preserve request order,
+/// including repetitions and per-function diagnostics. Workers share only read-only
+/// inputs. Cancellation is checked between groups and discards all prior groups.
+pub fn Decompiler.pseudocode_batch(
+    d: Decompiler, program: gutted.model.Program, addresses: [u64], limits: CBatchLimits = .{},
+    layout: Option<gutted.types.Target> = .None,
+) -> Result<Vec<CBatchEntry>, CBatchStop> needs { std.tasks.Tasks, gutted.analysis.Monitor } {
+    if addresses.len > 256 || limits.jobs == 0 || limits.jobs > 16 ||
+        limits.lens_steps == 0 || limits.lens_steps > 50_000_000 ||
+        limits.render_bytes == 0 || limits.render_bytes > 8_388_608 ||
+        limits.retained_bytes == 0 || limits.retained_bytes > 67_108_864 {
+        return .Err(.InvalidLimits)
+    }
+    if gutted.analysis.Monitor.cancelled() { return .Err(.Cancelled) }
+    let entries: Vec<CBatchEntry> = []
+    if addresses.is_empty() { return .Ok(move entries) }
+    let engine = Decompiler {
+        output_limit: .Some(std.num.min(d.output_limit ?? limits.render_bytes, limits.render_bytes)),
+        ..d.clone()
+    }
+    let left = limits.retained_bytes
+    let first = 0u64
+    while first < addresses.len {
+        let end = std.num.min(first + limits.jobs, addresses.len)
+        let group = addresses[first..end]
+        let completed: Vec<CBatchEntry> = if group.len == 1 {
+            [batch_entry(engine, program, group[0], limits.lens_steps, layout)]
+        } else {
+            std.tasks.par_map_dynamic(group, 1, { address =>
+                batch_entry(engine, program, address, limits.lens_steps, layout)
+            })
+        }
+        if gutted.analysis.Monitor.cancelled() { return .Err(.Cancelled) }
+        for item in move completed {
+            let cost = item.retained_bytes()
+            if cost > left { return .Err(.OutputLimit) }
+            left -= cost
+            entries.push(move item)
+        }
+        first = end
+    }
+    .Ok(move entries)
+}

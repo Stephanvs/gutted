@@ -1,12 +1,22 @@
 namespace gutted
 
+/// Observed stack behavior, not a definitive calling convention.
+@derive(Copy, Eq)
+pub enum WindowsI386CleanupKind {
+    /// A plain RET and caller adjustment are compatible with cdecl, among others.
+    Caller,
+    /// RET n is compatible with stdcall, fastcall and thiscall, among others.
+    Callee,
+}
+
 /// A candidate derived from the supplied callers and visible incoming references only.
-/// It does not distinguish stdcall, fastcall, or thiscall and is never a prototype.
+/// It is not a prototype or a census of unrecorded callers.
 @derive(Copy, Eq)
 pub struct WindowsI386CleanupCandidate {
     pub callee: gutted.model.Address
     pub stack_bytes: u16
     pub callers: u64
+    pub cleanup: WindowsI386CleanupKind
 }
 
 /// Check a small, file-backed, executable and non-writable span against the current program bytes.
@@ -28,9 +38,10 @@ priv fn cleanup_candidate_read(session: Session, at: gutted.model.Address, mut b
     !lens.is_exhausted() && read == bytes.len()
 }
 
-/// Check a deliberately narrow pair of instruction shapes: a leaf that reads its
-/// first stack word and ends in RET n, and caller entries containing 1..4 immediate
-/// pushes, a direct call, then a bare RET. Any unverified visible reference refuses.
+/// Check a deliberately narrow leaf and caller shape. A plain callee RET must be
+/// followed in every caller by ADD ESP,n; a callee RET n must be followed directly
+/// by the caller's RET. All supplied callers push the same 1..4 words. Any
+/// unverified visible reference or conflicting cleanup evidence refuses.
 /// This is evidence from the named callers, not a census of unrecorded calls.
 pub fn Session.windows_i386_cleanup_candidate(
     session: Session, callee: gutted.model.Address, callers: [gutted.model.Address],
@@ -38,25 +49,44 @@ pub fn Session.windows_i386_cleanup_candidate(
     if !windows_i386_machine(session.machine) || callers.is_empty() || callers.len() > 16 ||
         session.program.function_at(callee).is_none() || session.program.import_at(callee).is_some() ||
         session.program.thunk_at(callee).is_some() { return .None }
-    if session.program.prototype_at(callee) is .Some(known) && !known.value.convention.is_empty() { return .None }
+    // Even an unnamed convention can accompany an authoritative typed declaration.
+    if session.program.prototype_at(callee).is_some() { return .None }
     if session.machine is .Some(cpu) && cpu.bits != 32 { return .None }
     let p = session.knowledge.processor ?? return .None
     if p.id != "x86:LE:32:default" { return .None }
     let leaf: [u8; 7] = [0; 7]
-    if !cleanup_candidate_read(session, callee, mut leaf) || leaf[..4] != b"\x8b\x44\x24\x04" || leaf[4] != 0xc2 || leaf[6] != 0 ||
-        leaf[5] == 0 || leaf[5] > 16 || leaf[5] % 4 != 0 { return .None }
-    let stack_bytes = leaf[5].to_u64()
+    if !cleanup_candidate_read(session, callee, mut leaf[..5]) || leaf[..4] != b"\x8b\x44\x24\x04" { return .None }
+    let cleanup: WindowsI386CleanupKind = match leaf[4] {
+        0xc3 => .Caller,
+        0xc2 => {
+            if !cleanup_candidate_read(session, callee, mut leaf) || leaf[6] != 0 ||
+                leaf[5] == 0 || leaf[5] > 16 || leaf[5] % 4 != 0 { return .None }
+            .Callee
+        },
+        _ => return .None,
+    }
+    let callee_size: u64 = if cleanup == .Caller { 5 } else { 7 }
+    let stack_bytes: Option<u64> = .None
     let sites: Vec<gutted.model.Address> = []
     let seen: Set<gutted.model.Address> = Set.new()
     for caller in callers {
         if caller == callee || !seen.insert(caller) || session.program.function_at(caller).is_none() ||
             session.program.import_at(caller).is_some() || session.program.thunk_at(caller).is_some() { return .None }
         let cursor = caller
-        for _ in 0..stack_bytes / 4 {
-            let push: [u8; 2] = [0; 2]
-            if !cleanup_candidate_read(session, cursor, mut push) || push[0] != 0x6a { return .None }
-            cursor = cursor.plus(2) ?? return .None
+        let pushed = 0u64
+        for _ in 0..4 {
+            let opcode: [u8; 1] = [0; 1]
+            if !cleanup_candidate_read(session, cursor, mut opcode) { return .None }
+            // Both unprefixed immediate PUSH forms contribute exactly one stack word.
+            let width: u64 = match opcode[0] { 0x6a => 2, 0x68 => 5, _ => break }
+            let push: [u8; 5] = [0; 5]
+            if !cleanup_candidate_read(session, cursor, mut push[..width]) { return .None }
+            cursor = cursor.plus(width) ?? return .None
+            pushed += 4
         }
+        if pushed == 0 || cleanup == .Callee && pushed != leaf[5].to_u64() { return .None }
+        if stack_bytes is .Some(previous) && pushed != previous { return .None }
+        stack_bytes = .Some(pushed)
         let call: [u8; 5] = [0; 5]
         if !cleanup_candidate_read(session, cursor, mut call) || call[0] != 0xe8 { return .None }
         let ins = gutted.processors.Instruction.new()
@@ -67,10 +97,18 @@ pub fn Session.windows_i386_cleanup_candidate(
         let after = cursor.plus(5) ?? return .None
         if flow.kind != .Call || flow.delay_slot != .None || flow.next != .Some(after.offset()) || targets.len() != 1 ||
             targets[0].space != p.code_space() || targets[0].offset != callee.offset() { return .None }
+        let ret_at = after
+        if cleanup == .Caller {
+            // ADD ESP,imm8 is sign extended; the accepted 4..16 counts are positive.
+            let adjust: [u8; 3] = [0; 3]
+            if !cleanup_candidate_read(session, after, mut adjust) || adjust[0] != 0x83 || adjust[1] != 0xc4 ||
+                adjust[2].to_u64() != pushed { return .None }
+            ret_at = after.plus(3) ?? return .None
+        }
         let ret: [u8; 1] = [0; 1]
-        if !cleanup_candidate_read(session, after, mut ret) || ret[0] != 0xc3 { return .None }
-        let caller_span = gutted.model.Extent.new(caller, after.offset() - caller.offset() + 1) ?? return .None
-        let callee_span = gutted.model.Extent.new(callee, 7) ?? return .None
+        if !cleanup_candidate_read(session, ret_at, mut ret) || ret[0] != 0xc3 { return .None }
+        let caller_span = gutted.model.Extent.new(caller, ret_at.offset() - caller.offset() + 1) ?? return .None
+        let callee_span = gutted.model.Extent.new(callee, callee_size) ?? return .None
         if caller_span.contains(callee) || callee_span.contains(caller) { return .None }
         let caller_inner = caller.plus(1) ?? return .None
         let callee_inner = callee.plus(1) ?? return .None
@@ -89,5 +127,5 @@ pub fn Session.windows_i386_cleanup_candidate(
     for (link, kind) in incoming {
         if kind != .Call || link.to != callee || !sites.view_of().any({ site => site == link.from }) { return .None }
     }
-    .Some(WindowsI386CleanupCandidate { callee, stack_bytes: stack_bytes.to_u16(), callers: callers.len() })
+    .Some(WindowsI386CleanupCandidate { callee, stack_bytes: (stack_bytes ?? return .None).to_u16(), callers: callers.len(), cleanup })
 }

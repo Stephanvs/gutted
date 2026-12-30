@@ -1,0 +1,222 @@
+namespace gutted
+
+/// A process-local pass advances when a reviewed step is applied or declined.
+pub struct PrototypeSuggestionPass {
+    priv id: u64
+    /// None selects the bounded whole-program graph.
+    priv roots: Option<Vec<str>>
+    priv selected: Vec<gutted.model.Address>
+    priv pending: Set<gutted.model.Address>
+    priv accepted: Set<gutted.model.Address> = Set.new()
+    priv limit: u64
+    priv version: gutted.model.ProgramVersion
+    priv file_digest: str
+}
+
+pub struct PrototypeSuggestionStep {
+    priv pass_id: u64
+    priv at: gutted.model.Address
+    priv review: PrototypeSuggestionReview
+}
+
+pub fn PrototypeSuggestionStep.at(step: PrototypeSuggestionStep) -> gutted.model.Address { step.at }
+
+pub fn PrototypeSuggestionStep.edits(step: PrototypeSuggestionStep) -> [gutted.model.Edit] { step.review.edits() }
+
+/// Steps still available for review after accepted and skipped entries.
+pub fn PrototypeSuggestionPass.remaining(pass: PrototypeSuggestionPass) -> u64 { pass.pending.len() }
+
+/// Start with the first selected callee and expose its exact suggestion for review.
+pub fn Session.begin_prototype_suggestion_pass(
+    session: Session, roots: [str], selected: [gutted.model.Address], limit: u64 = MOST_PROTOTYPE_PROPOSALS,
+) -> (PrototypeSuggestionPass, PrototypeSuggestionStep) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_prototype_cancelled()?
+    check_prototype_proposal_limit(limit)?
+    if roots.is_empty() || roots.len > MOST_PROTOTYPE_PROPOSALS {
+        fail Refusal.bad_input("Select 1 to $MOST_PROTOTYPE_PROPOSALS roots.", "Use function names or addresses.")
+    }
+    if selected.is_empty() || selected.len > limit {
+        fail Refusal.bad_input("Select between 1 and $limit prototype proposals.", "")
+    }
+    let pass = make_prototype_suggestion_pass(session, .Some(roots.to_vec()), selected, limit)?
+    let first = session.review_prototype_suggestion_step(pass)? ?? fail stale_prototype_suggestion_pass()
+    (move pass, move first)
+}
+
+priv fn make_prototype_suggestion_pass(
+    session: Session, move roots: Option<Vec<str>>, selected: [gutted.model.Address], limit: u64,
+) -> PrototypeSuggestionPass fails { Refusal } {
+    let pending: Set<gutted.model.Address> = Set.new()
+    for at in selected {
+        if !pending.insert(at) { fail Refusal.bad_input("$at was selected more than once.", "") }
+    }
+    PrototypeSuggestionPass {
+        id: std.sync.next_unique_id(), roots: move roots, selected: selected.to_vec(), pending: move pending,
+        limit, version: session.program.version(), file_digest: digest_of(session.program.file),
+    }
+}
+
+/// Recover the next proposal from the live session after applying or declining the previous step.
+pub fn Session.review_prototype_suggestion_step(
+    session: Session, pass: PrototypeSuggestionPass,
+) -> Option<PrototypeSuggestionStep> needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_prototype_cancelled()?
+    if session.program.version() != pass.version || digest_of(session.program.file) != pass.file_digest {
+        fail stale_prototype_suggestion_pass()
+    }
+    check_prototype_cancelled()?
+    if pass.pending.is_empty() { return .None }
+    let (at, edit) = next_prototype_suggestion_edit(session, pass)?
+    .Some(make_prototype_suggestion_step(session, pass.id, at, move edit)?)
+}
+
+priv fn make_prototype_suggestion_step(
+    session: Session, id: u64, at: gutted.model.Address, move edit: gutted.model.Edit,
+) -> PrototypeSuggestionStep needs { gutted.analysis.Monitor } fails { Refusal } {
+    let review = prototype_suggestion_review(session, [move edit])?
+    PrototypeSuggestionStep { pass_id: id, at, review: move review }
+}
+
+priv fn next_prototype_suggestion_edit(
+    session: Session, pass: PrototypeSuggestionPass,
+) -> (gutted.model.Address, gutted.model.Edit) needs { gutted.analysis.Monitor } fails { Refusal } {
+    let walk = prototype_suggestion_pass_walk(session, pass)?
+    let at = next_prototype_suggestion_address(session, pass, walk)?
+    let edit = if pass.roots.is_some() {
+        recover_prototype_suggestion_edit(session, at)?
+    } else {
+        review_program_prototype_edit(session, walk, walk.graph.links(), at)?
+    }
+    (at, move edit)
+}
+
+priv fn next_prototype_suggestion_address(
+    session: Session, pass: PrototypeSuggestionPass, walk: PrototypeCallWalk,
+) -> gutted.model.Address needs { gutted.analysis.Monitor } fails { Refusal } {
+    let links = walk.graph.links()
+    let parts = links.strong_parts()
+    let pending: Vec<gutted.graph.NodeId> = []
+    let done: Vec<gutted.graph.NodeId> = []
+    let selected: Set<gutted.graph.NodeId> = Set.new()
+    for at in pass.selected {
+        let waiting = pass.pending.contains(at)
+        if !waiting && !pass.accepted.contains(at) { continue }
+        let node = walk.nodes.lookup(at) ?? fail Refusal.bad_input("$at is outside the selected call graph.", "")
+        let _ = selected.insert(node)
+        if waiting {
+            check_prototype_suggestion_slot(session, at)?
+            pending.push(node)
+        } else { done.push(node) }
+    }
+    // Applying a step can trigger discovery. Stop if it reveals an unmet dependency of a completed step.
+    let callers = links.walk(pending, .Backward)
+    if done.any({ node => callers.contains(node) }) {
+        fail Refusal.bad_input("A completed prototype step now has a pending callee.", "Review the updated call graph in a new pass.")
+    }
+    let next: Option<gutted.model.Address> = .None
+    for i in 0..parts.len() {
+        check_prototype_cancelled()?
+        let members = parts.nodes(i)
+        if !members.any({ node => selected.contains(node) }) { continue }
+        let node = members[0]
+        let at = walk.entries[node.index]
+        if members.len() != 1 || links.nodes(node, .Forward).any({ target => target == node }) {
+            fail Refusal.bad_input("The recursive component at $at needs an explicit declaration.", "")
+        }
+        if next.is_none() && pass.pending.contains(at) { next = .Some(at) }
+    }
+    next ?? fail stale_prototype_suggestion_pass()
+}
+
+priv fn review_program_prototype_edit(
+    session: Session, walk: PrototypeCallWalk, links: gutted.graph.Links, at: gutted.model.Address,
+) -> gutted.model.Edit needs { gutted.analysis.Monitor } fails { Refusal } {
+    let node = walk.nodes.lookup(at) ?? fail stale_prototype_suggestion_pass()
+    if program_prototype_unresolved_call(session, walk, at).is_some() {
+        fail Refusal.bad_input("A call from $at now has an unresolved prototype.", "Review the updated program in a new pass.")
+    }
+    for target in links.nodes(node, .Forward) {
+        let callee = walk.entries[target.index]
+        if session.program.prototype_at(callee).is_none() {
+            fail Refusal.bad_input("The callee $callee of $at has no recorded prototype.", "Review the updated program in a new pass.")
+        }
+    }
+    checked_program_prototype_edit(session, walk, links, node)?
+}
+
+priv fn prototype_suggestion_pass_walk(
+    session: Session, pass: PrototypeSuggestionPass,
+) -> PrototypeCallWalk needs { gutted.analysis.Monitor } fails { Refusal } {
+    if pass.roots is .Some(roots) { return prototype_walk_for(session, roots, pass.limit)? }
+    let program = program_prototype_call_walk(session, pass.limit)?
+    move program.calls
+}
+
+priv fn stale_prototype_suggestion_pass() -> Refusal {
+    Refusal.bad_input("The prototype pass belongs to an earlier program state.", "Start a new pass to review the current program.")
+}
+
+priv fn check_prototype_suggestion_step(
+    session: Session, pass: PrototypeSuggestionPass, step: PrototypeSuggestionStep,
+) needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_prototype_cancelled()?
+    if session.program.version() != pass.version || step.pass_id != pass.id || !pass.pending.contains(step.at) {
+        fail stale_prototype_suggestion_pass()
+    }
+}
+
+/// Commit one step using the assistant journal. Each step has its own undo entry.
+pub fn Session.apply_prototype_suggestion_step(
+    mut session: Session, mut pass: PrototypeSuggestionPass, step: PrototypeSuggestionStep, stamp: gutted.model.Stamp,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    check_prototype_suggestion_step(session, pass, step)?
+    if session.suggestions.find(stamp.id).is_some() {
+        fail Refusal.bad_input("Each prototype pass step needs a new request id.", "")
+    }
+    let reply = session.apply_prototype_suggestions(step.review, stamp)?
+    let _ = pass.pending.remove(step.at)
+    let _ = pass.accepted.insert(step.at)
+    pass.id = std.sync.next_unique_id()
+    pass.version = session.program.version()
+    move reply
+}
+
+@derive(Eq)
+pub struct PrototypeSuggestionDecline {
+    pub at: gutted.model.Address
+    /// Pending callers skipped because they depend on this prototype, in address order.
+    pub blocked_callers: Vec<gutted.model.Address>
+}
+
+/// Skip this reviewed step and pending callers that require it. A caller with a
+/// visible prototype supplies its own signature to its callers.
+pub fn Session.decline_prototype_suggestion_step(
+    session: Session, mut pass: PrototypeSuggestionPass, step: PrototypeSuggestionStep,
+) -> PrototypeSuggestionDecline needs { gutted.analysis.Monitor } fails { Refusal } {
+    check_prototype_suggestion_step(session, pass, step)?
+    if digest_of(session.program.file) != pass.file_digest { fail stale_prototype_suggestion_pass() }
+    let walk = prototype_suggestion_pass_walk(session, pass)?
+    let start = walk.nodes.lookup(step.at) ?? fail stale_prototype_suggestion_pass()
+    let links = walk.graph.links()
+    let affected: Vec<gutted.graph.NodeId> = [start]
+    let seen = Vec.filled(links.node_count(), false)
+    seen[start.index] = true
+    let next = 0u64
+    while next < affected.len() {
+        check_prototype_cancelled()?
+        let node = affected[next]
+        next += 1
+        for caller in links.nodes(node, .Backward) {
+            if seen[caller.index] { continue }
+            seen[caller.index] = true
+            if session.program.prototype_at(walk.entries[caller.index]).is_none() { affected.push(caller) }
+        }
+    }
+    let blocked = [walk.entries[node.index] for node in affected[1..] if pass.pending.contains(walk.entries[node.index])]
+    blocked.sort()
+    check_prototype_cancelled()?
+    let _ = pass.pending.remove(step.at)
+    for at in blocked { let _ = pass.pending.remove(at) }
+    pass.id = std.sync.next_unique_id()
+    PrototypeSuggestionDecline { at: step.at, blocked_callers: move blocked }
+}

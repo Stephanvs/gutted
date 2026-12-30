@@ -1,0 +1,127 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum NullComparisonProducer { Formal, Call, OpaqueCall, NullablePhi, NullableSelect, WeakCall, Narrowed, Integer }
+
+priv fn pointer_zero_fixture(
+    width: u8, producer: NullComparisonProducer, op: gutted.ir.Op, reversed: bool,
+) -> (gutted.model.Program, gutted.ir.Function, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let target = f.address + 128
+    let scalar = gutted.model.Type.Integer { size: 2, signed: false }
+    let pointer = gutted.model.Type.Pointer(.Const(.Volatile(move scalar)))
+    let of: gutted.model.Type = if producer == .Integer { .Integer { size: width, signed: false } }
+        else if producer == .OpaqueCall { .Pointer(.Void) } else { pointer.clone() }
+    let program = gutted.model.Program.new([], [("debug", .Debug), ("guess", .Suggested)])
+    let author = if producer == .WeakCall { "guess" } else { "debug" }
+    says(mut program, author, 0, [.Prototype { at: at(target), prototype: .{ result: move of, parameters: [] } }])
+    if producer == .Formal {
+        says(mut program, "debug", 1, [.Prototype { at: at(f.address), prototype: .{ result: .Bool, parameters: [
+            .{ name: "value", of: move pointer },
+        ] } }])
+    }
+
+    let effects: Vec<gutted.ir.ValueId> = []
+    let value = if producer == .Formal { f.input(.Register(0), width) } else {
+        f.calls.push(.{ target: .Some(target), instruction: f.address + 4 })
+        let call = f.push(.Call, width, [], 0, f.one_origin(f.address + 4))
+        effects.push(call)
+        call
+    }
+    let compared = match producer {
+        .NullablePhi | .NullableSelect => {
+            let choose = f.input(.Register(0), 1)
+            let nothing = f.literal(width, 0, f.one_origin(f.address + 8))
+            let origin = f.one_origin(f.address + 12)
+            if producer == .NullablePhi {
+                let yes = gutted.ir.BlockId { index: 1 }
+                let no = gutted.ir.BlockId { index: 2 }
+                let join = gutted.ir.BlockId { index: 3 }
+                let phi = f.push(.Phi, width, [value, nothing], 0, origin)
+                f.blocks.push(.{ end: .Branch { condition: choose, yes, no } })
+                f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: effects.clone(), end: .Jump(join) })
+                f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Jump(join) })
+                f.blocks.push(.{ before: [yes, no], phis: [phi], end: .Stop })
+                phi
+            } else {
+                f.push(.Select, width, [choose, value, nothing], 0, origin)
+            }
+        },
+        .Narrowed => f.push(.Truncate, width / 2, [value], 0, f.one_origin(f.address + 12)),
+        _ => value,
+    }
+    let zero = f.literal(f.width(compared), 0, f.one_origin(f.address + 16))
+    let operands = if reversed { [zero, compared] } else { [compared, zero] }
+    let check = f.push(op, 1, operands, 0, f.one_origin(f.address + 20))
+    if producer == .NullablePhi {
+        f.blocks[3].end = .Return { value: .Some(check) }
+    } else {
+        f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(check) } })
+    }
+    (move program, move f, check)
+}
+
+priv fn pointer_zero_expression(
+    tree: Tree, f: gutted.ir.Function, check: gutted.ir.ValueId,
+) -> ExpressionId fails { NotFound } {
+    let origin = f.values[check.index].origin
+    let index = tree.expressions.find_index({ entry => entry.origin == origin && entry.form is .Binary { .. } }) ?? fail NotFound {}
+    .{ index: index.to_u32() }
+}
+
+test "trusted pointer producers compare with NULL on either side of the original equality" {
+    for width in [4u8, 8] {
+        let abi = return_abi()
+        abi.word_size = width
+        for producer in [NullComparisonProducer.Formal, .Call, .OpaqueCall, .NullablePhi, .NullableSelect] {
+            for op in [gutted.ir.Op.Eq, .Ne] {
+                for reversed in [false, true] {
+                    let (program, f, check) = pointer_zero_fixture(width, producer, op, reversed)
+                    assert f.faults().is_empty()
+                    let original = f.clone()
+                    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f,
+                        false, false, InputLayout {}, false, .None, .{}, false, true)
+                    let shown = pointer_zero_expression(tree, source, check)?
+                    let .Binary { operator, left, right } = tree.expressions[shown.index].form else { fail NotFound {} }
+                    let expected: Operator = if op == .Eq { .Equal } else { .NotEqual }
+                    assert operator == expected && tree.type_of(shown) == BOOL
+                    let pointer = tree.type_of(left)
+                    assert pointer.is_pointer() && pointer.size() == width
+                    assert pointer.points_to_const == (producer != .OpaqueCall) && pointer.points_to_volatile == (producer != .OpaqueCall)
+                    assert tree.type_of(right) == CType.any_pointer(width)
+                    let .Cast(inner) = tree.expressions[right.index].form else { fail NotFound {} }
+                    assert tree.expressions[inner.index].form is .Number(0)
+                    assert source.first_address(tree.expressions[inner.index].origin) == .Some(source.address + 16)
+                    assert expression_source(tree, shown) == .Some(.{ value: check, role: .Operation })
+                    let rendered = tree.write_c(source)
+                    assert rendered.text.contains(if op == .Eq { " == NULL" } else { " != NULL" })
+
+                    for (bits, seed) in [(0u64, 0u64.wrapping_sub(source.address + 128)), (1, 0)] {
+                        let before = gutted.ir.World.new()
+                        before.seed = seed
+                        let after = before.clone()
+                        let answer = if (op == .Eq) == (bits == 0) { 1u64 } else { 0u64 }
+                        assert original.run([bits], mut before, 4) == .Returned(.Some(answer))
+                        assert source.run([bits], mut after, 4) == .Returned(.Some(answer))
+                        assert before.calls == after.calls
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "zero comparison recovery leaves ordering narrow integers and weak results as bit tests" {
+    for (producer, op) in [(NullComparisonProducer.Call, gutted.ir.Op.Less), (.Call, .SignedLess),
+        (.Narrowed, .Eq), (.Integer, .Ne), (.WeakCall, .Eq)] {
+        let (program, f, check) = pointer_zero_fixture(8, producer, op, true)
+        assert f.faults().is_empty()
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), return_abi(), false, [], move f)
+        let shown = pointer_zero_expression(tree, source, check)?
+        let .Binary { left, right, .. } = tree.expressions[shown.index].form else { fail NotFound {} }
+        assert !tree.type_of(left).is_pointer() && !tree.type_of(right).is_pointer()
+        let width = if producer == .Narrowed { 4u8 } else { 8u8 }
+        assert tree.type_of(left).size() == width && tree.type_of(right).size() == width
+        assert !tree.write_c(source).text.contains("NULL")
+    }
+}

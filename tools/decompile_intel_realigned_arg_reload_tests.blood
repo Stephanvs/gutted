@@ -1,0 +1,120 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum IntelRealignedReload { Private, PartialWrite, Alias, Preserved }
+
+priv fn intel_realigned_reload_bytes(case: IntelRealignedReload) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0x55, 0x48, 0x89, 0xe5,       // push rbp; mov rbp, rsp
+        0x48, 0x83, 0xe4, 0xc0,       // and rsp, -64
+        0x48, 0x83, 0xec, 32,         // sub rsp, 32
+        0x48, 0x8b, 0x45, 16,         // mov rax, [rbp+16] (seventh argument)
+        0x48, 0x89, 0x44, 0x24, 8,    // 0x1010: mov [rsp+8], rax
+        0x85, 0xff,                   // test edi, edi
+        0x74, 7,                      // jz 0x1020
+        0x48, 0x89, 0x74, 0x24, 8,    // 0x1019: mov [rsp+8], rsi
+        0xeb, 5,                      // jmp 0x1025
+    ]
+    match case {
+        .PartialWrite => code.append_copy([0x89, 0x54, 0x24, 12, 0x90]), // 0x1020: mov [rsp+12], edx; nop
+        .Alias => code.append_copy([0x48, 0x89, 0x55, 0xd8, 0x90]),       // mov [rbp-40], rdx; nop
+        _ => code.append_copy([0x90, 0x90, 0x90, 0x90, 0x90]),
+    }
+    code.append_copy([
+        0x48, 0x8b, 0x44, 0x24, 8,    // 0x1025: mov rax, [rsp+8]
+        0x8b, 0x4c, 0x24, 12,         // 0x102a: mov ecx, [rsp+12]
+        0x48, 0x31, 0xc8,             // xor rax, rcx
+        0x48, 0x89, 0xec, 0x5d, 0xc3, // mov rsp, rbp; pop rbp; ret
+    ])
+    move code
+}
+
+priv fn intel_realigned_reload_run(
+    f: gutted.ir.Function, case: IntelRealignedReload, sp: u64, arguments: [u64], expected_slot: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Stack(8) => arguments[6],
+        .Register(0x38) => arguments[0],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.store(sp + 8, 8, arguments[6])
+    world.trace_limit = 16
+    let upper = expected_slot >> 32
+    assert f.run(inputs, mut world, 12) == .Returned(.Some(expected_slot ^ upper)) && !world.trace_overflow
+    assert world.load(sp, 8) == 0x2000
+    let slot = ((sp - 8) & (std.u64.MAX ^ 63u64)) - 24
+    let trace: Vec<(gutted.ir.Op, u64, u8, u64, u64)> = []
+    if !promoted {
+        trace.push((.Store, slot, 8, arguments[6], 0x1010))
+        if arguments[0] != 0 { trace.push((.Store, slot, 8, arguments[1], 0x1019)) }
+        else if case is .PartialWrite { trace.push((.Store, slot + 4, 4, arguments[2] & 0xffff_ffff, 0x1020)) }
+        else if case is .Alias { trace.push((.Store, sp - 48, 8, arguments[2], 0x1020)) }
+        trace.push((.Load, slot, 8, expected_slot, 0x1025))
+        trace.push((.Load, slot + 4, 4, upper, 0x102a))
+    }
+    let sites: Vec<u64> = [0x1010, 0x1019, 0x1020, 0x1025, 0x102a]
+    let seen = 0u64
+    for event in world.trace {
+        if !sites.contains(event.instruction ?? 0) { continue }
+        assert seen < trace.len()
+        let (op, address, width, value, instruction) = trace[seen]
+        assert event.op == op && event.address == address && event.width == width
+        assert event.value.low == value && event.instruction == .Some(instruction)
+        seen += 1
+    }
+    assert seen == trace.len()
+}
+
+priv fn intel_realigned_reload_check(cases: [IntelRealignedReload]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/macos-x86_64/control_flow-O2", "")?
+    assert opened.convention.machine == .Some(.{ container: .MachO, bits: 64, number: 0x0100_0007, detail: 3 })
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word: gutted.model.Type = .Integer { signed: false, size: 8 }
+    for case in cases {
+        d.keep_unused_reads = case is .Preserved
+        let code = intel_realigned_reload_bytes(case)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+                result: word.clone(), parameters: [.{ name: "value$i", of: word.clone() } for i in 0u64..7],
+            } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        assert after.inputs.contains(.Stack(8)) == (case is .Private)
+        if case is .Preserved {
+            for at in [0x1025u64, 0x102a] {
+                assert after.values.any({ v => v.op == .Load && v.access == .PreserveRead &&
+                    after.first_address(v.source_origin()) == .Some(at) })
+            }
+        }
+        for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+            for branch in [0u64, 1] {
+                let arguments: Vec<u64> = [branch, 0x1122_3344_aabb_ccdd, 0x9988_7766_5544_3322, 0, 0, 0, 0xabcdef01_2345_6789, 0]
+                let slot = if branch != 0 { arguments[1] }
+                    else if case is .PartialWrite { (arguments[6] & 0xffff_ffff) | ((arguments[2] & 0xffff_ffff) << 32) }
+                    else if case is .Alias && (sp & 63) == 24 { arguments[2] }
+                    else { arguments[6] }
+                assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == (slot ^ (slot >> 32))
+                intel_realigned_reload_run(before, case, sp, arguments, slot, false)
+                intel_realigned_reload_run(after, case, sp, arguments, slot, case is .Private)
+            }
+        }
+    }
+}
+
+test "Intel macOS recovers full and narrow realigned parameter reloads after a branch" {
+    provide { std.sys.Host } { intel_realigned_reload_check([.Private])? }
+}
+
+test "Intel macOS keeps mixed-width realigned reloads with partial writes, aliases or preserved reads" {
+    provide { std.sys.Host } { intel_realigned_reload_check([.PartialWrite, .Alias, .Preserved])? }
+}

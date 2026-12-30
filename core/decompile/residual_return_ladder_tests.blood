@@ -1,0 +1,146 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum ResidualLadderFixture { Shared, SeparateOrigin, Observe }
+
+priv fn residual_return_ladder(kind: ResidualLadderFixture) -> (Tree, gutted.ir.Function, [gutted.ir.ValueId; 5]) {
+    let f = gutted.ir.Function.new(0x20)
+    let enabled = f.input(.Register(0), 1)
+    let gate = f.input(.Register(8), 8)
+    let pass = f.literal(4, 11, f.one_origin(0x22))
+    let load = f.push(.Load, 4, [gate], 0, f.one_origin(0x24))
+    f.preserve_reads()
+    let zero = f.push(.Constant, 4, [], 0, gutted.ir.NOWHERE)
+    let permitted = f.push(.Ne, 1, [load, zero], 0, f.one_origin(0x26))
+    let effects: Vec<gutted.ir.ValueId> = []
+    if kind == .Observe {
+        f.calls.push(.{ target: .Some(0x90), instruction: 0x28 })
+        effects.push(f.push(.Call, 0, [], 0, f.one_origin(0x28)))
+    }
+    let slot = f.calls.len()
+    f.calls.push(.{ target: .Some(0x80), instruction: 0x2c })
+    let poll = f.push(.Call, 1, [], slot, f.one_origin(0x2c))
+    effects.push(poll)
+    let fallback = f.literal(4, 29, f.one_origin(0x30))
+    let conditional_fallback = if kind == .SeparateOrigin { f.literal(4, 29, f.one_origin(0x34)) } else { fallback }
+    let choice = f.push(.Select, 4, [poll, conditional_fallback, pass], 0, f.one_origin(0x38))
+
+    let early = gutted.ir.BlockId { index: 1 }
+    let read = gutted.ir.BlockId { index: 2 }
+    let check = gutted.ir.BlockId { index: 3 }
+    let rest = gutted.ir.BlockId { index: 4 }
+    f.blocks.push(.{ end: .Branch { condition: enabled, yes: early, no: read } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], end: .Return { value: .Some(pass) } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [load], end: .Branch { condition: permitted, yes: check, no: rest } })
+    f.blocks.push(.{ before: [read], effects: move effects, end: .Return { value: .Some(choice) } })
+    f.blocks.push(.{ before: [read], end: .Return { value: .Some(fallback) } })
+    assert f.faults() == []
+    let blocks = f.blocks.clone()
+    let values = f.values.clone()
+
+    let program = gutted.model.Program.new([], [("debug", .Debug)])
+    let word = gutted.model.Type.Integer { size: 4, signed: true }
+    says(mut program, "debug", 0, [
+        .Prototype { at: at(0x20), prototype: .{ result: word.clone(), parameters: [
+            .{ name: "enabled", of: .Bool }, .{ name: "gate", of: .Pointer(move word) },
+        ] } },
+        .Name { at: at(0x80), name: .{ text: "poll_gate", role: .Function } },
+        .Prototype { at: at(0x80), prototype: .{ result: .Bool, parameters: [] } },
+        .Name { at: at(0x90), name: .{ text: "note_gate", role: .Function } },
+    ])
+    let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f,
+        false, false, InputLayout {}, false, .None, .{}, true, true)
+    assert source.blocks == blocks && source.values == values
+    (move tree, move source, [pass, permitted, poll, fallback, conditional_fallback])
+}
+
+priv fn check_residual_return_ladder(f: gutted.ir.Function, observe: bool = false) {
+    for (enabled, gate, poll, expected, calls_poll) in [
+        (1u64, 4u64, 1u64, 11u64, false), (0, 0, 0, 29, false), (0, 4, 0, 11, true), (0, 4, 1, 29, true),
+    ] {
+        let world = gutted.ir.World.new()
+        world.store(0x4000, 4, gate)
+        world.trace_limit = 2
+        let preceding: u64 = if observe { 1 } else { 0 }
+        world.seed = (poll ^ preceding).wrapping_sub(0x80)
+        assert f.run([enabled, 0x4000], mut world, 5) == .Returned(.Some(expected))
+        let calls: Vec<u64> = if !calls_poll { [] } else if observe { [0x90, 0x80] } else { [0x80] }
+        assert [call.target for call in world.calls] == calls
+        if calls_poll { assert world.calls[world.calls.len() - 1].answer == poll }
+        assert world.trace.len() == if enabled == 0 { 1 } else { 0 }
+        assert world.trace.all({ event => event.op == .Load && event.instruction == .Some(0x24) &&
+            event.address == 0x4000 && event.width == 4 && event.access == .PreserveRead && event.value.low == gate })
+    }
+}
+
+test "nested conditional returns fold into an ordered guard before their common fallthrough" {
+    let (tree, source, values) = residual_return_ladder(.Shared)
+    let render = source_fixture_view(move tree, move source, .{ always_brace: true }) ?? fail NotFound {}
+    let text = render.text()
+    assert text.text.contains("if (enabled || (*gate != 0 && !poll_gate())) {\n        return 11;\n    }\n    return 29;")
+    assert text.text.count("*gate !=") == 1 && text.text.count("poll_gate()") == 1
+    let load = source_find_token(text, "*", .Punctuation) ?? fail NotFound {}
+    let conjunction = source_find_token(text, "&&", .Punctuation) ?? fail NotFound {}
+    assert load.at == .Some(at(0x24)) && conjunction.at == .Some(at(0x38))
+    for (token, ink, instruction, value, role) in [
+        ("11", gutted.model.Ink.Number, 0x22u64, values[0], SourceRole.Read),
+        ("!=", .Punctuation, 0x26, values[1], .Operation),
+        ("poll_gate", .Name, 0x2c, values[2], .Call), ("29", .Number, 0x30, values[3], .Read),
+    ] {
+        let mark = source_find_token(text, token, ink) ?? fail NotFound {}
+        let selected = render.select(mark.from) ?? fail NotFound {}
+        assert mark.at == .Some(at(instruction)) && selected.source() == SourceValue { value, role }
+    }
+    check_residual_return_ladder(render.f)
+}
+
+test "nested conditional returns keep separate origins for equal fallthrough literals" {
+    let (tree, source, values) = residual_return_ladder(.SeparateOrigin)
+    let render = source_fixture_view(move tree, move source, .{ always_brace: true }) ?? fail NotFound {}
+    let text = render.text()
+    assert text.text.contains("if (*gate != 0) {\n        return poll_gate() ? 29 : 11;\n    }\n    return 29;")
+    let conditional = source_find_token(text, "29", .Number) ?? fail NotFound {}
+    let residual = source_find_token(text, "29", .Number, 1) ?? fail NotFound {}
+    let first = render.select(conditional.from) ?? fail NotFound {}
+    let second = render.select(residual.from) ?? fail NotFound {}
+    assert conditional.at == .Some(at(0x34)) && first.source() == SourceValue { value: values[4], role: .Read }
+    assert residual.at == .Some(at(0x30)) && second.source() == SourceValue { value: values[3], role: .Read }
+    check_residual_return_ladder(render.f)
+}
+
+test "nested conditional returns keep work between the gate and the last test" {
+    let (tree, source, _) = residual_return_ladder(.Observe)
+    let text = tree.write_c(source, .{ always_brace: true })
+    assert text.text.contains("if (*gate == 0) {\n        return 29;\n    }\n    note_gate();\n    return poll_gate() ? 29 : 11;")
+    let note = source_find_token(text, "note_gate", .Name) ?? fail NotFound {}
+    assert note.at == .Some(at(0x28))
+    check_residual_return_ladder(source, true)
+}
+
+test "the enclosing else keeps its arm after a nested return ladder folds" {
+    let word = CType.integer(4, true)
+    let tree = Tree { name: "choose", result: word }
+    let flags: Vec<ExpressionId> = []
+    for name in ["inside", "enabled", "gated", "accepted"] {
+        let variable = VariableId { index: tree.variables.len().to_u32() }
+        tree.variables.push(.{ name: name.clone(), of: BOOL })
+        tree.parameters.push(variable)
+        flags.push(tree.express(.Variable(variable), BOOL, gutted.ir.NOWHERE))
+    }
+    let early = tree.express(.Number(11), word, gutted.ir.NOWHERE)
+    let fallback = tree.express(.Number(29), word, gutted.ir.NOWHERE)
+    let outside = tree.express(.Number(43), word, gutted.ir.NOWHERE)
+    let selected = tree.express(.Choice { condition: flags[3], yes: early, no: fallback }, word, gutted.ir.NOWHERE)
+    let fast = tree.state(.Return(.Some(early)))
+    let check = tree.state(.Return(.Some(selected)))
+    let residual = tree.state(.Return(.Some(fallback)))
+    let alternate = tree.state(.Return(.Some(outside)))
+    let first = tree.state(.If { condition: flags[1], yes: [fast], no: [] })
+    let second = tree.state(.If { condition: flags[2], yes: [check], no: [] })
+    let wrapper = tree.state(.If { condition: flags[0], yes: [first, second, residual], no: [alternate] })
+    tree.body = recover_return_ladders(mut tree, [wrapper])
+    let f = gutted.ir.Function.new(0)
+    let text = tree.write_c(f)
+    assert text.text.contains("if (inside) {\n        if (enabled || (gated && accepted))\n            return 11;\n        return 29;\n    } else {\n        return 43;\n    }")
+}

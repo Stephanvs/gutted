@@ -78,6 +78,15 @@ priv fn list_code(
     arm: bool = false, capture_thumb_contexts: bool = false, call_type_abi: Option<Convention> = .None,
     proposal: Option<ProposedCallType> = .None, proven: Option<Set<u64>> = .None,
 ) -> Listing {
+    list_code_until({ => false }, mut lens, p, address, jumps, calls, mode, arm, capture_thumb_contexts,
+        call_type_abi, proposal, proven)
+}
+
+priv fn list_code_until(
+    interrupted: () -> bool, mut lens: gutted.model.Lens, p: gutted.processors.Processor, address: u64, jumps: Map<u64, Vec<u64>>, calls: Map<u64, u64>, mode: LiftMode,
+    arm: bool = false, capture_thumb_contexts: bool = false, call_type_abi: Option<Convention> = .None,
+    proposal: Option<ProposedCallType> = .None, proven: Option<Set<u64>> = .None,
+) -> Listing {
     let listing = Listing { mode, code: gutted.pcode.Code.new(), instructions: [], by_address: Map.new(), jumps: jumps.clone(), calls: calls.clone(), troubles: [] }
     if arm && (p.id != "ARM:LE:32:v8" || p.is_big_endian()) {
         refuse_arm_a32(mut listing, address)
@@ -107,6 +116,7 @@ priv fn list_code(
             return listing
         }
         if listing.by_address.contains(at) { continue }
+        if listing.instructions.len() % 64 == 0 && interrupted() { return listing }
         if listing.instructions.len() >= limit || !lens.step() {
             listing.troubles.push(Trouble { at, what: "the function is too large" })
             listing.mode_refused = thumb
@@ -431,15 +441,28 @@ priv fn lift(
     proposal: Option<ProposedCallType> = .None, force_call_type: Option<u64> = .None,
     stdcall_call: Option<WindowsI386StdcallCall> = .None,
 ) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
+    lift_until({ => false }, mut lens, p, convention, address, jumps, extra, mode, entry, mut troubles,
+        keep_unused_reads, keep_unused_divisions, calls, consumed, proposal, force_call_type, stdcall_call)
+}
+
+priv fn lift_until(
+    interrupted: () -> bool, mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
+    jumps: Map<u64, Vec<u64>>, extra: Map<u64, VariadicLayout>, mode: LiftMode, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
+    keep_unused_reads: bool, keep_unused_divisions: bool, calls: Map<u64, u64>, consumed: Map<u64, I386Word> = Map.new(),
+    proposal: Option<ProposedCallType> = .None, force_call_type: Option<u64> = .None,
+    stdcall_call: Option<WindowsI386StdcallCall> = .None,
+) -> Option<(gutted.ir.Function, Vec<gutted.ir.Function>)> {
     let call_type_abi: Option<Convention> = if mode is .Decompile(_) && supports_call_types(p, convention) {
         .Some(convention.clone())
     } else { .None }
-    let listing = list_code(mut lens, p, address, jumps, calls, mode, is_arm32_aapcs(convention), false, call_type_abi, proposal)
+    let listing = list_code_until(interrupted, mut lens, p, address, jumps, calls, mode, is_arm32_aapcs(convention), false, call_type_abi, proposal)
+    if interrupted() { return .None }
     if !listing.pending_stack_calls.is_empty() {
         let accepted = proven_stack_calls(mut lens, p, convention, address, move listing, extra, entry)
         // Re-decode with the accepted signatures and return behavior. Diagnostics
         // from speculative fall-through paths do not belong to the final lift.
-        listing = list_code(mut lens, p, address, jumps, calls, mode, false, false, call_type_abi, proposal, .Some(accepted))
+        listing = list_code_until(interrupted, mut lens, p, address, jumps, calls, mode, false, false, call_type_abi, proposal, .Some(accepted))
+        if interrupted() { return .None }
     }
     if listing.mode_refused {
         troubles.append_cloned(listing.troubles)
@@ -455,8 +478,14 @@ priv fn lift(
     let apple_layouts: Map<u64, VariadicLayout> = if check_apple_tail {
         verified_apple_variadic_layouts(mut lens, p, convention, address, listing, extra, entry)
     } else { Map.new() }
-    let (l, link, order, exits) = lift_registers(mut lens, p, convention, address, move listing,
-        if check_apple_tail { apple_layouts } else { extra }, entry, mut troubles, consumed, false, .None, stdcall_call)?
+    let check_win64_stack = win64_scalar_alias_layout(convention) && has_win64_variadic_stack_layout(extra)
+    let win64_layouts: Map<u64, VariadicLayout> = if check_win64_stack {
+        verified_win64_variadic_layouts(interrupted, mut lens, p, convention, address, listing, extra, entry)
+    } else { Map.new() }
+    if interrupted() { return .None }
+    let (l, link, order, exits) = lift_registers_until(interrupted, mut lens, p, convention, address, move listing,
+        if check_apple_tail { apple_layouts } else if check_win64_stack { win64_layouts } else { extra },
+        entry, mut troubles, consumed, false, .None, stdcall_call)?
     if move try_forced is .Some(retry) {
         let chosen: Option<u64> = if force_call_type.is_some() { force_call_type } else if i386_pointer && l.f.calls.len() == 1 &&
             l.f.calls[0].target.is_none() && !l.f.calls[0].is_jump { .Some(l.f.calls[0].instruction) } else { .None }
@@ -494,7 +523,8 @@ priv fn lift(
                     exits.all({ exit => arm32_result_word_extended(l.f, exit.block, bound.width, extension) })
             },
             .Some(.WideInteger) | .Some(.NarrowInteger) => !l.listing.thumb_mode && l.listing.arm_blx_calls.is_empty(),
-            .Some(.Pointer(_)) => l.listing.arm_blx_calls.is_empty(),
+            .Some(.PointerEntry) => !l.listing.thumb_mode && l.listing.arm_blx_calls.is_empty(),
+            .Some(.Pointer { .. }) => l.listing.arm_blx_calls.is_empty(),
             .None => false,
         }
         l.finish_indirect_exits(mut lens, p, register, exits, outside, incoming, arm32_entry)
@@ -546,6 +576,16 @@ priv fn lift(
 /// The same state lets a bounded inspection of a local callee check its final SP.
 priv fn lift_registers(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
+    move listing: Listing, extra: Map<u64, VariadicLayout>, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
+    consumed: Map<u64, I386Word> = Map.new(), speculative_unknown_calls: bool = false,
+    forced_pointer_call: Option<ForcedPointerCall> = .None, stdcall_call: Option<WindowsI386StdcallCall> = .None,
+) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
+    lift_registers_until({ => false }, mut lens, p, convention, address, move listing, extra, entry, mut troubles,
+        consumed, speculative_unknown_calls, forced_pointer_call, stdcall_call)
+}
+
+priv fn lift_registers_until(
+    interrupted: () -> bool, mut lens: gutted.model.Lens, p: gutted.processors.Processor, convention: Convention, address: u64,
     move listing: Listing, extra: Map<u64, VariadicLayout>, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
     consumed: Map<u64, I386Word> = Map.new(), speculative_unknown_calls: bool = false,
     forced_pointer_call: Option<ForcedPointerCall> = .None, stdcall_call: Option<WindowsI386StdcallCall> = .None,
@@ -637,7 +677,10 @@ priv fn lift_registers(
         .Some(reg.offset)
     } else { .None }
     let exits: Vec<IndirectExit> = []
-    for block in order { if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) } }
+    for block in order {
+        if block.index % 64 == 0 && interrupted() { return .None }
+        if block != gutted.ir.ENTRY { l.fill(mut lens, p, block, link.is_some(), mut exits) }
+    }
     close_places(mut l.places, mut l.f)
     record_sysv_al_counts(mut lens, mut l)
     if is_sysv64(convention) && !speculative_unknown_calls &&
@@ -1898,12 +1941,12 @@ priv fn Lifter.lift_x86_packed_saturation(
     true
 }
 
-/// The packed matcher emits one operation per byte or word after validating the decoder's full instruction.
-priv fn Lifter.lift_x86_vex_unsigned_lane(
+/// The packed matcher emits one operation per lane after validating the decoder's full instruction.
+priv fn Lifter.lift_x86_vex_arithmetic_lane(
     mut l: Lifter, block: gutted.ir.BlockId, name: str, inputs: [gutted.pcode.Varnode],
     output: gutted.pcode.Varnode, origin: gutted.ir.OriginId,
 ) -> bool {
-    let (lane, operation) = x86_vex_unsigned_operation(name) ?? return false
+    let (lane, operation) = x86_vex_lane_operation(name) ?? return false
     let size = lane.to_u32()
     let registers = l.convention.registers
     if inputs.len() != 3 || inputs[0].space != gutted.pcode.CONSTANT || inputs[0].size != 4 ||
@@ -1913,7 +1956,7 @@ priv fn Lifter.lift_x86_vex_unsigned_lane(
 
     let left = l.read(block, inputs[1], origin)
     let right = l.read(block, inputs[2], origin)
-    let value = x86_vex_unsigned_result(mut l.f, left, right, lane, operation, origin)
+    let value = x86_vex_lane_result(mut l.f, left, right, lane, operation, origin)
     l.write(block, output, value, origin)
     true
 }
@@ -2146,7 +2189,7 @@ priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gut
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
         l.lift_x86_packed_saturation(p, block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
-        l.lift_x86_vex_unsigned_lane(block, operation, inputs, output, origin) { return }
+        l.lift_x86_vex_arithmetic_lane(block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && op.output is .Some(output) &&
         l.lift_x86_signed_pack(p, block, operation, inputs, output, origin) { return }
     if p.id == "x86:LE:64:default" && op.opcode is .CallOther && (operation is "vpsadbw_avx" | "vpsadbw_avx2") &&
@@ -2542,7 +2585,10 @@ priv fn Lifter.call(
     let arm_bl = is_arm32_aapcs(l.convention) && (!l.listing.thumb_mode || l.listing.thumb_calls.contains(instruction))
     let apple_variadic_stack = l.convention.arm64 == .Some(.Darwin) && l.convention.native_arm64_spec && double_arguments != 0
     let windows_stack_probe = native_windows_arm64(l.convention) && !l.listing.pending_stack_calls.is_empty()
-    if (l.listing.pending_stack_calls.contains(instruction) || windows_stack_probe || l.convention.rv32 || arm_bl || apple_variadic_stack) &&
+    let win64_stack_probe = double_arguments != 0 && win64_scalar_alias_layout(l.convention) &&
+        l.extra.get_view(instruction) is .Some(layout) && win64_variadic_stack_layout(layout)
+    if (l.listing.pending_stack_calls.contains(instruction) || windows_stack_probe || l.convention.rv32 ||
+        arm_bl || apple_variadic_stack || win64_stack_probe) &&
         !is_last && !is_open && target.is_some() && !l.listing.calls.contains(instruction) {
         l.call_stacks.insert(l.f.calls.len(), stack)
     }

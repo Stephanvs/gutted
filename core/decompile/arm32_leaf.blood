@@ -32,6 +32,7 @@ priv fn arm32_call_limits(mut lens: gutted.model.Lens, p: gutted.processors.Proc
         let target = site.target ?? continue
         let bound = l.callees.get_view(target) ?? continue
         let prototype = bound.arm32_direct_prototype ?? continue
+        if prototype is .PointerEntry { continue }
         if site.is_jump || target == l.f.address { continue }
         let index = l.listing.by_address.lookup(site.instruction) ?? continue
         let decoded = l.listing.instructions[index]
@@ -194,10 +195,16 @@ priv fn arm32_word_extended(
 /// Check the physical r0 word before the typed return discards its upper bits.
 priv fn arm32_result_word_extended(
     f: gutted.ir.Function, exit: gutted.ir.BlockId, width: u8, extension: RegisterExtension,
+    allow_join: bool = false,
 ) -> bool {
     let payload = f.settled(f.blocks[exit.index].end.reads() ?? return false)
-    f.op(payload) == .Truncate && f.width(payload) == width &&
-        arm32_word_extended(f, f.arg(payload, 0), width, extension)
+    if f.op(payload) != .Truncate || f.width(payload) != width { return false }
+    let word = f.arg(payload, 0)
+    if allow_join {
+        let left = MOST_ADDRESS_PARTS
+        return arm32_register_word_extended(f, word, width, extension, mut left)
+    }
+    arm32_word_extended(f, word, width, extension)
 }
 
 /// Index both halves of each wide instruction. Synthetic tail blocks have no bytes.
@@ -242,8 +249,20 @@ priv fn arm32_call_value(of: gutted.model.Type, depth: u64 = 0) -> Option<Arm32C
     }
 }
 
+/// Restrict a conditional pointer choice to pointers to known data storage.
+priv fn arm32_choice_data_pointee(of: gutted.model.Type, depth: u64 = 0) -> bool {
+    if depth >= 64 { return false }
+    match of {
+        .Const { of: inner } | .Volatile { of: inner } => arm32_choice_data_pointee(inner, depth + 1),
+        .Void | .Bool | .Character { .. } | .Integer { .. } | .Float { .. } | .Pointer { .. } => true,
+        _ => false,
+    }
+}
+
 /// Mark the exact bound signature used by the lifter while its source is known.
-priv fn arm32_call_signature(known: gutted.model.Prototype, bound: BoundSignature) -> Option<Arm32CallPrototype> {
+priv fn arm32_call_signature(
+    known: gutted.model.Prototype, bound: BoundSignature, entry: bool = false,
+) -> Option<Arm32CallPrototype> {
     if known.variadic || known.parameters.len() > 16 || known.parameters.len() != bound.arguments.len() { return .None }
     let result = arm32_call_value(known.result)?
     if bound.variadic || bound.has_float_parameters || bound.floating_result ||
@@ -263,6 +282,8 @@ priv fn arm32_call_signature(known: gutted.model.Prototype, bound: BoundSignatur
         },
     }
     let pointers = 0u16
+    let compatible = 0u16
+    let data_pointer = known.result is .Pointer { to } && arm32_choice_data_pointee(to)
     let wide = false
     let narrow = false
     for i in 0..bound.arguments.len() {
@@ -275,7 +296,11 @@ priv fn arm32_call_signature(known: gutted.model.Prototype, bound: BoundSignatur
                 narrow = true
             },
             (.WideInteger, 8) => wide = true,
-            (.Pointer, 4) => pointers |= 1u16 << i.to_u16(),
+            (.Pointer, 4) => {
+                let bit = 1u16 << i.to_u16()
+                pointers |= bit
+                if data_pointer && known.parameters[i].of == known.result { compatible |= bit }
+            },
             _ => return .None,
         }
         if width >= 4 && bound.extensions.contains(i) { return .None }
@@ -294,14 +319,16 @@ priv fn arm32_call_signature(known: gutted.model.Prototype, bound: BoundSignatur
         .Integer | .Void if pointers == 0 =>
             // Narrow arguments always require extension checks, even with aligned pairs.
             .Some(if narrow { .NarrowInteger } else if wide { .WideInteger } else { .Integer }),
-        .Pointer if !wide && !narrow && pointers != 0 && bound.width == 4 => .Some(.Pointer(pointers)),
+        .Pointer if entry && known.parameters.is_empty() && bound.width == 4 && bound.result == 0x20 =>
+            .Some(.PointerEntry),
+        .Pointer if !wide && !narrow && pointers != 0 && bound.width == 4 => .Some(.Pointer { arguments: pointers, compatible }),
         _ => .None,
     }
 }
 
 priv fn arm32_private_leaf(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, target: u64, bound: BoundSignature, thumb: bool,
-    allow_thumb_it: bool,
+    same_mode_thumb: bool,
 ) -> Option<u64> {
     let prototype = bound.arm32_direct_prototype?
     let entry = if thumb { thumb_leaf_context(mut lens, p, target, true) }
@@ -326,10 +353,11 @@ priv fn arm32_private_leaf(
     let terminal = listing.code.ops[end]
     if !(terminal.opcode is .Return | .BranchIndirect) { return .None }
     let exchange = arm_exchange(p, listing.code, end)?
-    let pointer = prototype is .Pointer(_)
+    let pointer = prototype is .Pointer { .. }
     let guarded = listing.code.ops.any({ op => op.opcode == .BranchIf })
-    // A verified Thumb zero branch can join before a narrow result is extended.
-    if guarded && !(prototype is .Integer || thumb && bound.result_extension.is_some()) { return .None }
+    let separate_signed_returns = same_mode_thumb && guarded && bound.result_extension is .Some(.Sign)
+    let pointer_choice = !thumb && guarded && prototype is .Pointer { compatible, .. } && compatible != 0
+    if guarded && !(prototype is .Integer || thumb && bound.result_extension.is_some() || pointer_choice) { return .None }
     let literals: Map<u64, (u64, u8)> = Map.new()
     if !thumb && !guarded && prototype is .Integer {
         for item in listing.instructions {
@@ -341,14 +369,21 @@ priv fn arm32_private_leaf(
             }
         }
     }
+    let early_end = 0u32
     for i in 0..listing.code.ops.len().to_u32() {
+        if i < early_end { continue }
         let op = listing.code.ops[i]
+        if separate_signed_returns && i < exchange.first && op.opcode == .IntAnd &&
+            thumb_leaf_early_link_end(p, listing, i) is .Some(after) {
+            early_end = after
+            continue
+        }
         // The memory proof tracks local saves in instruction order.
         if guarded && (op.opcode is .Load | .Store) || pointer && op.opcode == .Store { return .None }
         if op.opcode == .BranchIf {
             // A decoded IT slot already proved its single skip-to-next branch.
             let valid = if thumb {
-                allow_thumb_it && listing.thumb_it_slots.contains(op.address.offset) ||
+                same_mode_thumb && listing.thumb_it_slots.contains(op.address.offset) ||
                     arm32_thumb_leaf_zero_branch(mut lens, p, listing, i)
             } else { arm32_leaf_guard(p, listing, i) }
             if !valid { return .None }
@@ -372,32 +407,42 @@ priv fn arm32_private_leaf(
     let issues: Vec<Trouble> = []
     let (leaf, link, order, exits) = lift_registers(mut lens, p, abi, target, move listing, Map.new(), .Some(bound.clone()), mut issues)?
     if !issues.is_empty() || !leaf.listing.troubles.is_empty() || !leaf.f.calls.is_empty() || leaf.f.values.len() > 8192 ||
-        leaf.f.blocks.len() > 1024 || !guarded && order.len() != 2 || exits.len() != 1 ||
+        leaf.f.blocks.len() > 1024 || !guarded && order.len() != 2 ||
+        exits.is_empty() || !separate_signed_returns && exits.len() != 1 ||
         order.any({ block => leaf.f.blocks[block.index].end is .Stop }) ||
-        !(leaf.f.blocks[exits[0].block.index].end is .Return { .. }) { return .None }
+        exits.any({ exit => !(leaf.f.blocks[exit.block.index].end is .Return { .. }) }) { return .None }
     if bound.result_high.is_some() {
         // Require the lifted result that makes both physical words live.
         let value = leaf.f.blocks[exits[0].block.index].end.reads()?
         if leaf.f.width(value) != 8 { return .None }
     }
+    let joined_thumb_result = same_mode_thumb && guarded
     if bound.result_extension is .Some(extension) &&
-        !arm32_result_word_extended(leaf.f, exits[0].block, bound.width, extension) { return .None }
-    let stack = read_place(mut leaf.places, mut leaf.f, exits[0].block, abi.registers.index,
-        abi.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE)
+        !exits.all({ exit => arm32_result_word_extended(leaf.f, exit.block, bound.width, extension, joined_thumb_result) }) { return .None }
+    let stacks: Vec<gutted.ir.ValueId> = []
+    for exit in exits {
+        stacks.push(read_place(mut leaf.places, mut leaf.f, exit.block, abi.registers.index,
+            abi.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE))
+    }
     close_places(mut leaf.places, mut leaf.f)
     let offsets = lift_stack_addresses(leaf.f, 4, true)
-    if offsets[stack.index] != .At(0) || !private_link_slot(leaf.f, offsets, [exits[0].target]) { return .None }
+    let roots = [exit.target for exit in exits]
+    if stacks.any({ stack => offsets[stack.index] != .At(0) }) || !private_link_slot(leaf.f, offsets, roots) { return .None }
     let register = link?
-    let roots = [exits[0].target]
     let (direct, loads) = incoming_links(leaf.f, register, roots, Set.new(), false, 4)
-    if !direct.contains(roots[0]) {
+    if !roots.all({ root => direct.contains(root) }) {
         let saved = reloaded_links(leaf.f, register, roots, loads, false, 4, Set.new(), [], true)
         let (restored, _) = incoming_links(leaf.f, register, roots, saved, false, 4)
-        if !restored.contains(roots[0]) { return .None }
+        if !roots.all({ root => restored.contains(root) }) { return .None }
     }
     let literal_reads = arm_a32_leaf_literal_reads(leaf.f, order, literals)
-    if !word_leaf_effects(leaf.f, order, abi, bound, offsets, register, leaf.places, exits[0].block, literal_reads) { return .None }
-    if prototype is .Pointer(pointers) && !arm32_leaf_pointer_result(leaf.f, bound, offsets, exits[0].block, pointers) { return .None }
+    for exit in exits {
+        if !word_leaf_effects(leaf.f, order, abi, bound, offsets, register, leaf.places, exit.block, literal_reads) { return .None }
+    }
+    if prototype is .Pointer { arguments, compatible } {
+        let mask = if pointer_choice { compatible } else { arguments }
+        if !arm32_leaf_pointer_result(leaf.f, bound, offsets, exits[0].block, mask, pointer_choice) { return .None }
+    }
     .Some(next)
 }
 
@@ -523,31 +568,39 @@ priv fn arm32_predicated_leaf_register(v: gutted.pcode.Varnode) -> bool {
     end <= 0x30 || v.offset >= 0x50 && end <= 0x54 || v.offset >= 0x60
 }
 
-/// Follow a returned pointer back to a declared argument through constant
-/// adjustments. The effect proof already restricts loads to declared bytes.
+/// Follow every returned pointer to a declared argument through constant adjustments.
+/// A predicated leaf must actually join alternative pointer values.
 priv fn arm32_leaf_pointer_result(
     f: gutted.ir.Function, bound: BoundSignature, offsets: [StackAddress], exit: gutted.ir.BlockId, pointers: u16,
+    require_join: bool,
 ) -> bool {
     let .Return { value: .Some(returned) } = f.blocks[exit.index].end else { return false }
-    let value = returned
+    let pending: Vec<gutted.ir.ValueId> = [returned]
+    let joined = false
     for _ in 0..f.values.len() {
-        value = f.settled(value)
+        let value = f.settled(pending.try_pop() ?? return !require_join || joined)
         if f.width(value) != 4 { return false }
-        if stack_adjustment(f, value, true) is .Some((base, _)) { value = base; continue }
+        if stack_adjustment(f, value, true) is .Some((base, _)) { pending.push(base); continue }
+        if require_join && f.op(value) == .Phi {
+            let arms = f.args(value)
+            if arms.len() != 2 { return false }
+            joined = joined || f.settled(arms[0]) != f.settled(arms[1])
+            for arm in arms { pending.push(arm) }
+            continue
+        }
         let place: gutted.ir.Input = match f.op(value) {
             .Input => f.inputs[f.values[value.index].number],
-            .Load => {
+            .Load if !require_join => {
                 let .At(offset) = offsets[f.arg(value, 0).index] else { return false }
                 .Stack(offset)
             },
             _ => return false,
         }
         for i in 0..bound.arguments.len() {
-            if pointers & (1u16 << i.to_u16()) != 0 && bound.arguments[i].0 == place { return true }
-        }
-        return false
+            if pointers & (1u16 << i.to_u16()) != 0 && bound.arguments[i].0 == place { break }
+        } else { return false }
     }
-    false
+    pending.is_empty() && (!require_join || joined)
 }
 
 /// Admit only core integer operations and the exact terminal exchange.

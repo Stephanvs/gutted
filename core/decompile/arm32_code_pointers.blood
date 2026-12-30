@@ -28,3 +28,128 @@ pub fn arm32_thumb_code_address(
         instruction.length().to_u64() != width || lens.was_limited() { return .None }
     .Some(at)
 }
+
+/// Attach names to checked Thumb function-pointer uses in the source tree.
+priv fn recover_arm32_thumb_return(mut lens: gutted.model.Lens, p: gutted.processors.Processor, f: gutted.ir.Function, mut tree: Tree) {
+    if p.id != "ARM:LE:32:v8" { return }
+    arm32_thumb_return_label(mut lens, p, f, mut tree)
+    if f.calls.is_empty() || f.calls.len() > 64 || f.values.len() > 8192 || f.blocks.len() > 1024 || !lens.begin_best_effort(16_384, 4_096) { return }
+    arm32_thumb_argument_labels(mut lens, p, f, mut tree)
+    let _ = lens.end_best_effort()
+}
+
+priv fn arm32_thumb_return_label(mut lens: gutted.model.Lens, p: gutted.processors.Processor, f: gutted.ir.Function, mut tree: Tree) {
+    if tree.result != CType.any_pointer(4) || tree.body.len() != 1 { return }
+    let statement = tree.body[0]
+    let .Return(.Some(value)) = tree.statements[statement.index] else { return }
+    let (literal, encoded) = arm32_thumb_pointer_literal(tree, value) ?? return
+    let origin = tree.expressions[literal.index].origin
+    if !f.blocks.any({ block =>
+        let .Return { value: .Some(id) } = block.end else { return false }
+        arm32_thumb_pointer_value(f, id, encoded, origin)
+    }) { return }
+    let (getter, strength) = lens.prototype_declaration_at(gutted.model.Address.new(f.address)) ?? return
+    if !authoritative_declaration(strength) { return }
+    let .Pointer(.Function(signature)) = getter.result else { return }
+    let pointer = arm32_thumb_pointer_label(mut lens, p, signature, literal, encoded, Set.new(), mut tree) ?? return
+    tree.statements[statement.index] = .Return(.Some(pointer))
+}
+
+/// Match one ordinary A32 direct call and its exact IR argument at the same position.
+priv fn arm32_thumb_argument_labels(mut lens: gutted.model.Lens, p: gutted.processors.Processor, f: gutted.ir.Function, mut tree: Tree) {
+    if arm_a32_context(mut lens, p, f.address, true).is_none() { return }
+    let syntax = live_syntax(tree) ?? return
+    let occupied: Set<str> = Set.new()
+    for id in syntax.expressions {
+        if tree.expressions[id.index].form is .Call { name, .. } { let _ = occupied.insert(name.clone()) }
+    }
+
+    let calls: Map<u64, Option<gutted.ir.ValueId>> = Map.new()
+    let (values, _) = f.live_values(f.order())
+    for effect in values {
+        let v = f.values[effect.index]
+        if v.op != .Call { continue }
+        let site = f.calls[v.number]
+        let one: Option<gutted.ir.ValueId> = if calls.contains(site.instruction) { .None } else { .Some(effect) }
+        calls.insert(site.instruction, one)
+    }
+    for id in syntax.expressions {
+        if !lens.step() { break }
+        let .Call { name, at: .Some(target), arguments } = tree.expressions[id.index].form else { continue }
+        if syntax.references[id.index] != 1 || tree.call_types.contains(id.index) { continue }
+        let origin = tree.expressions[id.index].origin
+        let instruction = f.first_address(origin) ?? continue
+        let .Some(.Some(effect)) = calls.lookup(instruction) else { continue }
+        let call = f.values[effect.index]
+        let site = f.calls[call.number]
+        if call.origin != origin || site.target != .Some(target) || site.is_jump || site.overridden ||
+            site.forced_parameter.is_some() { continue }
+        let (known, strength) = lens.prototype_declaration_at(gutted.model.Address.new(target)) ?? continue
+        if !authoritative_declaration(strength) || known.variadic || !known.convention.is_empty() ||
+            known.parameters.len() != arguments.len() || known.parameters.len() > MOST_PARAMETERS ||
+            f.args(effect).len() != arguments.len() ||
+            !known.parameters.any({ parameter => parameter.of is .Pointer(.Function(_)) }) { continue }
+        let bytes: [u8; 4] = [0; 4]
+        if arm_a32_context(mut lens, p, instruction, false).is_none() || !immutable_leaf_code(mut lens, instruction, 4) ||
+            lens.read(gutted.model.Address.new(instruction), mut bytes) != 4 ||
+            arm_a32_bl_target(instruction, arm_a32_word(bytes)) != .Some(target) { continue }
+
+        let spelling = name.clone()
+        let rewritten = arguments[..].to_vec()
+        for i in 0..rewritten.len() {
+            let .Pointer(.Function(signature)) = known.parameters[i].of else { continue }
+            let (literal, encoded) = arm32_thumb_pointer_literal(tree, rewritten[i]) ?? continue
+            if !arm32_thumb_pointer_value(f, f.arg(effect, i.to_u32()), encoded, tree.expressions[literal.index].origin) { continue }
+            if arm32_thumb_pointer_label(mut lens, p, signature, literal, encoded, occupied, mut tree) is .Some(pointer) {
+                rewritten[i] = pointer
+            }
+        }
+        tree.expressions[id.index].form = .Call { name: move spelling, at: .Some(target), arguments: move rewritten }
+    }
+}
+
+priv fn arm32_thumb_pointer_literal(tree: Tree, value: ExpressionId) -> Option<(ExpressionId, u64)> {
+    let literal = if tree.expressions[value.index].form is .Cast(inner) && tree.type_of(value) == CType.any_pointer(4) { inner } else { value }
+    let .Number(encoded) = tree.expressions[literal.index].form else { return .None }
+    let of = tree.type_of(literal)
+    if of.size() != 4 || of.stars != 0 || !(of.base is .Integer { .. }) { return .None }
+    .Some((literal, encoded))
+}
+
+priv fn arm32_thumb_pointer_value(f: gutted.ir.Function, input: gutted.ir.ValueId, encoded: u64, origin: gutted.ir.OriginId) -> bool {
+    let value = f.settled(input)
+    f.width(value) == 4 && f.constant(value) == .Some(encoded) && f.values[value.index].origin == origin
+}
+
+priv fn arm32_thumb_pointer_label(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, signature: gutted.model.Prototype,
+    literal: ExpressionId, encoded: u64, occupied: Set<str>, mut tree: Tree,
+) -> Option<ExpressionId> {
+    let target = arm32_thumb_code_address(mut lens, p, encoded)?
+    let (known, target_strength) = lens.prototype_declaration_at(target)?
+    if !authoritative_declaration(target_strength) || known.convention != signature.convention ||
+        known.result != signature.result || known.variadic != signature.variadic ||
+        known.parameters.len() != signature.parameters.len() || known.parameters.len() > MOST_PARAMETERS { return .None }
+    for i in 0..known.parameters.len() { if known.parameters[i].of != signature.parameters[i].of { return .None } }
+    let (name, name_strength) = lens.name_declaration_at(target)?
+    if !authoritative_declaration(name_strength) || !(name.role is .Label | .Function | .Export) ||
+        !gutted.types.source_identifier(name.text) || reserved(name.text) || name.text == tree.name ||
+        occupied.contains(name.text) || tree.enum_symbols.any({ symbol => symbol.name == name.text }) || lens.was_limited() { return .None }
+
+    let function = CType { base: .Void }
+    let about = gutted.model.Slot.Function(target)
+    let variable: VariableId = if tree.variables.find_index({ variable => variable.name == name.text }) is .Some(index) {
+        if tree.variables[index].about != .Some(about) { return .None }
+        .{ index: index.to_u32() }
+    } else {
+        let index = tree.variables.len().to_u32()
+        tree.variables.push(.{ name: name.text.clone(), of: function, about: .Some(about) })
+        .{ index }
+    }
+    let origin = tree.expressions[literal.index].origin
+    let label = tree.express(.Variable(variable), function, origin)
+    if tree.source_tracking is .Some(tracking) && tracking.remaining > 0 && expression_source(tree, literal) is .Some(source) {
+        record_source(mut tree, label, source)
+    }
+    .Some(tree.express(.AddressOf(label), CType.any_pointer(4), origin))
+}

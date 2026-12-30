@@ -1,0 +1,136 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum X64RealignedFields { Complete, Late, Alias, Preserved }
+
+priv fn x64_realigned_fields_bytes(case: X64RealignedFields) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0x55, 0x48, 0x89, 0xe5,        // push rbp; mov rbp, rsp
+        0x48, 0x83, 0xe4, 0xc0,         // and rsp, -64
+        0x48, 0x83, 0xec, 32,           // sub rsp, 32
+        0x66, 0x89, 0x4c, 0x24, 8,     // 0x100c: mov [rsp+8], cx
+        0x66, 0x89, 0x54, 0x24, 10,    // 0x1011: mov [rsp+10], dx
+        0x85, 0xff,                     // test edi, edi
+        0x74, 6,                        // jz 0x1020
+        0x89, 0x74, 0x24, 12,          // 0x101a: mov [rsp+12], esi
+        0xeb, 8,                        // jmp 0x1028
+    ]
+    if case is .Late { code.append_copy([0x90, 0x90, 0x90, 0x90]) }
+    else { code.append_copy([0x89, 0x54, 0x24, 12]) } // 0x1020: mov [rsp+12], edx
+    if case is .Alias { code.append_copy([0x89, 0x4d, 0xdc, 0x90]) } // 0x1024: mov [rbp-36], ecx; nop
+    else { code.append_copy([0x90, 0x90, 0x90, 0x90]) }
+    code.append_copy([0x48, 0x8b, 0x44, 0x24, 8]) // 0x1028: mov rax, [rsp+8]
+    if case is .Late { code.append_copy([0x89, 0x54, 0x24, 12]) } // 0x102d: mov [rsp+12], edx
+    code.append_copy([0x48, 0x89, 0xec, 0x5d, 0xc3]) // mov rsp, rbp; pop rbp; ret
+    move code
+}
+
+priv fn x64_realigned_fields_machine(
+    p: gutted.processors.Processor, code: [u8], sp: u64, slot: u64, branch: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let ram = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let rbp = p.register_named("RBP") ?? fail NotFound {}
+    let rax = p.register_named("RAX") ?? fail NotFound {}
+    e.state.write(.{ space: ram, offset: 0x1000, size: code.len().to_u32() }, code)?
+    e.state.set(.{ space: ram, offset: sp, size: 8 }, 0x2000)?
+    e.state.set(.{ space: ram, offset: slot, size: 8 }, SYSV_FRAMELESS_SEED)?
+    e.state.set(rsp, sp)?
+    e.state.set(rbp, 0x8765_4321)?
+    for (name, value) in [("RDI", branch), ("RSI", SYSV_FRAMELESS_VALUE), ("RDX", SYSV_FRAMELESS_ALIAS), ("RCX", SYSV_FRAMELESS_POINTER)] {
+        let reg = p.register_named(name) ?? fail NotFound {}
+        e.state.set(reg, value)?
+    }
+    e.jump(p, 0x1000)
+    e.finish_at(0x2000)
+    assert e.run(p, 64) == .Finished && e.state.get(rsp) == .Some(sp + 8) && e.state.get(rbp) == .Some(0x8765_4321)
+    e.state.get(rax) ?? fail NotFound {}
+}
+
+priv fn x64_realigned_fields_ir(
+    f: gutted.ir.Function, case: X64RealignedFields, sp: u64, slot: u64, branch: u64, expected: u64, promoted: bool,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Register(0x38) => branch,
+        .Register(0x30) => SYSV_FRAMELESS_VALUE,
+        .Register(0x10) => SYSV_FRAMELESS_ALIAS,
+        .Register(0x08) => SYSV_FRAMELESS_POINTER,
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.store(slot, 8, SYSV_FRAMELESS_SEED)
+    world.trace_limit = 16
+    assert f.run(inputs, mut world, 12) == .Returned(.Some(expected)) && !world.trace_overflow
+    assert world.load(sp, 8) == 0x2000
+
+    let trace: Vec<(gutted.ir.Op, u64, u8, u64, u64)> = []
+    if !promoted {
+        trace.push((.Store, slot, 2u8, SYSV_FRAMELESS_POINTER & 0xffff, 0x100cu64))
+        trace.push((.Store, slot + 2, 2u8, SYSV_FRAMELESS_ALIAS & 0xffff, 0x1011u64))
+        if branch != 0 { trace.push((.Store, slot + 4, 4u8, SYSV_FRAMELESS_VALUE & 0xffff_ffff, 0x101au64)) }
+        else {
+            if !(case is .Late) { trace.push((.Store, slot + 4, 4u8, SYSV_FRAMELESS_ALIAS & 0xffff_ffff, 0x1020u64)) }
+            if case is .Alias { trace.push((.Store, sp - 44, 4u8, SYSV_FRAMELESS_POINTER, 0x1024u64)) }
+        }
+        trace.push((.Load, slot, 8u8, expected, 0x1028u64))
+        if case is .Late { trace.push((.Store, slot + 4, 4u8, SYSV_FRAMELESS_ALIAS & 0xffff_ffff, 0x102du64)) }
+    }
+    let sites: Vec<u64> = [0x100c, 0x1011, 0x101a, 0x1020, 0x1024, 0x1028, 0x102d]
+    let seen = 0u64
+    for event in world.trace {
+        if !sites.contains(event.instruction ?? 0) { continue }
+        assert seen < trace.len()
+        let (op, address, width, value, instruction) = trace[seen]
+        assert event.op == op && event.address == address && event.width == width
+        assert event.value.low == value && event.instruction == .Some(instruction)
+        if case is .Preserved && instruction == 0x1028 { assert event.access == .PreserveRead }
+        seen += 1
+    }
+    assert seen == trace.len()
+}
+
+priv fn x64_realigned_fields_check(cases: [X64RealignedFields]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word: gutted.model.Type = .Integer { signed: false, size: 8 }
+    for case in cases {
+        d.keep_unused_reads = case is .Preserved
+        let code = x64_realigned_fields_bytes(case)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{
+                result: word.clone(), parameters: [.{ name: "value$i", of: word.clone() } for i in 0u64..4],
+            } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Stack) ?? fail NotFound {}
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty()
+        assert !after.inputs.any({ input => input is .Stack(_) })
+        for sp in [0x5000_0008u64, 0x5000_0018, 0x5000_0028, 0x5000_0038] {
+            let slot = ((sp - 8) & (std.u64.MAX ^ 63u64)) - 24
+            for branch in [0u64, 1] {
+                let high = if branch != 0 { SYSV_FRAMELESS_VALUE & 0xffff_ffff }
+                    else if case is .Late { SYSV_FRAMELESS_SEED >> 32 }
+                    else if case is .Alias && (sp & 63) == 24 { SYSV_FRAMELESS_POINTER }
+                    else { SYSV_FRAMELESS_ALIAS & 0xffff_ffff }
+                let expected = (high << 32) | ((SYSV_FRAMELESS_ALIAS & 0xffff) << 16) | (SYSV_FRAMELESS_POINTER & 0xffff)
+                assert x64_realigned_fields_machine(opened.processor, code, sp, slot, branch)? == expected
+                x64_realigned_fields_ir(before, case, sp, slot, branch, expected, false)
+                x64_realigned_fields_ir(after, case, sp, slot, branch, expected, case is .Complete)
+            }
+        }
+    }
+}
+
+test "System V x64 assembles a realigned word from adjacent initialized fields" {
+    provide { std.sys.Host } { x64_realigned_fields_check([.Complete])? }
+}
+
+test "System V x64 retains realigned field reloads across late stores, aliases and preserved reads" {
+    provide { std.sys.Host } { x64_realigned_fields_check([.Late, .Alias, .Preserved])? }
+}

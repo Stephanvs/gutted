@@ -1,0 +1,170 @@
+namespace gutted.decompile
+
+priv const SYSV_STACK_MOVE_ENTRY: u64 = 0x1000
+priv const SYSV_STACK_MOVE_TARGET: u64 = 0x1040
+priv const SYSV_STACK_MOVE_SP: u64 = 0x8008
+priv const SYSV_STACK_MOVE_EXIT: u64 = 0x3000
+priv const SYSV_STACK_MOVE_REGS: [str; 7] = ["RDI", "XMM0_Qa", "RSI", "RDX", "RCX", "R8", "R9"]
+priv const SYSV_STACK_MOVE_BITS: [u64; 7] = [0x7654_3210_0000_f123, 0x8000_0000_0000_0000, 0xdead_beef_ffff_ff82,
+    0x1357_2468_1122_3344, 17, 29, 41]
+priv const SYSV_STACK_MOVE_SPILL: u64 = 0xca5e_abcd_8123_4567
+
+@derive(Copy)
+priv enum SysvStackMoveCase { Full, ZeroExtending, Aliased }
+
+priv fn sysv_stack_move_prototype(aliased: bool) -> gutted.model.Prototype {
+    let word = gutted.model.Type.Integer { signed: false, size: 4 }
+    .{ result: word.clone(), parameters: [
+        .{ name: "mode", of: .Integer { signed: true, size: 1 } }, .{ name: "scale", of: .Float(8) },
+        .{ name: "count", of: .Integer { signed: false, size: 2 } },
+        .{ name: "first", of: if aliased { .Pointer(.Void) } else { word.clone() } },
+        .{ name: "second", of: word.clone() }, .{ name: "third", of: word.clone() }, .{ name: "fourth", of: word.clone() },
+        .{ name: "spilled", of: .Integer { signed: true, size: 4 } },
+    ] }
+}
+
+priv fn sysv_stack_move_program(which: SysvStackMoveCase) -> gutted.model.Program {
+    let code: Vec<u8> = []
+    // mov rax,rdi; mov rdi,rsi; mov rsi,rax. The 32-bit variant clears the high words.
+    for modrm in [0xf8u8, 0xf7, 0xc6] {
+        if !(which is .ZeroExtending) { code.push(0x48) }
+        code.append_copy([0x89u8, modrm])
+    }
+    if which is .Aliased { code.append_copy([0x48u8, 0x8d, 0x54, 0x24, 8]) } // lea rdx,[rsp+8]
+    let displacement = SYSV_STACK_MOVE_TARGET - SYSV_STACK_MOVE_ENTRY - code.len() - 5
+    code.push(0xe9)
+    for i in 0u32..4 { code.push((displacement >> (8 * i)).to_u8()) }
+    while code.len() < SYSV_STACK_MOVE_TARGET - SYSV_STACK_MOVE_ENTRY { code.push(0x90) }
+    code.append_copy([
+        0x40, 0x0f, 0xbe, 0xc7, // movsx eax,dil
+        0x0f, 0xb7, 0xce,       // movzx ecx,si
+        0x31, 0xc8,             // xor eax,ecx
+    ])
+    if which is .Aliased { code.append_copy([0x33u8, 0x02]) } // xor eax,[rdx]
+    else { code.append_copy([0x33u8, 0x44, 0x24, 8]) } // xor eax,[rsp+8]
+    code.push(0xc3)
+    let size = code.len()
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    let entry = at(SYSV_STACK_MOVE_ENTRY)
+    let target = at(SYSV_STACK_MOVE_TARGET)
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry), .Function(target),
+        .Name { at: target, name: .{ text: "stack_worker", role: .Function } },
+        .Prototype { at: target, prototype: sysv_stack_move_prototype(which is .Aliased) },
+    ])
+    move program
+}
+
+priv fn sysv_stack_move_machine(p: gutted.processors.Processor, code: [u8], which: SysvStackMoveCase) -> Vec<u64>
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let lanes = [p.register_named(name) ?? fail NotFound {} for name in SYSV_STACK_MOVE_REGS]
+    let saved = gutted.pcode.Varnode { space, offset: SYSV_STACK_MOVE_SP, size: 8 }
+    let spilled = gutted.pcode.Varnode { space, offset: SYSV_STACK_MOVE_SP + 8, size: 8 }
+    machine.state.write(.{ space, offset: SYSV_STACK_MOVE_ENTRY, size: code.len().to_u32() }, code)?
+    machine.state.set(rsp, SYSV_STACK_MOVE_SP)?
+    machine.state.set(saved, SYSV_STACK_MOVE_EXIT)?
+    machine.state.set(spilled, SYSV_STACK_MOVE_SPILL)?
+    for i in 0..lanes.len() { machine.state.set(lanes[i], SYSV_STACK_MOVE_BITS[i])? }
+    machine.jump(p, SYSV_STACK_MOVE_ENTRY)
+    machine.finish_at(SYSV_STACK_MOVE_TARGET)
+    assert machine.run(p, 32) == .Finished && machine.state.get(rsp) == .Some(SYSV_STACK_MOVE_SP)
+    let full_mask = if which is .ZeroExtending { 0xffff_ffffu64 } else { std.u64.MAX }
+    assert machine.state.get(lanes[0]) == .Some(SYSV_STACK_MOVE_BITS[2] & full_mask)
+    assert machine.state.get(lanes[2]) == .Some(SYSV_STACK_MOVE_BITS[0] & full_mask)
+    let widths = sysv_stack_move_widths(which is .Aliased)
+    let args: Vec<u64> = []
+    for i in 0..lanes.len() {
+        let value = machine.state.get(lanes[i]) ?? fail NotFound {}
+        args.push(value & gutted.ir.mask_of(widths[i]))
+    }
+    args.push((machine.state.get(spilled) ?? fail NotFound {}) & 0xffff_ffff)
+    machine.finish_at(SYSV_STACK_MOVE_EXIT)
+    assert machine.run(p, 32) == .Finished && machine.state.get(rsp) == .Some(SYSV_STACK_MOVE_SP + 8)
+    assert machine.state.get(saved) == .Some(SYSV_STACK_MOVE_EXIT) && machine.state.get(spilled) == .Some(SYSV_STACK_MOVE_SPILL)
+    let result = machine.state.get(p.register_named("RAX") ?? fail NotFound {}) ?? fail NotFound {}
+    assert result == (0xffff_ff82u64 ^ 0xf123 ^ (SYSV_STACK_MOVE_SPILL & 0xffff_ffff))
+    move args
+}
+
+priv fn sysv_stack_move_widths(aliased: bool) -> Vec<u8> {
+    [1, 8, 2, if aliased { 8 } else { 4 }, 4, 4, 4, 4]
+}
+
+priv fn sysv_stack_move_ir(f: gutted.ir.Function, places: [gutted.ir.Input], expected: [u64], aliased: bool, raw: bool)
+    fails { NotFound } {
+    assert f.faults().is_empty() && f.calls.len() == 1 && f.calls[0].is_jump && f.calls[0].target == .Some(SYSV_STACK_MOVE_TARGET)
+    let call = mixed_call_effect(f, f.calls[0].instruction)?
+    let widths = sysv_stack_move_widths(aliased)
+    assert [f.width(arg) for arg in f.args(call)] == widths
+    let inputs = [match input {
+        .StackPointer => SYSV_STACK_MOVE_SP,
+        .Stack(8) => SYSV_STACK_MOVE_SPILL,
+        _ => if places.find_index({ place => place == input }) is .Some(i) { SYSV_STACK_MOVE_BITS[i] } else { 0u64 },
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(SYSV_STACK_MOVE_SP, 8, SYSV_STACK_MOVE_EXIT)
+    world.store(SYSV_STACK_MOVE_SP + 8, 8, SYSV_STACK_MOVE_SPILL)
+    world.counted.insert(SYSV_STACK_MOVE_TARGET, widths)
+    world.trace_limit = 16
+    let result = f.run(inputs, mut world, 100)
+    assert world.calls.len() == 1 && world.calls[0].arguments == expected.to_vec()
+    assert result == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+    assert world.load(SYSV_STACK_MOVE_SP, 8) == SYSV_STACK_MOVE_EXIT && world.load(SYSV_STACK_MOVE_SP + 8, 8) == SYSV_STACK_MOVE_SPILL
+    assert !world.trace_overflow
+    if raw || aliased {
+        assert world.trace.any({ event => event.op == .Load && event.address == SYSV_STACK_MOVE_SP + 8 && event.width == 4 })
+    }
+}
+
+test "System V mixed sibling jump recovers narrow register swaps with a forwarded stack slot" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let places: Vec<gutted.ir.Input> = [.Register((p.register_named(name) ?? fail NotFound {}).offset) for name in SYSV_STACK_MOVE_REGS]
+        let program = sysv_stack_move_program(.Full)
+        let expected = sysv_stack_move_machine(p, program.file, .Full)?
+        assert expected == [0x82, SYSV_STACK_MOVE_BITS[1], 0xf123, 0x1122_3344, 17, 29, 41, 0x8123_4567]
+        for stage in [IrStage.Lift, .Optimized] {
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), SYSV_STACK_MOVE_ENTRY, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty()
+            sysv_stack_move_ir(f, places, expected, false, stage == .Lift)?
+            if stage == .Optimized {
+                let layout = sysv_exact_tail_mixed_inputs(mut gutted.model.Lens.new(program), f, d.convention) ?? fail NotFound {}
+                assert layout.places.len() == 8 && layout.places[..7].to_vec() == places && layout.places[7] == .Stack(8)
+            }
+        }
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), SYSV_STACK_MOVE_ENTRY)
+        assert source.troubles.is_empty() && source.text.text.contains("return stack_worker(")
+        let signature = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        let known = sysv_stack_move_prototype(false)
+        let formals = [item.of.clone() for item in known.parameters]
+        formals[0] = known.parameters[2].of.clone()
+        formals[2] = known.parameters[0].of.clone()
+        assert signature.result == known.result && [item.of.clone() for item in signature.parameters] == formals
+    }
+}
+
+test "System V narrow sibling swaps with spilled arguments refuse partial moves and stack aliases" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let places: Vec<gutted.ir.Input> = [.Register((p.register_named(name) ?? fail NotFound {}).offset) for name in SYSV_STACK_MOVE_REGS]
+        for which in [SysvStackMoveCase.ZeroExtending, .Aliased] {
+            let aliased = which is .Aliased
+            let program = sysv_stack_move_program(which)
+            let expected = sysv_stack_move_machine(p, program.file, which)?
+            for stage in [IrStage.Lift, .Optimized] {
+                let issues: Vec<Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), SYSV_STACK_MOVE_ENTRY, mut issues, stage) ?? fail NotFound {}
+                assert issues.is_empty()
+                sysv_stack_move_ir(f, places, expected, aliased, stage == .Lift)?
+                if stage == .Optimized { assert recover_float_inputs(mut gutted.model.Lens.new(program), f, d.convention).is_none() }
+            }
+        }
+    }
+}

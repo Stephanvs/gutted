@@ -1,0 +1,121 @@
+namespace gutted.decompile
+
+priv fn arm32_unary_float_fixture(width: u8, offset: u64) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(64)
+    let x = f.input(.Register(offset), width)
+    let square = f.push(.FloatMult, width, [x, x], 0, f.one_origin(64))
+    f.blocks.push(.{ effects: [square], end: .Return { value: .Some(square) } })
+    f.float_result = .Some(width)
+    move f
+}
+
+test "ARM32 first VFP lane can infer one floating input without a declaration" {
+    let abi = arm32_test_convention(true)
+    for (width, one, two, four, negative_zero) in [
+        (4u8, 0x3f80_0000u64, 0x4000_0000u64, 0x4080_0000u64, 0x8000_0000u64),
+        (8u8, 0x3ff0_0000_0000_0000, 0x4000_0000_0000_0000, 0x4010_0000_0000_0000, 0x8000_0000_0000_0000),
+    ] {
+        let f = arm32_unary_float_fixture(width, abi.float_arguments[0])
+        let inputs = float_inputs(f, abi) ?? fail NotFound {}
+        assert inputs.places == [.Register(abi.float_arguments[0])]
+        let parameters = find_parameters(f, abi, .None, inputs)
+        assert parameters.len() == 1 && parameters[0].1 == CType.floating(width)
+        let optimized = f.clone().normalize(gutted.ir.Rules.new(true)?)
+        assert f.faults().is_empty() && optimized.faults().is_empty()
+        for (x, expected) in [(0u64, 0u64), (one, one), (two, four), (negative_zero, 0u64)] {
+            assert f.run([x], mut gutted.ir.World.new(), 4) == .Returned(.Some(expected))
+            assert optimized.run([x], mut gutted.ir.World.new(), 4) == .Returned(.Some(expected))
+        }
+        let program = gutted.model.Program.new([], [("person", .Stated)])
+        says(mut program, "person", 0, [.Prototype { at: at(64), prototype: .{
+            result: .Float(width), parameters: [.{ name: "amount", of: .Float(width) }],
+        } }])
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, inputs)
+        assert tree.parameters.len() == 1 && tree.variables[tree.parameters[0].index].name == "amount"
+        assert tree.variables[tree.parameters[0].index].of == CType.floating(width)
+        assert tree.result == CType.floating(width)
+        assert tree.write_c(source).text.contains("amount * amount")
+    }
+}
+
+test "ARM32 float input inference refuses ambiguous lanes and mixed uses" {
+    let abi = arm32_test_convention(true)
+    let later = arm32_unary_float_fixture(4, abi.float_arguments[1])
+    assert float_inputs(later, abi).is_none()
+    let both = arm32_unary_float_fixture(4, abi.float_arguments[0])
+    let y = both.input(.Register(abi.float_arguments[1]), 4)
+    let sum = both.push(.FloatAdd, 4, [both.blocks[0].effects[0], y], 0, both.one_origin(68))
+    both.blocks[0].effects.push(sum)
+    both.blocks[0].end = .Return { value: .Some(sum) }
+    assert std.text.join(both.faults(), ", ") == ""
+    assert float_inputs(both, abi).is_none()
+    let mixed = arm32_unary_float_fixture(4, abi.float_arguments[0])
+    let core = mixed.input(.Register(abi.arguments[0]), 4)
+    let bits = mixed.push(.FloatFromInt, 4, [core], 0, mixed.one_origin(68))
+    let sum = mixed.push(.FloatAdd, 4, [mixed.blocks[0].effects[0], bits], 0, mixed.one_origin(72))
+    mixed.blocks[0].effects.append_copy([bits, sum])
+    mixed.blocks[0].end = .Return { value: .Some(sum) }
+    assert std.text.join(mixed.faults(), ", ") == ""
+    assert float_inputs(mixed, abi).is_none()
+    let raw = arm32_unary_float_fixture(4, abi.float_arguments[0])
+    let x = raw.inputs.find_index({ place => place == .Register(abi.float_arguments[0]) }) ?? fail NotFound {}
+    let value = raw.values.find_index({ v => v.op == .Input && v.number == x }) ?? fail NotFound {}
+    let whole = gutted.ir.ValueId { index: value.to_u32() }
+    let mask = raw.push(.Constant, 4, [], 1, raw.one_origin(68))
+    let bit = raw.push(.And, 4, [whole, mask], 0, raw.one_origin(68))
+    let destination = raw.push(.Constant, 4, [], 4096, raw.one_origin(72))
+    raw.blocks[0].effects.push(raw.push(.Store, 0, [destination, bit], 0, raw.one_origin(72)))
+    assert std.text.join(raw.faults(), ", ") == ""
+    assert float_inputs(raw, abi).is_none()
+}
+
+test "ARM32 declared scalar square root agrees with decoded execution" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 40, detail: 0x0500_0400 }
+        let spec = gutted.library.open_convention(p, "default", .Some(cpu)) ?? fail NotFound {}
+        let d = Decompiler.for_convention(p, spec)?
+        let s0 = p.register_named("s0") ?? fail NotFound {}
+        let fpscr = p.register_named("fpscr") ?? fail NotFound {}
+        let mode_index = p.context_variables().find_index({ v => v.name == "TMode" }) ?? fail NotFound {}
+        for thumb in [false, true] {
+            // vsqrt.f32 s0,s0; bx lr
+            let instruction_bytes: Vec<u8> = if thumb { [0xb1, 0xee, 0xc0, 0x0a] } else { [0xc0, 0x0a, 0xb1, 0xee] }
+            let context = p.default_context(0x1000)
+            if thumb { context.set(p.context_variables()[mode_index], 1) }
+            let instruction = gutted.processors.Instruction.new()
+            p.decode(instruction_bytes, 0x1000, context, mut instruction)?
+            let raw = gutted.pcode.Code.new()
+            p.write_pcode(mut instruction, mut raw)
+            assert raw.ops.any({ op => op.opcode == .FloatSqrt })
+            let code = instruction_bytes.clone()
+            if thumb { code.append_copy([0x70u8, 0x47]) } else { code.append_copy([0x1eu8, 0xff, 0x2f, 0xe1]) }
+            let size = code.len()
+            let program = gutted.model.Program.new(move code, [("person", .Stated), ("file", .Loaded)])
+            says(mut program, "file", 0, [
+                .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+                .Function(at(0x1000)),
+                .Mode { at: at(0x1000), mode: .{ variable: "TMode", value: if thumb { 1 } else { 0 } } },
+            ])
+            says(mut program, "person", 0, [.Prototype { at: at(0x1000), prototype: .{
+                result: .Float(4), parameters: [.{ name: "amount", of: .Float(4) }],
+            } }])
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut issues, .Optimized) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty() && f.float_result == .Some(4)
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.is_empty() && source.tree.result == CType.floating(4)
+            assert source.text.text.contains("float amount") && source.text.text.contains("sqrtf(amount)")
+            let e = gutted.emulate.Emulator.new(p, .{})
+            for (input, expected) in [(0u64, 0u64), (0x3f80_0000, 0x3f80_0000),
+                (0x4080_0000, 0x4000_0000), (0x8000_0000, 0x8000_0000)] {
+                e.state.set(s0, input)?
+                e.state.set(fpscr, 0)?
+                e.jump(p, 0x1000)
+                assert e.run_code(p, raw, 1).is_none() && e.state.get(s0) == .Some(expected)
+                let inputs = [if place == .Register(s0.offset) || place == .Parameter(0) { input } else { 0u64 } for place in f.inputs]
+                assert f.run(inputs, mut gutted.ir.World.new(), 4) == .Returned(.Some(expected))
+            }
+        }
+    } }
+}

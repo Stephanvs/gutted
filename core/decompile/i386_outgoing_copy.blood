@@ -1,10 +1,10 @@
 namespace gutted.decompile
 
-/// Follow a copied entry-stack scalar back through a fresh outgoing store.
+/// Follow a copied entry-stack argument back through fresh outgoing stores.
 /// The store and the original load still run at their decoded instructions.
 priv fn forward_i386_outgoing_copies(mut l: Lifter, entry: BoundSignature) {
     if l.callees.is_empty() || l.f.blocks.len() != 2 || l.f.float_result.is_some() ||
-        !entry.arguments.any({ item => item.0 is .Stack(_) && item.1 == 4 }) ||
+        !entry.arguments.any({ item => item.0 is .Stack(_) && (item.1 is 1 | 2 | 4 | 8) }) ||
         !l.listing.troubles.is_empty() || !l.f.unmodeled.is_empty() ||
         l.f.calls.any({ site => site.preserved_frame_from.is_some() }) ||
         !i386_outgoing_acyclic(l.f, l.f.calls.len()) { return }
@@ -35,27 +35,91 @@ priv fn forward_i386_outgoing_copies(mut l: Lifter, entry: BoundSignature) {
         let changed = false
         for i in 0..args.len() {
             let (.Stack(_), width) = bound.arguments[i] else { continue }
-            let read = args[i]
-            if !(width is 1 | 2 | 4) || l.f.op(read) != .Load || l.f.width(read) != width || uses[read.index] != 1 ||
-                retains_memory_access(l.f, read) || l.f.addresses(l.f.values[read.index].source_origin()) != [site.instruction] { continue }
-            let before = effects[..at].find_index({ id => id == read }) ?? continue
-            if effects[before + 1..at].any({ id => l.f.op(id) != .Load }) { continue }
-            let .At(slot) = offsets[l.f.arg(read, 0).index] else { continue }
-            if slot < -MOST_SPILL_DISTANCE || slot > -4 || slot % 4 != 0 { continue }
-            let store = reaching_stack_store(l.f, offsets, body, before, slot, width, mut budget, Set.new(), width < 4) ?? continue
-            let source = l.f.arg(store, 1)
-            if retains_memory_access(l.f, store) || offsets[l.f.arg(store, 0).index] != .At(slot) ||
-                l.f.op(source) != .Load || l.f.width(source) != 4 { continue }
-            let .At(incoming) = offsets[l.f.arg(source, 0).index] else { continue }
-            if incoming < 4 || incoming % 4 != 0 || !entry.arguments.any({ item => item == (.Stack(incoming), 4) }) { continue }
-            let origin = l.f.join_origins(l.f.values[read.index].source_origin(), l.f.values[store.index].source_origin())
-            args[i] = resized(mut l.f, source, width, origin)
+            if width == 8 && !entry.has_float_parameters {
+                let (low, high) = i386_double_words(l.f, args[i], uses) ?? continue
+                let first = i386_outgoing_copy_word(l.f, offsets, effects, at, low, 4, uses, mut budget) ?? continue
+                let second = i386_outgoing_copy_word(l.f, offsets, effects, at, high, 4, uses, mut budget) ?? continue
+                if first.outgoing + 4 != second.outgoing || first.incoming + 4 != second.incoming ||
+                    !entry.arguments.any({ item => item == (.Stack(first.incoming), 8) }) { continue }
+                let stores = l.f.join_origins(first.store_origin, second.store_origin)
+                let origin = l.f.join_origins(l.f.values[args[i].index].origin, stores)
+                let lo = resized(mut l.f, first.source, 8, origin)
+                let hi = resized(mut l.f, second.source, 8, origin)
+                let shift = l.f.literal(8, 32, gutted.ir.NOWHERE)
+                let upper = l.f.push(.Shl, 8, [hi, shift], 0, origin)
+                args[i] = l.f.push(.Or, 8, [lo, upper], 0, origin)
+                let _ = removed.insert(low)
+                let _ = removed.insert(high)
+            } else {
+                if !(width is 1 | 2 | 4) { continue }
+                let read = args[i]
+                let copy = i386_outgoing_copy_word(l.f, offsets, effects, at, read, width, uses, mut budget, true) ?? continue
+                if !entry.arguments.any({ item => item == (.Stack(copy.incoming), copy.incoming_width) }) { continue }
+                let origin = l.f.join_origins(l.f.values[read.index].source_origin(), copy.store_origin)
+                args[i] = resized(mut l.f, copy.source, width, origin)
+                let _ = removed.insert(read)
+            }
             changed = true
-            let _ = removed.insert(read)
         }
         if changed { l.f.set_args(call, args) }
     }
     if !removed.is_empty() { l.f.blocks[body.index].effects.retain({ id => !removed.contains(id) }) }
+}
+
+@derive(Copy)
+priv struct I386OutgoingCopyWord {
+    source: gutted.ir.ValueId
+    incoming: i64
+    incoming_width: u8
+    outgoing: i64
+    store_origin: gutted.ir.OriginId
+}
+
+/// Prove one independently addressed word. A containing store can supply a
+/// narrow read only at the same address, so wrapping does not change its bits.
+priv fn i386_outgoing_copy_word(
+    f: gutted.ir.Function, offsets: [StackAddress], effects: [gutted.ir.ValueId], at: u64,
+    read: gutted.ir.ValueId, width: u8, uses: [u32], mut budget: u64, allow_spill: bool = false,
+) -> Option<I386OutgoingCopyWord> {
+    let call = effects[at]
+    let site = f.calls[f.values[call.index].number]
+    let read_origin = f.values[read.index].source_origin()
+    if f.op(read) != .Load || f.width(read) != width || uses[read.index] != 1 ||
+        retains_memory_access(f, read) || f.addresses(read_origin) != [site.instruction] { return .None }
+    let before = effects[..at].find_index({ id => id == read })?
+    if effects[before + 1..at].any({ id => f.op(id) != .Load }) { return .None }
+    let .At(outgoing) = offsets[f.arg(read, 0).index] else { return .None }
+    if outgoing < -MOST_SPILL_DISTANCE || outgoing > -4 || outgoing % 4 != 0 { return .None }
+    let store = reaching_stack_store(f, offsets, .{ index: 1 }, before, outgoing, width, mut budget, Set.new(), width < 4)?
+    let stored = f.arg(store, 1)
+    if retains_memory_access(f, store) || offsets[f.arg(store, 0).index] != .At(outgoing) ||
+        !(f.width(stored) is 1 | 2 | 4) { return .None }
+    // A promoted push still supplies the original low bytes. The real store
+    // keeps its sign or zero extension for any caller read of the padding.
+    let source = i386_copy_payload(f, stored)
+    let size = f.width(source)
+    if f.op(source) != .Load || !(size is 1 | 2 | 4) || size < width { return .None }
+    let .At(source_slot) = offsets[f.arg(source, 0).index] else { return .None }
+    let original = source
+    if source_slot < 0 {
+        // The local reload still executes. Prove what reached it separately
+        // from the outgoing store, since either interval can cross a call.
+        if !allow_spill || source_slot < outgoing + 4 || source_slot > -size.to_i64() || source_slot % 4 != 0 { return .None }
+        let reload = effects[..before].find_index({ id => id == source })?
+        let spill = reaching_stack_store(f, offsets, .{ index: 1 }, reload, source_slot, size, mut budget)?
+        if retains_memory_access(f, spill) { return .None }
+        original = i386_copy_payload(f, f.arg(spill, 1))
+        if f.op(original) != .Load { return .None }
+    }
+    let incoming_width = f.width(original)
+    if !(incoming_width is 1 | 2 | 4) || incoming_width < width { return .None }
+    let .At(incoming) = offsets[f.arg(original, 0).index] else { return .None }
+    if incoming < 4 || incoming % 4 != 0 { return .None }
+    .Some(.{ source, incoming, incoming_width, outgoing, store_origin: f.values[store.index].source_origin() })
+}
+
+priv fn i386_copy_payload(f: gutted.ir.Function, value: gutted.ir.ValueId) -> gutted.ir.ValueId {
+    if f.op(value) is .SignExtend | .ZeroExtend { f.arg(value, 0) } else { value }
 }
 
 /// A near RET must fetch the original return address after caller cleanup.

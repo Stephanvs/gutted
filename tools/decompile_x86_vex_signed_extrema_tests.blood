@@ -1,0 +1,127 @@
+namespace gutted.tools.decompile
+
+test "x86 XMM extrema preserve signed and unsigned lane values and ordered m128 reads" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        d.keep_unused_reads = true
+        let xmm0 = p.register_named("XMM0") ?? fail NotFound {}
+        let xmm1 = p.register_named("XMM1") ?? fail NotFound {}
+        let rsi = p.register_named("RSI") ?? fail NotFound {}
+        let ram = p.code_space()
+        let e = gutted.emulate.Emulator.new(p, .{})
+        let (entry, prior, source) = (0x1000u64, 0x2000u64, 0x3008u64)
+        let at = entry + 3
+        e.state.set(rsi, source - 8)?
+        let operations: [(u8, u64, bool, bool); 8] = [
+            (0x38u8, 1u64, true, false), (0xeau8, 2u64, true, false),
+            (0x3cu8, 1u64, true, true), (0xeeu8, 2u64, true, true),
+            (0x39u8, 4u64, true, false), (0x3du8, 4u64, true, true),
+            (0x3bu8, 4u64, false, false), (0x3fu8, 4u64, false, true),
+        ]
+        for (opcode, lane, signed, maximum) in operations {
+            let bits = 8 * lane
+            let mask = (1u64 << bits) - 1
+            let sign_bit = 1u64 << (bits - 1)
+            let bias = if signed { sign_bit } else { 0u64 }
+            let relation: gutted.ir.Op = if signed { .SignedLess } else { .Less }
+            let cases: [(u64, u64); 8] = [
+                (sign_bit, sign_bit - 1), (sign_bit - 1, sign_bit), (mask, 0u64), (0u64, mask),
+                (mask, sign_bit), (mask - 1, mask), (3u64, 3u64), (0u64, 0u64),
+            ]
+            let map_0f38 = lane != 2
+            let rip_displacement = if map_0f38 { 0xfcu8 } else { 0xfd }
+            let forms: [(u8, Vec<u8>, bool, bool); 3] = [
+                (0xf1, [0xc0], false, false),                             // xmm0,xmm1,xmm0
+                (0xf9, [0x46, 8], true, true),                            // xmm0,xmm0,[rsi+8]
+                (0xf9, [0x05, rip_displacement, 0x1f, 0, 0], true, false), // xmm0,xmm0,[rip+disp32]
+            ]
+            for (prefix, operand, memory, indirect) in forms {
+                let instruction: Vec<u8> = if map_0f38 { [0xc4, 0xe2, prefix & 0x7f, opcode] } else { [0xc5, prefix, opcode] }
+                instruction.append_copy(operand)
+                e.state.write(.{ space: ram, offset: at, size: instruction.len().to_u32() }, instruction)?
+                let bytes = b"\x48\x8b\x07".to_vec() // mov rax,[rdi]
+                bytes.append_copy(instruction)
+                bytes.append_copy([
+                    0xf3, 0x0f, 0x7f, 0x02,                     // movdqu [rdx],xmm0
+                    0xc4, 0xe3, 0x7d, 0x19, 0x42, 0x10, 0x01,   // vextractf128 [rdx+16],ymm0,1
+                    0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3,        // movq rax,xmm0 and ret
+                ])
+                let byte = gutted.model.Type.Integer { size: 1, signed: false }
+                let program = wide_x86_fragment(move bytes, .{
+                    result: .Integer { signed: false, size: 8 },
+                    parameters: [
+                        .{ name: "prior", of: .Pointer(.Const(byte.clone())) },
+                        .{ name: "source", of: .Pointer(.Volatile(byte.clone())) },
+                        .{ name: "out", of: .Pointer(move byte) },
+                    ],
+                })
+                let out = if memory { source + 8 } else { 0x4000u64 }
+                let left = if memory { xmm0.offset } else { xmm1.offset }
+                for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                    let troubles: Vec<gutted.decompile.Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), entry, mut troubles, stage) ?? fail NotFound {}
+                    assert troubles.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+                    if stage is .Lift {
+                        assert f.values.any({ v => v.op == relation && f.first_address(v.source_origin()) == .Some(at) })
+                        assert f.values.any({ v => v.op is .Select && v.width.to_u64() == lane && f.first_address(v.source_origin()) == .Some(at) })
+                    }
+                    for sample in [0u64, 3] {
+                        let world = gutted.ir.World.new()
+                        world.trace_limit = 16
+                        world.store(source - 1, 1, 0x57)
+                        world.store(out + 16, 8, std.u64.MAX)
+                        world.store(out + 24, 8, std.u64.MAX)
+                        world.store(out + 32, 1, 0x75)
+                        let registers: Vec<(u64, u64)> = [(xmm0.offset + 16, std.u64.MAX), (xmm0.offset + 24, std.u64.MAX)]
+                        let expected: [u64; 2] = [0; 2]
+                        let loaded: [u64; 2] = [0; 2]
+                        let slots = 8 / lane
+                        for word in 0u64..2 {
+                            let a_word = 0u64
+                            for slot in 0u64..slots {
+                                let (a, b) = cases[(sample + word * (slots + 1) + slot) % cases.len()]
+                                let shift = bits * slot
+                                // Flipping the sign bit maps two's-complement order to unsigned order.
+                                let chosen = if maximum { std.num.max(a ^ bias, b ^ bias) } else { std.num.min(a ^ bias, b ^ bias) }
+                                a_word |= a << shift
+                                loaded[word] |= b << shift
+                                expected[word] |= (chosen ^ bias) << shift
+                            }
+                            registers.push((left + 8 * word, a_word))
+                            if memory { world.store(source + 8 * word, 8, loaded[word]) }
+                            else { registers.push((xmm0.offset + 8 * word, loaded[word])) }
+                        }
+                        if stage is .Lift {
+                            for (offset, value) in registers { e.state.set(.{ offset, size: 8, ..xmm0 }, value)? }
+                            if memory {
+                                for word in 0u64..2 { e.state.set(.{ space: ram, offset: source + 8 * word, size: 8 }, loaded[word])? }
+                            }
+                            e.jump(p, at)
+                            assert e.run(p, 1) == .Limit
+                            for word in 0u64..8 {
+                                let result = if word < 2 { expected[word] } else { 0u64 }
+                                assert e.state.get(.{ offset: xmm0.offset + 8 * word, size: 8, ..xmm0 }) == .Some(result)
+                            }
+                        }
+                        let inputs = x86_vector_fixture_inputs(f, d.convention, [prior, source - 8, out], registers)
+                        assert f.run(inputs, mut world, 32) == .Returned(.Some(expected[0]))
+                        for word in 0u64..2 { assert world.load(out + 8 * word, 8) == expected[word] }
+                        assert world.load(out + 16, 8) == 0 && world.load(out + 24, 8) == 0
+                        assert world.load(source - 1, 1) == 0x57 && world.load(out + 32, 1) == 0x75
+                        assert !world.trace_overflow && world.trace.len() >= 2
+                        assert world.trace[0].op == .Load && world.trace[0].address == prior && world.trace[0].width == 8
+                        let reads = [event for event in world.trace if event.op is .Load && event.instruction == .Some(at)]
+                        if memory {
+                            assert reads.len() == 1 && reads[0].address == source && reads[0].width == 16
+                            assert reads[0].value == gutted.ir.Word { low: loaded[0], high: loaded[1] }
+                            assert world.trace.len() >= 3 && world.trace[1] == reads[0] && world.trace[2].op == .Store
+                            if indirect { assert reads[0].access == .Volatile }
+                        } else { assert reads.is_empty() && world.trace[1].op == .Store }
+                    }
+                }
+            }
+        }
+    }
+}

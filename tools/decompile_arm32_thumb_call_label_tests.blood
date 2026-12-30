@@ -1,0 +1,126 @@
+namespace gutted.tools.decompile
+
+priv const A32_THUMB_POINTER_RECEIVER: u64 = 0x1080
+
+@derive(Copy)
+priv enum A32ThumbCallLabelCase { FunctionPointer, Integer, DataPointer, WrongSignature, Data, UnknownMode }
+
+priv fn a32_thumb_call_label_fixture(example: A32ThumbCallLabelCase) -> (gutted.model.Program, Vec<u8>) {
+    let code = a32_real_fp_bytes([
+        0xe92d_4010,                         // push {r4,lr}
+        0xe3a0_0037, 0xe301_1043,            // mov r0,#0x37; movw r1,#0x1043
+        0xeb00_001b, 0xe8bd_8010,            // bl 0x1080; pop {r4,pc}
+    ])
+    while code.len() < THUMB_CODE_POINTER_ENTRY - 0x1000 { code.push(0) }
+    code.append_copy(arm_call_bound_thumb_bytes([0xf240, 0x0007, 0x4770])) // movw r0,#7; bx lr
+    while code.len() < A32_THUMB_POINTER_RECEIVER - 0x1000 { code.push(0) }
+    code.append_copy(a32_real_fp_bytes([0xe1a0_0001, 0xe12f_ff1e])) // mov r0,r1; bx lr
+
+    let callback = gutted.model.Address.new(THUMB_CODE_POINTER_ENTRY)
+    let receiver = gutted.model.Address.new(A32_THUMB_POINTER_RECEIVER)
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let signature = a32_link_certificate_signature(0)
+    let parameter: gutted.model.Type = match example {
+        .Integer => word.clone(),
+        .DataPointer => .Pointer(word.clone()),
+        _ => .Pointer(.Function(signature.clone())),
+    }
+    let facts: Vec<gutted.model.Fact> = [
+        a32_mode_fact(0x1000, 0), a32_mode_fact(A32_THUMB_POINTER_RECEIVER, 0),
+        thumb_test_range(0x1000, 20, .A32), thumb_test_range(A32_THUMB_POINTER_RECEIVER, 8, .A32),
+        thumb_test_range(THUMB_CODE_POINTER_ENTRY, 6, if example is .Data { .Data } else { .Thumb }),
+        .Function { at: callback }, .Name { at: callback, name: .{ text: "thumb_dispatch", role: .Function } },
+        .Prototype { at: callback, prototype: if example is .WrongSignature { a32_link_certificate_signature(1) } else { move signature } },
+        .Function { at: receiver }, .Name { at: receiver, name: .{ text: "receive_callback", role: .Function } },
+        .Prototype { at: receiver, prototype: .{ result: parameter.clone(), parameters: [
+            .{ name: "bits", of: move word }, .{ name: "callback", of: parameter.clone() },
+        ] } },
+        .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: move parameter, parameters: [] } },
+    ]
+    if !(example is .UnknownMode) { facts.push(a32_mode_fact(THUMB_CODE_POINTER_ENTRY, 1)) }
+    let program = a32_mode_program(code.clone(), move facts)
+    (move program, move code)
+}
+
+priv fn a32_thumb_call_label_machine(p: gutted.processors.Processor, bytes: [u8]) -> gutted.emulate.Stop fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let r0 = p.register_named("r0") ?? fail NotFound {}
+    let r1 = p.register_named("r1") ?? fail NotFound {}
+    e.state.write(.{ space, offset: 0x1000, size: bytes.len().to_u32() }, bytes)?
+    e.state.set(sp, 0x8000)?
+    e.state.set(lr, 0x2000)?
+    e.state.set(r0, 0)?
+    e.state.set(r1, 0)?
+    e.state.set(p.register_named("r4") ?? fail NotFound {}, 0)?
+    for flag in ["CY", "OV"] { e.state.set(p.register_named(flag) ?? fail NotFound {}, 0)? }
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(0x1000)
+    context.set(variables[mode], 0)
+    e.jump_with(p, 0x1000, context)
+    e.finish_at(A32_THUMB_POINTER_RECEIVER)
+    let reached = e.run(p, 16)
+    if reached != .Finished { return reached }
+    assert e.state.get(lr) == .Some(0x1010)
+    assert e.state.get(r0) == .Some(0x37) && e.state.get(r1) == .Some(THUMB_CODE_POINTER_BITS)
+    e.finish_at(0x2000)
+    let returned = e.run(p, 16)
+    if returned == .Finished { assert e.state.get(sp) == .Some(0x8000) && e.state.get(r0) == .Some(THUMB_CODE_POINTER_BITS) }
+    returned
+}
+
+test "A32 Thumb function pointer argument displays a linked name and preserves the passed bits" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        for flags in [0x0500_0200u32, 0x0500_0400u32] {
+            let d = a32_proved_link_decompiler(p, flags)?
+            let (program, code) = a32_thumb_call_label_fixture(.FunctionPointer)
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.is_empty()
+            assert source.text.text.contains("receive_callback(")
+            assert source.text.text.contains("&thumb_dispatch")
+            let target = gutted.model.Address.new(THUMB_CODE_POINTER_ENTRY)
+            let instruction = gutted.model.Address.new(0x1008)
+            assert source.text.spans.any({ span => span.at == .Some(instruction) && span.about == .Some(.Function(target)) &&
+                source.text.text[span.from..span.to] == "thumb_dispatch" })
+            assert a32_thumb_call_label_machine(p, code)? == .Finished
+            for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+                assert troubles.is_empty() && f.faults().is_empty()
+                assert arm_call_bound_site(f, 0x100c, A32_THUMB_POINTER_RECEIVER, 2, -8)
+                let world = gutted.ir.World.new()
+                world.counted.insert(A32_THUMB_POINTER_RECEIVER, [4u8, 4])
+                let result = arm_call_bound_run(d, f, [0u64], mut world)
+                assert world.calls.len() == 1 && world.calls[0].target == A32_THUMB_POINTER_RECEIVER
+                assert world.calls[0].arguments == [0x37u64, THUMB_CODE_POINTER_BITS]
+                assert result == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+            }
+        }
+    } }
+}
+
+test "A32 Thumb function pointer argument keeps numeric source for data and inconsistent declarations" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_proved_link_decompiler(p)?
+        for example in [A32ThumbCallLabelCase.Integer, .DataPointer, .WrongSignature, .Data, .UnknownMode] {
+            let (program, _) = a32_thumb_call_label_fixture(example)
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.is_empty()
+            assert source.text.text.contains("receive_callback(")
+            assert !source.text.text.contains("thumb_dispatch")
+            let tree = source.tree
+            let call = tree.expressions.find_index({ expression =>
+                expression.form is .Call { at: .Some(target), .. } && target == A32_THUMB_POINTER_RECEIVER
+            }) ?? fail NotFound {}
+            let .Call { arguments, .. } = tree.expressions[call].form else { fail NotFound {} }
+            assert arguments.len() == 2
+            let literal = if tree.expressions[arguments[1].index].form is .Cast(inner) { inner } else { arguments[1] }
+            assert tree.expressions[literal.index].form is .Number(bits) && bits == THUMB_CODE_POINTER_BITS
+        }
+    } }
+}

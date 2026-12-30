@@ -11,6 +11,8 @@ pub struct Typing {
     pointer_size: u8
     /// Keep each parameter's type before phi and variable classes merge.
     parameter_types: Map<gutted.ir.ValueId, CType> = Map.new()
+    /// Full-width pointer producers proved independently of class joins.
+    trusted_pointer_values: Set<gutted.ir.ValueId> = Set.new()
     bit_accesses: Map<gutted.ir.ValueId, BitAccess> = Map.new()
     combined: Map<gutted.ir.ValueId, CombinedAccess> = Map.new()
     collect_evidence: bool = false
@@ -90,6 +92,24 @@ priv fn Typing.declare(mut t: Typing, id: gutted.ir.ValueId, of: CType, observat
     record_type_evidence(mut t, IrTypeEvidence { proposed: .Some(of), ..observation })
 }
 
+priv fn declare_field_choices(mut t: Typing, choices: [FieldAddressChoice]) {
+    for choice in choices {
+        if t.facts[t.find(choice.value)].declared is .Some(of) && of != choice.of { continue }
+        if choice.arms.any({ arm =>
+            !t.trusted_pointer_values.contains(arm.base) ||
+            t.facts[t.find(arm.value)].declared is .Some(of) && of != choice.of
+        }) { continue }
+        for arm in choice.arms {
+            let evidence = IrTypeEvidence { kind: .FieldAddressChoice, value: arm.value, source: .Some(arm.value),
+                record: .Some(arm.tag), offset: .Some(arm.offset), width: .Some(arm.of.target().size()) }
+            t.declare(arm.value, choice.of, evidence)
+            t.declare(choice.value, choice.of, IrTypeEvidence { value: choice.value, ..evidence })
+            let _ = t.trusted_pointer_values.insert(arm.value)
+        }
+        let _ = t.trusted_pointer_values.insert(choice.value)
+    }
+}
+
 /// Splits an address into parts. Without a pointer among the parts, the base is `None`. What has a name was
 /// calculated somewhere else, so only the name can be used here, apart from `opened`, whose own sum is wanted.
 priv fn reach_of(plan: Plan, t: Typing, address: gutted.ir.ValueId, opened: Option<gutted.ir.ValueId>) -> Reach {
@@ -145,6 +165,7 @@ priv fn infer_types(
     target: gutted.types.Target, prototype_origin: Option<(gutted.model.Address, gutted.model.Strength)>,
     pointer_size: u8, i386_texts: Set<gutted.ir.ValueId>, collect_evidence: bool,
     call_types: Map<u64, CallDisplay> = Map.new(), transfer_formals: Map<u32, CombinedFormal> = Map.new(),
+    format_integers: [(gutted.ir.ValueId, Win64FormatInteger)] = [],
 ) -> Typing {
     let f = plan.f
     let count = f.values.len()
@@ -161,6 +182,10 @@ priv fn infer_types(
         }
     }
     let formal_count = if known is .Some(signature) { signature.parameters.len() } else { 0 }
+    let field_choices: Vec<FieldAddressChoice> = if trusted && target.pointer == pointer_size &&
+        prototype_origin is .Some((owner, _)) && lens.prototype_at(owner) is .Some(signature) {
+        field_address_choices(mut lens, mut t, f, values, live, parameters, signature, target)
+    } else { [] }
     let choices = declared_pointer_choices(f, mut t, live, parameters[..formal_count], trusted, calls)
     for values in variables.values { for value in values { if f.width(value) == f.width(values[0]) { t.join(values[0], value) } } }
     let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
@@ -184,6 +209,14 @@ priv fn infer_types(
             let _ = records.remove(id.index)
         }
     }
+    for (call, integer) in format_integers {
+        let site = f.calls[f.values[call.index].number]
+        let target = site.target ?? continue
+        t.declare(integer.value, integer.of, .{
+            kind: .FormatArgument, value: integer.value, source: .Some(call), parameter: .Some(integer.position),
+            target: .Some(gutted.model.Address.new(target)), at: .Some(gutted.model.Address.new(site.instruction)),
+        })
+    }
     for at in 0..parameters.len() {
         let (id, of) = parameters[at]
         if id.index == gutted.ir.NOT_THERE || of.size() == 0 { continue }
@@ -194,8 +227,15 @@ priv fn infer_types(
             IrTypeEvidence { kind: if known.is_some() { .UnspecifiedParameter } else { .InferredFloatParameter }, value: id, parameter: .Some(at) }
         }
         t.declare(id, of, observation)
+        if trusted && observation.kind == .EntryPrototype && of.is_pointer() && of.size() == pointer_size &&
+            f.width(id) == pointer_size {
+            let actual = t.facts[t.find(id)].declared
+            if actual == .Some(of) || of.is_any_pointer() && actual.is_none() { let _ = t.trusted_pointer_values.insert(id) }
+        }
     }
+    declare_field_choices(mut t, field_choices)
     for choice in choices {
+        if choice.carries.any({ id => t.facts[t.find(id)].declared is .Some(of) && of != choice.of }) { continue }
         if choice.witnesses.any({ arm =>
             match arm {
                 .Parameter(at) => t.facts[t.find(parameters[at].0)].declared != .Some(choice.of),
@@ -221,6 +261,17 @@ priv fn infer_types(
                 },
             }
             t.declare(choice.value, choice.of, observation)
+        }
+        if t.facts[t.find(choice.value)].declared == .Some(choice.of) &&
+            (trusted || !choice.witnesses.any({ arm => arm is .Parameter(_) })) {
+            let _ = t.trusted_pointer_values.insert(choice.value)
+            for carry in choice.carries {
+                t.declare(choice.value, choice.of, .{ kind: .LoopPointerChoice, value: choice.value, source: .Some(carry) })
+                if carry != choice.value {
+                    t.declare(carry, choice.of, .{ kind: .LoopPointerChoice, value: carry, source: .Some(choice.value) })
+                    let _ = t.trusted_pointer_values.insert(carry)
+                }
+            }
         }
     }
     for block in plan.order {
@@ -334,10 +385,19 @@ priv struct DeclaredPointerChoice {
     value: gutted.ir.ValueId
     of: CType
     witnesses: Vec<PointerChoiceWitness>
+    carries: Vec<gutted.ir.ValueId>
 }
 
-/// Every arm must supply the same declared pointer type or a full-width
-/// literal zero backed by a trusted pointer declaration on another arm.
+/// A loop can keep the previous pointer or select a fresh value without
+/// altering any of the pointer bits. Return the arm that still needs proof.
+priv fn pointer_refresh_arm(f: gutted.ir.Function, phi: gutted.ir.ValueId, select: gutted.ir.ValueId) -> Option<gutted.ir.ValueId> {
+    if f.op(select) != .Select || f.args(select).len() != 3 { return .None }
+    let (yes, no) = (f.settled(f.arg(select, 1)), f.settled(f.arg(select, 2)))
+    if yes == phi { .Some(no) } else if no == phi { .Some(yes) } else { .None }
+}
+
+/// Every arm must supply an identical pointer type, a full-width null, or
+/// a loop-carried copy. A carry may keep only a type proved by a real seed.
 priv fn declared_pointer_choices(
     f: gutted.ir.Function, mut t: Typing, live: [bool], parameters: [(gutted.ir.ValueId, CType)], trusted: bool,
     calls: Map<gutted.ir.ValueId, CallTyping>,
@@ -357,14 +417,28 @@ priv fn declared_pointer_choices(
         let id = gutted.ir.ValueId { index }
         if f.width(id) != t.pointer_size { continue }
         let args = f.args(id)
-        let arms = if f.op(id) == .Phi && args.len() >= 2 { args }
+        let phi = f.op(id) == .Phi
+        let arms = if phi && args.len() >= 2 { args }
             else if f.op(id) == .Select && args.len() == 3 { args[1..] } else { continue }
         let selected: Option<CType> = .None
         let (has_formal, needs_authority) = (false, false)
+        let unchanged: u64 = 0
         let witnesses: Vec<PointerChoiceWitness> = []
+        let carries: Vec<gutted.ir.ValueId> = []
         for arm in arms {
-            let from = f.settled(arm)
+            let incoming = f.settled(arm)
+            if f.width(incoming) != t.pointer_size { continue }
+            let fresh: Option<gutted.ir.ValueId> = if phi { pointer_refresh_arm(f, id, incoming) } else { .None }
+            if phi && (incoming == id || fresh.is_some()) {
+                needs_authority = true
+                carries.push(incoming)
+            }
+            let from = fresh ?? incoming
             if f.width(from) != t.pointer_size { continue }
+            if phi && from == id {
+                unchanged += 1
+                continue
+            }
             if formals.lookup(from) is .Some((at, of)) {
                 has_formal = true
                 if selected.is_none() { selected = .Some(of) }
@@ -381,8 +455,9 @@ priv fn declared_pointer_choices(
         let .Some(of) = selected else { continue }
         // Keep partial evidence from joining the result to any one arm.
         t.facts[index].declared_pointer_choice = true
-        if witnesses.len() == arms.len() && (!has_formal || trusted || !needs_authority) {
-            choices.push(.{ value: id, of, witnesses: move witnesses })
+        for carry in carries { t.facts[carry.index].declared_pointer_choice = true }
+        if witnesses.len() + unchanged == arms.len() && (!has_formal || trusted || !needs_authority) {
+            choices.push(.{ value: id, of, witnesses: move witnesses, carries: move carries })
         }
     }
     move choices
@@ -494,7 +569,13 @@ priv fn gather(
         .Named if v.width == t.pointer_size && (args.len() == 1 && f.names[v.number] == "__builtin_strlen" || args.len() == 2 && f.names[v.number] == "gutted_strnlen") => {
             t.declare(id, CType.integer(v.width, false), .{ kind: .Intrinsic, value: id, source: .Some(id) })
         },
-        .Call => if calls.get_view(id) is .Some(call) { declare_call_types(f, mut t, id, call.result, call.parameters, call.source) },
+        .Call => if calls.get_view(id) is .Some(call) {
+            declare_call_types(f, mut t, id, call.result, call.parameters, call.source)
+            let actual = t.facts[t.find(id)].declared
+            if call.pointer_result && (actual == .Some(call.result) || call.result.is_any_pointer() && actual.is_none()) {
+                let _ = t.trusted_pointer_values.insert(id)
+            }
+        },
         _ => {},
     }
 }
@@ -504,14 +585,19 @@ priv struct CallTyping {
     parameters: Vec<CType>
     source: IrTypeEvidence<gutted.ir.ValueId>
     proves_pointer: bool = false
+    pointer_result: bool = false
 }
 
-priv fn concrete_call_pointer(of: gutted.model.Type, pointer_size: u8) -> Option<CType> {
-    let wrappers: Vec<Wrapper> = []
-    let base = base_of(of, mut wrappers)?
-    if !(base is .Bool | .Character { .. } | .Integer { .. } | .Float { .. }) { return .None }
+priv fn call_pointer_type(of: gutted.model.Type, pointer_size: u8) -> (Option<CType>, bool) {
     let pointer = signature_type(of, pointer_size)
-    if pointer.stars == 1 && pointer.target().size() > 0 { .Some(pointer) } else { .None }
+    if !pointer.is_pointer() { return (.None, false) }
+    if pointer.stars == 1 && pointer.target().size() > 0 {
+        let wrappers: Vec<Wrapper> = []
+        if base_of(of, mut wrappers) is .Some(base) && base is .Bool | .Character { .. } | .Integer { .. } | .Float { .. } {
+            return (.Some(pointer), true)
+        }
+    }
+    (.None, true)
 }
 
 priv fn call_typing(
@@ -528,15 +614,15 @@ priv fn call_typing(
     }
 
     let (owner, raw, strength) = raw_prototype_source(mut lens, target)?
-    let reviewed: Option<CType> = if f.width(id) == pointer_size && !site.is_jump &&
+    let (reviewed, returns_pointer): (Option<CType>, bool) = if f.width(id) == pointer_size && !site.is_jump &&
         site.x87_result.is_none() && site.forced_parameter.is_none() && authoritative_declaration(strength) {
         let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
         if representation(mut lens, mut aliases, raw.result, true) is .Some(of) {
-            concrete_call_pointer(of, pointer_size)
+            call_pointer_type(of, pointer_size)
         } else {
-            concrete_call_pointer(raw.result, pointer_size)
+            call_pointer_type(raw.result, pointer_size)
         }
-    } else { .None }
+    } else { (.None, false) }
     let prototype = resolve_prototype(mut lens, move raw)
     let result = signature_type(prototype.result, pointer_size)
     let parameters = [from_model(prototype.parameters[i].of, pointer_size)
@@ -546,6 +632,7 @@ priv fn call_typing(
     .Some(CallTyping {
         result: if result.is_void_pointer() { CType.any_pointer(pointer_size) } else { result },
         parameters: move parameters, source: observation, proves_pointer: reviewed == .Some(result),
+        pointer_result: returns_pointer && result.is_pointer(),
     })
 }
 

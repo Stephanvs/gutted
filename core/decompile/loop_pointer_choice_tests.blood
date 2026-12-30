@@ -1,0 +1,109 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum LoopPointerUpdate { Keep, Copy, Refresh, Incompatible, Narrowed, WeakCall, WeakEntry, NoSeed }
+
+priv fn loop_pointer_choice_fixture(
+    width: u8, update: LoopPointerUpdate, reversed: bool,
+) -> (gutted.model.Program, gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let target = f.address + 256
+    let word = gutted.model.Type.Integer { size: 2, signed: false }
+    let pointer = gutted.model.Type.Pointer(.Const(.Volatile(move word)))
+    let other: gutted.model.Type = if update == .Incompatible {
+        .Pointer(.Const(.Volatile(.Integer { size: 4, signed: false })))
+    } else { pointer.clone() }
+    let program = gutted.model.Program.new([], [("debug", .Debug), ("guess", .Suggested)])
+    let entry = if update == .WeakEntry { "guess" } else { "debug" }
+    let callee = if update == .WeakCall { "guess" } else { "debug" }
+    says(mut program, entry, 0, [.Prototype { at: at(f.address), prototype: .{ result: pointer.clone(), parameters: [
+        .{ name: "value", of: move pointer }, .{ name: "replace", of: .Bool },
+    ] } }])
+    says(mut program, callee, 1, [.Prototype { at: at(target), prototype: .{ result: move other, parameters: [] } }])
+
+    let seed = if update == .NoSeed { f.literal(width, 0, gutted.ir.NOWHERE) } else { f.input(.Register(0), width) }
+    let refresh = f.input(.Register(1), 1)
+    let current = f.push(.Phi, width, [], 0, f.one_origin(f.address + 4))
+    let one = f.literal(1, 1, gutted.ir.NOWHERE)
+    let zero = f.literal(1, 0, gutted.ir.NOWHERE)
+    let again = f.push(.Phi, 1, [one, zero], 0, f.one_origin(f.address + 4))
+    f.calls.push(.{ target: .Some(target), instruction: f.address + 8 })
+    let call = f.push(.Call, width, [], 0, f.one_origin(f.address + 8))
+    let replacement = match update {
+        .Copy | .NoSeed => current,
+        .Narrowed => {
+            let narrow = f.push(.Truncate, width / 2, [call], 0, f.one_origin(f.address + 12))
+            f.push(.ZeroExtend, width, [narrow], 0, f.one_origin(f.address + 16))
+        },
+        _ => call,
+    }
+    let operands = if reversed { [refresh, current, replacement] } else { [refresh, replacement, current] }
+    let next = if update == .Keep { current } else { f.push(.Select, width, operands, 0, f.one_origin(f.address + 20)) }
+    f.set_args(current, [seed, next])
+    let head = gutted.ir.BlockId { index: 1 }
+    let body = gutted.ir.BlockId { index: 2 }
+    let exit = gutted.ir.BlockId { index: 3 }
+    f.blocks.push(.{ end: .Jump(head) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, body], phis: [current, again], end: .Branch { condition: again, yes: body, no: exit } })
+    f.blocks.push(.{ before: [head], effects: [call], end: .Jump(head) })
+    f.blocks.push(.{ before: [head], end: .Return { value: .Some(current) } })
+    (move program, move f, current, next, call)
+}
+
+test "loop pointer choices preserve qualified seeds and guarded pointer refreshes" {
+    for width in [4u8, 8] {
+        let start = if width == 4 { 0x8123_4567u64 } else { 0x9012_3456_8123_4567u64 }
+        for update in [LoopPointerUpdate.Keep, .Copy, .Refresh] {
+            for reversed in [false, true] {
+                let (program, f, current, next, call) = loop_pointer_choice_fixture(width, update, reversed)
+                assert f.faults().is_empty()
+                let before = f.clone()
+                let view = formal_pointer_choice_view(program, move f, width)?
+                let listing = view.listing()
+                let carried = listing.select_value(next) ?? fail NotFound {}
+                let chosen = class_of(view, current)?
+                let of = CType { points_to_const: true, points_to_volatile: true, ..CType.integer(2, false).pointer_with_size(width) }
+                assert chosen.values[0].of == of && chosen.values[0].basis == .DeclaredType
+                assert chosen.evidence.any({ fact => fact.kind == .FormalPointerChoice && fact.parameter == .Some(0) })
+                let carry_op: gutted.ir.Op = if update == .Keep { .Phi } else { .Select }
+                assert chosen.evidence.any({ fact => fact.kind == .LoopPointerChoice && fact.source == .Some(carried) &&
+                    fact.op == .Some(carry_op) })
+                if next != current {
+                    let update_class = class_of(view, next)?
+                    assert update_class.values[0].of == of && update_class.leader != chosen.leader
+                }
+                if update == .Refresh {
+                    let witness = listing.operation(call) ?? fail NotFound {}
+                    assert chosen.evidence.any({ fact => fact.kind == .CallPointerChoice && fact.source == .Some(witness) &&
+                        fact.at == .Some(at(before.address + 8)) && fact.prototype_strength == .Some(.Debug) })
+                }
+                for condition in [0u64, 1] {
+                    let expected = if update == .Refresh && ((condition == 0) == reversed) { before.address + 256 } else { start }
+                    let old = gutted.ir.World.new()
+                    let captured = gutted.ir.World.new()
+                    assert before.run([start, condition], mut old, 6) == .Returned(.Some(expected))
+                    assert listing.function().run([start, condition], mut captured, 6) == .Returned(.Some(expected))
+                    assert captured.calls == old.calls && captured.calls.len() == 1 && captured.calls[0].target == before.address + 256
+                }
+            }
+        }
+    }
+}
+
+test "loop pointer choices reject weak incompatible and narrowed refresh arms" {
+    for update in [LoopPointerUpdate.Incompatible, .Narrowed, .WeakCall, .WeakEntry, .NoSeed] {
+        for reversed in [false, true] {
+            let (program, f, current, next, call) = loop_pointer_choice_fixture(8, update, reversed)
+            assert f.faults().is_empty()
+            let view = formal_pointer_choice_view(program, move f, 8)?
+            let chosen = class_of(view, current)?
+            let carried = class_of(view, next)?
+            let returned = class_of(view, call)?
+            assert chosen.values[0].basis == .WidthDefault && !chosen.values[0].of.is_pointer()
+            assert carried.values[0].basis == .WidthDefault && !carried.values[0].of.is_pointer()
+            assert !chosen.evidence.any({ fact => fact.kind is .FormalPointerChoice | .LoopPointerChoice | .CallPointerChoice })
+            assert !carried.evidence.any({ fact => fact.kind is .LoopPointerChoice | .CallPointerChoice })
+            assert returned.values[0].of.is_pointer() && returned.values[0].of.points_to_volatile
+        }
+    }
+}

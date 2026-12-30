@@ -1,0 +1,144 @@
+namespace gutted.decompile
+
+/// One inserted line with its assembly address and byte ranges in both views.
+@derive(Copy, Eq)
+pub struct SourceListingAnnotation {
+    pub at: gutted.model.Address
+    pub listing: SourceWindow
+    pub source: SourceWindow
+}
+
+/// A separate listing presentation tied to one source render revision.
+pub struct SourceListingOverlay {
+    priv render: SourceRenderId
+    priv text: gutted.model.Text = .{}
+    priv annotations: Vec<SourceListingAnnotation> = []
+    priv original_bytes: u64
+    /// Original instruction start and the cumulative number of inserted bytes.
+    priv shifts: Vec<(u64, u64)> = []
+}
+
+pub fn SourceListingOverlay.text(overlay: SourceListingOverlay) -> view gutted.model.Text { overlay.text }
+pub fn SourceListingOverlay.annotations(overlay: SourceListingOverlay) -> [SourceListingAnnotation] { overlay.annotations.view_of() }
+
+/// Translate an original listing byte offset, including a debug source marker.
+pub fn SourceListingOverlay.listing_offset(overlay: SourceListingOverlay, original: u64) -> Option<u64> {
+    if original > overlay.original_bytes { return .None }
+    let after = overlay.shifts.view_of().partition_point { item => item.0 <= original }
+    .Some(original + if after == 0 { 0u64 } else { overlay.shifts[after - 1].1 })
+}
+
+/// Translate an inserted code byte back to the exact render that supplied it.
+pub fn SourceListingOverlay.source_offset(
+    overlay: SourceListingOverlay, render: SourceRender, offset: u64,
+) -> Option<u64> fails { SourceSelectionError } {
+    if overlay.render != render.id() { fail SourceSelectionError.OtherRender }
+    let lines = overlay.annotations.view_of()
+    let index = lines.partition_point { line => line.listing.to <= offset }
+    if index >= lines.len() || lines[index].listing.from > offset { return .None }
+    let line = lines[index]
+    .Some(line.source.from + (offset - line.listing.from))
+}
+
+priv fn ordered_listing_spans(listing: gutted.model.Text) -> bool {
+    let past = 0u64
+    for span in listing.spans {
+        if span.from < past || span.to < span.from || span.to > listing.text.len() ||
+            !listing.text.is_char_boundary(span.from) || !listing.text.is_char_boundary(span.to) { return false }
+        past = span.to
+    }
+    true
+}
+
+/// The listing uses address/cover spans for data too. Only instruction rows
+/// have a mnemonic, and links inside a row are never row starts.
+priv fn overlay_instruction(listing: gutted.model.Text, index: u64) -> Option<gutted.model.Address> {
+    let start = listing.spans[index].from
+    if start != 0 && listing.text.byte(start - 1) != '\n' ||
+        index != 0 && listing.spans[index - 1].from == start { return .None }
+    let anchor = index
+    while anchor < listing.spans.len() && listing.spans[anchor].from == start &&
+        listing.spans[anchor].to == start { anchor += 1 }
+    if anchor == listing.spans.len() { return .None }
+    let span = listing.spans[anchor]
+    if span.from != start || span.ink != .Address || !(span.about is .Some(.Cover(_))) { return .None }
+    let at = span.at?
+    let end = (try listing.text.find_from("\n", start)).ok() ?? listing.text.len()
+    if span.to > end { return .None }
+    for i in anchor + 1..listing.spans.len() {
+        let token = listing.spans[i]
+        if token.from >= end { break }
+        if token.ink == .Keyword && token.at == .Some(at) && token.from < token.to && token.to <= end { return .Some(at) }
+    }
+    .None
+}
+
+/// Insert pseudocode into an ordinary, unannotated disassembly listing. Use the
+/// same original listing with enabled=false to restore every byte and span.
+/// The projection does not edit the capture or the program. A refusal leaves
+/// the original listing available to the caller.
+pub fn SourceRender.overlay_listing(
+    render: SourceRender, listing: gutted.model.Text, enabled: bool = false,
+    marker: str = ";", byte_limit: u64 = MOST_SOURCE_BYTES,
+) -> Option<SourceListingOverlay> {
+    render.overlay_listing_until(listing, enabled, { => .None }, marker, byte_limit) catch {
+        DecompilationStop.Cancelled | DecompilationStop.TimedOut => .None,
+    }
+}
+
+/// Check for interruption between the bounded projection stages and while
+/// adding lines. A stopped projection publishes none of its partial output.
+pub fn SourceRender.overlay_listing_until(
+    render: SourceRender, listing: gutted.model.Text, enabled: bool,
+    check: () -> Option<DecompilationStop>, marker: str = ";", byte_limit: u64 = MOST_SOURCE_BYTES,
+) -> Option<SourceListingOverlay> fails { DecompilationStop } {
+    if check() is .Some(reason) { fail reason }
+    let original_bytes = listing.text.len()
+    if byte_limit > MOST_SOURCE_BYTES || original_bytes > byte_limit ||
+        listing.spans.len() > MOST_SOURCE_SPANS || !ordered_listing_spans(listing) { return .None }
+    let overlay = SourceListingOverlay { render: render.id(), original_bytes }
+    if !enabled {
+        overlay.text = listing.clone()
+        return .Some(move overlay)
+    }
+    if !(marker is ";" | "//" | "#" | "@") { return .None }
+    let projected = render.listing_lines()
+    if check() is .Some(reason) { fail reason }
+    let projection = projected?
+    let groups = projection.instructions.view_of()
+    let source = render.text()
+    let seen: Set<gutted.model.Address> = Set.new()
+    let (copied, shift) = (0u64, 0u64)
+    let bytes = byte_limit - original_bytes
+    let spans = MOST_SOURCE_SPANS - listing.spans.len()
+    for i in 0..listing.spans.len() {
+        if i % 256 == 0 && check() is .Some(reason) { fail reason }
+        let span = listing.spans[i]
+        if overlay_instruction(listing, i) is .Some(at) {
+            let group = groups.partition_point { row => row.at < at }
+            if group < groups.len() && groups[group].at == at {
+                if !seen.insert(at) { return .None }
+                overlay.text.plain(listing.text[copied..span.from])
+                copied = span.from
+                for line in groups[group].lines {
+                    if check() is .Some(reason) { fail reason }
+                    spend_render(mut bytes, line.to - line.from + marker.len() + 2)?
+                    let part = source.slice(line.from, line.to)?
+                    spend_render(mut spans, part.spans.len() + 1)?
+                    overlay.text.write("$marker ", .Comment, .Some(at), .None)
+                    let from = overlay.text.text.len()
+                    overlay.text.plain(part.text)
+                    for token in part.spans { overlay.text.spans.push(.{ from: from + token.from, to: from + token.to, ..token }) }
+                    overlay.annotations.push(.{ at, listing: .{ from, to: overlay.text.text.len() }, source: line })
+                    overlay.text.plain("\n")
+                }
+                shift = overlay.text.text.len() - copied
+                overlay.shifts.push((copied, shift))
+            }
+        }
+        overlay.text.spans.push(.{ from: span.from + shift, to: span.to + shift, ..span })
+    }
+    overlay.text.plain(listing.text[copied..])
+    if check() is .Some(reason) { fail reason }
+    .Some(move overlay)
+}

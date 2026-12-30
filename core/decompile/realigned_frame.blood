@@ -102,24 +102,31 @@ priv fn RealignedAddress.shifted(address: RealignedAddress, delta: i64, word: u8
     }
 }
 
-/// The aligned root has known zero low bits. A copy at a fixed offset
-/// therefore has known low bits too, including any that OR would leave set.
+@derive(Copy)
+priv enum RealignedOrBase { None, Aligned, X64Entry }
+
+/// A fixed copy inherits the known low bits of its base and displacement.
 priv fn realigned_or_address(
-    f: gutted.ir.Function, id: gutted.ir.ValueId, offsets: [RealignedAddress], alignment: i64,
+    f: gutted.ir.Function, id: gutted.ir.ValueId, offsets: [RealignedAddress], alignment: i64, or_base: RealignedOrBase,
 ) -> RealignedAddress {
-    if f.op(id) != .Or { return .Other }
     let (left, right) = (f.settled(f.arg(id, 0)), f.settled(f.arg(id, 1)))
     let (base, bits) = if f.constant(right) is .Some(bits) { (left, bits) }
         else { (right, f.constant(left) ?? return .Other) }
-    if bits >= alignment.to_u64() { return .Other }
-    let .Aligned(start) = offsets[base.index] else { return .Other }
-    offsets[base.index].shifted((bits & ~start.to_u64()).to_i64(), f.width(id))
+    let address = offsets[base.index]
+    let (low, bound) = match (or_base, address) {
+        (.Aligned, .Aligned(start)) => (start, alignment),
+        (.X64Entry, .Entry(start)) => (start.wrapping_add(8), 16i64), // Entry RSP is 8 modulo 16.
+        _ => return .Other,
+    }
+    if bits >= bound.to_u64() { return .Other }
+    address.shifted((bits ^ (bits & low.to_u64())).to_i64(), f.width(id))
 }
 
 /// All uses of either base must be constant adjustments or memory addresses.
 /// Values which join stack addresses or expose them as data keep the frame in memory.
 priv fn realigned_addresses(
-    f: gutted.ir.Function, order: [gutted.ir.BlockId], frame: RealignedFrame, computed: bool = false, low_bits: bool = false,
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], frame: RealignedFrame,
+    computed: bool = false, or_base: RealignedOrBase = .None,
 ) -> Option<Vec<RealignedAddress>> {
     let word = f.width(frame.root)
     let (values, live) = f.live_values(order)
@@ -130,8 +137,8 @@ priv fn realigned_addresses(
             else if is_stack_pointer(f, id) { offsets[id.index] = .Entry(0) }
             else if stack_adjustment(f, id, computed) is .Some((base, delta)) && f.width(base) == word {
                 offsets[id.index] = offsets[f.settled(base).index].shifted(delta, word)
-            } else if low_bits {
-                offsets[id.index] = realigned_or_address(f, id, offsets, frame.alignment)
+            } else if !(or_base is .None) && f.op(id) == .Or {
+                offsets[id.index] = realigned_or_address(f, id, offsets, frame.alignment, or_base)
             }
         }
         if !(offsets[id.index] is .Other) { continue }
@@ -160,8 +167,9 @@ priv fn promote_realigned_slots(
     if frame.earliest < bottom || frame.latest < frame.earliest || frame.latest > 0 { return false }
     let crosses_call = saved_x64_frame && !f.calls.is_empty() && exact_base.is_none()
     let computed = crosses_call && f.calls.len() == 1 && f.calls[0].sysv_frame_leaf
-    let low_bits = saved_x64_frame && f.calls.is_empty() && exact_base.is_none()
-    let offsets = realigned_addresses(f, order, frame, computed, low_bits) ?? return false
+    let saved_leaf = saved_x64_frame && f.calls.is_empty() && exact_base.is_none()
+    let or_base: RealignedOrBase = if saved_leaf { .Aligned } else { .None }
+    let offsets = realigned_addresses(f, order, frame, computed, or_base) ?? return false
     let call_floor: Option<(gutted.ir.ValueId, i64)> = if crosses_call {
         .Some(sysv_realigned_call_floor(f, order, offsets, frame) ?? return false)
     } else { .None }
@@ -170,6 +178,7 @@ priv fn promote_realigned_slots(
     let loads: Vec<(gutted.ir.ValueId, gutted.ir.ValueId)> = []
     let pending: Vec<(gutted.ir.BlockId, u64, i64, u8)> = []
     let removed: Set<gutted.ir.ValueId> = Set.new()
+    let accesses = 0u64
     for block in order {
         let stores: Map<(i64, u8), gutted.ir.ValueId> = Map.new()
         let effects = f.blocks[block.index].effects
@@ -182,7 +191,8 @@ priv fn promote_realigned_slots(
             }
             if call_floor is .Some((push, _)) && effect == push { continue }
             let width = memory_access_width(f, effect) ?? continue
-            if width == 0 || slots.len() + entry.len() >= MOST_REALIGNED_ACCESSES { return false }
+            if width == 0 || accesses >= MOST_REALIGNED_ACCESSES { return false }
+            accesses += 1
             let size = width.to_i64()
             let offset = offsets[f.settled(f.arg(effect, 0)).index]
             match offset {
@@ -196,7 +206,9 @@ priv fn promote_realigned_slots(
                     if !(width is 1 | 2 | 4 | 8) || size > frame.alignment || start % size != 0 ||
                         start < bottom - frame.earliest || start > -frame.latest - size { return false }
                     let cell = (start, width)
-                    slots.push(cell)
+                    // In a saved leaf frame a narrower load may use a cell
+                    // established by a whole store on each path to that load.
+                    if !saved_leaf || f.op(effect) is .Store { slots.push(cell) }
                     if f.op(effect) is .Load {
                         if stores.lookup(cell) is .Some(source) { loads.push((effect, source)) }
                         else if join_stores && exact_base.is_none() { pending.push((block, at, start, width)) }
@@ -226,7 +238,7 @@ priv fn promote_realigned_slots(
         return true
     }
     if !pending.is_empty() {
-        return promote_joined_realigned_slots(mut f, order, offsets, slots, pending, removed)
+        return promote_joined_realigned_slots(mut f, order, offsets, slots, pending, removed, saved_leaf)
     }
     for (load, source) in loads { f.redirect(load, source) }
     for block in order { f.blocks[block.index].effects.retain({ id => !removed.contains(id) }) }

@@ -28,6 +28,15 @@ priv fn elf_declared_mix_code(replace: bool = false) -> Vec<u8> {
     move code
 }
 
+priv fn elf_declared_mix_tail_code(replace: bool = false) -> Vec<u8> {
+    let code: Vec<u8> = if replace {
+        [0x20, 0x40, 0x60, 0x1e, 0x04, 0, 0, 0x14] // fmov d0, d1; b 0x1014
+    } else { [0x05, 0, 0, 0x14] } // b 0x1014
+    while code.len() < ELF_DECL_MIX_TARGET - ELF_DECL_MIX_ENTRY { code.push(0) }
+    code.append_copy([0xc0, 0x03, 0x5f, 0xd6]) // worker returns d0
+    move code
+}
+
 priv fn elf_declared_mix_signature(move real: gutted.model.Type = .Float(8)) -> gutted.model.Prototype {
     .{ result: .Float(8), parameters: [
         .{ name: "value", of: move real },
@@ -59,7 +68,7 @@ priv fn elf_declared_mix_program(move code: Vec<u8>, evidence: ElfDeclaredMixedE
     move program
 }
 
-priv fn elf_declared_mix_machine(p: gutted.processors.Processor, code: [u8]) -> (Vec<u64>, u64)
+priv fn elf_declared_mix_machine(p: gutted.processors.Processor, code: [u8], tail: bool = false) -> (Vec<u64>, u64)
     fails { NotFound, gutted.emulate.MemoryFull } {
     let machine = gutted.emulate.Emulator.new(p, .{})
     let space = p.code_space()
@@ -77,17 +86,23 @@ priv fn elf_declared_mix_machine(p: gutted.processors.Processor, code: [u8]) -> 
     ] { machine.state.set(reg, bits)? }
     machine.jump(p, ELF_DECL_MIX_ENTRY)
     machine.finish_at(ELF_DECL_MIX_TARGET)
-    assert machine.run(p, 32) == .Finished && machine.state.get(sp) == .Some(ELF_DECL_MIX_SP - 16)
+    let call_stack = if tail { ELF_DECL_MIX_SP } else { ELF_DECL_MIX_SP - 16 }
+    assert machine.run(p, 32) == .Finished && machine.state.get(sp) == .Some(call_stack)
+    if tail { assert machine.state.get(link) == .Some(ELF_DECL_MIX_EXIT) }
     let args = [machine.state.get(reg) ?? fail NotFound {} for reg in [d0, x0, d1, w1]]
     machine.finish_at(ELF_DECL_MIX_EXIT)
     assert machine.run(p, 32) == .Finished && machine.state.get(sp) == .Some(ELF_DECL_MIX_SP)
     (move args, machine.state.get(d0) ?? fail NotFound {})
 }
 
-priv fn elf_declared_mix_ir(f: gutted.ir.Function, abi: Convention, expected: [u64]) fails { NotFound } {
+priv fn elf_declared_mix_ir(
+    f: gutted.ir.Function, abi: Convention, expected: [u64], tail: Option<u64> = .None,
+) fails { NotFound } {
     assert f.faults().is_empty() && f.float_result == .Some(8)
     assert f.calls.len() == 1 && !f.calls[0].overridden && f.calls[0].target == .Some(ELF_DECL_MIX_TARGET)
-    assert f.calls[0].call_type_target == .Some(ELF_DECL_MIX_TARGET) && f.calls[0].instruction == ELF_DECL_MIX_CALL
+    let direct: Option<u64> = if tail.is_some() { .None } else { .Some(ELF_DECL_MIX_TARGET) }
+    assert f.calls[0].is_jump == tail.is_some() && f.calls[0].call_type_target == direct
+    assert f.calls[0].instruction == (tail ?? ELF_DECL_MIX_CALL)
     let (live, _) = f.live_values(f.order())
     let index = live.find_index({ id => f.op(id) == .Call }) ?? fail NotFound {}
     let call = live[index]
@@ -156,6 +171,66 @@ test "Linux AArch64 withholds ordinary mixed BL order with weak types or a reass
                 assert expected == [ELF_DECL_MIX_D1, ELF_DECL_MIX_X0, ELF_DECL_MIX_D1, ELF_DECL_MIX_X1 & 0xffff_ffff]
                 assert answer == ELF_DECL_MIX_D1
                 elf_declared_mix_ir(f, d.convention, expected)?
+            }
+        }
+    }
+}
+
+test "Linux AArch64 recovers exact mixed sibling branch arguments in callee order" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        d.argument_names = true
+        let code = elf_declared_mix_tail_code()
+        let (expected, answer) = elf_declared_mix_machine(p, code, true)?
+        assert expected == [ELF_DECL_MIX_D0, ELF_DECL_MIX_X0, ELF_DECL_MIX_D1, ELF_DECL_MIX_X1 & 0xffff_ffff]
+        assert answer == ELF_DECL_MIX_D0
+        let program = elf_declared_mix_program(move code, .Alias)
+        let lens = gutted.model.Lens.new(program)
+        let issues: Vec<Trouble> = []
+        for stage in [IrStage.Lift, .Optimized] {
+            let f = d.at_stage(mut lens, ELF_DECL_MIX_ENTRY, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty()
+            elf_declared_mix_ir(f, d.convention, expected, .Some(ELF_DECL_MIX_ENTRY))?
+            let callee = d.at_stage(mut lens, ELF_DECL_MIX_TARGET, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && callee.faults().is_empty()
+            let inputs = [if input == .Register(d.convention.float_arguments[0]) || input == .Parameter(0) {
+                expected[0]
+            } else { 0u64 } for input in callee.inputs]
+            assert callee.run(inputs, mut gutted.ir.World.new(), 32) == .Returned(.Some(answer))
+        }
+        let source = d.pseudocode(mut lens, ELF_DECL_MIX_ENTRY)
+        assert source.troubles.is_empty() && source.text.text.contains("/* fallback */")
+        let recovered = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        let prototype = elf_declared_mix_signature()
+        assert recovered.result == prototype.result
+        assert [parameter.of.clone() for parameter in recovered.parameters] ==
+            [parameter.of.clone() for parameter in prototype.parameters]
+    }
+}
+
+test "Linux AArch64 withholds mixed sibling branch order for a weak type or rewritten lane" {
+    provide { std.sys.SystemFs } {
+        let p = linux_aarch64_call_processor()?
+        let d = Decompiler.for_convention(p, linux_aarch64_call_convention(p)?)?
+        for (evidence, replace) in [(ElfDeclaredMixedEvidence.WeakAlias, false), (.Direct, true)] {
+            let code = elf_declared_mix_tail_code(replace)
+            let (expected, answer) = elf_declared_mix_machine(p, code, true)?
+            let d0 = if replace { ELF_DECL_MIX_D1 } else { ELF_DECL_MIX_D0 }
+            assert answer == d0 && expected == [d0, ELF_DECL_MIX_X0, ELF_DECL_MIX_D1, ELF_DECL_MIX_X1 & 0xffff_ffff]
+            let program = elf_declared_mix_program(move code, evidence)
+            let lens = gutted.model.Lens.new(program)
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut lens, ELF_DECL_MIX_ENTRY, mut issues, .Optimized) ?? fail NotFound {}
+            assert issues.is_empty() && recover_float_inputs(mut lens, f, d.convention).is_none()
+            let instruction = if replace { ELF_DECL_MIX_ENTRY + 4 } else { ELF_DECL_MIX_ENTRY }
+            elf_declared_mix_ir(f, d.convention, expected, .Some(instruction))?
+            let source = d.pseudocode(mut lens, ELF_DECL_MIX_ENTRY)
+            assert source.tree.result == CType.floating(8)
+            if source.tree.recovered_prototype().ok() is .Some(recovered) {
+                let prototype = elf_declared_mix_signature()
+                assert [parameter.of.clone() for parameter in recovered.parameters] !=
+                    [parameter.of.clone() for parameter in prototype.parameters]
             }
         }
     }

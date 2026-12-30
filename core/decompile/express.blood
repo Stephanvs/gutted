@@ -502,12 +502,31 @@ priv fn Expresser.wrapping_zero_sum_test(mut e: Expresser, operator: Operator, i
     .Some(e.binary(operator, left, inverse, BOOL, e.origin(id), .Some(id)))
 }
 
+/// A pointer-sized zero can be written as NULL when the other operand is
+/// independently known to be a pointer. The null literal needs no qualifiers.
+priv fn Expresser.null_equality(
+    mut e: Expresser, operator: Operator, id: gutted.ir.ValueId, left: ExpressionId, right: ExpressionId,
+) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let (a, b) = (f.arg(id, 0), f.arg(id, 1))
+    let (pointer, value, zero, literal) = if f.constant(a) == .Some(0) { (b, right, a, left) }
+        else if f.constant(b) == .Some(0) { (a, left, b, right) } else { return .None }
+    let width = e.typing.pointer_size
+    let of = e.tree.type_of(value)
+    if f.width(pointer) != width || f.width(zero) != width || !of.is_pointer() || of.size() != width ||
+        !e.typing.trusted_pointer_values.contains(pointer) ||
+        !(e.tree.expressions[literal.index].form is .Number(0)) { return .None }
+    let null = e.convert(literal, CType.any_pointer(width))
+    .Some(e.binary(operator, value, null, BOOL, e.origin(id), .Some(id)))
+}
+
 /// A comparison for equality, where only the bits matter.
 priv fn Expresser.equality(mut e: Expresser, operator: Operator, id: gutted.ir.ValueId) -> ExpressionId {
     let f = e.plan.f
     let width = f.width(f.arg(id, 0))
     let left = e.read_arg(id, 0)
     let right = e.read_arg(id, 1)
+    if e.null_equality(operator, id, left, right) is .Some(comparison) { return comparison }
     let (a, b) = (e.tree.type_of(left), e.tree.type_of(right))
     if a.is_pointer() != b.is_pointer() {
         if a.is_pointer() && e.is_number(right) { right = e.tree.express(.Cast(right), a, e.origin(id)) } else if a.is_pointer() { left = e.convert(left, CType.integer(width, false)) } else { right = e.convert(right, CType.integer(width, false)) }
@@ -702,9 +721,17 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         },
         .Input | .Phi | .Unknown | .Store => e.tree.express(.Call { name: "unknown", at: .None, arguments: [] }, unsigned, origin),
         .Add | .Sub => {
+            if e.conditional_unit_update(id) is .Some(value) { return value }
             if v.op is .Add && e.conditional_guarded_add(id) is .Some(value) { return value }
             if v.width == e.typing.pointer_size && (v.op is .Add || is_byte_subtraction(e.plan.f, e.typing, id)) &&
-                e.pointer_sum(id) is .Some(sum) { return sum }
+                e.pointer_sum(id) is .Some(sum) {
+                if e.typing.trusted_pointer_values.contains(id) {
+                    let typed = e.convert(sum, e.wanted(id))
+                    record_source(mut e.tree, typed, .{ value: id, role: .Operation })
+                    return typed
+                }
+                return sum
+            }
             let right = e.plan.f.arg(id, 1)
             if v.op is .Add && v.width >= 4 && v.width <= 8 && e.plan.f.constant(right) is .Some(number) {
                 let left = e.as_integer(e.read_arg(id, 0), v.width)
@@ -795,6 +822,7 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         },
         .Select => {
             if e.wrapping_absolute(id) is .Some(value) { return value }
+            if e.projected_wrapping_absolute(id) is .Some(value) { return value }
             if e.minmax(id) is .Some(value) { return value }
             let condition = e.read_arg(id, 0)
             let is_swapped = is_negative(e.tree, condition)
@@ -808,8 +836,8 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
                 let no = e.float_operand(second, v.width)
                 return e.tree.express(.Choice { condition, yes, no }, CType.floating(v.width), origin)
             }
-            let yes = i386_choice_literal(mut e, id, first, wanted) ?? e.wrapping_choice_increment(id, first) ?? e.wrapping_choice_negation(id, first) ?? e.read(first)
-            let no = i386_choice_literal(mut e, id, second, wanted) ?? e.wrapping_choice_increment(id, second) ?? e.wrapping_choice_negation(id, second) ?? e.read(second)
+            let yes = i386_choice_literal(mut e, id, first, wanted) ?? e.wrapping_choice_decrement(id, first) ?? e.wrapping_choice_increment(id, first) ?? e.wrapping_choice_negation(id, first) ?? e.read(first)
+            let no = i386_choice_literal(mut e, id, second, wanted) ?? e.wrapping_choice_decrement(id, second) ?? e.wrapping_choice_increment(id, second) ?? e.wrapping_choice_negation(id, second) ?? e.read(second)
             if is_bool { return e.tree.express(.Choice { condition, yes, no }, BOOL, origin) }
             let of = if e.is_number(yes) || e.tree.type_of(yes) == BOOL { e.tree.type_of(no) } else { e.tree.type_of(yes) }
             if of == BOOL || e.is_number(yes) && e.is_number(no) { of = wanted }
@@ -864,6 +892,38 @@ pub fn Expresser.compute(mut e: Expresser, id: gutted.ir.ValueId) -> ExpressionI
         .FloatFromInt | .FloatFromFloat | .FloatTruncate | .FloatCeil | .FloatFloor | .FloatRound =>
             e.float_expression(id, v.op, e.plan.f.width(e.plan.f.arg(id, 0)), v.width),
     }
+}
+
+/// A zero-extended Boolean is a conditional one-unit update, at the operation width.
+priv fn Expresser.conditional_unit_update(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let v = f.values[id.index]
+    let width = v.width
+    if !(v.op is .Add | .Sub) || !(width is 4 | 8) || v.count != 2 || !e.scalar_slot(id, width, false) { return .None }
+    let (a, b) = (f.arg(id, 0), f.arg(id, 1))
+    if f.width(a) != width || f.width(b) != width { return .None }
+    for (word, bit) in [(a, b), (b, a)] {
+        if v.op is .Sub && word != a { continue }
+        if f.op(bit) != .ZeroExtend || f.args(bit).len() != 1 ||
+            e.plan.is_named[bit.index] || e.plan.is_shared[bit.index] { continue }
+        let flag = f.arg(bit, 0)
+        if f.width(flag) != 1 || !f.is_bool(flag) { continue }
+        let source = if f.op(word) == .Truncate { f.arg(word, 0) } else { word }
+        if !(f.op(source) is .Input | .Phi) || !e.scalar_slot(word, width, false) { continue }
+        let origin = e.origin(id)
+        let condition = e.read(flag)
+        let plain = e.read(word)
+        if !scalar_type(e.tree.type_of(plain), width, false) { continue }
+        let unsigned = CType.integer(width, false)
+        let bits = e.shift_operand(plain, unsigned, origin)
+        let one = e.number(1, unsigned)
+        let changed = e.binary(if v.op is .Add { .Add } else { .Subtract }, bits, one, unsigned, origin, .Some(id))
+        let choice = e.tree.express(.Choice { condition, yes: changed, no: bits }, unsigned, origin)
+        let origins = [e.origin(bit), gutted.ir.NOWHERE, gutted.ir.NOWHERE]
+        e.projected_origins.push((choice, origins))
+        return .Some(e.convert(choice, e.wanted(id)))
+    }
+    .None
 }
 
 /// Adding a zero-or-register choice is a conditional, width-wrapping addition.
@@ -964,6 +1024,42 @@ priv fn Expresser.conditional_complement(mut e: Expresser, id: gutted.ir.ValueId
     .None
 }
 
+/// Match a one-unit decrement only when its input is already available.
+priv fn choice_decrement_input(f: gutted.ir.Function, arm: gutted.ir.ValueId, width: u8) -> Option<(gutted.ir.ValueId, gutted.ir.ValueId)> {
+    let v = f.values[arm.index]
+    if !(width is 4 | 8) || v.width != width || v.count != 2 || !(v.op is .Add | .Sub) { return .None }
+    let (a, b) = (f.arg(arm, 0), f.arg(arm, 1))
+    if f.width(a) != width || f.width(b) != width { return .None }
+    // Simplification represents subtraction by one as addition of all ones.
+    let (word, literal) = if v.op is .Sub && f.constant(b) == .Some(1) { (a, b) }
+        else if v.op is .Add && f.constant(b) == .Some(gutted.ir.mask_of(width)) { (a, b) }
+        else if v.op is .Add && f.constant(a) == .Some(gutted.ir.mask_of(width)) { (b, a) }
+        else { return .None }
+    let source = if f.op(word) == .Truncate { f.arg(word, 0) } else { word }
+    if !(f.op(source) is .Input | .Phi) { return .None }
+    .Some((word, literal))
+}
+
+/// A selected decrement of an already available word wraps at its own width.
+priv fn Expresser.wrapping_choice_decrement(mut e: Expresser, choice: gutted.ir.ValueId, arm: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let width = f.width(choice)
+    if e.plan.is_named[arm.index] || e.plan.is_shared[arm.index] { return .None }
+    let (word, literal) = choice_decrement_input(f, arm, width)?
+    if !e.scalar_slot(choice, width, false) || !e.scalar_slot(arm, width, false) ||
+        !e.scalar_slot(word, width, false) { return .None }
+    let origin = e.origin(arm)
+    let literal_origin = e.origin(literal)
+    let inner = e.read(word)
+    let of = e.tree.type_of(inner)
+    if !scalar_type(of, width, false) { return .None }
+    let unsigned = CType.integer(width, false)
+    let bits = e.shift_operand(inner, unsigned, origin)
+    let one = e.tree.express(.Number(1), unsigned, literal_origin)
+    let difference = e.binary(.Subtract, bits, one, unsigned, origin, .Some(arm))
+    .Some(e.convert(difference, of))
+}
+
 /// A select arm increment wraps at the encoded width, including signed maximum.
 priv fn Expresser.wrapping_choice_increment(mut e: Expresser, choice: gutted.ir.ValueId, arm: gutted.ir.ValueId) -> Option<ExpressionId> {
     let f = e.plan.f
@@ -1036,6 +1132,55 @@ priv fn Expresser.wrapping_absolute(mut e: Expresser, id: gutted.ir.ValueId) -> 
     // Clang's elementwise absolute value preserves the signed minimum.
     let call = e.tree.express(.Call { name: "__builtin_elementwise_abs", at: .None, arguments: [operand] }, of, e.origin(id))
     .Some(e.convert(call, e.wanted(id)))
+}
+
+/// A 64-bit sign selects a 32-bit word or its wrapping negation.
+priv fn Expresser.projected_wrapping_absolute(mut e: Expresser, id: gutted.ir.ValueId) -> Option<ExpressionId> {
+    let f = e.plan.f
+    let v = f.values[id.index]
+    if v.op != .Select || v.count != 3 || !(v.width is 4 | 8) { return .None }
+    let (flag, yes, no) = (f.arg(id, 0), f.arg(id, 1), f.arg(id, 2))
+    let comparison = f.values[flag.index]
+    if !(comparison.op is .SignedLess | .SignedLessEqual) || comparison.count != 2 || comparison.width != 1 ||
+        e.plan.is_named[flag.index] || e.plan.is_shared[flag.index] { return .None }
+    let (a, b) = (f.arg(flag, 0), f.arg(flag, 1))
+    if f.width(a) != 8 || f.width(b) != 8 { return .None }
+    let (source, negates_true) = if f.constant(b) == .Some(0) { (a, true) }
+        else if f.constant(a) == .Some(0) { (b, false) } else { return .None }
+    if !(f.op(source) is .Input | .Phi) || !e.scalar_slot(source, 8, false) || !e.scalar_slot(id, v.width, false) { return .None }
+    let plain_arm = if negates_true { no } else { yes }
+    let neg_arm = if negates_true { yes } else { no }
+    if e.plan.is_named[neg_arm.index] || e.plan.is_shared[neg_arm.index] { return .None }
+    let plain = projected_absolute_low(f, plain_arm, v.width)?
+    let neg = projected_absolute_low(f, neg_arm, v.width)?
+    if f.op(plain) != .Truncate || f.args(plain).len() != 1 || f.arg(plain, 0) != source ||
+        e.plan.is_named[neg.index] || e.plan.is_shared[neg.index] { return .None }
+    if !(f.op(neg) is .Sub | .Mul) || f.args(neg).len() != 2 { return .None }
+    let (left, right) = (f.arg(neg, 0), f.arg(neg, 1))
+    if f.width(left) != 4 || f.width(right) != 4 { return .None }
+    let matches = if f.op(neg) is .Sub { f.constant(left) == .Some(0) && right == plain }
+        else { left == plain && f.constant(right) == .Some(0xffff_ffff) ||
+            right == plain && f.constant(left) == .Some(0xffff_ffff) }
+    if !matches { return .None }
+    let origin = e.origin(id)
+    let origins = [e.origin(flag), e.origin(plain_arm), e.origin(neg_arm)]
+    let signed = CType.integer(8, true)
+    let input = e.convert(e.read(source), signed)
+    // The builtin preserves the 64-bit signed minimum; narrowing then retains the W result.
+    let call = e.tree.express(.Call { name: "__builtin_elementwise_abs", at: .None, arguments: [input] }, signed, origin)
+    e.projected_origins.push((call, origins))
+    let low = e.convert(call, CType.integer(4, false))
+    .Some(if v.width == 8 { e.convert(low, CType.integer(8, false)) } else { low })
+}
+
+priv fn projected_absolute_low(f: gutted.ir.Function, arm: gutted.ir.ValueId, width: u8) -> Option<gutted.ir.ValueId> {
+    if f.width(arm) != width { return .None }
+    if width == 4 { return .Some(arm) }
+    if width == 8 && f.op(arm) == .ZeroExtend && f.args(arm).len() == 1 {
+        let low = f.arg(arm, 0)
+        if f.width(low) == 4 { return .Some(low) }
+    }
+    .None
 }
 
 priv fn Expresser.parameter_number(e: Expresser, id: ExpressionId) -> Option<u64> {

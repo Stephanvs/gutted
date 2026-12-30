@@ -1,0 +1,136 @@
+namespace gutted.decompile
+
+/// Check a canonical legacy encoding and the decoder's register and lane evidence.
+priv fn x86_expanded_shift_lanes(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, bytes: [u8], address: u64,
+) -> Option<X86LegacyShiftLaneDescription> {
+    if bytes.len() < 4 || bytes[0] != 0x66 { return .None }
+    let at = 1u64
+    let rex = 0u8
+    if bytes[at] & 0xf0 == 0x40 {
+        rex = bytes[at]
+        at += 1
+    }
+    if bytes.len() < at + 3 || bytes[at] != 0x0f { return .None }
+    let opcode = bytes[at + 1]
+    let modrm = bytes[at + 2]
+    if modrm & 0xc0 != 0xc0 { return .None }
+    let immediate = opcode is 0x71 | 0x72 | 0x73
+    if bytes.len() != at + 3 + if immediate { 1u64 } else { 0u64 } { return .None }
+    let extension = (modrm >> 3) & 7
+    let (lane, direction): (u8, X86LegacyShiftDirection) = match (opcode, extension) {
+        (0xf1, _) => (2, .LogicalLeft), (0xf2, _) => (4, .LogicalLeft), (0xf3, _) => (8, .LogicalLeft),
+        (0xd1, _) => (2, .LogicalRight), (0xd2, _) => (4, .LogicalRight), (0xd3, _) => (8, .LogicalRight),
+        (0xe1, _) => (2, .ArithmeticRight), (0xe2, _) => (4, .ArithmeticRight),
+        (0x71, 2) => (2, .LogicalRight), (0x71, 4) => (2, .ArithmeticRight), (0x71, 6) => (2, .LogicalLeft),
+        (0x72, 2) => (4, .LogicalRight), (0x72, 4) => (4, .ArithmeticRight), (0x72, 6) => (4, .LogicalLeft),
+        (0x73, 2) => (8, .LogicalRight), (0x73, 6) => (8, .LogicalLeft),
+        _ => return .None,
+    }
+    // REX.R extends the destination register only in the register-count form.
+    if immediate && rex & 4 != 0 { return .None }
+    let rm = (modrm & 7) | ((rex & 1) << 3)
+    let reg = ((modrm >> 3) & 7) | ((rex & 4) << 1)
+    let dest_index = if immediate { rm } else { reg }
+    let dest = p.register_named("XMM$dest_index")?
+    let count_register: Option<gutted.pcode.Varnode> = if immediate { .None } else { p.register_named("XMM$rm") }
+    if !is_xmm_register(p, dest) { return .None }
+    if count_register is .Some(register) {
+        if !is_xmm_register(p, register) || register.space != dest.space { return .None }
+    } else if !immediate { return .None }
+    let count: X86LegacyShiftCount = if immediate { .Immediate(bytes[at + 3]) } else {
+        let register = count_register?
+        .Register(gutted.pcode.Varnode { size: 8, ..register })
+    }
+    let operation: gutted.pcode.Opcode = match direction {
+        .LogicalLeft => .IntLeft, .LogicalRight => .IntRight, .ArithmeticRight => .IntSignedRight,
+    }
+    let shifts = 0u64
+    let written = 0u32
+    let data_read = false
+    let count_read = immediate
+    let shift_count: Option<gutted.pcode.Varnode> = .None
+    let first_shift: Option<u64> = .None
+    let first_write: Option<u64> = .None
+    for i in 0u64..code.ops.len() {
+        let op = code.ops[i]
+        if op.address.space != p.code_space() || op.address.offset != address || op.index.to_u64() != i ||
+            op.opcode is .Load | .Store | .CallOther { return .None }
+        let args = code.inputs(op)
+        if first_shift.is_some() && shift_count is .Some(saved) && op.output == .Some(saved) { return .None }
+        for input in args {
+            if input.space != dest.space { continue }
+            if x86_shift_interval(input, dest) { data_read = true }
+            if count_register is .Some(register) {
+                // The shared count must be observed before an aliased destination is written.
+                if written == 0 && input.offset == register.offset && input.size >= 8 && input.size <= 16 {
+                    count_read = true
+                }
+            }
+        }
+        if op.opcode == operation && op.output is .Some(output) && output.size == lane.to_u32() && args.len() == 2 &&
+            args[0].size == lane.to_u32() {
+            let amount = args[1]
+            if immediate {
+                if amount.space != gutted.pcode.CONSTANT || amount.offset != bytes[at + 3].to_u64() { return .None }
+            } else if amount.size != 8 { return .None }
+            if shift_count is .Some(first) && amount != first { return .None }
+            shift_count = .Some(amount)
+            if first_shift.is_none() { first_shift = .Some(i) }
+            shifts += 1
+        }
+        if op.output is .Some(output) && output.space == dest.space {
+            if !x86_shift_interval(output, dest) { return .None }
+            if first_write.is_none() { first_write = .Some(i) }
+            for byte in output.offset - dest.offset..output.offset - dest.offset + output.size.to_u64() {
+                written = written | (1u32 << byte.to_u32())
+            }
+        }
+    }
+    if !data_read || !count_read || written != 0xffff || shifts != 16 / lane.to_u64() { return .None }
+    if count_register is .Some(register) {
+        let saved = shift_count?
+        if !x86_shift_count_origin(code, saved, register, dest, first_shift?, first_write?) { return .None }
+    }
+    let shape = X86LegacyShiftLaneShape { storage: dest, lanes: 16 / lane, lane: CType.integer(lane, direction is .ArithmeticRight) }
+    .Some(X86LegacyShiftLaneDescription {
+        at: .{ space: p.code_space(), offset: address }, direction, output: shape, source: shape, count,
+    })
+}
+
+/// The whole register access must stay inside the intended XMM register.
+priv fn x86_shift_interval(value: gutted.pcode.Varnode, register: gutted.pcode.Varnode) -> bool {
+    value.space == register.space && value.size > 0 && value.offset >= register.offset &&
+        value.offset - register.offset < 16 && value.size.to_u64() <= 16 - (value.offset - register.offset)
+}
+
+/// Follow only decoder copies and low-subpiece reads, with no arbitrary traversal.
+priv fn x86_shift_count_origin(
+    code: gutted.pcode.Code, amount: gutted.pcode.Varnode, register: gutted.pcode.Varnode,
+    dest: gutted.pcode.Varnode, before: u64, first_write: u64,
+) -> bool {
+    let low = gutted.pcode.Varnode { size: 8, ..register }
+    let value = amount
+    let limit = before
+    for _ in 0u64..4 {
+        if value == low || value == register { return register != dest }
+        let definition: Option<u64> = .None
+        for i in 0u64..limit {
+            if code.ops[i].output == .Some(value) { definition = .Some(i) }
+        }
+        let position = definition ?? return false
+        let op = code.ops[position]
+        let args = code.inputs(op)
+        if op.opcode == .Copy && args.len() == 1 && args[0].size == value.size {
+            if args[0] == low || args[0] == register { return position < first_write || register != dest }
+            value = args[0]
+            limit = position
+        } else if op.opcode == .SubPiece && value.size == 8 && args.len() == 2 && args[0].size == 16 &&
+            args[1].space == gutted.pcode.CONSTANT && args[1].offset == 0 {
+            if args[0] == register { return position < first_write || register != dest }
+            value = args[0]
+            limit = position
+        } else { return false }
+    }
+    false
+}

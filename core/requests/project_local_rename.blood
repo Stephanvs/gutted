@@ -1,0 +1,154 @@
+namespace gutted
+
+/// A paged census of currently visible function facts. Its progress and selected slots are private,
+/// so callers cannot turn a partial scan into authorization for a whole-project edit.
+pub struct ProjectLocalCensus {
+    priv variable: str
+    priv name: str
+    priv revision: gutted.model.Revision
+    priv state: str
+    priv next: Option<gutted.model.Address>
+    priv selected: Vec<gutted.model.Local> = []
+    priv blocked: bool = false
+}
+
+pub enum ProjectLocalRow {
+    Visible { function: gutted.model.Address, source: str, warnings: Vec<gutted.decompile.Trouble>,
+        status: LocalDiscoveryStatus, matches: Vec<gutted.model.Span>, conflicts: Vec<gutted.model.Span> }
+    Unresolved { function: gutted.model.Address, refusal: Refusal }
+}
+
+pub struct ProjectLocalPage {
+    pub rows: Vec<ProjectLocalRow>
+    /// False means another page is required before a whole-project edit can be attempted.
+    pub complete: bool
+}
+
+priv fn project_local_cancelled() needs { gutted.analysis.Monitor } fails { Refusal } {
+    if gutted.analysis.Monitor.cancelled() { fail Refusal { reason: .Cancelled, message: "Local rename discovery cancelled." } }
+}
+
+priv fn project_local_stale() -> Refusal {
+    Refusal.bad_input("The local rename census no longer matches the project.", "Start a new census.")
+}
+
+/// Start at the first visible function, including unnamed functions. Import entries are excluded,
+/// matching the function listing; non-main-space functions are reported as unresolved.
+pub fn Session.begin_project_local_renames(
+    session: Session, variable: str, name: str,
+) -> ProjectLocalCensus needs { gutted.analysis.Monitor } fails { Refusal } {
+    project_local_cancelled()?
+    if variable.is_empty() || variable.len() > LONGEST_NAME || name.len() > LONGEST_NAME ||
+        !gutted.types.source_identifier(name) || gutted.decompile.identifier(name) != name || name == variable {
+        fail Refusal.bad_input("Choose distinct current and new C identifier spellings.", "")
+    }
+    let state = call_edit_state(session)
+    project_local_cancelled()?
+    ProjectLocalCensus { variable: variable.clone(), name: name.clone(), revision: session.program.revision(),
+        state: move state, next: session.program.function_from(gutted.model.Address.new(0)) }
+}
+
+/// Scan at most `limit` function entries. A refused or incomplete render is a row, not a
+/// silent omission. Source spans identify the exact local slots and index the returned source.
+pub fn Session.next_project_local_renames(
+    session: Session, mut census: ProjectLocalCensus, limit: u64,
+) -> ProjectLocalPage needs { gutted.analysis.Monitor } fails { Refusal } {
+    project_local_cancelled()?
+    if limit == 0 || limit > 16 { fail Refusal.bad_input("Choose a page size between 1 and 16.", "") }
+    if census.revision != session.program.revision() || census.state != call_edit_state(session) { fail project_local_stale() }
+    let next = census.next
+    let selected = census.selected.clone()
+    let blocked = census.blocked
+    let rows: Vec<ProjectLocalRow> = []
+    let visited: u64 = 0
+    let bytes: u64 = 0
+    let tokens: u64 = 0
+    while next is .Some(at) && visited < limit {
+        project_local_cancelled()?
+        let following: Option<gutted.model.Address> = if gutted.model.next_address(at) is .Some(start) {
+            session.program.function_from(start)
+        } else { .None }
+        if is_import(at) { next = following; visited += 1; continue }
+        let result: Result<Answer, Refusal> = if at.space == gutted.model.Space.main() {
+            try pseudocode(session, at.offset_text())
+        } else {
+            .Err(Refusal.bad_input("This function is outside the main memory space.", ""))
+        }
+        project_local_cancelled()?
+        match move result {
+            .Err(why) => {
+                if why.reason is .Cancelled { fail move why }
+                rows.push(.Unresolved { function: at, refusal: move why })
+                blocked = true
+            },
+            .Ok(.Pseudocode { at: actual, text, warnings }) => {
+                if actual != at || text.text.len() > 1_048_576 || text.spans.len() > 65_536 {
+                    rows.push(.Unresolved { function: at, refusal: Refusal.bad_input("The function source is unavailable or too large.", "") })
+                    blocked = true
+                } else if text.text.len() > 8_388_608 - bytes {
+                    if visited > 0 { break }
+                    rows.push(.Unresolved { function: at, refusal: Refusal.bad_input("The function source exceeds the page budget.", "") })
+                    blocked = true
+                } else {
+                    let inspected = try inspect_local_discovery(text, at, census.variable, census.name)
+                    match move inspected {
+                        .Err(why) => {
+                            rows.push(.Unresolved { function: at, refusal: move why })
+                            blocked = true
+                        },
+                        .Ok((status, matches, conflicts)) => {
+                            let count = matches.len() + conflicts.len()
+                            if count > 8_192 - tokens && visited > 0 { break }
+                            if count > 8_192 - tokens {
+                                rows.push(.Unresolved { function: at, refusal: Refusal.bad_input("The function has too many matching tokens.", "") })
+                                blocked = true
+                            } else {
+                                bytes += text.text.len()
+                                tokens += count
+                                if !warnings.is_empty() || !(status is .Missing | .Unique) || status is .Unique && !conflicts.is_empty() { blocked = true }
+                                if status is .Unique {
+                                    let .Some(.LocalName(local)) = matches[0].about else { fail project_local_stale() }
+                                    if selected.len() < 32 { selected.push(local) } else { blocked = true }
+                                }
+                                rows.push(.Visible { function: at, source: text.text.clone(), warnings: move warnings, status,
+                                    matches: move matches, conflicts: move conflicts })
+                            }
+                        },
+                    }
+                }
+            },
+            .Ok(_) => {
+                rows.push(.Unresolved { function: at, refusal: Refusal.bad_input("The function has no pseudocode.", "") })
+                blocked = true
+            },
+        }
+        next = following
+        visited += 1
+    }
+    project_local_cancelled()?
+    if census.revision != session.program.revision() || census.state != call_edit_state(session) { fail project_local_stale() }
+    census.next = next
+    census.selected = move selected
+    census.blocked = blocked
+    ProjectLocalPage { rows: move rows, complete: census.next.is_none() }
+}
+
+/// The exact reviewed slot list must cover the completed census in page order. Any unresolved
+/// function, warning, conflict or over-limit selection refuses before the existing atomic edit.
+pub fn Session.rename_project_locals(
+    mut session: Session, census: ProjectLocalCensus, reviewed: [gutted.model.Local], asker: Asker,
+) -> Reply needs { gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    project_local_cancelled()?
+    if census.next.is_some() || census.blocked || census.selected.is_empty() || reviewed.len() != census.selected.len() {
+        fail Refusal.bad_input("The project census is incomplete or has unresolved matches.", "Review every page and resolve all conflicts.")
+    }
+    for i in 0..reviewed.len() {
+        if reviewed[i] != census.selected[i] { fail Refusal.bad_input("The reviewed local slots do not match the census.", "Review every matching slot in page order.") }
+    }
+    let places = [local.function.offset_text() for local in census.selected]
+    // Let the existing request-id guard answer a retry even after its own edit changed state.
+    if session.has_request(asker) { return session.rename_locals(places, census.variable, census.name, asker)? }
+    if census.revision != session.program.revision() || census.state != call_edit_state(session) { fail project_local_stale() }
+    project_local_cancelled()?
+    session.rename_locals(places, census.variable, census.name, asker)?
+}

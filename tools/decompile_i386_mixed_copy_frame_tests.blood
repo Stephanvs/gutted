@@ -1,0 +1,172 @@
+namespace gutted.tools.decompile
+
+priv fn i386_mixed_copy_frame_fixture(width: u8, mode: u8) -> (gutted.model.Program, Vec<u8>, u64) fails { NotFound } {
+    let extension: u8 = if width == 2 { 0xbf } else { 0xb6 }
+    let narrow_at: u8 = if mode == 2 { 12 } else { 16 }
+    let high_at: u8 = if mode == 1 { 8 } else { 12 }
+    let low_at: u8 = if mode == 1 { 12 } else { 8 }
+    let code: Vec<u8> = [
+        0x55, 0x89, 0xe5, 0x53,         // push ebp; mov ebp,esp; push ebx
+        0x0f, extension, 0x45, narrow_at, 0x50, // movsx or movzx eax,[ebp+narrow_at]; push eax
+        0xff, 0x75, high_at, 0xff, 0x75, low_at, // push the two words of the wide argument
+        0xf3, 0x0f, 0x7e, 0x44, 0x24, 4, // movq xmm0,[esp+4] (wide high and padded narrow)
+        0x66, 0x0f, 0x7e, 0xc3,          // movd ebx,xmm0
+        0x33, 0x5c, 0x24, 8,             // xor ebx,[esp+8] (observe narrow padding)
+    ]
+    if mode == 3 { code.append_copy([0x85u8, 0xdb, 0x74, 2, 0x6a, 32]) } // test ebx,ebx; je call; push 32
+    let site = 0x1000 + code.len()
+    code.append_copy([0xe8u8, (0x1080 - site - 5).to_u8(), 0, 0, 0])
+    if mode == 3 { code.append_copy([0x85u8, 0xdb, 0x74, 3, 0x83, 0xc4, 4]) } // clean up the conditional push
+    code.append_copy([0x89u8, 0xd8, 0x83, 0xc4, 12, 0x5b, 0xc9, 0xc3]) // mov eax,ebx; add esp,12; pop ebx; leave; ret
+    while code.len() < 0x80 { code.push(0x90) }
+    code.append_copy([
+        0x8bu8, 0x44, 0x24, 4, 0x33, 0x44, 0x24, 8, // mov eax,[esp+4]; xor eax,[esp+8]
+        0x0f, extension, 0x4c, 0x24, 12,             // movsx or movzx ecx,[esp+12]
+        0x31, 0xc8, 0xc3,                          // xor eax,ecx; ret
+    ])
+    let facts = gutted.model.Draft.new()
+    let prototype = gutted.model.Prototype { result: .Integer { size: 4, signed: false }, parameters: [
+        .{ name: "wide", of: .Integer { size: 8, signed: false } },
+        .{ name: "small", of: .Integer { size: width, signed: width == 2 } },
+    ] }
+    for address in [0x1000u64, 0x1080] {
+        let at = gutted.model.Address.new(address)
+        facts.say(.Function(at))
+        facts.say(.Prototype { at, prototype: prototype.clone() })
+    }
+    (mapped_register_call(code.clone(), move facts)?, move code, site)
+}
+
+priv fn i386_mixed_copy_frame_machine(
+    p: gutted.processors.Processor, bytes: [u8], wide: u64, small: u64, outgoing: [u64],
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, bytes)?
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebp = p.register_named("EBP") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebp, 0xcafe_babe)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (offset, value) in [(0u64, 0x9000u64), (4, wide & 0xffff_ffff), (8, wide >> 32), (12, small)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 + offset }, value)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    machine.set_breakpoints([0x1080])
+    assert machine.run(p, 64) == .Breakpoint(0x1080)
+    let stack = machine.state.get(esp) ?? fail NotFound {}
+    for i in 0..outgoing.len() {
+        let word = gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 + 4 * i }
+        assert machine.state.get(word) == .Some(outgoing[i])
+    }
+    machine.set_breakpoints([])
+    assert machine.run(p, 64) == .Finished
+    assert machine.state.get(esp) == .Some(0x8004) && machine.state.get(ebp) == .Some(0xcafe_babe) && machine.state.get(ebx) == .Some(0xdead_beef)
+    machine.state.get(eax) ?? fail NotFound {}
+}
+
+test "i386 cdecl forwards adjacent wide and promoted narrow copies without changing observed padding" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let wide = 0x0123_4567_89ab_cdefu64
+        let small = 0x5678_9abcu64
+        for (width, payload, padded) in [(1u8, 0xbcu64, 0xbcu64), (2, 0x9abc, 0xffff_9abc)] {
+            let (program, machine, site) = i386_mixed_copy_frame_fixture(width, 0)?
+            let expected = i386_mixed_copy_frame_machine(opened.processor, machine, wide, small, [wide & 0xffff_ffff, wide >> 32, padded])?
+            assert expected == ((wide >> 32) ^ padded)
+            for keep in [false, true] {
+                d.keep_unused_reads = keep
+                let troubles: Vec<gutted.decompile.Trouble> = []
+                let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+                let call = register_call_instruction(raw, site) ?? fail NotFound {}
+                assert raw.faults() == [] && troubles.is_empty() && [raw.width(arg) for arg in raw.args(call)] == [8u8, width]
+                let narrow = raw.arg(call, 1)
+                assert raw.op(narrow) == .Load && raw.addresses(raw.values[narrow.index].source_origin()) == [0x1004u64]
+                assert raw.blocks.all({ block => block.effects.all({ id =>
+                    raw.op(id) != .Load || raw.addresses(raw.values[id.index].source_origin()) != [site]
+                }) })
+                let view = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+                assert view.faults() == [] && troubles.is_empty()
+                for f in [raw.clone(), view.clone()] {
+                    for stack in [0x8000u64, 12] {
+                        let world = gutted.ir.World.new()
+                        world.counted.insert(0x1080, [8, width])
+                        world.store(stack, 4, 0x9000)
+                        world.store(stack + 4, 4, wide & 0xffff_ffff)
+                        world.store(stack + 8, 4, wide >> 32)
+                        world.store(stack + 12, 4, small)
+                        world.store(0x1_0000_0000, 4, 0xa5a5_a5a5)
+                        world.trace_limit = 24
+                        let inputs = [match input {
+                            .StackPointer => stack,
+                            .Stack(4) | .Parameter(0) => wide,
+                            .Stack(8) => wide >> 32,
+                            .Stack(12) | .Parameter(1) => small,
+                            _ => 0u64,
+                        } for input in f.inputs]
+                        assert f.run(inputs, mut world, 100) == .Returned(.Some(expected))
+                        assert world.calls.len() == 1 && world.calls[0].target == 0x1080 && world.calls[0].arguments == [wide, payload]
+                        let address = stack.wrapping_sub(16) & 0xffff_ffff
+                        let upper = if stack == 12 { 0xa5a5_a5a5u64 } else { padded }
+                        assert world.trace.any({ event => event.op == .Load && event.address == address && event.width == 8 &&
+                            event.value.low == ((upper << 32) | (wide >> 32)) && (!keep || event.access == .PreserveRead) })
+                        if keep { assert world.trace.any({ event => event.op == .Load && event.address == stack + 12 &&
+                            event.width == width && event.access == .PreserveRead }) }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "i386 cdecl mixed copy refuses swapped words overlapping storage and divergent ESP" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let wide = 0x0123_4567_89ab_cdefu64
+        let small = 0x5678_9abcu64
+        for (mode, low, high, padded, result) in [
+            (1u8, 0x0123_4567u64, 0x89ab_cdefu64, 0xffff_9abcu64, 0x89ab_cdefu64 ^ 0xffff_9abc),
+            (2, 0x89ab_cdef, 0x0123_4567, 0x4567, 0x0123_0000),
+            (3, 32, 0x89ab_cdef, 0x0123_4567, 0x0123_4567 ^ 0xffff_9abc),
+        ] {
+            let (program, machine, site) = i386_mixed_copy_frame_fixture(2, mode)?
+            assert i386_mixed_copy_frame_machine(opened.processor, machine, wide, small, [low, high, padded])? == result
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            let call = register_call_instruction(raw, site) ?? fail NotFound {}
+            assert raw.faults() == [] && [raw.width(arg) for arg in raw.args(call)] == [8u8, 2]
+            let narrow = raw.arg(call, 1)
+            assert raw.op(narrow) == .Load
+            assert raw.addresses(raw.values[narrow.index].source_origin()) == (if mode == 1 { [0x1004u64] } else { [site] })
+            let pair = raw.arg(call, 0)
+            assert raw.op(pair) == .Or
+            let lo = raw.arg(raw.arg(pair, 0), 0)
+            let hi = raw.arg(raw.arg(raw.arg(pair, 1), 0), 0)
+            if mode != 2 {
+                assert [lo, hi].all({ id => raw.op(id) == .Load && raw.addresses(raw.values[id.index].source_origin()) == [site] })
+            }
+            let world = gutted.ir.World.new()
+            world.counted.insert(0x1080, [8, 2])
+            world.store(0x8000, 4, 0x9000)
+            world.store(0x8004, 8, wide)
+            world.store(0x800c, 4, small)
+            let inputs = [match input {
+                .StackPointer => 0x8000u64,
+                .Stack(4) | .Parameter(0) => wide,
+                .Stack(8) => wide >> 32,
+                .Stack(12) | .Parameter(1) => small,
+                _ => 0u64,
+            } for input in raw.inputs]
+            assert raw.run(inputs, mut world, 100) == .Returned(.Some(result))
+            assert world.calls.len() == 1 && world.calls[0].arguments == [(high << 32) | low, padded & 0xffff]
+        }
+    } }
+}

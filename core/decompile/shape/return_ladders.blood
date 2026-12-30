@@ -1,0 +1,128 @@
+namespace gutted.decompile
+
+/// A conditional return following an early return is the last part of the same ladder.
+priv fn recover_return_ladders(mut tree: Tree, move body: Vec<StatementId>) -> Vec<StatementId> {
+    let remaining = tree.statements.len().saturating_add(body.len())
+    recover_return_ladder_scope(mut tree, move body, 0, mut remaining)
+}
+
+priv fn recover_return_ladder_scope(mut tree: Tree, move body: Vec<StatementId>, depth: u32, mut remaining: u64) -> Vec<StatementId> {
+    if body.is_empty() || body.len() > remaining { return body }
+    remaining -= body.len()
+    let out: Vec<StatementId> = []
+    for id in body {
+        let count = out.len()
+        if count >= 2 && join_return_ladder_fallthrough(mut tree, out[count - 2], out[count - 1], id) is .Some(joined) {
+            out[count - 2] = joined
+            out.truncate(count - 1)
+        }
+        let next = out.len()
+        out.push(id)
+        if next == 0 { continue }
+        for _ in 0u32..16 {
+            let .Some((guard, rest)) = join_return_ladder_pair(mut tree, out[next - 1], out[next]) else { break }
+            out[next - 1] = guard
+            out[next] = rest
+        }
+    }
+    if depth >= 32 { return out }
+    for id in out {
+        if remaining == 0 { break }
+        match tree.statements[id.index].clone() {
+            .If { condition, yes, no } => {
+                let first = recover_return_ladder_scope(mut tree, move yes, depth + 1, mut remaining)
+                let second = recover_return_ladder_scope(mut tree, move no, depth + 1, mut remaining)
+                tree.statements[id.index] = .If { condition, yes: move first, no: move second }
+            },
+            .Switch { on, cases } => {
+                for case in mut cases {
+                    if remaining == 0 { break }
+                    remaining -= 1
+                    let arm = std.mem.take(mut case.body)
+                    case.body = recover_return_ladder_scope(mut tree, move arm, depth + 1, mut remaining)
+                }
+                tree.statements[id.index] = .Switch { on, cases: move cases }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn join_return_ladder_pair(mut tree: Tree, first: StatementId, next: StatementId) -> Option<(StatementId, StatementId)> {
+    let (condition, taken, value) = guarded_ladder_return(tree, first)?
+    let choice = ladder_return(tree, next)?
+    let (check, invert, tail) = matching_return_ladder_arm(tree, value, choice)?
+    let second = ladder_test(mut tree, check, invert)
+    // The second test still runs only when the first one falls through.
+    let origin = tree.expressions[choice.index].origin
+    let either = tree.express(.Binary { operator: .Or, left: condition, right: second }, BOOL, origin)
+    let guard = tree.state(.If { condition: either, yes: [taken], no: [] })
+    .Some((guard, tree.state(.Return(.Some(tail)))))
+}
+
+/// If the unchecked path and the other choice arm return the same value,
+/// the enclosed test can become the right operand of its enclosing guard.
+priv fn join_return_ladder_fallthrough(mut tree: Tree, first: StatementId, next: StatementId, rest: StatementId) -> Option<StatementId> {
+    let (condition, taken, value) = guarded_ladder_return(tree, first)?
+    let (enclosing, _, choice) = guarded_ladder_return(tree, next)?
+    let (check, invert, tail) = matching_return_ladder_arm(tree, value, choice)?
+    let residual = ladder_return(tree, rest)?
+    let remaining = 32u32
+    if !same_return_ladder_value(tree, tail, residual, mut remaining) { return .None }
+
+    let second = ladder_test(mut tree, check, invert)
+    let origin = tree.expressions[choice.index].origin
+    let both = tree.express(.Binary { operator: .And, left: enclosing, right: second }, BOOL, origin)
+    let either = tree.express(.Binary { operator: .Or, left: condition, right: both }, BOOL, gutted.ir.NOWHERE)
+    .Some(tree.state(.If { condition: either, yes: [taken], no: [] }))
+}
+
+priv fn guarded_ladder_return(tree: Tree, guard: StatementId) -> Option<(ExpressionId, StatementId, ExpressionId)> {
+    let .If { condition, yes, no } = tree.statements[guard.index] else { return .None }
+    if yes.len() != 1 || !no.is_empty() { return .None }
+    .Some((condition, yes[0], ladder_return(tree, yes[0])?))
+}
+
+priv fn ladder_return(tree: Tree, statement: StatementId) -> Option<ExpressionId> {
+    if hidden_source(tree, statement) { return .None }
+    let .Return(value) = tree.statements[statement.index] else { return .None }
+    value
+}
+
+priv fn matching_return_ladder_arm(tree: Tree, value: ExpressionId, choice: ExpressionId) -> Option<(ExpressionId, bool, ExpressionId)> {
+    let .Choice { condition: check, yes: preferred, no: other } = tree.expressions[choice.index].form else { return .None }
+    // Taking an arm directly must keep the ternary's conversion before returning.
+    let of = tree.type_of(choice)
+    if of != tree.result || tree.type_of(preferred) != of || tree.type_of(other) != of || tree.type_of(value) != of { return .None }
+
+    let remaining = 32u32
+    if same_return_ladder_value(tree, value, preferred, mut remaining) { return .Some((check, false, other)) }
+    remaining = 32
+    if !same_return_ladder_value(tree, value, other, mut remaining) { return .None }
+    .Some((check, true, preferred))
+}
+
+priv fn ladder_test(mut tree: Tree, check: ExpressionId, invert: bool) -> ExpressionId {
+    if !invert { return check }
+    let origin = tree.expressions[check.index].origin
+    tree.express(.Not(check), BOOL, origin)
+}
+
+priv fn same_return_ladder_value(tree: Tree, a: ExpressionId, b: ExpressionId, mut remaining: u32) -> bool {
+    if a == b { return true }
+    if remaining == 0 { return false }
+    remaining -= 1
+    let x = tree.expressions[a.index]
+    let y = tree.expressions[b.index]
+    if x.of != y.of || x.origin != y.origin || expression_source(tree, a) != expression_source(tree, b) { return false }
+    match (x.form, y.form) {
+        (.Number(p), .Number(q)) => p == q,
+        (.Variable(p), .Variable(q)) => p == q,
+        (.Cast(p), .Cast(q)) | (.Not(p), .Not(q)) | (.Negate(p), .Negate(q)) | (.Invert(p), .Invert(q)) =>
+            same_return_ladder_value(tree, p, q, mut remaining),
+        (.Binary { operator: op, left: p, right: q }, .Binary { operator: other, left: r, right: t }) =>
+            op == other && same_return_ladder_value(tree, p, r, mut remaining) && same_return_ladder_value(tree, q, t, mut remaining),
+        _ => false,
+    }
+}

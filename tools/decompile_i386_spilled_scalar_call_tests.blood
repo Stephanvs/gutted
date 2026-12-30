@@ -1,0 +1,170 @@
+namespace gutted.tools.decompile
+
+priv fn i386_spilled_scalar_prototype() -> gutted.model.Prototype {
+    let pointer = gutted.model.Type.Pointer(.Const(.Integer { size: 2, signed: false }))
+    .{ result: pointer.clone(), parameters: [
+        .{ name: "base", of: move pointer },
+        .{ name: "delta", of: .Integer { size: 1, signed: true } },
+    ] }
+}
+
+priv fn i386_spilled_scalar_fixture(mode: u8) -> (gutted.model.Program, Vec<u8>, u64) fails { NotFound } {
+    let code: Vec<u8> = [
+        0x55, 0x89, 0xe5, 0x53, 0x83, 0xec, 8, // push ebp; mov ebp,esp; push ebx; reserve two locals
+        0x8b, 0x45, 8, 0x89, 0x45, 0xf8,       // spill the incoming pointer
+        0x0f, 0xbe, 0x45, 12, 0x89, 0x45, 0xf4, // movsx eax,byte [ebp+12]; spill the promoted byte
+    ]
+    if mode == 1 { code.append_copy([0xc6u8, 0x45, 0xf9, 0x41]) } // partial overwrite of the pointer spill
+    if mode == 2 {
+        let clobber = 0x1000 + code.len()
+        code.append_copy([0xe8u8, (0x1070 - clobber - 5).to_u8(), 0, 0, 0])
+    }
+    code.append_copy([
+        0xffu8, 0x75, 0xf4, 0xff, 0x75, 0xf8, // push the promoted byte and pointer from their locals
+        0xf3, 0x0f, 0x7e, 0x04, 0x24,         // movq xmm0,[esp] (observe both outgoing words)
+        0x66, 0x0f, 0x7e, 0xc3,               // movd ebx,xmm0
+    ])
+    let site = 0x1000 + code.len()
+    code.append_copy([0xe8u8, (0x1080 - site - 5).to_u8(), 0, 0, 0])
+    code.append_copy([0x89u8, 0xd8, 0x83, 0xc4, 16, 0x5b, 0xc9, 0xc3]) // return the observed pointer after cleanup
+    while code.len() < 0x70 { code.push(0x90) }
+    code.append_copy([0xc7u8, 0x44, 0x24, 8, 0x88, 0x77, 0x66, 0x55, 0xc3]) // overwrite the pointer spill
+    while code.len() < 0x80 { code.push(0x90) }
+    code.append_copy([0x8bu8, 0x44, 0x24, 4, 0x0f, 0xbe, 0x4c, 0x24, 8, 0xc3]) // read both typed formals
+
+    let facts = gutted.model.Draft.new()
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    facts.say(.Prototype { at: entry, prototype: i386_spilled_scalar_prototype() })
+    facts.say(.Name { at: target, name: .{ text: "consume_spill", role: .Function } })
+    facts.say(.Prototype { at: target, prototype: i386_spilled_scalar_prototype() })
+    if mode == 2 { facts.say(.Prototype { at: gutted.model.Address.new(0x1070), prototype: .{ result: .Void, parameters: [] } }) }
+    (mapped_register_call(code.clone(), move facts)?, move code, site)
+}
+
+priv fn i386_spilled_scalar_machine(
+    p: gutted.processors.Processor, code: [u8], pointer: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, code)?
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebp = p.register_named("EBP") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebp, 0xcafe_babe)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (offset, value) in [(0u64, 0x9000u64), (4, 0x7000), (8, 0x1234_5680)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 + offset }, value)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    machine.set_breakpoints([0x1080])
+    assert machine.run(p, 64) == .Breakpoint(0x1080)
+    let stack = machine.state.get(esp) ?? fail NotFound {}
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 }) == .Some(pointer)
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 8 }) == .Some(0xffff_ff80)
+    machine.set_breakpoints([])
+    assert machine.run(p, 64) == .Finished
+    assert machine.state.get(esp) == .Some(0x8004) && machine.state.get(ebp) == .Some(0xcafe_babe) && machine.state.get(ebx) == .Some(0xdead_beef)
+    machine.state.get(eax) ?? fail NotFound {}
+}
+
+test "i386 cdecl recovers spilled pointer and signed byte call parameters" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        let (program, machine, site) = i386_spilled_scalar_fixture(0)?
+        let expected = i386_spilled_scalar_machine(opened.processor, machine, 0x7000)?
+        assert expected == 0x7000
+        for keep in [false, true] {
+            d.keep_unused_reads = keep
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            let call = register_call_instruction(raw, site) ?? fail NotFound {}
+            assert raw.faults() == [] && troubles.is_empty() && [raw.width(arg) for arg in raw.args(call)] == [4u8, 1]
+            let pointer = raw.arg(call, 0)
+            let narrow = raw.arg(call, 1)
+            assert raw.op(pointer) == .Load && raw.addresses(raw.values[pointer.index].source_origin()) == [0x1017u64]
+            assert raw.op(narrow) == .Truncate
+            let promoted = raw.arg(narrow, 0)
+            assert raw.op(promoted) == .Load && raw.addresses(raw.values[promoted.index].source_origin()) == [0x1014u64]
+            let view = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+            assert view.faults() == [] && troubles.is_empty()
+            for f in [raw.clone(), view.clone()] {
+                let world = gutted.ir.World.new()
+                world.counted.insert(0x1080, [4, 1])
+                world.store(0x8000, 4, 0x9000)
+                world.store(0x8004, 4, 0x7000)
+                world.store(0x8008, 4, 0x1234_5680)
+                world.trace_limit = 24
+                let inputs = [match input {
+                    .StackPointer => 0x8000u64,
+                    .Stack(4) | .Parameter(0) => 0x7000u64,
+                    .Stack(8) | .Parameter(1) => 0x80u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                assert f.run(inputs, mut world, 100) == .Returned(.Some(expected))
+                assert world.calls.len() == 1 && world.calls[0].arguments == [0x7000u64, 0x80]
+                assert world.trace.any({ event => event.op == .Load && event.address == 0x7fe8 && event.width == 8 &&
+                    event.value.low == 0xffff_ff80_0000_7000 && (!keep || event.access == .PreserveRead) })
+                if keep {
+                    assert world.trace.any({ event => event.op == .Load && event.instruction == .Some(0x1014) && event.access == .PreserveRead })
+                    assert world.trace.any({ event => event.op == .Load && event.instruction == .Some(0x1017) && event.access == .PreserveRead })
+                }
+            }
+        }
+        d.keep_unused_reads = false
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.tree.recovered_prototype().ok() == .Some(i386_spilled_scalar_prototype())
+        let index = source.tree.expressions.find_index({ e => e.form is .Call { at: .Some(0x1080), .. } }) ?? fail NotFound {}
+        let .Call { arguments, .. } = source.tree.expressions[index].form else { fail NotFound {} }
+        assert arguments.len() == 2
+        let pointer_type = gutted.decompile.CType.integer(2, false).pointer_with_size(4).qualified(true)
+        assert [source.tree.type_of(arg) for arg in arguments] == [pointer_type, gutted.decompile.CType.integer(1, true)]
+        assert source.tree.expressions[arguments[0].index].form is .Variable(base) && base == source.tree.parameters[0]
+        assert source.tree.expressions[arguments[1].index].form is .Variable(delta) && delta == source.tree.parameters[1]
+    } }
+}
+
+test "i386 cdecl refuses a partially overwritten or call clobbered local pointer spill" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let abi = gutted.library.open_convention(opened.processor, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, abi)?
+        for (mode, expected) in [(1u8, 0x4100u64), (2, 0x5566_7788)] {
+            let (program, machine, site) = i386_spilled_scalar_fixture(mode)?
+            assert i386_spilled_scalar_machine(opened.processor, machine, expected)? == expected
+            let troubles: Vec<gutted.decompile.Trouble> = []
+            let raw = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut troubles) ?? fail NotFound {}
+            let call = register_call_instruction(raw, site) ?? fail NotFound {}
+            assert raw.faults() == [] && [raw.width(arg) for arg in raw.args(call)] == [4u8, 1]
+            let pointer = raw.arg(call, 0)
+            assert raw.op(pointer) == .Load && raw.addresses(raw.values[pointer.index].source_origin()) == [site]
+            let narrow = raw.arg(call, 1)
+            if mode == 2 {
+                assert raw.op(narrow) == .Load && raw.addresses(raw.values[narrow.index].source_origin()) == [site]
+            } else {
+                assert raw.op(narrow) == .Truncate
+                let world = gutted.ir.World.new()
+                world.counted.insert(0x1080, [4, 1])
+                world.store(0x8000, 4, 0x9000)
+                world.store(0x8004, 4, 0x7000)
+                world.store(0x8008, 4, 0x1234_5680)
+                let inputs = [match input {
+                    .StackPointer => 0x8000u64,
+                    .Stack(4) | .Parameter(0) => 0x7000u64,
+                    .Stack(8) | .Parameter(1) => 0x80u64,
+                    _ => 0u64,
+                } for input in raw.inputs]
+                assert raw.run(inputs, mut world, 100) == .Returned(.Some(expected))
+                assert world.calls.len() == 1 && world.calls[0].arguments == [expected, 0x80]
+            }
+        }
+    } }
+}

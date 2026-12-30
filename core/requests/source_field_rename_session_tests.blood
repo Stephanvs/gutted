@@ -1,0 +1,141 @@
+namespace gutted
+
+priv fn session_rename_fields() -> Vec<gutted.model.Field> {
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    [
+        .{ name: "value", offset: 0, of: word.clone() },
+        .{ name: "status", offset: 4, of: word.clone() },
+        .{ name: "link", offset: 8, of: .Const(.Pointer(.Const(word.clone()))) },
+    ]
+}
+
+priv fn session_field_rename_fixture() -> Session needs { gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks } fails { Refusal } {
+    let file = tiny()
+    let body: Vec<u8> = [0x8b, 0x07, 0xc3]
+    let bytes: Vec<u8> = []
+    bytes.append_copy(body)
+    bytes.append_copy(Vec.filled(0x10 - body.len(), 0xccu8))
+    bytes.append_copy(body)
+    file.append_copy(bytes)
+    let first = at(0x1000)
+    let second = at(0x1010)
+    let tag = gutted.model.TypeId.of("SessionPacket")
+    let prototype = gutted.model.Prototype { result: .Integer { size: 4, signed: false }, parameters: [
+        .{ name: "packet", of: .Pointer(.Named(tag)) },
+    ] }
+    let journal = journal_with([
+        .Say(.Region { at: first, mapped: .{ name: ".text", access: .{ execute: true, read: true },
+            size: bytes.len(), file_offset: 64, file_size: bytes.len() } }),
+        .Say(.Function(first)), .Say(.Name { at: first, name: .{ text: "read_first", role: .Function } }),
+        .Say(.Body { part: .{ at: first, function: first }, size: body.len().to_u32() }),
+        .Say(.Prototype { at: first, prototype: prototype.clone() }),
+        .Say(.Function(second)), .Say(.Name { at: second, name: .{ text: "read_second", role: .Function } }),
+        .Say(.Body { part: .{ at: second, function: second }, size: body.len().to_u32() }),
+        .Say(.Prototype { at: second, prototype: prototype.clone() }),
+        .Say(.Type(.{ name: "SessionPacket", shape: .Struct { size: 16, fields: session_rename_fields() } })),
+    ])
+    let session = Session.open(move file, .{ journal: move journal })?
+    let _ = session.analyze()
+    session
+}
+
+priv fn session_checked_member(report: SourceFieldRenameReport, spelling: str) -> gutted.decompile.SourceFieldSelection fails { NotFound } {
+    let text = report.view.text()
+    let owner = Option.Some(gutted.model.Slot.Type(gutted.model.TypeId.of("SessionPacket")))
+    for span in text.spans {
+        if span.ink == .Name && span.about == owner &&
+            span.at == .Some(report.at) && text.text[span.from..span.to] == spelling {
+            return report.view.select_field(span.from) ?? fail NotFound {}
+        }
+    }
+    fail NotFound {}
+}
+
+test "session source field rename updates both functions with one journal entry and undo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = session_field_rename_fixture()?
+        let first = session.source_render_for_field_rename("read_first")?
+        let second = session.source_render_for_field_rename("read_second")?
+        assert first.warnings.is_empty() && second.warnings.is_empty()
+        let before_first = first.view.text().to_owned()
+        let before_second = second.view.text().to_owned()
+        assert before_first.text.contains("packet->value") && before_second.text.contains("packet->value")
+        let selected = session_checked_member(first, "value")?
+        let tag = gutted.model.TypeId.of("SessionPacket")
+        let original = (session.program.declaration(tag) ?? fail NotFound {}).value.to_owned()
+        let request = asker("rename source member")
+        let count = session.journal.entries().len()
+        let reply = session.rename_source_field(first, selected, "reading", request)?
+        assert !reply.additions.journal.is_empty() && reply.additions.suggestions.is_empty()
+        assert session.journal.entries().len() == count + 1
+        {
+            let .Did(parts) = session.journal.entries()[count].act else { fail NotFound {} }
+            assert parts.len() == 1
+            let .Say(.Type(updated)) = parts[0] else { fail NotFound {} }
+            let expected = session_rename_fields()
+            expected[0].name = "reading"
+            assert updated.name == original.name && updated.shape == .Struct { size: 16, fields: move expected }
+        }
+        assert session.rename_source_field(first, selected, "reading", request)?.additions == Saved {}
+        assert (try session.rename_source_field(first, selected, "wrong_request", request)).is_err()
+        assert (try session.rename_source_field(first, selected, "new_request", asker("stale after edit"))).is_err()
+        assert session.journal.entries().len() == count + 1
+
+        for place in ["read_first", "read_second"] {
+            let shown = session.source_render_for_field_rename(place)?
+            let member = session_checked_member(shown, "reading")?
+            let hover = shown.view.hover_field(member).ok() ?? fail NotFound {}
+            assert hover.parent == tag && hover.offset == 0 && hover.of == .Integer { size: 4, signed: false }
+            assert shown.view.text().text.contains("const unsigned * const link;")
+        }
+        let _ = session.ask(.Undo, asker("undo source member"))?
+        assert (session.program.declaration(tag) ?? fail NotFound {}).value == original
+        let restored_first = session.source_render("read_first")?
+        let restored_second = session.source_render("read_second")?
+        assert restored_first.view.text() == before_first && restored_second.view.text() == before_second
+    } }
+}
+
+layer CancelSessionFieldRenameCommit: gutted.analysis.Monitor {
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn progress(report: gutted.analysis.Progress) {}
+    fn cancelled() -> bool { checks.fetch_add(1, .Relaxed) == 2 }
+}
+
+test "session source field rename refuses foreign stale and cancelled edits without writing" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = session_field_rename_fixture()?
+        let first = session.source_render_for_field_rename("read_first")?
+        let second = session.source_render_for_field_rename("read_second")?
+        let selected = session_checked_member(first, "value")?
+        let second_selection = session_checked_member(second, "value")?
+        let saved = session.saved.clone()
+        let before = first.view.text().to_owned()
+        let version = session.program.version()
+        let count = session.journal.entries().len()
+        assert (try session.rename_source_field(first, selected, "reading", asker(""))).is_err()
+        assert (try session.rename_source_field(first, selected, "status", asker("conflict"))).is_err()
+        assert (try session.rename_source_field(second, selected, "reading", asker("wrong selection"))).is_err()
+        std.mem.swap(mut first.view, mut second.view)
+        assert (try session.rename_source_field(first, second_selection, "reading", asker("swapped view"))).is_err()
+        std.mem.swap(mut first.view, mut second.view)
+        let other_project = session_field_rename_fixture()?
+        assert (try other_project.rename_source_field(first, selected, "reading", asker("wrong project"))).is_err()
+        let assistant = Asker { role: .Assistant, stamp: .{ id: "cannot replace owner", author: "assistant", time: 0 } }
+        let ownership = (try session.rename_source_field(first, selected, "reading", assistant)).err() ?? fail NotFound {}
+        assert ownership.message.contains("higher-priority layer")
+
+        session.program.file[65] = 0x0f
+        assert session.program.version() == version
+        assert (try session.rename_source_field(first, selected, "reading", asker("stale bytes"))).is_err()
+        session.program.file[65] = 0x07
+        provide { CancelSessionFieldRenameCommit } {
+            let stopped = (try session.rename_source_field(first, selected, "reading", asker("retry"))).err() ?? fail NotFound {}
+            assert stopped.reason == .Cancelled
+        }
+        assert session.saved == saved && session.program.version() == version && session.journal.entries().len() == count
+        assert first.view.text() == before
+        let committed = session.rename_source_field(first, selected, "reading", asker("retry"))?
+        assert !committed.additions.journal.is_empty()
+    } }
+}

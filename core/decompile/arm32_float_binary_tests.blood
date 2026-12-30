@@ -1,0 +1,148 @@
+namespace gutted.decompile
+
+priv fn arm32_binary_float_fixture(width: u8, first: u64, second: u64) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(64)
+    // Deliberately create the second input first: parameter order is physical, not creation order.
+    let y = f.input(.Register(second), width)
+    let x = f.input(.Register(first), width)
+    let sum = f.push(.FloatAdd, width, [x, y], 0, f.one_origin(64))
+    f.blocks.push(.{ effects: [sum], end: .Return { value: .Some(sum) } })
+    f.float_result = .Some(width)
+    move f
+}
+
+test "ARM32 two leading double VFP inputs retain their lane order" {
+    let abi = arm32_test_convention(true)
+    for (width, second, one, two, three) in [
+        (8u8, 2u64, 0x3ff0_0000_0000_0000u64, 0x4000_0000_0000_0000u64, 0x4008_0000_0000_0000u64),
+    ] {
+        let first = abi.float_arguments[0]
+        let next = abi.float_arguments[second]
+        let f = arm32_binary_float_fixture(width, first, next)
+        let layout = float_inputs(f, abi) ?? fail NotFound {}
+        assert layout.places == [.Register(first), .Register(next)]
+        let parameters = find_parameters(f, abi, .None, layout)
+        assert parameters.len() == 2 && parameters[0].1 == CType.floating(width) && parameters[1].1 == CType.floating(width)
+        assert f.inputs[f.values[parameters[0].0.index].number] == .Register(first)
+        assert f.inputs[f.values[parameters[1].0.index].number] == .Register(next)
+        let optimized = f.clone().normalize(gutted.ir.Rules.new(true)?)
+        for candidate in [f.clone(), move optimized] {
+            assert candidate.faults().is_empty()
+            let values = [if place == .Register(first) { one } else if place == .Register(next) { two } else { 0u64 } for place in candidate.inputs]
+            assert candidate.run(values, mut gutted.ir.World.new(), 4) == .Returned(.Some(three))
+        }
+        let program = gutted.model.Program.new([], [])
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f, false, false, layout)
+        assert tree.parameters.len() == 2 && tree.result == CType.floating(width)
+        assert tree.variables[tree.parameters[0].index].of == CType.floating(width)
+        assert tree.variables[tree.parameters[1].index].of == CType.floating(width)
+        assert tree.write_c(source).text.contains(" + ")
+    }
+}
+
+test "ARM32 VFP input inference refuses backfill gaps mixed banks and raw reads" {
+    let abi = arm32_test_convention(true)
+    // s0, an unused d1 and then s1 are legal: the two visible singles
+    // do not establish consecutive source parameters.
+    let signature = gutted.model.Prototype { result: .Float(4), parameters: [
+        .{ name: "first", of: .Float(4) }, .{ name: "hidden", of: .Float(8) }, .{ name: "last", of: .Float(4) },
+    ] }
+    let bound = bind_signature(abi, signature).ok() ?? fail NotFound {}
+    assert bound.arguments == [(.Register(abi.float_arguments[0]), 4u8),
+        (.Register(abi.float_arguments[2]), 8), (.Register(abi.float_arguments[1]), 4)]
+    for (first, first_width, second, second_width) in [
+        (0u64, 4u8, 1u64, 4u8), (0, 4, 2, 8), (0, 8, 2, 4), (0, 4, 2, 4), (1, 4, 2, 4),
+        (0, 8, 4, 8), (2, 8, 4, 8),
+    ] {
+        let f = gutted.ir.Function.new(64)
+        let x = f.input(.Register(abi.float_arguments[first]), first_width)
+        let y = f.input(.Register(abi.float_arguments[second]), second_width)
+        let x64 = if first_width == 4 { f.push(.FloatFromFloat, 8, [x], 0, f.one_origin(64)) } else { x }
+        let y64 = if second_width == 4 { f.push(.FloatFromFloat, 8, [y], 0, f.one_origin(64)) } else { y }
+        let sum = f.push(.FloatAdd, 8, [x64, y64], 0, f.one_origin(64))
+        let effects: Vec<gutted.ir.ValueId> = []
+        if first_width == 4 { effects.push(x64) }
+        if second_width == 4 { effects.push(y64) }
+        effects.push(sum)
+        f.blocks.push(.{ effects: move effects, end: .Return { value: .Some(sum) } })
+        assert f.faults().is_empty() && float_inputs(f, abi).is_none()
+    }
+    let f = arm32_binary_float_fixture(8, abi.float_arguments[0], abi.float_arguments[2])
+    let x = f.input(.Register(abi.float_arguments[0]), 8)
+    let mask = f.push(.Constant, 8, [], 1, f.one_origin(68))
+    let bit = f.push(.And, 8, [x, mask], 0, f.one_origin(68))
+    let dest = f.push(.Constant, 4, [], 4096, f.one_origin(72))
+    f.blocks[0].effects.push(f.push(.Store, 0, [dest, bit], 0, f.one_origin(72)))
+    assert f.faults().is_empty() && float_inputs(f, abi).is_none()
+    let mixed = arm32_binary_float_fixture(8, abi.float_arguments[0], abi.float_arguments[2])
+    let core = mixed.input(.Register(abi.arguments[0]), 4)
+    let cast = mixed.push(.FloatFromInt, 8, [core], 0, mixed.one_origin(68))
+    let sum = mixed.push(.FloatAdd, 8, [mixed.blocks[0].effects[0], cast], 0, mixed.one_origin(72))
+    mixed.blocks[0].effects.append_copy([cast, sum])
+    mixed.blocks[0].end = .Return { value: .Some(sum) }
+    assert mixed.faults().is_empty() && float_inputs(mixed, abi).is_none()
+}
+
+test "ARM32 decoded two-lane VFP addition agrees with lifted and optimized results" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 40, detail: 0x0500_0400 }
+        let spec = gutted.library.open_convention(p, "default", .Some(cpu)) ?? fail NotFound {}
+        let d = Decompiler.for_convention(p, spec)?
+        let mode = p.context_variables().find_index({ v => v.name == "TMode" }) ?? fail NotFound {}
+        let fpscr = p.register_named("fpscr") ?? fail NotFound {}
+        for (width, a, b, low, high, one, two, three) in [
+            (4u8, "s0", "s1", 0x20u8, 0x0au8, 0x3f80_0000u64, 0x4000_0000u64, 0x4040_0000u64),
+            (8u8, "d0", "d1", 0x01u8, 0x0bu8, 0x3ff0_0000_0000_0000, 0x4000_0000_0000_0000u64, 0x4008_0000_0000_0000u64),
+        ] {
+            let first = p.register_named(a) ?? fail NotFound {}
+            let second = p.register_named(b) ?? fail NotFound {}
+            for thumb in [false, true] {
+                // vadd.f32 s0,s0,s1 or vadd.f64 d0,d0,d1, then bx lr.
+                let instruction_bytes: Vec<u8> = if thumb { [0x30, 0xee, low, high] } else { [low, high, 0x30, 0xee] }
+                let context = p.default_context(0x1000)
+                if thumb { context.set(p.context_variables()[mode], 1) }
+                let instruction = gutted.processors.Instruction.new()
+                p.decode(instruction_bytes, 0x1000, context, mut instruction)?
+                let raw = gutted.pcode.Code.new()
+                p.write_pcode(mut instruction, mut raw)
+                assert raw.ops.any({ op => op.opcode == .FloatAdd })
+                let code = instruction_bytes.clone()
+                if thumb { code.append_copy([0x70u8, 0x47]) } else { code.append_copy([0x1eu8, 0xff, 0x2f, 0xe1]) }
+                let size = code.len()
+                let program = gutted.model.Program.new(move code, [("person", .Stated), ("file", .Loaded)])
+                says(mut program, "file", 0, [
+                    .Region { at: at(0x1000), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+                    .Function(at(0x1000)),
+                    .Mode { at: at(0x1000), mode: .{ variable: "TMode", value: if thumb { 1 } else { 0 } } },
+                ])
+                // The declaration selects the VFP result; the independent input proof is checked below.
+                says(mut program, "person", 0, [.Prototype { at: at(0x1000), prototype: .{
+                    result: .Float(width), parameters: [.{ name: "left", of: .Float(width) }, .{ name: "right", of: .Float(width) }],
+                } }])
+                let e = gutted.emulate.Emulator.new(p, .{})
+                e.state.set(first, one)?
+                e.state.set(second, two)?
+                e.state.set(fpscr, 0)?
+                e.jump(p, 0x1000)
+                assert e.run_code(p, raw, 1).is_none() && e.state.get(first) == .Some(three)
+                for stage in [IrStage.Lift, .Optimized] {
+                    let issues: Vec<Trouble> = []
+                    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut issues, stage) ?? fail NotFound {}
+                    assert issues.is_empty() && f.faults().is_empty() && f.float_result == .Some(width)
+                    if width == 8 {
+                        let layout = float_inputs(f, d.convention) ?? fail NotFound {}
+                        assert layout.places == [.Register(first.offset), .Register(second.offset)]
+                    } else { assert float_inputs(f, d.convention).is_none() }
+                    let inputs = [if place == .Register(first.offset) { one } else if place == .Register(second.offset) { two } else { 0u64 } for place in f.inputs]
+                    assert f.run(inputs, mut gutted.ir.World.new(), 4) == .Returned(.Some(three))
+                }
+                let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+                assert source.troubles.is_empty() && source.tree.result == CType.floating(width)
+                assert source.tree.parameters.len() == 2
+                for parameter in source.tree.parameters { assert source.tree.variables[parameter.index].of == CType.floating(width) }
+                assert source.text.text.contains(" + ")
+            }
+        }
+    } }
+}
