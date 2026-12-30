@@ -22,6 +22,9 @@ pub fn x86_vex_intrinsic(
         (1, 0xfe) => ("add", "vpaddd", 4), (1, 0xd4) => ("add", "vpaddq", 8),
         (1, 0xf8) => ("sub", "vpsubb", 1), (1, 0xf9) => ("sub", "vpsubw", 2),
         (1, 0xfa) => ("sub", "vpsubd", 4), (1, 0xfb) => ("sub", "vpsubq", 8),
+        (1, 0xf1) => ("sll", "vpsllw", 2), (1, 0xf2) => ("sll", "vpslld", 4), (1, 0xf3) => ("sll", "vpsllq", 8),
+        (1, 0xd1) => ("srl", "vpsrlw", 2), (1, 0xd2) => ("srl", "vpsrld", 4), (1, 0xd3) => ("srl", "vpsrlq", 8),
+        (1, 0xe1) => ("sra", "vpsraw", 2), (1, 0xe2) => ("sra", "vpsrad", 4),
         (1, 0x74) => ("cmpeq", "vpcmpeqb", 1), (1, 0x75) => ("cmpeq", "vpcmpeqw", 2),
         (1, 0x76) => ("cmpeq", "vpcmpeqd", 4), (2, 0x29) => ("cmpeq", "vpcmpeqq", 8),
         (1, 0x64) => ("cmpgt", "vpcmpgtb", 1), (1, 0x65) => ("cmpgt", "vpcmpgtw", 2),
@@ -46,6 +49,7 @@ pub fn x86_vex_intrinsic(
     }
     let native_qword_equality = map == 2 && opcode == 0x29
     let has_selector = operation is "blend" | "blendv" | "alignr" | "permute2x128"
+    let shared_count = operation is "sll" | "srl" | "sra"
     let (width, register_prefix, intrinsic_prefix, suffix): (u32, str, str, str) =
         if control & 4 == 0 { (16, "XMM", "_mm", "si128") } else { (32, "YMM", "_mm256", "si256") }
     // The decoder emits lane adds for VPADDB/W/D and for the YMM form of VPADDQ.
@@ -55,7 +59,9 @@ pub fn x86_vex_intrinsic(
     let code = x86_vex_intrinsic_code(p, bytes, address)?
     if code.ops.len() < 2 { return .None }
     let i = code.ops.len() - 2
-    if !per_lane && !native_qword_equality && i > 1 { return .None }
+    let mode = rm >> 6
+    let displaced_count = shared_count && (mode is 1 | 2)
+    if !per_lane && !native_qword_equality && i > (if displaced_count { 2u64 } else { 1u64 }) { return .None }
     let extension = code.ops[i + 1]
     let at = gutted.pcode.Address { space: p.code_space(), offset: address }
     if extension.address != at || extension.index.to_u64() != i + 1 || extension.opcode != .IntZeroExtend { return .None }
@@ -93,8 +99,9 @@ pub fn x86_vex_intrinsic(
             (args[1], args[2])
         }
     }
+    let right_width = if shared_count { 16u32 } else { width }
     if left.size != width || left.space != zmm.space || !x86_vector_register(p, left, register_prefix) ||
-        right.size != width { return .None }
+        right.size != right_width { return .None }
 
     let origin = gutted.model.Address.new(address)
     let text = gutted.model.Text {}
@@ -117,18 +124,29 @@ pub fn x86_vex_intrinsic(
     text.write(p.register_name(left)?, .Name, .Some(origin), .None)
     text.plain(", ")
     if per_lane || native_qword_equality || i == 0 {
-        if right.space != zmm.space || !x86_vector_register(p, right, register_prefix) { return .None }
+        let right_prefix = if shared_count { "XMM" } else { register_prefix.clone() }
+        if right.space != zmm.space || !x86_vector_register(p, right, right_prefix) { return .None }
         text.write(p.register_name(right)?, .Name, .Some(origin), .None)
     } else {
-        let load = code.ops[0]
-        if load.address != at || load.index != 0 || right.space.index >= spaces.len() ||
-            spaces[right.space.index].kind != .Unique || right.offset > std.u64.MAX - last_byte { return .None }
-        let base = x86_packed_load_pointer(p, code, load, right)?
+        let load = code.ops[i - 1]
+        if load.address != at || load.index.to_u64() != i - 1 || right.space.index >= spaces.len() ||
+            spaces[right.space.index].kind != .Unique || right.offset > std.u64.MAX - (right_width.to_u64() - 1) { return .None }
+        let pointer = x86_packed_load_pointer(p, code, load, right)?
+        let (base, displacement) = if i == 1 { (pointer, 0i64) }
+            else { x86_vex_shift_displaced_base(code, at, spaces, pointer, mode)? }
         if !x86_sse2_saturating_base(p, base) { return .None }
-        let of = if width == 16 { "__m128i" } else { "__m256i" }
-        text.write("${intrinsic_prefix}_loadu_${suffix}", .Name, .Some(origin), .None)
+        let of = if right_width == 16 { "__m128i" } else { "__m256i" }
+        let load_name = if shared_count { "_mm_loadu_si128" } else { "${intrinsic_prefix}_loadu_${suffix}" }
+        text.write(load_name, .Name, .Some(origin), .None)
         text.plain("((const $of *)")
+        if displacement != 0 { text.plain("((uintptr_t)") }
         text.write(p.register_name(base)?, .Name, .Some(origin), .None)
+        if displacement != 0 {
+            let magnitude = if displacement < 0 { -displacement } else { displacement }
+            text.plain(if displacement < 0 { " - " } else { " + " })
+            text.write("$magnitude", .Number, .Some(origin), .None)
+            text.plain(")")
+        }
         text.plain(")")
     }
     if selector is .Some(value) {
@@ -147,6 +165,26 @@ pub fn x86_vex_intrinsic(
     }
     text.plain(");")
     .Some(move text)
+}
+
+/// Match a single register-plus-displacement address feeding the m128 count read.
+priv fn x86_vex_shift_displaced_base(
+    code: gutted.pcode.Code, at: gutted.pcode.Address, spaces: [gutted.pcode.Space],
+    pointer: gutted.pcode.Varnode, mode: u8,
+) -> Option<(gutted.pcode.Varnode, i64)> {
+    let add = code.ops[0]
+    let args = code.inputs(add)
+    if add.opcode != .IntAdd || add.address != at || add.index != 0 || add.output != .Some(pointer) ||
+        pointer.space.index >= spaces.len() || spaces[pointer.space.index].kind != .Unique || args.len() != 2 ||
+        args[1].space != gutted.pcode.CONSTANT || args[1].size != 8 { return .None }
+    let displacement = args[1].offset.to_i64()
+    let fits = match mode {
+        1 => displacement >= -128 && displacement <= 127,
+        2 => displacement >= -0x8000_0000 && displacement <= 0x7fff_ffff,
+        _ => false,
+    }
+    if !fits { return .None }
+    .Some((args[0], displacement))
 }
 
 priv fn x86_vex_intrinsic_code(

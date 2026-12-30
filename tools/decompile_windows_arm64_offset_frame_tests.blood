@@ -1,0 +1,196 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum WindowsOffsetFrame { Exact, WeakSetup, WrongRestore, AliasedRecord }
+
+priv const WINDOWS_OFFSET_SETUP_CALL: u64 = WINDOWS_SAVED_ENTRY + 20
+priv const WINDOWS_OFFSET_WORKER_CALL: u64 = WINDOWS_SAVED_ENTRY + 32
+
+priv fn windows_offset_frame_code(form: WindowsOffsetFrame) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0xff, 0xc3, 0x00, 0xd1, // sub sp, sp, #48
+        0xfd, 0x7b, 0x02, 0xa9, // stp x29, x30, [sp, #32]
+        0xfd, 0x83, 0x00, 0x91, // add x29, sp, #32
+        0xe0, if form == .AliasedRecord { 0x23 } else { 0x13 }, 0x00, 0xb9, // str w0, [sp, #32 or #16]
+        0xe0, 0x17, 0x00, 0xbd, // str s0, [sp, #20]
+        0x13, 0x00, 0x00, 0x94, // bl prepare_offset_inputs
+        0xe0, 0x17, 0x40, 0xbd, // ldr s0, [sp, #20]
+        0xe0, if form == .AliasedRecord { 0x23 } else { 0x13 }, 0x40, 0xb9, // ldr w0, [sp, #32 or #16]
+        0x08, 0x00, 0x00, 0x94, // bl combine_offset_inputs
+        if form == .WrongRestore { 0xfc } else { 0xfd }, 0x7b, 0x42, 0xa9, // ldp x28 or x29, x30, [sp, #32]
+        0xff, 0xc3, 0x00, 0x91, // add sp, sp, #48
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ]
+    code.resize_u8(WINDOWS_SAVED_WORKER - WINDOWS_SAVED_ENTRY, 0)
+    code.append_copy([
+        0x01, 0x00, 0x22, 0x1e, // scvtf s1, w0
+        0x00, 0x28, 0x21, 0x1e, // fadd s0, s0, s1
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ])
+    code.resize_u8(WINDOWS_SAVED_SETUP - WINDOWS_SAVED_ENTRY, 0)
+    let original = windows_saved_forwarder_code(.Exact)
+    code.append_copy(original[WINDOWS_SAVED_SETUP - WINDOWS_SAVED_ENTRY..].to_vec())
+    move code
+}
+
+priv fn windows_offset_frame_program(code: [u8], form: WindowsOffsetFrame, move signature: gutted.model.Prototype)
+    -> gutted.model.Program fails { NotFound } {
+    let entry = gutted.model.Address.new(WINDOWS_SAVED_ENTRY)
+    let setup = gutted.model.Address.new(WINDOWS_SAVED_SETUP)
+    let worker = gutted.model.Address.new(WINDOWS_SAVED_WORKER)
+    let strength = if form == .WeakSetup { gutted.model.Strength.Suggested } else { gutted.model.Strength.Stated }
+    let program = gutted.model.Program.new(code.to_vec(), [("code", .Loaded), ("setup", strength)])
+    let file = gutted.model.Draft.new()
+    file.say(.Region { at: entry, mapped: .{ name: ".text", size: code.len(), file_size: code.len(),
+        file_offset: 0, access: .{ execute: true } } })
+    file.say(.Function(entry))
+    file.say(.Function(setup))
+    file.say(.Function(worker))
+    file.say(.Name { at: setup, name: .{ text: "prepare_offset_inputs", role: .Function } })
+    file.say(.Name { at: worker, name: .{ text: "combine_offset_inputs", role: .Function } })
+    file.say(.Prototype { at: worker, prototype: move signature })
+    let _ = program.absorb(program.layer_of("code") ?? fail NotFound {}, .Whole, move file)
+    let typed = gutted.model.Draft.new()
+    typed.say(.Prototype { at: setup, prototype: .{ result: .Void, parameters: [] } })
+    let _ = program.absorb(program.layer_of("setup") ?? fail NotFound {}, .Whole, move typed)
+    move program
+}
+
+priv fn windows_offset_frame_machine(
+    p: gutted.processors.Processor, code: [u8], form: WindowsOffsetFrame, sample: u64, bias: u64,
+) -> (Vec<u64>, u64) fails { NotFound, gutted.emulate.MemoryFull } {
+    let emu = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let s0 = p.register_named("s0") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    let frame = WINDOWS_SAVED_SP - 48
+    let record = frame + 32
+    let integer_slot = if form == .AliasedRecord { record } else { frame + 16 }
+    let saved_fp = if form == .AliasedRecord { bias } else { WINDOWS_FRAME_SPILL_FP }
+    emu.state.write(.{ space, offset: WINDOWS_SAVED_ENTRY, size: code.len().to_u32() }, code)?
+    for (reg, value) in [(x0, 0xfeed_beef_0000_0000 | bias), (d0, 0xcafe_beef_0000_0000 | sample),
+        (sp, WINDOWS_SAVED_SP), (fp, WINDOWS_FRAME_SPILL_FP), (link, WINDOWS_SAVED_EXIT)] { emu.state.set(reg, value)? }
+    emu.jump(p, WINDOWS_SAVED_ENTRY)
+    emu.finish_at(WINDOWS_SAVED_SETUP)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(WINDOWS_OFFSET_SETUP_CALL + 4)
+    assert emu.state.get(sp) == .Some(frame) && emu.state.get(fp) == .Some(record)
+    assert emu.state.get(.{ space, offset: integer_slot, size: 4 }) == .Some(bias)
+    assert emu.state.get(.{ space, offset: frame + 20, size: 4 }) == .Some(sample)
+    assert emu.state.get(.{ space, offset: record, size: 8 }) == .Some(saved_fp)
+    assert emu.state.get(.{ space, offset: record + 8, size: 8 }) == .Some(WINDOWS_SAVED_EXIT)
+    emu.finish_at(WINDOWS_OFFSET_SETUP_CALL + 4)
+    assert emu.run(p, 32) == .Finished && emu.state.get(x0) == .Some(42) && emu.state.get(d0) == .Some(0)
+    emu.finish_at(WINDOWS_SAVED_WORKER)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(WINDOWS_OFFSET_WORKER_CALL + 4)
+    let args: Vec<u64> = [emu.state.get(d0) ?? fail NotFound {}, emu.state.get(x0) ?? fail NotFound {}]
+    emu.finish_at(WINDOWS_SAVED_EXIT)
+    assert emu.run(p, 32) == .Finished && emu.state.get(sp) == .Some(WINDOWS_SAVED_SP)
+    assert emu.state.get(link) == .Some(WINDOWS_SAVED_EXIT)
+    if form == .WrongRestore {
+        let wrong = p.register_named("x28") ?? fail NotFound {}
+        assert emu.state.get(fp) == .Some(record) && emu.state.get(wrong) == .Some(saved_fp)
+    } else { assert emu.state.get(fp) == .Some(saved_fp) }
+    let answer = emu.state.get(s0) ?? fail NotFound {}
+    (move args, answer)
+}
+
+priv fn check_windows_offset_frame(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, form: WindowsOffsetFrame,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    assert d.convention.arm64 == .Some(.Windows) && d.convention.native_arm64_spec
+    let signature = gutted.model.Prototype { result: .Float(4), parameters: [
+        .{ name: "sample", of: .Float(4) }, .{ name: "bias", of: .Integer { signed: true, size: 4 } },
+    ] }
+    let code = windows_offset_frame_code(form)
+    let program = windows_offset_frame_program(code, form, signature.clone())?
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY)
+    let expected = [parameter.of.clone() for parameter in signature.parameters]
+    assert source.text.text.contains("prepare_offset_inputs();") && source.text.text.contains("combine_offset_inputs(")
+    if form == .Exact {
+        let recovered = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.troubles.is_empty() && source.text.text.contains("return combine_offset_inputs(")
+        assert recovered.result == signature.result && [parameter.of.clone() for parameter in recovered.parameters] == expected
+    } else if source.tree.recovered_prototype().ok() is .Some(recovered) {
+        assert [parameter.of.clone() for parameter in recovered.parameters] != expected
+    }
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let issues: Vec<gutted.decompile.Trouble> = []
+        let wrapper = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY, mut issues, stage) ?? fail NotFound {}
+        let worker = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_WORKER, mut issues, stage) ?? fail NotFound {}
+        assert wrapper.faults().is_empty() && worker.faults().is_empty()
+        let call = register_call_instruction(wrapper, WINDOWS_OFFSET_WORKER_CALL) ?? fail NotFound {}
+        let setup = register_call_instruction(wrapper, WINDOWS_OFFSET_SETUP_CALL) ?? fail NotFound {}
+        assert wrapper.calls[wrapper.values[setup.index].number].call_type_target == .Some(WINDOWS_SAVED_SETUP)
+        assert wrapper.addresses(wrapper.values[call.index].source_origin()) == [WINDOWS_OFFSET_WORKER_CALL]
+        assert [wrapper.width(arg) for arg in wrapper.args(call)] == [4u8, 4]
+        if form == .WeakSetup { assert wrapper.float_result.is_none() }
+        else { assert issues.is_empty() && wrapper.float_result == .Some(4) && wrapper.width(call) == 4 }
+        let examples: [(f32, i32); 2] = [(1.5, 11), (-4.25, -19)]
+        for (sample, bias) in examples {
+            let bits = sample.to_bits().to_u64()
+            let integer = bias.to_u32().to_u64()
+            let (arguments, answer) = windows_offset_frame_machine(p, code, form, bits, integer)?
+            assert arguments == [bits, integer] && answer == (sample.to_f64() + bias.to_f64()).to_f32().to_bits().to_u64()
+            let inputs = [match input {
+                .StackPointer => WINDOWS_SAVED_SP,
+                .Register(reg) if reg == x0.offset => 0xfeed_beef_0000_0000 | integer,
+                .Register(reg) if reg == d0.offset => 0xcafe_beef_0000_0000 | bits,
+                .Register(reg) if reg == fp.offset => WINDOWS_FRAME_SPILL_FP,
+                .Register(reg) if reg == link.offset => WINDOWS_SAVED_EXIT,
+                _ => 0u64,
+            } for input in wrapper.inputs]
+            let world = gutted.ir.World.new()
+            world.counted.insert(WINDOWS_SAVED_WORKER, [4u8, 4])
+            let outcome = wrapper.run(inputs, mut world, 32)
+            assert [item.target for item in world.calls] == [WINDOWS_SAVED_SETUP, WINDOWS_SAVED_WORKER]
+            assert world.calls[1].arguments == arguments
+            if form != .WeakSetup { assert outcome == .Returned(.Some(world.calls[1].answer & 0xffff_ffff)) }
+            let worker_inputs = [match input {
+                .Register(reg) if reg == x0.offset => integer,
+                .Register(reg) if reg == d0.offset => bits,
+                _ => 0u64,
+            } for input in worker.inputs]
+            assert worker.run(worker_inputs, mut gutted.ir.World.new(), 16) == .Returned(.Some(answer))
+        }
+    }
+}
+
+test "Windows ARM64 recovers mixed inputs and a float result through an offset frame record" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_offset_frame(opened.processor, d, .Exact)?
+    }
+}
+
+test "Windows ARM64 withholds offset frame forwarding with only a suggested setup signature" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_offset_frame(opened.processor, d, .WeakSetup)?
+    }
+}
+
+test "Windows ARM64 withholds offset frame forwarding after a mismatched FP restore" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_offset_frame(opened.processor, d, .WrongRestore)?
+    }
+}
+
+test "Windows ARM64 withholds offset frame forwarding when a word spill overwrites the frame record" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        check_windows_offset_frame(opened.processor, d, .AliasedRecord)?
+    }
+}

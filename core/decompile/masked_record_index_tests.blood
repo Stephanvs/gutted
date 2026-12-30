@@ -1,0 +1,135 @@
+namespace gutted.decompile
+
+priv fn masked_record_array_fixture(
+    address: u64, lane_width: u8, example: str = "exact", decoded: bool = false,
+) -> gutted.model.Program {
+    // and rsi,7; mov eax,[rdi+rsi*8+8]; ret.
+    let mask: u8 = if example == "unbounded" { 15 } else { 7 }
+    let sib: u8 = if example == "wrong stride" { 0xb7 } else { 0xf7 }
+    let displacement: u8 = if example == "unaligned" { 9 } else { 8 }
+    let code: Vec<u8> = if decoded { [0x48, 0x83, 0xe6, mask, 0x8b, 0x44, sib, displacement, 0xc3] } else { [] }
+    let size = code.len()
+    let entry = at(address)
+    let program = gutted.model.Program.new(move code, [("debug", .Debug), ("guess", .Suggested), ("file", .Loaded)])
+    if decoded {
+        says(mut program, "file", 0, [
+            .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+            .Function(entry),
+        ])
+    }
+    let row = gutted.model.TypeId.of("MaskedRow")
+    let table = gutted.model.Type.Named(gutted.model.TypeId.of("MaskedTable"))
+    let source: gutted.model.Type = if example == "volatile" { .Volatile(move table) } else { move table }
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let lane_type: gutted.model.Type = if example == "pointer" { .Pointer(.Character(1)) }
+        else { .Integer { signed: false, size: lane_width } }
+    let child_layer = if example == "weak" { "guess" } else { "debug" }
+    says(mut program, child_layer, 0, [
+        .Type(.{ name: "MaskedRow", shape: .Struct { size: 8, fields: [
+            .{ name: "marker", offset: 0, of: .Character(1) },
+            .{ name: "value", offset: 4, of: word.clone() },
+        ] } }),
+    ])
+    says(mut program, "debug", 1, [
+        .Type(.{ name: "MaskedTable", shape: .Struct { size: 72, fields: [
+            .{ name: "head", offset: 0, of: word.clone() },
+            .{ name: "rows", offset: 4, of: .Array { count: 8, of: .Named(row) } },
+            .{ name: "tail", offset: 68, of: word.clone() },
+        ] } }),
+        .Prototype { at: entry, prototype: .{ result: word.clone(), parameters: [
+            .{ name: "p", of: .Pointer(move source) },
+            .{ name: "i", of: move lane_type },
+            .{ name: "replacement", of: move word },
+        ] } },
+    ])
+    move program
+}
+
+priv fn masked_record_array_source(store: bool) -> gutted.model.Text {
+    let f = gutted.ir.Function.new(64)
+    let program = masked_record_array_fixture(f.address, 4)
+    let base = f.input(.Register(0), 8)
+    let input = f.input(.Register(1), 4)
+    let replacement = f.input(.Register(2), 4)
+    let origin = f.one_origin(f.address + 8)
+    let mask = f.literal(4, 7, origin)
+    let lane = f.push(.And, 4, [input, mask], 0, origin)
+    let index = f.push(.ZeroExtend, 8, [lane], 0, origin)
+    let stride = f.literal(8, 8, origin)
+    let scaled = f.push(.Mul, 8, [index, stride], 0, origin)
+    let bias = f.literal(8, 8, origin)
+    let offset = f.push(.Add, 8, [scaled, bias], 0, origin)
+    let address = f.push(.Add, 8, [base, offset], 0, origin)
+    let value = if store { replacement } else { f.push(.Load, 4, [address], 0, origin) }
+    let effect = if store { f.push(.Store, 0, [address, value], 0, origin) } else { value }
+    f.blocks.push(.{ effects: [effect], end: .Return { value: .Some(value) } })
+    assert f.faults().is_empty()
+    let abi = return_abi()
+    abi.arguments = [0, 1, 2]
+    abi.stack_pointer = 3
+    let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+    tree.write_c(source)
+}
+
+test "record arrays name a zero-extended masked subscript on an ordinary read" {
+    let text = masked_record_array_source(false)
+    assert text.text.contains("p->rows[") && text.text.contains(" & 7") && text.text.contains("].value")
+    let table: Option<gutted.model.Slot> = .Some(.Type(gutted.model.TypeId.of("MaskedTable")))
+    let row: Option<gutted.model.Slot> = .Some(.Type(gutted.model.TypeId.of("MaskedRow")))
+    assert record_array_links(text, 72) == [("rows", table), ("value", row)]
+    assert !masked_record_array_source(true).text.contains("p->rows[")
+}
+
+test "x86 loads a linked record member through a bounded masked subscript" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let address = 0x1000u64
+        let pointer = 0x8000u64
+        let program = masked_record_array_fixture(address, 8, "exact", true)
+        let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+        let text = render.text().text
+        assert warnings.is_empty() && text.contains("p->rows[(uint8_t)i & 7].value")
+        let table = gutted.model.TypeId.of("MaskedTable")
+        let row = gutted.model.TypeId.of("MaskedRow")
+        let load = address + 4
+        let array = field_token(render, table, "rows", load) ?? fail NotFound {}
+        let value = field_token(render, row, "value", load) ?? fail NotFound {}
+        assert array.about == .Some(.Type(table)) && value.about == .Some(.Type(row))
+        for stage in [IrStage.Lift, .Optimized] {
+            let trouble: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), address, mut trouble, stage) ?? fail NotFound {}
+            assert trouble.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+            let world = gutted.ir.World.new()
+            world.trace_limit = 16
+            for lane in 0u64..8 { world.store(pointer + 8 + lane * 8, 4, 100 + lane) }
+            for raw in [0u64, 1, 7, 8, 255, std.u64.MAX] {
+                let inputs = [match input {
+                    .Parameter(0) => pointer, .Parameter(1) => raw,
+                    .Register(offset) if offset == d.convention.arguments[0] => pointer,
+                    .Register(offset) if offset == d.convention.arguments[1] => raw,
+                    .StackPointer => 0x9000u64, _ => 0u64,
+                } for input in f.inputs]
+                world.trace.clear()
+                let lane = raw & 7
+                assert f.run(inputs, mut world, 32) == .Returned(.Some(100 + lane))
+                let reads = [(event.op, event.address, event.width) for event in world.trace
+                    if event.address >= pointer && event.address < pointer + 72]
+                assert reads == [(gutted.ir.Op.Load, pointer + 8 + lane * 8, 4u8)]
+            }
+        }
+    }
+}
+
+test "masked record subscripts require bounded lanes natural alignment and trusted ordinary storage" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let address = 0x1000u64
+        for example in ["unbounded", "wrong stride", "unaligned", "weak", "volatile", "pointer"] {
+            let program = masked_record_array_fixture(address, 8, example, true)
+            let (render, warnings) = d.source_render_for_type_edit(program, address).ok() ?? fail NotFound {}
+            assert warnings.is_empty() && !render.text().text.contains("p->rows[")
+        }
+    }
+}

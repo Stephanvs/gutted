@@ -1,7 +1,7 @@
 namespace gutted.decompile
 
-/// Render a native leaf returning one complete 64-bit C field in each
-/// result register, with each assignment linked to its final register copy.
+/// Render a native leaf returning complete typed fields in registers.
+/// Each assignment links to the instruction that produced its result bits.
 pub fn Decompiler.linux_arm64_register_result_source(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64,
 ) -> Option<gutted.model.Text> {
@@ -13,10 +13,28 @@ pub fn Decompiler.linux_arm64_register_result_source(
     .Some(move view.text)
 }
 
+@derive(Copy, Eq)
+priv enum LinuxArm64ResultWord {
+    Unknown
+    Zero
+    Parameter { index: u32, part: u8, instruction: Option<u64> = .None }
+}
+
+@derive(Copy)
+priv struct LinuxArm64ResultWords {
+    low: LinuxArm64ResultWord
+    high: LinuxArm64ResultWord
+}
+
+priv fn linux_arm64_result_written(word: LinuxArm64ResultWord, address: u64) -> LinuxArm64ResultWord {
+    if word is .Parameter { index, part, .. } { .Parameter { index, part, instruction: .Some(address) } }
+    else { word }
+}
+
 priv fn linux_arm64_register_result_writes(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64, declaration: gutted.model.TypeId, pieces: [LinuxArm64ResultPiece],
 ) -> Option<Vec<LinuxArm64ResultFieldWrite>> {
-    if address % 4 != 0 || !pieces.all({ piece => piece.size == 8 }) { return .None }
+    if address % 4 != 0 { return .None }
     let entry = gutted.model.Address.new(address)
     if lens.thunk_at(entry).is_some() || lens.import_at(entry).is_some() || lens.returns_at(entry) == .Some(false) { return .None }
     let (raw, _) = lens.prototype_declaration_at(entry)?
@@ -25,10 +43,13 @@ priv fn linux_arm64_register_result_writes(
     let abi = d.convention
     let bound = bind_signature(abi, known).ok()?
     if has_wide_parameters(bound) || uses_stack_arguments(bound) { return .None }
-    let values: Map<u64, (u32, Option<u64>)> = Map.new()
+    let values: Map<u64, LinuxArm64ResultWords> = Map.new()
     for i in 0..bound.arguments.len() {
-        let (.Register(offset), 8) = bound.arguments[i] else { continue }
-        values.insert(offset, (i.to_u32(), .None))
+        let (.Register(offset), width) = bound.arguments[i] else { continue }
+        if !(width is 4 | 8) { continue }
+        let index = i.to_u32()
+        let high: LinuxArm64ResultWord = if width == 8 { .Parameter { index, part: 4 } } else { .Unknown }
+        values.insert(offset, .{ low: .Parameter { index, part: 0 }, high })
     }
 
     let p = d.processor
@@ -47,68 +68,125 @@ priv fn linux_arm64_register_result_writes(
             continue
         }
         if ins.next != .Some(next) { return .None }
-        let (from, to) = linux_arm64_register_result_copy(p, abi, word)?
-        let copied = listing.code.ops[ins.first]
-        if copied.opcode != .Copy || copied.output != .Some(to) || listing.code.inputs(copied) != [from] { return .None }
-        for j in (ins.first + 1)..ins.end {
-            let extra = listing.code.ops[j]
-            let output = extra.output?
-            let args = listing.code.inputs(extra)
-            if to.offset < abi.float_arguments[0] || extra.opcode != .Copy || output.space != abi.registers ||
-                output.offset < to.offset + 8 ||
-                output.offset >= to.offset + 32 || output.size.to_u64() > to.offset + 32 - output.offset ||
-                args.len() != 1 || args[0].space != gutted.pcode.CONSTANT || args[0].offset != 0 { return .None }
+        if word & 0xffe0_fc00 == 0xaa00_8000 {
+            let (low, high, to) = linux_arm64_register_result_pack(p, abi, listing, ins, word)?
+            let lower = values.lookup(low.offset)?
+            let upper = values.lookup(high.offset)?
+            if lower.high != .Zero { return .None }
+            values.insert(to.offset, .{
+                low: linux_arm64_result_written(lower.low, ins.address),
+                high: linux_arm64_result_written(upper.low, ins.address),
+            })
+        } else {
+            let (from, to) = linux_arm64_register_result_copy(p, abi, listing, ins, word)?
+            let source = values.lookup(from.offset)?
+            let high: LinuxArm64ResultWord = if from.size == 4 { .Zero } else { linux_arm64_result_written(source.high, ins.address) }
+            values.insert(to.offset, .{ low: linux_arm64_result_written(source.low, ins.address), high })
         }
-        let (parameter, _) = values.lookup(from.offset)?
-        values.insert(to.offset, (parameter, .Some(ins.address)))
     }
     if !unused_leaf_executable(mut lens, p, entry, next - address, entry, true) { return .None }
 
     let aliases = linux_arm64_c_field_aliases(mut lens, declaration)?
     let record = lens.declaration_view(declaration)?
     let .Struct { fields, .. } = record.shape else { return .None }
-    if fields.len() != pieces.len() { return .None }
-    let ordered: Vec<(u64, u64, u32)> = []
-    for i in 0..pieces.len() {
-        let piece = pieces[i]
-        let field = fields[i]
-        if field.offset != piece.offset { return .None }
-        let (parameter, written) = values.lookup(piece.register.offset)?
-        let instruction = written?
+    let ordered: Vec<(u64, u64, u32, u8)> = []
+    for field in fields {
+        let (width, _) = if field.of is .Named(id) { linux_arm64_c_field_storage(aliases.get_view(id)?)? }
+            else { linux_arm64_c_field_storage(field.of)? }
+        if !(width is 4 | 8) { return .None }
+        let index = pieces.find_index({ piece => piece.offset <= field.offset &&
+            field.offset - piece.offset + width.to_u64() <= piece.size.to_u64() })?
+        let piece = pieces[index]
+        let relative = field.offset - piece.offset
+        let words = values.lookup(piece.register.offset)?
+        let origin = if relative == 0 { words.low }
+            else if relative == 4 && width == 4 { words.high } else { return .None }
+        let .Parameter { index: parameter, part: 0, instruction: .Some(instruction) } = origin else { return .None }
+        if width == 8 {
+            let upper = LinuxArm64ResultWord.Parameter { index: parameter, part: 4, instruction: .Some(instruction) }
+            if words.high != upper { return .None }
+        }
         let expected = known.parameters[parameter].of
         if field.of is .Named(id) {
             if aliases.get_view(id)? != expected { return .None }
         } else if field.of != expected { return .None }
-        ordered.push((instruction, field.offset, parameter))
+        ordered.push((instruction, field.offset, parameter, width))
     }
     if lens.was_limited() { return .None }
     ordered.sort()
-    .Some([LinuxArm64ResultFieldWrite { offset, size: 8, parameter, instruction } for (instruction, offset, parameter) in ordered])
+    .Some([LinuxArm64ResultFieldWrite { offset, size, parameter, instruction } for (instruction, offset, parameter, size) in ordered])
+}
+
+/// ORR Xd, Xn, Xm, LSL #32 maps the low word of each source into a slot
+/// when the upper word of Xn has already been proved zero.
+priv fn linux_arm64_register_result_pack(
+    p: gutted.processors.Processor, abi: Convention, listing: Listing, ins: Decoded, word: u32,
+) -> Option<(gutted.pcode.Varnode, gutted.pcode.Varnode, gutted.pcode.Varnode)> {
+    let destination = word & 31
+    if destination > 17 || ins.end - ins.first != 2 { return .None }
+    let low = linux_arm64_result_register(p, abi, false, word >> 5 & 31, 8)?
+    let high = linux_arm64_result_register(p, abi, false, word >> 16 & 31, 8)?
+    let to = linux_arm64_result_register(p, abi, false, destination, 8)?
+    let shift = listing.code.ops[ins.first]
+    let shifted = shift.output?
+    let args = listing.code.inputs(shift)
+    let spaces = p.spaces()
+    if shift.opcode != .IntLeft || shifted.size != 8 || shifted.space.index >= spaces.len() ||
+        spaces[shifted.space.index].kind != .Unique || args.len() != 2 || args[0] != high ||
+        args[1].space != gutted.pcode.CONSTANT || args[1].offset != 32 { return .None }
+    let combine = listing.code.ops[ins.first + 1]
+    if combine.opcode != .IntOr || combine.output != .Some(to) || listing.code.inputs(combine) != [low, shifted] { return .None }
+    .Some((low, high, to))
 }
 
 priv fn linux_arm64_register_result_copy(
-    p: gutted.processors.Processor, abi: Convention, word: u32,
+    p: gutted.processors.Processor, abi: Convention, listing: Listing, ins: Decoded, word: u32,
 ) -> Option<(gutted.pcode.Varnode, gutted.pcode.Varnode)> {
-    let (source, from_fp, to_fp): (u32, bool, bool) = if word & 0xffe0_ffe0 == 0xaa00_03e0 {
-        (word >> 16 & 31, false, false) // MOV Xd, Xn
+    let integer_move = word & 0x7fe0_ffe0 == 0x2a00_03e0
+    let (source, from_fp, to_fp, width): (u32, bool, bool, u32) = if integer_move {
+        (word >> 16 & 31, false, false, if (word >> 31) == 0 { 4u32 } else { 8u32 })
     } else {
         let index = word >> 5 & 31
         match word & 0xffff_fc00 {
-            0x1e60_4000 => (index, true, true), // FMOV Dd, Dn
-            0x9e66_0000 => (index, true, false), // FMOV Xd, Dn
-            0x9e67_0000 => (index, false, true), // FMOV Dd, Xn
+            0x1e20_4000 => (index, true, true, 4u32), // FMOV Sd, Sn
+            0x1e60_4000 => (index, true, true, 8u32), // FMOV Dd, Dn
+            0x1e26_0000 => (index, true, false, 4u32), // FMOV Wd, Sn
+            0x9e66_0000 => (index, true, false, 8u32), // FMOV Xd, Dn
+            0x1e27_0000 => (index, false, true, 4u32), // FMOV Sd, Wn
+            0x9e67_0000 => (index, false, true, 8u32), // FMOV Dd, Xn
             _ => return .None,
         }
     }
     let destination = word & 31
     if to_fp && destination >= 8 && destination < 16 || !to_fp && destination > 17 { return .None }
-    let from = p.register_named(if from_fp { "d$source" } else { "x$source" })?
-    let to = p.register_named(if to_fp { "d$destination" } else { "x$destination" })?
-    let from_bank = if from_fp { abi.float_arguments } else { abi.arguments }
-    let to_bank = if to_fp { abi.float_arguments } else { abi.arguments }
-    let from_offset = from_bank[0] + source.to_u64() * (from_bank[1] - from_bank[0])
-    let to_offset = to_bank[0] + destination.to_u64() * (to_bank[1] - to_bank[0])
-    if from.space != abi.registers || from.size != 8 || from.offset != from_offset ||
-        to.space != abi.registers || to.size != 8 || to.offset != to_offset { return .None }
+    let extends = integer_move && width == 4
+    let from = linux_arm64_result_register(p, abi, from_fp, source, width)?
+    let to = linux_arm64_result_register(p, abi, to_fp, destination, if extends { 8u32 } else { width })?
+    let copied = listing.code.ops[ins.first]
+    let opcode = if extends { gutted.pcode.Opcode.IntZeroExtend } else { gutted.pcode.Opcode.Copy }
+    if copied.opcode != opcode || copied.output != .Some(to) || listing.code.inputs(copied) != [from] { return .None }
+    let cleared = to.size == 8
+    let limit = to.offset + (if to_fp { 32u64 } else { 8u64 })
+    for j in (ins.first + 1)..ins.end {
+        let extra = listing.code.ops[j]
+        let output = extra.output?
+        let args = listing.code.inputs(extra)
+        if extra.opcode != .Copy || output.space != abi.registers || output.offset < to.offset + to.size.to_u64() ||
+            output.offset >= limit || output.size.to_u64() > limit - output.offset ||
+            args.len() != 1 || args[0].space != gutted.pcode.CONSTANT || args[0].offset != 0 { return .None }
+        if output.offset == to.offset + 4 && output.size >= 4 { cleared = true }
+    }
+    if !cleared { return .None }
     .Some((from, to))
+}
+
+priv fn linux_arm64_result_register(
+    p: gutted.processors.Processor, abi: Convention, floating: bool, number: u32, width: u32,
+) -> Option<gutted.pcode.Varnode> {
+    let prefix = if floating { if width == 4 { "s" } else { "d" } } else { if width == 4 { "w" } else { "x" } }
+    let register = p.register_named("$prefix$number")?
+    let bank = if floating { abi.float_arguments } else { abi.arguments }
+    let offset = bank[0] + number.to_u64() * (bank[1] - bank[0])
+    if register.space != abi.registers || register.size != width || register.offset != offset { return .None }
+    .Some(register)
 }

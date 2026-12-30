@@ -160,7 +160,7 @@ priv fn x64_register_leaf_body(
     let pending: Option<(u64, Vec<u8>)> = .None
     let saw_branch = false
     let fallthrough = true
-    let tested = false
+    let guard: Option<X64UnusedGuard> = .None
     let longest = if sysv_overwrites { 10u32 } else { 5 }
     let spaces = p.spaces()
     let private_saves = allow_private_saves && abi.shared_slots && abi.name == "__fastcall" && complement_width.is_none()
@@ -189,16 +189,17 @@ priv fn x64_register_leaf_body(
             pending = .None
             fallthrough = true
         } else if !fallthrough { return .None }
-        if branching && tested && x64_unused_branch_target(p, listing.code, ins, bytes[..ins.length]) is .Some(target) {
+        if guard is .Some(previous) &&
+            x64_unused_branch_target(p, listing.code, ins, bytes[..ins.length], previous) is .Some(target) {
             if saw_branch { return .None }
             pending = .Some((target, incoming_bytes.clone()))
             saw_branch = true
-            tested = false
+            guard = .None
             continue
         }
         let terminal = if branching { ins.length == 1 && bytes[0] == 0xc3 } else { i + 1 == indices.len() }
         fallthrough = !terminal
-        tested = branching && x64_unused_test(bytes[..ins.length])
+        guard = if branching { x64_unused_branch_guard(p, listing.code, ins, bytes[..ins.length]) } else { .None }
         let zero_xor = false
         if terminal {
             if ins.length != 1 || bytes[0] != 0xc3 || ins.next.is_some() ||
@@ -219,7 +220,7 @@ priv fn x64_register_leaf_body(
             saw_body = true
             if complement_width is .Some(width) {
                 if !x64_inline_complement_instruction(bytes[..ins.length], i, width) { return .None }
-            } else if !tested && (!sysv_overwrites ||
+            } else if guard.is_none() && (!sysv_overwrites ||
                 !x64_unused_immediate_write(abi, argument_numbers, listing.code, ins.first, ins.end, bytes[..ins.length])) {
                 zero_xor = x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused, track_bytes, sysv_overwrites)?
             }
@@ -285,32 +286,67 @@ priv fn x64_register_leaf_body(
     .Some((UnusedLeafParameters { unused: move unused, widths: move widths }, move leaf.f))
 }
 
-/// The bounded branch proof currently accepts a single short forward JE or
-/// JNE following a dword self-TEST. Both successors stay in the same leaf.
-priv fn x64_unused_test(bytes: [u8]) -> bool {
-    if bytes.len() != 2 || bytes[0] != 0x85 { return false }
-    let modrm = bytes[1]
-    modrm & 0xc0 == 0xc0 && (modrm >> 3 & 7) == (modrm & 7)
+@derive(Copy, Eq)
+priv enum X64UnusedGuard { Test, Compare }
+
+priv const X64_UNUSED_REGISTERS: [str; 16] =
+    ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
+
+/// Verify the guard's register form before its p-code enters the byte walk.
+priv fn x64_unused_branch_guard(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, ins: Decoded, bytes: [u8],
+) -> Option<X64UnusedGuard> {
+    if bytes.len() == 2 && bytes[0] == 0x85 {
+        let modrm = bytes[1]
+        if modrm & 0xc0 == 0xc0 && (modrm >> 3 & 7) == (modrm & 7) { return .Some(.Test) }
+    }
+    if bytes.len() < 3 || ins.end - ins.first < 2 { return .None }
+    let extended = bytes[0] == 0x41
+    let at = if extended { 1u64 } else { 0 }
+    let opcode = bytes[at]
+    let modrm = bytes[at + 1]
+    // 81 /7 takes imm32, while 83 /7 sign-extends imm8 to the dword.
+    if !(opcode is 0x81 | 0x83) || modrm & 0xf8 != 0xf8 { return .None }
+    let width = if opcode == 0x81 { 4u64 } else { 1 }
+    if bytes.len() != at + 2 + width { return .None }
+    let number = (modrm & 7).to_u64() + if extended { 8 } else { 0 }
+    if number == 4 { return .None }
+    let register = p.register_named(X64_UNUSED_REGISTERS[number])?
+    let source = gutted.pcode.Varnode { size: 4, ..register }
+    let input = code.ops[ins.first]
+    let operand = input.output?
+    let spaces = p.spaces()
+    if input.opcode != .Copy || code.inputs(input) != [source] || operand.size != 4 ||
+        operand.space.index >= spaces.len() || spaces[operand.space.index].kind != .Unique { return .None }
+    let raw = 0u64
+    for i in 0..width { raw |= bytes[at + 2 + i].to_u64() << (8 * i) }
+    let value = gutted.ir.signed(raw, width.to_u8()).to_u64() & 0xffff_ffff
+    let immediate = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: value, size: 4 }
+    let carry = code.ops[ins.first + 1]
+    let cf = p.register_named("CF")?
+    if carry.opcode != .IntLess || carry.output != .Some(cf) || code.inputs(carry) != [operand, immediate] { return .None }
+    .Some(.Compare)
 }
 
+/// One forward short JE/JNE or unsigned JB/JAE within the same leaf.
 priv fn x64_unused_branch_target(
-    p: gutted.processors.Processor, code: gutted.pcode.Code, ins: Decoded, bytes: [u8],
+    p: gutted.processors.Processor, code: gutted.pcode.Code, ins: Decoded, bytes: [u8], guard: X64UnusedGuard,
 ) -> Option<u64> {
-    if bytes.len() != 2 || !(bytes[0] is 0x74 | 0x75) || bytes[1] == 0 || bytes[1] >= 0x80 || ins.tail.is_some() {
-        return .None
-    }
+    if bytes.len() != 2 || bytes[1] == 0 || bytes[1] >= 0x80 || ins.tail.is_some() { return .None }
+    let unsigned = bytes[0] is 0x72 | 0x73
+    if !(bytes[0] is 0x74 | 0x75) && !(unsigned && guard == .Compare) { return .None }
     let next = ins.next?
     let displacement = bytes[1].to_u64()
     if next != ins.address + 2 || next > std.u64.MAX - displacement { return .None }
     let target = next + displacement
-    let zf = p.register_named("ZF")?
-    let condition = zf
-    if bytes[0] == 0x75 {
+    let flag = p.register_named(if unsigned { "CF" } else { "ZF" })?
+    let condition = flag
+    if bytes[0] is 0x73 | 0x75 {
         if ins.end - ins.first != 2 { return .None }
         let invert = code.ops[ins.first]
         condition = invert.output?
         let spaces = p.spaces()
-        if invert.opcode != .BoolNot || code.inputs(invert) != [zf] || condition.size != 1 ||
+        if invert.opcode != .BoolNot || code.inputs(invert) != [flag] || condition.size != 1 ||
             condition.space.index >= spaces.len() || spaces[condition.space.index].kind != .Unique { return .None }
     } else if ins.end - ins.first != 1 { return .None }
     let op = code.ops[ins.end - 1]
@@ -330,8 +366,7 @@ priv fn x64_unused_branch_ir(
         // The raw pass admits loads only in the canonical RET instruction.
         if block.effects.any({ effect => !(block.end is .Return { .. }) ||
             f.op(effect) != .Load || f.values[effect.index].access != .Ordinary ||
-            f.width(effect) != abi.word_size || f.op(f.arg(effect, 0)) != .Input ||
-            f.inputs[f.values[f.arg(effect, 0).index].number] != .StackPointer }) { return false }
+            f.width(effect) != abi.word_size || !x64_unused_return_stack(f, f.arg(effect, 0)) }) { return false }
     }
     let (live, _) = f.live_values(order)
     // A dword write merges with the old high half before its explicit
@@ -350,6 +385,14 @@ priv fn x64_unused_branch_ir(
     true
 }
 
+/// In the one-branch witness, a join may merge two unchanged stack pointers.
+priv fn x64_unused_return_stack(f: gutted.ir.Function, address: gutted.ir.ValueId) -> bool {
+    if is_stack_pointer(f, address) { return true }
+    if f.op(address) != .Phi { return false }
+    let inputs = f.args(address)
+    inputs.len() == 2 && inputs.all({ input => is_stack_pointer(f, input) })
+}
+
 /// A canonical full-register push/pop must use only the private RSP slot.
 priv fn x64_unused_save(
     p: gutted.processors.Processor, abi: Convention, spaces: [gutted.pcode.Space], code: gutted.pcode.Code,
@@ -359,9 +402,8 @@ priv fn x64_unused_save(
     let opcode = bytes[bytes.len - 1]
     if opcode < 0x50 || opcode > 0x5f { return .None }
     let push = opcode < 0x58
-    let names = ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
     let number = (opcode & 7).to_u64() + if bytes.len == 2 { 8 } else { 0 }
-    let register = p.register_named(names[number])?
+    let register = p.register_named(X64_UNUSED_REGISTERS[number])?
     if register.space != abi.registers || register.size != 8 || register.offset == abi.stack_pointer || register.offset == abi.result ||
         !(abi.arguments.contains(register.offset) || abi.kept.contains(register.offset)) { return .None }
     let sp = gutted.pcode.Varnode { space: abi.registers, offset: abi.stack_pointer, size: 8 }
