@@ -1,0 +1,104 @@
+namespace gutted
+
+priv fn windows_i386_saved_lea_machine(session: Session, code: [u8], receiver: u64, index: u64) -> (u64, u64)
+fails { NotFound, gutted.emulate.MemoryFull } {
+    let p = session.knowledge.processor ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ecx = p.register_named("ECX") ?? fail NotFound {}
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let ram = p.code_space()
+    let e = gutted.emulate.Emulator.new(p, .{})
+    e.state.write(.{ space: ram, offset: WINDOWS_I386_ADD, size: 0 }, code)?
+    e.state.set(esp, WINDOWS_I386_MACHINE_STACK)?
+    e.state.set(ecx, receiver)?
+    e.state.set(.{ space: ram, offset: WINDOWS_I386_MACHINE_STACK, size: 4 }, WINDOWS_I386_MACHINE_RETURN)?
+    e.state.set(.{ space: ram, offset: WINDOWS_I386_MACHINE_STACK + 4, size: 4 }, index)?
+    for (name, value) in [("EBX", 0x1111u64), ("EBP", 0x2222), ("ESI", 0x3333), ("EDI", 0x4444)] {
+        e.state.set(p.register_named(name) ?? fail NotFound {}, value)?
+    }
+    e.jump(p, WINDOWS_I386_ADD)
+    e.finish_at(WINDOWS_I386_MACHINE_RETURN)
+    assert e.run(p, 32) == .Finished && e.program_counter() == WINDOWS_I386_MACHINE_RETURN
+    assert e.state.get(ecx) == .Some(receiver)
+    for (name, value) in [("EBX", 0x1111u64), ("EBP", 0x2222), ("ESI", 0x3333), ("EDI", 0x4444)] {
+        assert e.state.get(p.register_named(name) ?? fail NotFound {}) == .Some(value)
+    }
+    (e.state.get(eax) ?? fail NotFound {}, (e.state.get(esp) ?? fail NotFound {}) - WINDOWS_I386_MACHINE_STACK)
+}
+
+priv fn windows_i386_saved_lea_ir(f: gutted.ir.Function, receiver: u64, index: u64, expected: u64,
+    save_offset: u64, restore_at: u64, raw: bool,
+) {
+    let stack = WINDOWS_I386_MACHINE_STACK
+    let inputs = [match value {
+        .Register(4) | .Parameter(0) => receiver,
+        .Stack(4) | .Parameter(1) => index,
+        .StackPointer => stack,
+        .Register(12) => 0x1111u64,
+        .Register(20) => 0x2222u64,
+        .Register(24) => 0x3333u64,
+        .Register(28) => 0x4444u64,
+        _ => 0u64,
+    } for value in f.inputs]
+    let world = gutted.ir.World.new()
+    world.trace_limit = 32
+    world.store(stack, 4, WINDOWS_I386_MACHINE_RETURN)
+    world.store(stack + 4, 4, index)
+    assert f.run(inputs, mut world, 100) == .Returned(.Some(expected))
+    if raw {
+        assert world.trace.any({ event => event.op == .Load && event.address == stack - save_offset && event.width == 4 &&
+            event.instruction == .Some(WINDOWS_I386_ADD + restore_at) })
+    }
+}
+
+test "Windows i386 thiscall LEA carries receiver through saved registers" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (code, lea_at, save_offset, restore_at, displacement, scale) in [
+            // Return the identical receiver after saving ESI.
+            (b"\x56\x8d\x31\x89\xf0\x5e\xc2\x04\x00".to_vec(), 1u64, 4u64, 5u64, 0u64, 0u64),
+            // An EBP frame and saved EBX hold an interior receiver address.
+            (b"\x55\x8b\xec\x53\x8d\x59\x08\x89\xd8\x5b\x5d\xc2\x04\x00".to_vec(), 4, 8, 9, 8, 0),
+            // Load the declared stack index before forming receiver + index*4 + 8 in EDI.
+            (b"\x57\x8b\x54\x24\x08\x8d\x7c\x91\x08\x89\xf8\x5f\xc2\x04\x00".to_vec(), 5, 4, 11, 8, 4),
+        ] {
+            let session = windows_i386_leaf_session(.Some(windows_i386_receiver_prototype()), .Some((0, code.clone())))?
+            let reply = session.ask(.Decompile { place: "0x401530", entry: true, size: .Some(code.len()), argument_names: true },
+                asker("saved receiver LEA"))?
+            let .Pseudocode { text, warnings, .. } = reply.answer else { fail NotFound {} }
+            assert warnings.is_empty() && text.text.contains("return ") && text.text.contains("this")
+            if displacement != 0 { assert text.spans.any({ span => span.at == .Some(at(WINDOWS_I386_ADD + lea_at)) }) }
+            let (_, lifted, lift_warnings) = inspect_ir(session, "0x401530", .Lift)?
+            let (_, optimized, optimized_warnings) = inspect_ir(session, "0x401530", .Optimized)?
+            assert lift_warnings.is_empty() && optimized_warnings.is_empty()
+            for receiver in [0x1200u64, 0xffff_fff0u64, WINDOWS_I386_MACHINE_STACK - 4] {
+                let expected = (receiver + displacement + 3 * scale) & 0xffff_ffff
+                assert windows_i386_saved_lea_machine(session, code, receiver, 3)? == (expected, 8)
+                windows_i386_saved_lea_ir(lifted, receiver, 3, expected, save_offset, restore_at, true)
+                windows_i386_saved_lea_ir(optimized, receiver, 3, expected, save_offset, restore_at, false)
+            }
+        }
+    } }
+}
+
+test "Windows i386 saved LEA destinations refuse unsaved or unknown registers" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for code in [
+            b"\x8d\x31\x89\xf0\xc2\x04\x00".to_vec(), // ESI was not saved.
+            b"\x56\x8d\x36\x89\xf0\x5e\xc2\x04\x00".to_vec(), // The saved incoming ESI is not a declared input.
+            b"\x57\x8d\x7c\x91\x08\x89\xf8\x5f\xc2\x04\x00".to_vec(), // EDX index is uninitialized.
+            b"\x56\x8d\x31\x89\xf0\x5f\xc2\x04\x00".to_vec(), // Wrong restore.
+            b"\x56\x8d\x31\x89\xf0\xc2\x04\x00".to_vec(), // ESI remains on the stack.
+            b"\x56\x66\x8d\x31\x89\xf0\x5e\xc2\x04\x00".to_vec(), // Partial-width destination.
+            b"\x56\x67\x8d\x31\x89\xf0\x5e\xc2\x04\x00".to_vec(), // Address-size override.
+            b"\x8d\x61\x08\x89\xc8\xc2\x04\x00".to_vec(), // LEA would change ESP.
+            b"\x55\x8b\xec\x8d\x69\x08\x89\xe8\x5d\xc2\x04\x00".to_vec(), // LEA would corrupt EBP.
+            b"\x56\x8d\x31\x89\xf0\x5e\xc2\x08\x00".to_vec(), // Wrong callee cleanup.
+        ] {
+            let session = windows_i386_leaf_session(.Some(windows_i386_receiver_prototype()), .Some((0, code.clone())))?
+            windows_i386_leaf_refusal(mut session, "supported thiscall integer leaf instructions", code.len())?
+        }
+        let wrong_pop = b"\x56\x8d\x31\x89\xf0\x5e\xc2\x08\x00"
+        let observed = windows_i386_leaf_session(.Some(windows_i386_receiver_prototype()), .Some((0, wrong_pop.to_vec())))?
+        assert windows_i386_saved_lea_machine(observed, wrong_pop, 0x1200, 3)? == (0x1200, 12)
+    } }
+}

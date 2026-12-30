@@ -6,7 +6,7 @@ priv fn windows_arm64_forwarding_inputs(mut lens: gutted.model.Lens, f: gutted.i
     if !(f.calls.len() is 1 | 2) || !f.unmodeled.is_empty() { return .None }
     let order = f.order()
     let has_helper = f.calls.len() == 2
-    let cleanup = has_helper && f.float_result.is_some() && order.any({ block =>
+    let cleanup = has_helper && order.any({ block =>
         f.blocks[block.index].end is .Return { value: .Some(id) } && f.op(id) == .Call && f.values[id.index].number == 0
     })
     let helper_index = if cleanup { 1u64 } else { 0u64 }
@@ -21,18 +21,18 @@ priv fn windows_arm64_forwarding_inputs(mut lens: gutted.model.Lens, f: gutted.i
     if raw.variadic || !authoritative_declaration(strength) { return .None }
     let known = resolve_prototype(mut lens, move raw, true)
     let bound = bind_signature(abi, known, .Callee).ok()?
-    if has_helper {
-        if uses_stack_arguments(bound) || (!cleanup && bound.arguments.len() != 2) ||
-            cleanup && (!bound.floating_result || !(bound.width is 4 | 8)) { return .None }
-        let cleanup_width: Option<u8> = if cleanup { .Some(bound.width) } else { .None }
-        if !windows_arm64_saved_forwarder(mut lens, f, abi, f.calls[helper_index], site, bound.arguments, cleanup_width) { return .None }
-    }
     if bound.floating_result {
         if f.float_result != .Some(bound.width) { return .None }
     } else {
         // An undeclared caller can forward the whole integer result register.
         // Narrow results would require evidence about the caller's return width.
         if f.float_result.is_some() || bound.width != abi.word_size || !(known.result is .Integer { .. }) { return .None }
+    }
+    if has_helper {
+        if uses_stack_arguments(bound) || (!cleanup && bound.arguments.len() != 2) ||
+            cleanup && !(bound.width is 4 | 8) { return .None }
+        let cleanup_result: Option<(u8, bool)> = if cleanup { .Some((bound.width, bound.floating_result)) } else { .None }
+        if !windows_arm64_saved_forwarder(mut lens, f, abi, f.calls[helper_index], site, bound.arguments, cleanup_result) { return .None }
     }
     let payloads = if uses_stack_arguments(bound) { declared_stack_payloads(mut lens, abi, known, bound) } else { [] }
 
@@ -84,10 +84,10 @@ priv fn windows_arm64_forwarding_inputs(mut lens: gutted.model.Lens, f: gutted.i
 /// The SSA check independently proves the exact values at the worker.
 priv fn windows_arm64_saved_forwarder(
     mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention, helper: gutted.ir.CallSite, worker: gutted.ir.CallSite,
-    arguments: [(gutted.ir.Input, u8)], cleanup_width: Option<u8>,
+    arguments: [(gutted.ir.Input, u8)], cleanup_result: Option<(u8, bool)>,
 ) -> bool {
     let count = f.instructions.len()
-    let cleanup = cleanup_width.is_some()
+    let cleanup = cleanup_result.is_some()
     let supported_count = if cleanup { count is 8 | 10 } else { count is 10 | 11 | 12 }
     let helper_index = if count == 12 || cleanup && count == 10 { 5u64 } else { 4u64 }
     let worker_index = if count == 8 { 2u64 } else if cleanup { 3u64 } else { helper_index + 3 }
@@ -133,13 +133,13 @@ priv fn windows_arm64_saved_forwarder(
         frame < 4 || frame > 62 || frame % 2 != 0 || (pair_save >> 15 & 127) + frame != 128 { return false }
     if !preserves_register(abi, abi.arguments[0] + integer.to_u64() * 8, 8) { return false }
     if count == 8 {
-        let width = cleanup_width ?? return false
+        let (width, floating) = cleanup_result ?? return false
         return integer == 29 && words[1] == 0x9100_03fd && // mov x29, sp
-            windows_arm64_cleanup_spill(words[3], words[5], frame * 8, width)
+            windows_arm64_cleanup_spill(words[3], words[5], frame * 8, width, floating)
     }
     if count == 10 {
         if integer != 29 || words[1] != 0x9100_03fd { return false } // mov x29, sp
-        if cleanup_width is .Some(width) { return windows_arm64_cleanup_result(words, frame, abi, width) }
+        if cleanup_result is .Some((width, floating)) { return windows_arm64_cleanup_result(words, frame, abi, width, floating) }
         return windows_arm64_forwarding_frame_spills(words[2..4], words[5..7], frame * 8, 0, abi, arguments)
     }
     if integer == 29 { return false }
@@ -161,21 +161,25 @@ priv fn windows_arm64_saved_forwarder(
 }
 
 /// STR/LDR of the result lane must use one private slot outside the FP/LR record.
-priv fn windows_arm64_cleanup_spill(save: u32, reload: u32, frame: u32, width: u8) -> bool {
-    let opcode: u32 = if width == 4 { 0xbd00_03e0 } else { 0xfd00_03e0 }
+priv fn windows_arm64_cleanup_spill(save: u32, reload: u32, frame: u32, width: u8, floating: bool) -> bool {
+    let opcode: u32 = if !floating { 0xf900_03e0 } else if width == 4 { 0xbd00_03e0 } else { 0xfd00_03e0 }
     let offset = (save >> 10 & 4095) * width.to_u32()
     save & 0xffc0_03ff == opcode && reload == (save | 0x0040_0000) &&
         offset >= 16 && offset + width.to_u32() <= frame
 }
 
-/// A scalar result can survive cleanup in the low lane of a saved D register.
-priv fn windows_arm64_cleanup_result(words: [u32], frame: u32, abi: Convention, width: u8) -> bool {
+/// A scalar result can survive cleanup in the saved nonvolatile register bank.
+priv fn windows_arm64_cleanup_result(words: [u32], frame: u32, abi: Convention, width: u8, floating: bool) -> bool {
     let save = words[2]
     let register = save & 31
     let slot = save >> 10 & 4095
-    if save & 0xffc0_03e0 != 0xfd00_03e0 || words[7] != (save | 0x0040_0000) ||
-        register < 8 || register > 15 || slot < 2 || slot >= frame ||
-        !preserves_register(abi, abi.float_arguments[0] + register.to_u64() * 32, 8) { return false }
+    let opcode: u32 = if floating { 0xfd00_03e0 } else { 0xf900_03e0 }
+    if save & 0xffc0_03e0 != opcode || words[7] != (save | 0x0040_0000) || slot < 2 || slot >= frame { return false }
+    if !floating {
+        return register >= 19 && register <= 28 && preserves_register(abi, abi.arguments[0] + register.to_u64() * 8, 8) &&
+            words[4] == (0xaa00_03e0 | register) && words[6] == (0xaa00_03e0 | register << 16)
+    }
+    if register < 8 || register > 15 || !preserves_register(abi, abi.float_arguments[0] + register.to_u64() * 32, 8) { return false }
     let copy: u32 = if width == 4 { 0x1e20_4000 } else { 0x1e60_4000 }
     words[4] == (copy | register) && words[6] == (copy | register << 5)
 }

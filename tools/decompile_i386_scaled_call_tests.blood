@@ -1,0 +1,163 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum I386ScaledCall { Immediate, ScaledLea, IndexedLea, Variable, Overlap }
+
+priv const I386_SCALED_VALUE: u64 = 0xfedc_ba98
+priv const I386_SCALED_INDEX: u64 = 0x2345_abcd
+
+priv fn i386_scaled_call_fixture(mode: I386ScaledCall) -> (gutted.model.Program, Vec<u8>, u64) fails { NotFound } {
+    let code: Vec<u8> = [
+        0x53, 0x83, 0xec, 4,                      // save EBX and reserve the second slot
+        0x8b, 0x44, 0x24, 12, 0x89, 0x04, 0x24,   // mov eax,[esp+12]; mov [esp],eax
+    ]
+    let scale: Vec<u8> = match mode {
+        .Immediate => [0x6b, 0xc0, 0xf3],                     // imul eax,eax,-13
+        .ScaledLea | .Overlap => [0x8d, 0x04, 0x80],          // lea eax,[eax+eax*4]
+        .IndexedLea => [0x8b, 0x4c, 0x24, 16, 0x8d, 0x04, 0x88], // mov ecx,[esp+16]; lea eax,[eax+ecx*4]
+        .Variable => [0x0f, 0xaf, 0x44, 0x24, 16],            // imul eax,[esp+16]
+    }
+    code.append_copy(scale)
+    if mode == .ScaledLea {
+        let reserve: Vec<u8> = [0x83, 0xec, 4, 0x89, 0x04, 0x24] // sub esp,4; mov [esp],eax
+        code.append_copy(reserve)
+    } else {
+        code.push(0x50)
+    }
+    let observe: Vec<u8> = [
+        0xf3, 0x0f, 0x7e, 0x04, 0x24, // movq xmm0,[esp]
+        0x66, 0x0f, 0x7e, 0xc3,        // movd ebx,xmm0
+    ]
+    code.append_copy(observe)
+    if mode == .Overlap {
+        let overwrite: Vec<u8> = [0xc6, 0x44, 0x24, 1, 0x66] // mov byte [esp+1],0x66
+        code.append_copy(overwrite)
+    }
+    let site = 0x1000 + code.len()
+    let finish: Vec<u8> = [
+        0xe8, (0x1080 - site - 5).to_u8(), 0, 0, 0,
+        0x89, 0xd8, 0x83, 0xc4, 8, 0x5b, 0xc3, // mov eax,ebx; add esp,8; pop ebx; ret
+    ]
+    code.append_copy(finish)
+    while code.len() < 0x80 { code.push(0x90) }
+    let callee: Vec<u8> = [0x8b, 0x44, 0x24, 4, 0x8b, 0x54, 0x24, 8, 0xc3]
+    code.append_copy(callee)
+
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    facts.say(.Name { at: target, name: .{ text: "consume_scaled_word", role: .Function } })
+    facts.say(.Prototype { at: entry, prototype: .{ result: word.clone(), parameters: [
+        .{ name: "value", of: word.clone() },
+        .{ name: "index", of: word.clone() },
+    ] } })
+    facts.say(.Prototype { at: target, prototype: .{ result: .Void, parameters: [
+        .{ name: "scaled", of: word.clone() },
+        .{ name: "value", of: move word },
+    ] } })
+    (mapped_register_call(code.clone(), move facts)?, move code, site)
+}
+
+priv fn i386_scaled_call_machine(p: gutted.processors.Processor, code: [u8], argument: u64, observed: u64)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, code)?
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (offset, value) in [(0u64, 0x9000u64), (4u64, I386_SCALED_VALUE), (8u64, I386_SCALED_INDEX)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 + offset }, value)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    machine.set_breakpoints([0x1080])
+    assert machine.run(p, 64) == .Breakpoint(0x1080)
+    let stack = machine.state.get(esp) ?? fail NotFound {}
+    assert stack == 0x7ff0
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 }) == .Some(argument)
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 8 }) == .Some(I386_SCALED_VALUE)
+    machine.set_breakpoints([])
+    assert machine.run(p, 64) == .Finished
+    assert machine.state.get(eax) == .Some(observed) && machine.state.get(ebx) == .Some(0xdead_beef)
+    assert machine.state.get(esp) == .Some(0x8004)
+}
+
+priv fn i386_scaled_call_check(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, mode: I386ScaledCall, argument: u64, observed: u64,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let (program, machine, site) = i386_scaled_call_fixture(mode)?
+    let recovered: Option<gutted.ir.Op> = match mode {
+        .Immediate => .Some(.Truncate),
+        .ScaledLea => .Some(.Add),
+        .IndexedLea | .Variable | .Overlap => .None,
+    }
+    i386_scaled_call_machine(p, machine, argument, observed)?
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+        let call = register_call_instruction(f, site) ?? fail NotFound {}
+        assert f.faults() == [] && troubles.is_empty()
+        assert [f.width(arg) for arg in f.args(call)] == [4u8, 4]
+        if stage == .Lift {
+            let scaled = f.arg(call, 0)
+            let original = f.arg(call, 1)
+            assert f.op(original) == .Load && f.addresses(f.values[original.index].source_origin()) == [0x1004u64]
+            if recovered is .Some(op) {
+                assert f.op(scaled) == op && f.addresses(f.values[scaled.index].origin) == [0x100bu64]
+            } else {
+                assert f.op(scaled) == .Load && f.addresses(f.values[scaled.index].source_origin()) == [site]
+            }
+        }
+        let world = gutted.ir.World.new()
+        world.counted.insert(0x1080, [4, 4])
+        world.store(0x8000, 4, 0x9000)
+        world.store(0x8004, 4, I386_SCALED_VALUE)
+        world.store(0x8008, 4, I386_SCALED_INDEX)
+        world.trace_limit = 24
+        let inputs = [match input {
+            .StackPointer => 0x8000u64,
+            .Stack(4) | .Parameter(0) => I386_SCALED_VALUE,
+            .Stack(8) | .Parameter(1) => I386_SCALED_INDEX,
+            _ => 0u64,
+        } for input in f.inputs]
+        assert f.run(inputs, mut world, 100) == .Returned(.Some(observed))
+        assert world.calls.len() == 1 && world.calls[0].target == 0x1080
+        assert world.calls[0].arguments == [argument, I386_SCALED_VALUE]
+        assert world.trace.any({ event => event.op == .Load && event.width == 8 &&
+            event.address == 0x7ff4 && event.value.low == ((I386_SCALED_VALUE << 32) | observed) })
+    }
+    if recovered.is_some() {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("consume_scaled_word(")
+    }
+}
+
+test "i386 cdecl recovers a stack argument scaled by IMUL or LEA" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        i386_scaled_call_check(p, d, .Immediate, 0x0eca_8648, 0x0eca_8648)?
+        i386_scaled_call_check(p, d, .ScaledLea, 0xfa4f_a4f8, 0xfa4f_a4f8)?
+    } }
+}
+
+test "i386 cdecl keeps scaled stack reads for distinct operands and overlapping writes" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        i386_scaled_call_check(p, d, .IndexedLea, 0x8bf3_69cc, 0x8bf3_69cc)?
+        i386_scaled_call_check(p, d, .Variable, 0x9a5c_f3b8, 0x9a5c_f3b8)?
+        i386_scaled_call_check(p, d, .Overlap, 0xfa4f_66f8, 0xfa4f_a4f8)?
+    } }
+}

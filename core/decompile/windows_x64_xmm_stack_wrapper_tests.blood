@@ -1,0 +1,104 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum Win64XmmStackCopy { Complete, Clipped, HomeAlias }
+
+priv fn win64_xmm_stack_copy_bytes(case: Win64XmmStackCopy) -> Vec<u8> {
+    let frame: u8 = if case is .HomeAlias { 24 } else { 56 }
+    let prefix: u8 = if case is .Clipped { 0xf3 } else { 0xf2 }
+    let code: Vec<u8> = [
+        0x48, 0x83, 0xec, frame,              // sub rsp,frame
+        0xf2, 0x0f, 0x10, 0x64, 0x24, frame + 48, // movsd xmm4,[rsp+frame+48]
+        prefix, 0x0f, 0x11, 0x64, 0x24, 0x28, // movsd/movss [rsp+40],xmm4
+        0x0f, 0xb7, 0x44, 0x24, frame + 40,   // movzx eax,word [rsp+frame+40]
+        0x66, 0x89, 0x44, 0x24, 0x20,         // mov [rsp+32],ax
+    ]
+    let distance = WIN64_DIRECT_STACK_TARGET - (WIN64_DIRECT_STACK_ENTRY + code.len() + 5)
+    for byte in [0xe8u8, distance.to_u8(), 0, 0, 0, 0x48, 0x83, 0xc4, frame, 0xc3] { code.push(byte) }
+    while code.len() < WIN64_DIRECT_STACK_TARGET - WIN64_DIRECT_STACK_ENTRY { code.push(0x90) }
+    for byte in [0xf2u8, 0x0f, 0x10, 0x44, 0x24, 0x30, 0xc3] { code.push(byte) } // movsd xmm0,[rsp+48]; ret
+    move code
+}
+
+priv fn check_win64_xmm_stack_copy(d: Decompiler, p: gutted.processors.Processor, case: Win64XmmStackCopy)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let code = win64_xmm_stack_copy_bytes(case)
+    let frame: Win64ContiguousWrapper = if case is .HomeAlias { .HomeAlias } else { .Pair }
+    let widths: Vec<u8> = [4, 8, 8, 4, 2, 8]
+    let (machine, result) = win64_contiguous_wrapper_machine(p, code, frame, widths)?
+    let sixth = if case is .Clipped { WIN64_DIRECT_STACK_CANARY & 0xffff_ffff_0000_0000 } else { WIN64_CONTIGUOUS_REAL }
+    assert machine == [0xffff_ffd6u64, WIN64_DIRECT_STACK_DOUBLE, WIN64_DIRECT_STACK_INTEGER, 0x3fc0_0000, 0xfedc, sixth]
+    assert result == sixth
+    let program = win64_contiguous_wrapper_program(move code, frame)
+    let abi = d.convention
+    let recovered = case is .Complete
+    for stage in [IrStage.Lift, .Optimized] {
+        let troubles: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1 && !f.calls[0].is_jump
+        let number = f.values.find_index({ v => v.op == .Call && v.number == 0 }) ?? fail NotFound {}
+        let call = gutted.ir.ValueId { index: number.to_u32() }
+        assert [f.width(arg) for arg in f.args(call)] == widths
+        if stage == .Optimized {
+            let known = win64_contiguous_wrapper_signature(frame)
+            let bound = bind_call_type(abi, known, true).ok() ?? fail NotFound {}
+            let payloads = declared_stack_payloads(mut gutted.model.Lens.new(program), abi, known, bound)
+            assert win64_direct_stack_wrapper_frame(mut gutted.model.Lens.new(program), f, f.calls[0], payloads,
+                abi.popped.to_u8()) == recovered
+            assert win64_direct_stack_wrapper_inputs(mut gutted.model.Lens.new(program), f, abi).is_some() == recovered
+        }
+        let inputs = [match input {
+            .StackPointer => WIN64_DIRECT_STACK_SP,
+            .Stack(40) => WIN64_DIRECT_STACK_VALUE,
+            .Stack(48) => WIN64_CONTIGUOUS_REAL,
+            .Stack(-16) => WIN64_DIRECT_STACK_CANARY,
+            .Stack(-12) => WIN64_DIRECT_STACK_CANARY >> 32,
+            .Register(offset) if offset == abi.arguments[0] => WIN64_DIRECT_STACK_GP,
+            .Register(offset) if offset == abi.float_arguments[1] => WIN64_DIRECT_STACK_DOUBLE,
+            .Register(offset) if offset == abi.arguments[2] => WIN64_DIRECT_STACK_INTEGER,
+            .Register(offset) if offset == abi.float_arguments[3] => WIN64_DIRECT_STACK_SINGLE,
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 16
+        world.counted.insert(WIN64_DIRECT_STACK_TARGET, widths.clone())
+        world.store(WIN64_DIRECT_STACK_SP, 8, WIN64_DIRECT_STACK_EXIT)
+        world.store(WIN64_DIRECT_STACK_SP + 40, 8, WIN64_DIRECT_STACK_VALUE)
+        world.store(WIN64_DIRECT_STACK_SP + 48, 8, WIN64_CONTIGUOUS_REAL)
+        world.store(WIN64_DIRECT_STACK_SP - 16, 8, WIN64_DIRECT_STACK_CANARY)
+        let returned = f.run(inputs, mut world, 32)
+        assert world.calls.len() == 1 && world.calls[0].target == WIN64_DIRECT_STACK_TARGET && world.calls[0].arguments == machine
+        if recovered { assert f.float_result == .Some(8) && returned == .Returned(.Some(world.calls[0].answer)) }
+        if stage == .Lift {
+            let outgoing = if case is .HomeAlias { WIN64_DIRECT_STACK_SP + 16 } else { WIN64_DIRECT_STACK_SP - 16 }
+            let width: u8 = if case is .Clipped { 4 } else { 8 }
+            assert world.trace.any({ event => event.op == .Store && event.address == outgoing && event.width == width &&
+                event.instruction == .Some(WIN64_DIRECT_STACK_ENTRY + 10) })
+            assert world.trace.any({ event => event.op == .Load && event.address == WIN64_DIRECT_STACK_SP + 48 &&
+                event.width == 8 && event.instruction == .Some(WIN64_DIRECT_STACK_ENTRY + 4) })
+        }
+    }
+    if recovered {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY)
+        let found = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        let known = win64_contiguous_wrapper_signature(frame)
+        assert source.text.text.contains("return count_with_base(") && found.result == known.result
+        assert [item.of.clone() for item in found.parameters] == [item.of.clone() for item in known.parameters]
+    }
+}
+
+test "Windows x64 mixed direct wrappers recover a stack double copied through XMM" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        check_win64_xmm_stack_copy(d, p, .Complete)?
+    }
+}
+
+test "Windows x64 XMM stack forwarding refuses truncated stores and caller home aliases" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64XmmStackCopy.Clipped, .HomeAlias] { check_win64_xmm_stack_copy(d, p, case)? }
+    }
+}

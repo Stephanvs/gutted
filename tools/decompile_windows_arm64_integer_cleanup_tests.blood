@@ -1,0 +1,191 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum WindowsIntegerCleanup { Spill, SavedRegister, VolatileRegister, WrongRestore, WeakCleanup }
+
+priv fn windows_integer_cleanup_code(form: WindowsIntegerCleanup, spills: bool) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0xfd, 0x7b, 0xbe, 0xa9, // stp x29, x30, [sp, #-32]!
+        0xfd, 0x03, 0x00, 0x91, // mov x29, sp
+    ]
+    let carry: u8 = if form == .VolatileRegister { 9 } else { 19 }
+    let body: Vec<u8> = if spills { [
+        0x0e, 0x00, 0x00, 0x94, // bl worker
+        0xe0, 0x0b, 0x00, 0xf9, // str x0, [sp, #16]
+        0x14, 0x00, 0x00, 0x94, // bl cleanup
+        0xe0, 0x0b, 0x40, 0xf9, // ldr x0, [sp, #16]
+    ] } else { [
+        0xf3, 0x0b, 0x00, 0xf9, // str x19, [sp, #16]
+        0x0d, 0x00, 0x00, 0x94, // bl worker
+        0xe0 | carry, 0x03, 0x00, 0xaa, // mov x19 or x9, x0
+        0x13, 0x00, 0x00, 0x94, // bl cleanup
+        0xe0, 0x03, carry, 0xaa, // mov x0, x19 or x9
+        if form == .WrongRestore { 0xf4 } else { 0xf3 }, 0x0b, 0x40, 0xf9, // ldr x20 or x19, [sp, #16]
+    ] }
+    code.append_copy(body)
+    let epilogue: Vec<u8> = [
+        0xfd, 0x7b, 0xc2, 0xa8, // ldp x29, x30, [sp], #32
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ]
+    code.append_copy(epilogue)
+    code.resize_u8(WINDOWS_SAVED_WORKER - WINDOWS_SAVED_ENTRY, 0)
+    let original = windows_saved_forwarder_code(.Exact)
+    for byte in original[WINDOWS_SAVED_WORKER - WINDOWS_SAVED_ENTRY..] { code.push(byte) }
+    move code
+}
+
+priv fn windows_integer_cleanup_machine(
+    p: gutted.processors.Processor, code: [u8], form: WindowsIntegerCleanup, at: u64, bits: u64, integer: u64,
+) -> u64 fails { NotFound, gutted.emulate.MemoryFull } {
+    let emu = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let x19 = p.register_named("x19") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    let slot = gutted.pcode.Varnode { space, offset: WINDOWS_SAVED_SP - 16, size: 8 }
+    emu.state.write(.{ space, offset: WINDOWS_SAVED_ENTRY, size: code.len().to_u32() }, code)?
+    for (reg, value) in [(x0, integer), (x19, WINDOWS_SAVED_X19), (d0, bits), (sp, WINDOWS_SAVED_SP),
+        (fp, WINDOWS_FRAME_SPILL_FP), (link, WINDOWS_SAVED_EXIT)] { emu.state.set(reg, value)? }
+    emu.jump(p, WINDOWS_SAVED_ENTRY)
+    emu.finish_at(WINDOWS_SAVED_WORKER)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(at + 4)
+    assert emu.state.get(d0) == .Some(bits) && emu.state.get(x0) == .Some(integer)
+    emu.finish_at(WINDOWS_SAVED_SETUP)
+    assert emu.run(p, 32) == .Finished && emu.state.get(link) == .Some(at + 12)
+    assert emu.state.get(sp) == .Some(WINDOWS_SAVED_SP - 32) && emu.state.get(fp) == .Some(WINDOWS_SAVED_SP - 32)
+    let delivered = bits ^ integer
+    let spills = form is .Spill | .WeakCleanup
+    let stored = if spills { delivered } else { WINDOWS_SAVED_X19 }
+    assert emu.state.get(x0) == .Some(delivered) && emu.state.get(slot) == .Some(stored)
+    emu.finish_at(at + 12)
+    assert emu.run(p, 32) == .Finished && emu.state.get(x0) == .Some(42) && emu.state.get(d0) == .Some(0)
+    assert emu.state.get(slot) == .Some(stored)
+    emu.finish_at(WINDOWS_SAVED_EXIT)
+    assert emu.run(p, 32) == .Finished && emu.state.get(sp) == .Some(WINDOWS_SAVED_SP)
+    assert emu.state.get(fp) == .Some(WINDOWS_FRAME_SPILL_FP) && emu.state.get(link) == .Some(WINDOWS_SAVED_EXIT)
+    if form == .WrongRestore {
+        let wrong = p.register_named("x20") ?? fail NotFound {}
+        assert emu.state.get(x19) == .Some(delivered) && emu.state.get(wrong) == .Some(WINDOWS_SAVED_X19)
+    } else { assert emu.state.get(x19) == .Some(WINDOWS_SAVED_X19) }
+    emu.state.get(x0) ?? fail NotFound {}
+}
+
+priv fn check_windows_integer_cleanup(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, form: WindowsIntegerCleanup,
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    assert d.convention.arm64 == .Some(.Windows) && d.convention.native_arm64_spec
+    let result_type = gutted.model.Type.Integer { signed: false, size: 8 }
+    let signature = gutted.model.Prototype { result: result_type.clone(), parameters: [
+        .{ name: "sample", of: .Float(8) }, .{ name: "integer", of: move result_type },
+    ] }
+    let spills = form is .Spill | .WeakCleanup
+    let at = WINDOWS_SAVED_ENTRY + (if spills { 8u64 } else { 12u64 })
+    let code = windows_integer_cleanup_code(form, spills)
+    let declaration: WindowsCleanupFrame = if form == .WeakCleanup { .WeakCleanup } else { .Exact }
+    let program = windows_cleanup_frame_program(code, declaration, signature.clone())?
+    let source = d.pseudocode(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY)
+    let expected = [parameter.of.clone() for parameter in signature.parameters]
+    let accepts = form is .Spill | .SavedRegister
+    assert source.text.text.contains("compute_cleanup_sample(") && source.text.text.contains("cleanup_sample();")
+    if accepts {
+        let recovered = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.troubles.is_empty() && recovered.result == signature.result
+        assert [parameter.of.clone() for parameter in recovered.parameters] == expected
+    } else if source.tree.recovered_prototype().ok() is .Some(recovered) {
+        assert [parameter.of.clone() for parameter in recovered.parameters] != expected
+    }
+    let x0 = p.register_named("x0") ?? fail NotFound {}
+    let x19 = p.register_named("x19") ?? fail NotFound {}
+    let d0 = p.register_named("d0") ?? fail NotFound {}
+    let fp = p.register_named("x29") ?? fail NotFound {}
+    let link = p.register_named("x30") ?? fail NotFound {}
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let issues: Vec<gutted.decompile.Trouble> = []
+        let wrapper = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_ENTRY, mut issues, stage) ?? fail NotFound {}
+        let worker = d.at_stage(mut gutted.model.Lens.new(program), WINDOWS_SAVED_WORKER, mut issues, stage) ?? fail NotFound {}
+        assert issues.is_empty() && wrapper.faults().is_empty() && worker.faults().is_empty() && wrapper.float_result.is_none()
+        let call = register_call_instruction(wrapper, at) ?? fail NotFound {}
+        let helper = register_call_instruction(wrapper, at + 8) ?? fail NotFound {}
+        assert wrapper.calls[wrapper.values[helper.index].number].call_type_target == .Some(WINDOWS_SAVED_SETUP)
+        assert [wrapper.width(arg) for arg in wrapper.args(call)] == [8u8, 8]
+        let origin = wrapper.values[call.index].source_origin()
+        assert wrapper.addresses(origin) == [at]
+        let helper_origin = wrapper.values[helper.index].source_origin()
+        assert wrapper.addresses(helper_origin) == [at + 8]
+        if stage == .Optimized && accepts {
+            assert source.tree.expressions.any({ expression => expression.origin == origin &&
+                expression.form is .Call { at: .Some(target), .. } && target == WINDOWS_SAVED_WORKER })
+            assert source.tree.expressions.any({ expression => expression.origin == helper_origin &&
+                expression.form is .Call { at: .Some(target), .. } && target == WINDOWS_SAVED_SETUP })
+        }
+        let examples: [(u64, u64); 2] = [(0x8000_0000_0000_0000, 0xfedc_ba98_7654_3210),
+            (0x7ff8_0000_1234_5678, 0x0102_0304_0506_0708)]
+        for (bits, integer) in examples {
+            let result = windows_integer_cleanup_machine(p, code, form, at, bits, integer)?
+            let delivered = bits ^ integer
+            assert result == (if form == .VolatileRegister { 7u64 } else { delivered })
+            let inputs = [match input {
+                .StackPointer => WINDOWS_SAVED_SP,
+                .Register(reg) if reg == x0.offset => integer,
+                .Register(reg) if reg == x19.offset => WINDOWS_SAVED_X19,
+                .Register(reg) if reg == d0.offset => bits,
+                .Register(reg) if reg == fp.offset => WINDOWS_FRAME_SPILL_FP,
+                .Register(reg) if reg == link.offset => WINDOWS_SAVED_EXIT,
+                _ => 0u64,
+            } for input in wrapper.inputs]
+            let world = gutted.ir.World.new()
+            world.counted.insert(WINDOWS_SAVED_WORKER, [8u8, 8])
+            let outcome = wrapper.run(inputs, mut world, 32)
+            assert [item.target for item in world.calls] == [WINDOWS_SAVED_WORKER, WINDOWS_SAVED_SETUP]
+            assert world.calls[0].arguments == [bits, integer]
+            if form != .VolatileRegister {
+                assert wrapper.width(call) == 8 && outcome == .Returned(.Some(world.calls[0].answer))
+            }
+            let worker_inputs = [match input {
+                .Register(reg) if reg == x0.offset => integer,
+                .Register(reg) if reg == d0.offset => bits,
+                _ => 0u64,
+            } for input in worker.inputs]
+            assert worker.run(worker_inputs, mut gutted.ir.World.new(), 16) == .Returned(.Some(delivered))
+        }
+    }
+}
+
+test "Windows ARM64 recovers mixed inputs with integer results preserved across cleanup" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        for form in [WindowsIntegerCleanup.Spill, .SavedRegister] { check_windows_integer_cleanup(p, d, form)? }
+    }
+}
+
+test "Windows ARM64 withholds mixed recovery when cleanup clobbers the integer carrier" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        check_windows_integer_cleanup(p, d, .VolatileRegister)?
+    }
+}
+
+test "Windows ARM64 withholds integer cleanup recovery after a mismatched nonvolatile restore" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        check_windows_integer_cleanup(p, d, .WrongRestore)?
+    }
+}
+
+test "Windows ARM64 withholds integer cleanup recovery with only a suggested helper declaration" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/windows-aarch64/control_flow-O2.exe", "")?
+        let p = opened.processor
+        let d = gutted.decompile.Decompiler.for_convention(p, opened.convention)?
+        check_windows_integer_cleanup(p, d, .WeakCleanup)?
+    }
+}

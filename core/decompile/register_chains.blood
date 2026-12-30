@@ -47,19 +47,19 @@ priv struct LiftCapture {
 }
 
 @derive(Copy)
-priv struct RegisterWrite { row: Option<u32>, mask: u64 }
+priv struct StorageWrite { row: Option<u32>, mask: u64 }
 
 @derive(Copy)
-priv struct RegisterRead { row: u32, block: u32, before: u64, mask: u64 }
+priv struct StorageRead { row: u32, block: u32, before: u64, mask: u64 }
 
-priv struct RegisterHistory {
+priv struct StorageHistory {
     parents: Vec<u32> = []
-    writes: Vec<RegisterWrite> = []
+    writes: Vec<StorageWrite> = []
 }
 
 priv struct RegisterTrace {
-    blocks: Vec<RegisterHistory>
-    reads: Vec<RegisterRead> = []
+    blocks: Vec<StorageHistory>
+    reads: Vec<StorageRead> = []
     result: RegisterChains = .{}
     work: u64 = REGISTER_WORK
     remaining: u64 = REGISTER_ITEMS
@@ -117,7 +117,7 @@ priv fn capture_register_trace(
     mut lens: gutted.model.Lens, interrupted: () -> bool,
 ) -> Option<RegisterTrace> {
     if l.f.blocks.len() > REGISTER_ITEMS || l.listing.code.ops.len() > REGISTER_WORK { return .None }
-    let trace = RegisterTrace { blocks: Vec.filled(l.f.blocks.len(), RegisterHistory {}) }
+    let trace = RegisterTrace { blocks: Vec.filled(l.f.blocks.len(), StorageHistory {}) }
     let reachable = Vec.filled(l.f.blocks.len(), false)
     for block in order { reachable[block.index] = true }
     let all = register_span_mask(.{ start: 0, size: selected.size })
@@ -168,10 +168,20 @@ priv fn capture_register_trace(
     .Some(move trace)
 }
 
-/// Revisit a block on a backedge only for bytes not already examined at its
-/// exit. The initial prefix is separate, as the same block can supply a
-/// later store from the previous iteration.
-priv fn connect_register_read(mut trace: RegisterTrace, read: RegisterRead, interrupted: () -> bool) -> bool {
+priv struct ReachingWrites {
+    incoming: u64
+    unknown: u64
+    links: Vec<RegisterLink> = []
+}
+
+/// A block can be an IR block for register accesses or a single decoded
+/// operation for instruction-local temporaries. Coverage is relative to the
+/// read. Revisit a backedge only for bytes not already examined at its exit.
+/// Scan the initial prefix separately to allow loop-carried definitions.
+priv fn reaching_writes(
+    blocks: [StorageHistory], read: StorageRead, coverage: StorageWrite -> u64,
+    mut work: u64, mut remaining: u64, interrupted: () -> bool,
+) -> Option<ReachingWrites> {
     let reached: Map<u32, u64> = Map.new()
     let writers: Vec<u32> = []
     let incoming = 0u64
@@ -179,17 +189,17 @@ priv fn connect_register_read(mut trace: RegisterTrace, read: RegisterRead, inte
     let seen: Map<u32, u64> = Map.new()
     let open: Vec<(u32, u64, u64)> = [(read.block, read.before, read.mask)]
     while open.try_pop() is .Some((index, end, needed)) {
-        if trace.work == 0 || interrupted() { return false }
-        trace.work -= 1
-        let block = trace.blocks[index]
+        if work == 0 || interrupted() { return .None }
+        work -= 1
+        let block = blocks[index]
         let left = needed
         let cursor = end
         while cursor > 0 && left != 0 {
-            if trace.work == 0 || cursor % 256 == 0 && interrupted() { return false }
-            trace.work -= 1
+            if work == 0 || cursor % 256 == 0 && interrupted() { return .None }
+            work -= 1
             cursor -= 1
             let write = block.writes[cursor]
-            let part = left & write.mask
+            let part = left & coverage(write)
             if part == 0 { continue }
             left &= ~part
             if write.row is .Some(id) {
@@ -201,28 +211,38 @@ priv fn connect_register_read(mut trace: RegisterTrace, read: RegisterRead, inte
         if left == 0 { continue }
         if index == gutted.ir.ENTRY.index { incoming |= left; continue }
         if block.parents.is_empty() { unknown |= left; continue }
-        if block.parents.len() > trace.work { return false }
-        trace.work -= block.parents.len()
+        if block.parents.len() > work { return .None }
+        work -= block.parents.len()
         for parent in block.parents {
             let previous = seen.lookup(parent) ?? 0u64
             let new_bytes = left & ~previous
             if new_bytes == 0 { continue }
             seen.insert(parent, previous | new_bytes)
-            open.push((parent, trace.blocks[parent].writes.len(), new_bytes))
+            open.push((parent, blocks[parent].writes.len(), new_bytes))
         }
     }
-    trace.result.rows[read.row].incoming = register_spans(incoming)
-    trace.result.rows[read.row].unknown = register_spans(unknown)
+    let result = ReachingWrites { incoming, unknown }
     writers.sort()
     for id in writers {
-        let mask = reached.lookup(id) ?? return false
+        let mask = reached.lookup(id)?
         for bytes in register_spans(mask) {
-            if trace.remaining == 0 { return false }
-            trace.remaining -= 1
-            trace.result.rows[read.row].writers.push(.{ access: id, bytes })
-            trace.result.rows[id].readers.push(.{ access: read.row, bytes })
+            if remaining == 0 { return .None }
+            remaining -= 1
+            result.links.push(.{ access: id, bytes })
         }
     }
+    .Some(move result)
+}
+
+priv fn connect_register_read(mut trace: RegisterTrace, read: StorageRead, interrupted: () -> bool) -> bool {
+    let found = reaching_writes(trace.blocks, read, { write => write.mask }, mut trace.work,
+        mut trace.remaining, interrupted) ?? return false
+    trace.result.rows[read.row].incoming = register_spans(found.incoming)
+    trace.result.rows[read.row].unknown = register_spans(found.unknown)
+    for link in found.links {
+        trace.result.rows[link.access].readers.push(.{ access: read.row, bytes: link.bytes })
+    }
+    trace.result.rows[read.row].writers = move found.links
     true
 }
 

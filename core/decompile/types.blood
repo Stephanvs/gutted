@@ -655,10 +655,16 @@ priv fn indexed_pointer_base(plan: Plan, t: Typing, id: gutted.ir.ValueId) -> Op
 }
 
 @derive(Copy)
+priv enum ParameterOffset {
+    Fixed(i64)
+    Scaled { value: gutted.ir.ValueId, index: gutted.ir.ValueId, stride: u64 }
+}
+
+@derive(Copy)
 priv struct ParameterOffsetArm {
     value: gutted.ir.ValueId
     base: gutted.ir.ValueId
-    offset: i64
+    offset: ParameterOffset
 }
 
 priv struct ParameterOffsetChoice {
@@ -667,14 +673,28 @@ priv struct ParameterOffsetChoice {
     nulls: Vec<gutted.ir.ValueId>
 }
 
+priv fn parameter_offset(f: gutted.ir.Function, value: gutted.ir.ValueId, width: u8) -> Option<ParameterOffset> {
+    if f.constant(value) is .Some(bytes) { return .Some(.Fixed(gutted.ir.signed(bytes, width))) }
+    let op = f.op(value)
+    if !(op is .Shl | .Mul) || f.args(value).len() != 2 { return .None }
+    let (a, b) = (f.settled(f.arg(value, 0)), f.settled(f.arg(value, 1)))
+    if op == .Shl {
+        let shift = f.constant(b)?
+        if shift >= width.to_u64() * 8 { return .None }
+        return .Some(.Scaled { value, index: a, stride: 1u64 << shift })
+    }
+    if f.constant(b) is .Some(stride) { return .Some(.Scaled { value, index: a, stride }) }
+    .Some(.Scaled { value, index: b, stride: f.constant(a)? })
+}
+
 priv fn parameter_offset_arm(f: gutted.ir.Function, arm: gutted.ir.ValueId, width: u8) -> Option<ParameterOffsetArm> {
     if f.width(arm) != width { return .None }
-    if f.op(arm) == .Input { return .Some(.{ value: arm, base: arm, offset: 0 }) }
+    if f.op(arm) == .Input { return .Some(.{ value: arm, base: arm, offset: .Fixed(0) }) }
     if f.op(arm) != .Add || f.args(arm).len() != 2 { return .None }
     let (a, b) = (f.settled(f.arg(arm, 0)), f.settled(f.arg(arm, 1)))
     let (base, delta) = if f.op(a) == .Input { (a, b) } else { (b, a) }
     if f.op(base) != .Input || f.width(base) != width || f.width(delta) != width { return .None }
-    let offset = gutted.ir.signed(f.constant(delta)?, width)
+    let offset = parameter_offset(f, delta, width)?
     .Some(.{ value: arm, base, offset })
 }
 
@@ -727,6 +747,27 @@ priv fn pointer_type_agrees(t: Typing, locks: Map<gutted.ir.ValueId, CType>, id:
     (locks.lookup(id) ?? of) == of && (t.facts[t.find(id)].declared ?? of) == of
 }
 
+priv fn parameter_offset_fits(
+    f: gutted.ir.Function, t: Typing, locks: Map<gutted.ir.ValueId, CType>, offset: ParameterOffset, element: u8,
+) -> bool {
+    match offset {
+        .Fixed(bytes) => bytes >= 0 && bytes % element.to_i64() == 0,
+        .Scaled { value, index, stride } => {
+            let width = t.pointer_size
+            let op = f.op(index)
+            if stride != element.to_u64() || f.width(index) != width || !(op is .ZeroExtend | .SignExtend) || f.args(index).len() != 1 { return false }
+            let input = f.settled(f.arg(index, 0))
+            if !t.trusted_integer_formals.contains(input) || f.width(input) >= width { return false }
+            let signed = op == .SignExtend
+            let narrow = CType.integer(f.width(input), signed)
+            let wide = CType.integer(width, signed)
+            t.parameter_types.lookup(input) == .Some(narrow) && pointer_type_agrees(t, locks, input, narrow) &&
+                pointer_type_agrees(t, locks, index, wide) && pointer_type_agrees(t, locks, value, wide) &&
+                indexed_displacement_fits(f, t, index, stride, 0)
+        },
+    }
+}
+
 priv fn declare_parameter_offset_choices(
     f: gutted.ir.Function, mut t: Typing, choices: [ParameterOffsetChoice], locks: Map<gutted.ir.ValueId, CType>,
 ) {
@@ -739,7 +780,7 @@ priv fn declare_parameter_offset_choices(
         let accesses = t.facts[t.find(value)].accesses
         if accesses.is_empty() || !accesses.all({ access => whole_element_access(f, access, of) }) { continue }
         if !choice.arms.all({ arm =>
-            arm.offset >= 0 && arm.offset % width.to_i64() == 0 && t.trusted_pointer_values.contains(arm.base) &&
+            parameter_offset_fits(f, t, locks, arm.offset, width) && t.trusted_pointer_values.contains(arm.base) &&
                 t.facts[t.find(arm.base)].declared == .Some(of) && pointer_type_agrees(t, locks, arm.base, of) &&
                 pointer_type_agrees(t, locks, arm.value, of) && (arm.value == arm.base ||
                     t.facts[t.find(arm.value)].accesses.all({ access => whole_element_access(f, access, of) }))
@@ -748,13 +789,14 @@ priv fn declare_parameter_offset_choices(
         let kind: IrTypeEvidenceKind = if phi { .PhiPointerChoice } else { .IndexedPointer }
         let evidence_width = if phi { t.pointer_size } else { width }
         for arm in choice.arms {
+            let offset: Option<i64> = if arm.offset is .Fixed(bytes) { .Some(bytes) } else { .None }
             if arm.value != arm.base {
                 t.declare(arm.value, of, .{ kind: .IndexedPointer, value: arm.value, source: .Some(arm.value),
-                    offset: .Some(arm.offset), width: .Some(width) })
+                    offset, width: .Some(width) })
                 let _ = t.trusted_pointer_values.insert(arm.value)
             }
             t.declare(value, of, .{ kind, value, source: .Some(arm.value),
-                offset: .Some(arm.offset), width: .Some(evidence_width) })
+                offset, width: .Some(evidence_width) })
         }
         for literal in choice.nulls {
             t.declare(value, of, .{ kind: .NullPointerChoice, value, source: .Some(literal), width: .Some(t.pointer_size) })

@@ -386,6 +386,16 @@ priv fn x87_real_store_cast(f: gutted.ir.Function, id: gutted.ir.ValueId) -> boo
         f.float_widths.lookup(f.values[id.index].number) == .Some(.{ inputs: [10], output: size.to_u32() })
 }
 
+priv fn x87_spill_precision(
+    f: gutted.ir.Function, rounded: gutted.ir.ValueId, reload: gutted.ir.ValueId, size: u8,
+) -> Option<u8> {
+    let precision = f.width(rounded)
+    if precision > size || !x87_real_store_cast(f, rounded) || f.extended_float(reload) != .Some(.FloatFromFloat) ||
+        f.float_widths.lookup(f.values[reload.index].number) != .Some(.{ inputs: [precision.to_u32()], output: 10 }) ||
+        f.settled(f.arg(reload, 0)) != rounded { return .None }
+    .Some(precision)
+}
+
 /// A normal binary32 value or either signed zero widens exactly to binary64.
 /// Keep subnormal and NaN loads in x87 form because they can affect status.
 priv fn x87_exact_single_widening(f: gutted.ir.Function, input: gutted.ir.ValueId) -> bool {
@@ -418,10 +428,8 @@ priv fn nominal_x87_rounded_spill(
     let effects = f.blocks[at.index].effects
     if index < 2 || !f.unmodeled.is_empty() { return .None }
     let (before_spill, rounded, reload) = (effects[index - 2], effects[index - 1], effects[index])
-    let precision = f.width(rounded)
-    if precision > size || !x87_real_store_cast(f, rounded) || f.extended_float(reload) != .Some(.FloatFromFloat) ||
-        f.float_widths.lookup(f.values[reload.index].number) != .Some(.{ inputs: [precision.to_u32()], output: 10 }) ||
-        f.settled(f.arg(reload, 0)) != rounded || !x87_exact_storage(f, f.arg(rounded, 0), before_spill) { return .None }
+    let precision = x87_spill_precision(f, rounded, reload, size)?
+    if !x87_exact_storage(f, f.arg(rounded, 0), before_spill) { return .None }
     let sign = x87_sign_operation(f, before_spill)
     let load_at = if sign.is_some() {
         if index < 3 || !x87_exact_storage(f, f.arg(before_spill, 0), effects[index - 3]) { return .None }
@@ -455,6 +463,48 @@ priv fn nominal_x87_rounded_spill(
     }
     if precision == size { return .Some(single_rounding) }
     .Some(ordered_effect(mut view, at, .FloatFromFloat, size, [single_rounding], 0, origin))
+}
+
+/// Move exact FILD conversions through a join by joining the signed words
+/// first. The shared store remains the only rounding step.
+priv fn nominal_x87_joined_integer_spill(
+    f: gutted.ir.Function, mut view: gutted.ir.Function, at: gutted.ir.BlockId, index: u64,
+    size: u8, origin: gutted.ir.OriginId,
+) -> Option<gutted.ir.ValueId> {
+    let block = f.blocks[at.index]
+    if index != 1 || block.before.len() < 2 || block.phis.is_empty() || !f.unmodeled.is_empty() { return .None }
+    let rounded = block.effects[0]
+    let precision = x87_spill_precision(f, rounded, block.effects[index], size)?
+    let joined = f.arg(rounded, 0)
+    let width = 0u8
+    let values: Vec<gutted.ir.ValueId> = []
+    let casts: Vec<gutted.ir.ValueId> = []
+    for i in 0..block.before.len() {
+        let from = block.before[i]
+        let incoming = f.blocks[from.index]
+        if from == at || incoming.end != .Jump(at) || incoming.effects.is_empty() { return .None }
+        let cast = incoming.effects[incoming.effects.len() - 1]
+        if f.extended_float(cast) != .Some(.FloatFromInt) || f.float_widths.get_view(f.values[cast.index].number)?.output != 10 ||
+            !x87_exact_storage(f, joined, cast, .Some(.{ join: at, index: i.to_u32() })) { return .None }
+        let input = f.settled(f.arg(cast, 0))
+        if width != 0 && f.width(input) != width { return .None }
+        width = f.width(input)
+        values.push(input)
+        casts.push(cast)
+    }
+
+    let phi_origin = f.values[joined.index].origin
+    for i in 0..block.before.len() {
+        let from = block.before[i]
+        view.blocks[from.index].effects.truncate(f.blocks[from.index].effects.len() - 1)
+        phi_origin = view.join_origins(phi_origin, f.values[casts[i].index].origin)
+    }
+    let merged = view.push(.Phi, width, values, 0, phi_origin)
+    view.blocks[at.index].phis.push(merged)
+    view.blocks[at.index].effects.truncate(0)
+    let value = ordered_effect(mut view, at, .FloatFromInt, precision, [merged], 0, f.values[rounded.index].origin)
+    if precision == size { return .Some(value) }
+    .Some(ordered_effect(mut view, at, .FloatFromFloat, size, [value], 0, origin))
 }
 
 /// Keep the exact computation, sign changes and rounded real stores in order.
@@ -492,13 +542,15 @@ priv fn nominal_x87_edge(
     let arithmetic = wide_operation is .FloatAdd | .FloatSub | .FloatMult | .FloatDiv
     let single_to_double = size == 8 && wide_operation == .FloatFromFloat &&
         f.float_widths.lookup(f.values[wide.index].number) == .Some(.{ inputs: [4], output: 10 })
+    let terminal_spill = edge.is_none() && block.effects.len() == wide_at + 1 + signs.len()
     let nominal = if arithmetic {
         let (value, combined) = nominal_x87_arithmetic(f, mut view, at, wide_at, wide_operation, size, origin) ??
             nominal_x87_product_add_sub(f, mut view, at, wide_at, wide_operation, size, origin)?
         origin = combined
         value
-    } else if edge.is_none() && block.effects.len() == wide_at + 1 + signs.len() &&
-        nominal_x87_rounded_spill(f, mut view, at, wide_at, size, origin) is .Some(value) {
+    } else if terminal_spill && nominal_x87_rounded_spill(f, mut view, at, wide_at, size, origin) is .Some(value) {
+        value
+    } else if terminal_spill && nominal_x87_joined_integer_spill(f, mut view, at, wide_at, size, origin) is .Some(value) {
         value
     } else if single_to_double {
         // Only a terminal load can be replaced here. Later effects may
