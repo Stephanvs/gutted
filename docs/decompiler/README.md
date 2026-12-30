@@ -89,12 +89,24 @@ For a listing with C lines above their instructions, use [`Session.pseudocode_li
 
 On i386, [`x87_instruction_listing`](../../core/requests/x87_instruction_listing.blood) adds the depth before and after each instruction. Pass `entry_depth: .Some(0)` only if you know the floating-point stack starts empty. A question mark indicates an unknown depth, for example when two paths arrive with different numbers of values.
 
+### Read the operations behind an instruction
+
+```sh
+gut disassemble gcd --count 1 --pcode named
+gut disassemble gcd --count 1 --pcode raw
+gut disassemble main --intrinsics --pcode named
+```
+
+In the unoptimized Linux x86-64 control-flow sample, the first instruction of `gcd` pushes the frame pointer. The named view shows the stack adjustment as `RSP:8 = INT_SUB RSP:8, 0x8:8`. The suffix gives the size in bytes. Use `raw` to see the address space, offset and size of each varnode. The named view uses processor names where available, including names for processor-specific operations.
+
+`--intrinsics` adds a call below a recognized x86 packed or ARM64 NEON instruction. If Gutted cannot establish the operand widths, operation or decoding context, the assembly stands on its own. You can combine the two options to see the call before the p-code. Both views link back to the instruction and leave the count of instructions and data items unchanged. Omit both options for the ordinary listing.
+
 ### Set limits for one function
 
 ```sh
 gut decompile gcd --timeout-ms 2000 --max-instructions 5000
 gut decompile gcd --size 64 --max-output-bytes 4096
-gut decompile gcd --max-code-bytes 46 --max-stack-depth 20 --max-missing 0
+gut decompile gcd --max-code-bytes 46 --max-frame-bytes 8 --max-stack-depth 20 --max-missing 0
 gut --json export c gcd main --jobs 2 --timeout-ms 5000 --max-output-bytes 65536
 ```
 
@@ -105,11 +117,12 @@ These [limits](../../core/requests/recovery_limits.blood) apply separately to ea
 | `--timeout-ms N` | Milliseconds from the start of recovery in the worker. Zero expires immediately. The engine checks between steps, so a step in progress can finish after the deadline. |
 | `--max-instructions N` | 1 to 200,000 distinct reachable instruction starts per lifting pass. Retrying a pass uses the same ceiling. |
 | `--max-code-bytes N` | Sum of the lengths of decoded instructions in each pass. Give a positive byte count. Shared starts count once. Unused ranges and gaps cost nothing. |
+| `--max-frame-bytes N` | Largest known downward adjustment of the full stack pointer relative to its entry value, in bytes. Zero allows no fixed allocation. The check runs before optimization. |
 | `--max-stack-depth N` | Deepest known load or store below the incoming stack pointer, in bytes. Zero allows no such accesses. The check runs before promotion to local variables. |
 | `--max-missing N` | Distinct unavailable instruction sites that remain on reachable paths after simplification. Zero requires a clean path at every exit. |
 | `--max-output-bytes N` | 1 to 8,388,608 bytes of UTF-8 C. Intermediate formatting stages and the final text after a literal edit must each fit. |
 
-In the Linux x86-64 control-flow sample built at `-O0`, `gcd` uses 46 decoded bytes and reaches 20 bytes below the incoming stack pointer. A byte budget of 45 or a stack access limit of 19 refuses this function. The [stack check](../../core/decompile/function_bounds.blood) measures fixed memory accesses. Dynamic addresses and an adjustment to the stack pointer alone have no known access depth.
+In the Linux x86-64 control-flow sample built at `-O0`, `gcd` uses 46 decoded bytes. Its stack pointer moves down 8 bytes, yet a memory access reaches 20 bytes below the incoming pointer. A code budget of 45, a frame limit of 7 or an access limit of 19 refuses this function. The [stack checks](../../core/decompile/function_bounds.blood) use known offsets only. A pointer computed in another register can lead to a memory access without changing the frame. A dynamic adjustment gives no fixed frame size.
 
 An undecodable first instruction always fails. For a later gap the engine stops just that path. A [branch proven impossible](../../core/requests/recovery_bounds_tests.blood) leaves no warning. Every remaining site within the allowance appears in the warnings. Architecture-specific checks such as Thumb mode validation still apply.
 
@@ -716,17 +729,17 @@ An `@?` suffix means the translator could not attribute the value to one instruc
 
 ## Follow an IR value
 
-Use the value ID from `gut ir`, or the `value` field of an inline literal in `Ir.constants`. On the same Linux x86-64 sample, look up 84 and follow it to the call.
+Use the value ID from `gut ir`, or the `value` field of an inline literal in `Ir.constants`. On the same Linux x86-64 sample, find the constant with `number` 84 at `0x1002262`. Its `value` gives the ID to pass to `ir-uses`. Read the user ID in that answer for the next command. The example uses the IDs from this build.
 
 ```sh
 gut --json ir main
-gut ir-uses main v467
-gut ir-uses main v476
+gut ir-uses main v470
+gut ir-uses main v479
 gut ir-uses gcd v14
 gut --json ir-uses gcd 27
 ```
 
-`v467` is the constant at `0x1002262`. Its only user is operand 1 of `v476`, the call to `gcd` at `0x1002267`. Operand numbers start at zero. Inspecting the call in turn shows the constant as its second input.
+`v470` is the constant at `0x1002262`. Its only user is operand 1 of `v479`, the call to `gcd` at `0x1002267`. Operand numbers start at zero. Inspecting the call in turn shows the constant as its second input.
 
 In `gcd`, the phi operation `v14` chooses an input according to which block ran last. Block 1 supplies `v4` and block 3 supplies `v14` itself on the loop back. The lookup stops at direct uses and preserves repeated operands. The comparison `v27` has just one user, the branch at `0x1001f4e`.
 
@@ -772,8 +785,8 @@ Use [`Session.ir_snapshot`](../../core/requests/ir.blood) to inspect one stage r
 
 ```blood
 let snapshot = session.ir_snapshot("main", .Lift)?
-let literal = snapshot.listing().select_value(.{ index: 467 }) ?? fail NotFound {}
-let call = snapshot.listing().operation(.{ index: 476 }) ?? fail NotFound {}
+let literal = snapshot.listing().select_value(.{ index: 470 }) ?? fail NotFound {}
+let call = snapshot.listing().operation(.{ index: 479 }) ?? fail NotFound {}
 let use = snapshot.follow_use(.Operand { user: call, slot: 1 })?
 assert use.definition == literal
 snapshot.set_comment(call, .Some(.Line("operand 1 is 84")))?
