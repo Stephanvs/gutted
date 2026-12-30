@@ -823,6 +823,25 @@ The first command finds three reads and a write of `b`, which enters in ESI. The
 
 Each row in `LocalRefs.page.occurrences` includes the source line, a one-based line number and the half-open UTF-8 byte range `[from, to)` of the name in the whole function. Subtract `line_start` to locate the name in the snippet. An update can have a read and a write on the same token. `address_taken` records a use of the local's address. `incomplete` indicates that some uses lack a reliable classification. `truncated` indicates that the occurrence limit or the 2 MiB response limit stopped the listing. Choose 1 to 4,096 occurrences with `--limit`.
 
+## Find statements, jumps and field uses
+
+Use `source-refs` to search the current C for one kind of statement, one label or one declared field. For example, open the Linux x86-64 `control_flow-O0` sample and try the following commands.
+
+```sh
+gut source-refs gcd --statement return
+gut --json source-refs gcd --statement assignment --limit 2
+gut decompile gcd --work-limit 0
+gut source-refs gcd --label label_1 --work-limit 0
+```
+
+The first query finds `return a` on line 7. The explicit layout defines `label_1` on line 5 and jumps to it on lines 4 and 17. Pass the same `--work-limit` to both commands so the label names and byte ranges refer to the same layout.
+
+Choose one of `return`, `assignment`, `call`, `branch`, `jump` or `loop`. Assignments include initialized declarations. A call may stand alone or supply a whole return value, initializer or assignment. A jump can be a `goto`, `break` or `continue`.
+
+To find `p->value` in a function that also uses `q->value` on a different record, pass the declared owner as in `gut source-refs copy --field value --owner Packet`. A field row distinguishes a read, write, update or address use when the evidence permits. The result gives the declaration, byte offset and bit range for a bitfield. If the owner is ambiguous, Gutted asks for `--owner`.
+
+Each occurrence in `SourceRefs.page` carries a one-based line number, a snippet of the first line, a half-open UTF-8 byte range in the function and any decoded instruction addresses. Some tokens have no independent instruction. A label's `definition` is separate from the jumps. `--limit` accepts 1 to 256 occurrences. Check `truncated` for omitted rows and `incomplete` for gaps in the source links or access roles. The whole response is bounded at 2 MiB. The query leaves the project unchanged.
+
 ## Review a suggested name
 
 A trusted declaration can supply a name for the variable passed to a function. In a fresh copy of the same sample project, give the argument of `puts` a name.
@@ -870,7 +889,14 @@ For a retained capture, set `SourceOptions.structuring.trace_steps` and call `re
 
 [`structure_ir_with_trace`](../../core/decompile/shape/structuring_trace.blood) records how the structurer placed branches, loops, switches and jumps. Read `tree.structuring_trace` alongside the returned IR to resolve the block and table numbers. If the layout fails its control-flow check or reaches the depth limit, the trace lists the explicit transfers used instead. `truncated` reports when the trace reaches its limit of up to 4,096 steps. The limit leaves the C unchanged.
 
-Set [`StructuringOptions.work_limit`](../../core/decompile/shape/structuring_work.blood) to bound the work spent nesting control flow and checking the resulting layout. The limit counts graph visits. A zero or exhausted budget selects explicit jumps and preserves the original edge assignments and effects.
+Use `--work-limit N` to bound the number of graph visits spent nesting control flow and checking the resulting layout. A zero or exhausted budget selects explicit jumps and preserves the original edge assignments and effects. The limit applies separately to each function. For example, the following commands keep the explicit layout for both functions even when they run in separate workers.
+
+```sh
+gut --output flow.json export settings --work-limit 0
+gut export c gcd main --jobs 2 --settings flow.json
+```
+
+`decompile`, `export c`, `export settings` and `export case` accept the option. The smaller of the saved and command-line limits wins. Omitting both keeps ordinary structuring. Blood callers can set [`StructuringOptions.work_limit`](../../core/decompile/shape/structuring_work.blood), `DecompilerSettings.work_limit` or `CBatchLimits.work_limit`.
 
 ## Save a comment on an IR operation
 
