@@ -1,7 +1,6 @@
-const menu = document.querySelector("aside details");
-if (menu && matchMedia("(max-width: 760px)").matches) menu.open = false;
-const plate = document.querySelector(".plate");
-if (plate) {
+const anatomy = document.querySelector(".anatomy");
+if (anatomy) {
+  const plate = anatomy.querySelector(".plate");
   const heart = new Image();
   heart.src = "/heart.webp";
   Promise.all([heart.decode(), import("./heart.js")])
@@ -15,7 +14,7 @@ if (plate) {
     ["chamber", "Ventriculus", "a heart cutaway"],
   ];
   let index = 0;
-  document.querySelectorAll("figure button").forEach(
+  anatomy.querySelectorAll("button").forEach(
     (button, i) =>
       (button.onclick = () => {
         index = (index + (i ? 1 : -1) + images.length) % images.length;
@@ -23,7 +22,7 @@ if (plate) {
         const img = plate.querySelector("img");
         img.src = "/" + file + ".webp";
         img.alt = "Anatomical engraving of " + description;
-        document.querySelector("figcaption span").textContent =
+        anatomy.querySelector("figcaption span").textContent =
           "Fig. 0" + (index + 1) + "  /  " + label;
       }),
   );
