@@ -497,7 +497,7 @@ A gated [`CCMN` zero test](../../core/decompile/aarch64_cond_compare_zero_sum_te
 
 AArch64 [`CINC`](../../core/decompile/aarch64_cond_increment_tests.blood), [`CINV`](../../core/decompile/aarch64_cond_invert_tests.blood) and [`CNEG`](../../core/decompile/aarch64_cond_negate_tests.blood) respectively increment, complement or negate a register when the condition holds. The result wraps at 32 or 64 bits and preserves the flags.
 
-In [NEON `SDOT` and `UDOT`](../../tools/decompile_arm64_dot_tests.blood), each group of four byte products contributes to its own 32-bit accumulator. The indexed forms reuse one group of four source bytes across all result lanes, even when the source and destination overlap. Indexed `SUDOT` treats the first source as signed and the selected bytes as unsigned. Indexed `USDOT` reverses those roles. Bfloat and full-register `USDOT` operations still produce warnings.
+In [NEON `SDOT` and `UDOT`](../../tools/decompile_arm64_dot_tests.blood), each group of four byte products contributes to its own 32-bit accumulator. The indexed forms reuse one group of four source bytes across all result lanes, even when the source and destination overlap. Indexed `SUDOT` treats the first source as signed and the selected bytes as unsigned. Indexed `USDOT` reverses those roles. [Register `USDOT`](../../tools/decompile_arm64_vector_usdot_tests.blood) uses unsigned bytes from the first source and signed bytes from the second. Its 64-bit form also clears the upper half of the destination. Indexed `BFDOT` still produces a warning.
 
 For a [NEON widening sum](../../tools/decompile_arm64_neon_reduction_tests.blood), the intrinsic view links each vector input to a scalar result with twice the lane width. It distinguishes signed from unsigned addition even when the registers overlap.
 
@@ -801,6 +801,22 @@ In `IrStorage.page.rows`, `storage.result` classifies the definition. A load pro
 
 The page counts unresolved stack reads and computed accesses across the whole function. Use `--limit` from 1 to 256 and pass `next_after` as `--after` with the same function, filter, stage and effect settings. The command leaves the project unchanged.
 
+## Follow a value through the stack
+
+Use `ir-slice` to follow operands back to their definitions. Add `--forward` to find uses, including branches, switches and returns. By default a load leads back to the address calculation. Add `--stack-links` to follow the stores that supplied its bytes as well.
+
+```sh
+gut ir-slice gcd v17 --depth 1
+gut ir-slice gcd v17 --depth 1 --stack-links
+gut --json ir-slice gcd v13 --forward --depth 1 --stack-links
+```
+
+In the lifted `gcd` above, the first query finds the address `v16`. The second also finds the initial store `v13` and the loop update `v181`. The forward query from `v13` reaches all three reads. A cycle can lead back to a value that is already in the slice. Each value appears once, at its shortest distance from the root.
+
+Each operand or stack link counts as one step. The default depth is 64. Use `--depth 0` for the root alone or choose a depth up to 256. A forward exit also costs a step. Keep the same stage and effect settings when following IDs.
+
+With stack links enabled, `IrSlice.page.stack.links` gives the store, load, entry stack offset and number of bytes read. A wider store can supply a narrower load. Operand positions stay in `edges`. The counts of unresolved stack reads and computed accesses describe the whole function. For a load without a complete proof, the slice keeps its operand edges and leaves the stack transfer out.
+
 ## Inspect an IR block
 
 Choose a reachable block from `gut ir`. On the Linux x86-64 `control_flow-O0` sample, inspect the loop in `gcd` and the switch in `days_in_month`.
@@ -861,6 +877,8 @@ gut source-refs gcd --label label_1 --work-limit 0
 The first query finds `return a` on line 7. The explicit layout defines `label_1` on line 5 and jumps to it on lines 4 and 17. Pass the same `--work-limit` to both commands so the label names and byte ranges refer to the same layout.
 
 The division at `0x1001f55` contributes to the loop header, the remainder calculation and the update of `b`. The instruction query finds all three statements. Look up any address in a row's `instructions` array to follow another contribution to the same statement. Use the start of a decoded instruction in this function. For example, `gcd+0x16` falls inside the division and the query rejects it.
+
+In a `switch`, a [case or default label](../../core/decompile/source_cross_highlight_switch_tests.blood) has its own source range. Select the label to see its instruction links or select the statement below it to inspect the body. A label with no independent origin has an empty list of instructions.
 
 Choose one of `return`, `assignment`, `call`, `branch`, `jump` or `loop`. Assignments include initialized declarations. A call may stand alone or supply a whole return value, initializer or assignment. A jump can be a `goto`, `break` or `continue`.
 
