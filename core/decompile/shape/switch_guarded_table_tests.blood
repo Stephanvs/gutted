@@ -1,0 +1,162 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum GuardedTableExample { Positive, Negative, Complete, CompleteWithDefaultKeys, DifferentDefault, OrderedLookup, Wrapped, OutsideKey }
+
+priv fn guarded_table_fixture(kind: GuardedTableExample) -> gutted.ir.Function {
+    let f = gutted.ir.Function.new(0x40)
+    let selector = f.input(.Register(0), 1)
+    let port = f.input(.Register(8), 8)
+    let negative = kind == .Negative
+    let start = f.literal(1, if negative { 24 } else if kind == .Wrapped { 254 } else { 40 }, f.one_origin(0x40))
+    let biased = f.push(if negative { .Add } else { .Sub }, 1,
+        if negative { [start, selector] } else { [selector, start] }, 0, f.one_origin(0x42))
+    let cutoff: u64 = if negative { 15 } else { 3 }
+    let limit = f.literal(1, cutoff, f.one_origin(0x44))
+    let guard = f.push(if negative { .Less } else { .LessEqual }, 1,
+        if negative { [limit, biased] } else { [biased, limit] }, 0, f.one_origin(0x46))
+    let lookup = gutted.ir.BlockId { index: 1 }
+    let group = gutted.ir.BlockId { index: 2 }
+    let fallback = gutted.ir.BlockId { index: 3 }
+    let index = biased
+    if negative {
+        let addend = f.literal(1, 3, f.one_origin(0x4a))
+        index = f.push(.Add, 1, [selector, addend], 0, f.one_origin(0x4c))
+    }
+    let complete = kind is .Complete | .CompleteWithDefaultKeys
+    let keys: Vec<u64> = if negative { [235, 236, 250] } else if complete { [0, 1, 2, 3] }
+        else { [0, 1, if kind == .OutsideKey { 4 } else { 3 }] }
+    let targets: Vec<gutted.ir.BlockId> = if kind == .Complete { [group, group, group, group] }
+        else if kind == .CompleteWithDefaultKeys { [group, fallback, fallback, group] } else { [group, fallback, group] }
+    f.tables.push(.{ values: move keys, targets: move targets })
+
+    let writes: Vec<gutted.ir.ValueId> = []
+    for (number, instruction) in [(11u64, 0x50u64), (22, 0x54), (77, 0x58)] {
+        let literal = f.literal(4, number, f.one_origin(instruction))
+        let store = f.push(.Store, 0, [port, literal], 0, f.one_origin(instruction))
+        f.mark_volatile(store)
+        writes.push(store)
+    }
+    let direct = f.literal(4, 29, gutted.ir.NOWHERE)
+    let indirect = if complete || kind == .DifferentDefault { f.literal(4, 41, gutted.ir.NOWHERE) } else { direct }
+    let hit = f.literal(4, 17, gutted.ir.NOWHERE)
+    let result = f.push(.Phi, 4, [direct, indirect, hit], 0, gutted.ir.NOWHERE)
+    f.blocks.push(.{ end: .Branch { condition: guard, yes: if negative { fallback } else { lookup },
+        no: if negative { lookup } else { fallback } }, end_origin: f.one_origin(0x48) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: if kind == .OrderedLookup { [writes[2]] } else { [] },
+        end: .Switch { index, table: 0, other: fallback }, end_origin: f.one_origin(0x4e) })
+    f.blocks.push(.{ before: [lookup], effects: [writes[0]], end: .Jump(fallback) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY, lookup, group], phis: [result], effects: [writes[1]],
+        end: .Return { value: .Some(result) } })
+    f
+}
+
+test "a biased switch guard recovers two original labels and their common fallthrough" {
+    for kind in [GuardedTableExample.Positive, .Negative] {
+        let original = guarded_table_fixture(kind)
+        assert original.faults() == []
+        let f = original.clone()
+        comparison_switches(mut f)
+        assert f.faults() == []
+        let .Switch { index, table, other } = f.blocks[0].end else { fail NotFound {} }
+        let negative = kind == .Negative
+        let first = if negative { 232u64 } else { 40u64 }
+        let last = if negative { 247u64 } else { 43u64 }
+        assert f.op(index) == .Input && f.width(index) == 1 && other.index == 3
+        assert f.tables[table].values == [first, last] && [to.index for to in f.tables[table].targets] == [2, 2]
+        assert f.blocks[2].end == .Jump(other)
+        assert [before.index for before in f.blocks[other.index].before] == [0, 2]
+        let incoming = f.args(f.blocks[other.index].phis[0])
+        assert [f.constant(value) for value in incoming] == [.Some(29u64), .Some(17u64)]
+        let origins: Vec<u64> = if negative { [0x40, 0x42, 0x44, 0x46, 0x48, 0x4a, 0x4c, 0x4e] }
+            else { [0x40, 0x42, 0x44, 0x46, 0x48, 0x4e] }
+        assert f.addresses(f.blocks[0].end_origin) == origins
+
+        for key in 0u64..256 {
+            let hit = key == first || key == last
+            let expected: u64 = if hit { 17 } else { 29 }
+            let writes: Vec<u64> = if hit { [11, 22] } else { [22] }
+            check_range_table_cluster(original, key, expected, writes)
+            check_range_table_cluster(f, key, expected, writes)
+        }
+
+        let program = gutted.model.Program.new([], [("debug", .Debug)])
+        says(mut program, "debug", 0, [
+            .Prototype { at: at(0x40), prototype: .{ result: .Integer { signed: true, size: 4 }, parameters: [
+                .{ name: "selector", of: .Integer { signed: negative, size: 1 } },
+                .{ name: "port", of: .Pointer(.Volatile(.Integer { signed: true, size: 4 })) },
+            ] } },
+        ])
+        let abi = Convention { registers: .{ index: 0 }, arguments: [0, 8], result: 16, stack_pointer: 24, kept: [], popped: 0, stack_arguments: 0 }
+        let (tree, source) = make_tree(mut gutted.model.Lens.new(program), abi, false, [], move f)
+        let text = tree.write_c(source)
+        let labels = if negative { "case -24: case -9:" } else { "case 40: case 43:" }
+        assert text.text.contains("switch (selector)") && text.text.contains(labels)
+        let first_write = source_find_token(text, "11", .Number) ?? fail NotFound {}
+        let second_write = source_find_token(text, "22", .Number) ?? fail NotFound {}
+        assert first_write.at == .Some(at(0x50)) && second_write.at == .Some(at(0x54))
+        assert first_write.to < second_write.from
+    }
+}
+
+test "complete guarded tables preserve explicit default keys and the outside guard edge" {
+    for kind in [GuardedTableExample.Complete, .CompleteWithDefaultKeys] {
+        let original = guarded_table_fixture(kind)
+        let f = original.clone()
+        comparison_switches(mut f)
+        assert original.faults() == [] && f.faults() == []
+        let .Switch { index, table, other } = f.blocks[0].end else { fail NotFound {} }
+        assert f.op(index) == .Input && f.width(index) == 1 && other.index == 3
+        let cases = f.tables[table]
+        assert cases.values == [40, 41, 42, 43] && cases.targets[0].index == 2 && cases.targets[0] == cases.targets[3]
+        let default_edge = cases.targets[1]
+        assert default_edge == cases.targets[2]
+        let with_keys = kind == .CompleteWithDefaultKeys
+        let values = [f.constant(value) for value in f.args(f.blocks[other.index].phis[0])]
+        if with_keys {
+            assert default_edge != other && default_edge != cases.targets[0] && f.blocks[default_edge.index].end == .Jump(other)
+            assert f.blocks[other.index].before == [gutted.ir.ENTRY, default_edge, cases.targets[0]]
+            assert values == [.Some(29u64), .Some(41u64), .Some(17u64)]
+        } else {
+            assert default_edge == cases.targets[0] && f.blocks[other.index].before == [gutted.ir.ENTRY, cases.targets[0]]
+            assert values == [.Some(29u64), .Some(17u64)]
+        }
+        for graph in [move original, move f] {
+            check_range_table_cluster(graph, 39, 29, [22])
+            check_range_table_cluster(graph, 40, 17, [11, 22])
+            check_range_table_cluster(graph, 43, 17, [11, 22])
+            check_range_table_cluster(graph, 44, 29, [22])
+            if with_keys {
+                check_range_table_cluster(graph, 41, 41, [22])
+                check_range_table_cluster(graph, 42, 41, [22])
+            } else {
+                check_range_table_cluster(graph, 41, 17, [11, 22])
+                check_range_table_cluster(graph, 42, 17, [11, 22])
+            }
+        }
+    }
+}
+
+test "a biased switch keeps incompatible defaults ordered lookups and unproved keys guarded" {
+    for kind in [GuardedTableExample.DifferentDefault, .OrderedLookup, .Wrapped, .OutsideKey] {
+        let original = guarded_table_fixture(kind)
+        let f = original.clone()
+        comparison_switches(mut f)
+        assert original.faults() == [] && f.faults() == [] && f.blocks == original.blocks && f.tables == original.tables
+        for graph in [move original, move f] {
+            if kind == .DifferentDefault {
+                check_range_table_cluster(graph, 39, 29, [22])
+                check_range_table_cluster(graph, 41, 41, [22])
+            } else if kind == .OrderedLookup {
+                check_range_table_cluster(graph, 40, 17, [77, 11, 22])
+                check_range_table_cluster(graph, 41, 29, [77, 22])
+            } else if kind == .Wrapped {
+                check_range_table_cluster(graph, 254, 17, [11, 22])
+                check_range_table_cluster(graph, 1, 17, [11, 22])
+            } else {
+                check_range_table_cluster(graph, 40, 17, [11, 22])
+                check_range_table_cluster(graph, 44, 29, [22])
+            }
+        }
+    }
+}

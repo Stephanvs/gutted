@@ -1897,6 +1897,40 @@ class Gutted(CliClient):
             ),
         )
 
+    def mark_unmodeled(
+        self,
+        functions: Sequence[str] = (),
+        *,
+        limit: int | None = None,
+        after: str | None = None,
+        apply: bool = False,
+    ) -> JsonValue:
+        (
+            'Preview bookmarks for instructions with missing semantics or placeholder operations\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'functions\n'
+            '    Up to 64 functions (default a project page)\n'
+            'limit\n'
+            '    Number of functions in a project page (1 to 64, default 20)\n'
+            'after\n'
+            '    Start a project page after this name or address\n'
+            'apply\n'
+            '    Add one analysis bookmark per unmarked instruction as one undoable change'
+        )
+        return self._invoke(
+            'mark-unmodeled',
+            positionals=(
+                ('functions', 'Vec<str>', functions),
+            ),
+            options=(
+                ('limit', 'Option<u64>', limit),
+                ('after', 'Option<str>', after),
+                ('apply', 'bool', apply),
+            ),
+        )
+
     def ir_operations(
         self,
         place: str,

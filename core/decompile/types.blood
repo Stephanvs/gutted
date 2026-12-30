@@ -201,7 +201,7 @@ priv fn infer_types(
     for values in variables.values { for value in values { if f.width(value) == f.width(values[0]) { t.join(values[0], value) } } }
     let aliases: Map<gutted.model.TypeId, Option<Alias>> = Map.new()
     let records: Map<u32, gutted.model.TypeId> = Map.new()
-    let offset_locks: Map<gutted.ir.ValueId, CType> = Map.new()
+    let local_locks: Map<gutted.ir.ValueId, CType> = Map.new()
     if known is .Some(signature) {
         for at in 0..signature.parameters.len() {
             let id = parameters[at].0
@@ -226,10 +226,8 @@ priv fn infer_types(
         let _ = writable_record_formals.remove(id.index)
         if model_type(resolved, 0, pointer_size) is .Ok(of) && of.size() > 0 {
             t.declare(id, of, .{ kind: .LocalType, value: id, local: .Some(local) })
-            if !offset_choices.is_empty() {
-                let locked = signature_type(resolved, pointer_size)
-                for value in variables.values[at] { offset_locks.insert(value, locked) }
-            }
+            let locked = signature_type(resolved, pointer_size)
+            for value in variables.values[at] { local_locks.insert(value, locked) }
         }
         if record_target(resolved) is .Some(tag) && (records.lookup(id.index) ?? tag) == tag {
             records.insert(id.index, tag)
@@ -368,7 +366,8 @@ priv fn infer_types(
             record_type_evidence(mut t, .{ kind: .MemoryAccess, value: base, source: .Some(id), offset: .Some(reach.offset), width: .Some(f.width(value)) })
         }
     }
-    declare_parameter_offset_choices(f, mut t, offset_choices, offset_locks)
+    declare_parameter_offset_choices(f, mut t, offset_choices, local_locks)
+    declare_stack_reloaded_pointers(mut t, plan, values, live, local_locks)
     declare_indexed_pointers(mut t, plan, values)
     // A pointer plus an index is a pointer of the same kind.
     for _ in 0u32..3 {
@@ -724,7 +723,7 @@ priv fn whole_element_access(f: gutted.ir.Function, access: MemoryUse, of: CType
         access.size == of.target().size() && (!of.points_to_volatile || f.values[access.effect.index].access == .Volatile)
 }
 
-priv fn offset_pointer_type_agrees(t: Typing, locks: Map<gutted.ir.ValueId, CType>, id: gutted.ir.ValueId, of: CType) -> bool {
+priv fn pointer_type_agrees(t: Typing, locks: Map<gutted.ir.ValueId, CType>, id: gutted.ir.ValueId, of: CType) -> bool {
     (locks.lookup(id) ?? of) == of && (t.facts[t.find(id)].declared ?? of) == of
 }
 
@@ -736,13 +735,13 @@ priv fn declare_parameter_offset_choices(
         let of = t.facts[t.find(choice.arms[0].base)].declared ?? continue
         let width = of.target().size()
         if of.stars != 1 || width == 0 || of.target() == BOOL || of.size() != t.pointer_size { continue }
-        if !offset_pointer_type_agrees(t, locks, value, of) { continue }
+        if !pointer_type_agrees(t, locks, value, of) { continue }
         let accesses = t.facts[t.find(value)].accesses
         if accesses.is_empty() || !accesses.all({ access => whole_element_access(f, access, of) }) { continue }
         if !choice.arms.all({ arm =>
             arm.offset >= 0 && arm.offset % width.to_i64() == 0 && t.trusted_pointer_values.contains(arm.base) &&
-                t.facts[t.find(arm.base)].declared == .Some(of) && offset_pointer_type_agrees(t, locks, arm.base, of) &&
-                offset_pointer_type_agrees(t, locks, arm.value, of) && (arm.value == arm.base ||
+                t.facts[t.find(arm.base)].declared == .Some(of) && pointer_type_agrees(t, locks, arm.base, of) &&
+                pointer_type_agrees(t, locks, arm.value, of) && (arm.value == arm.base ||
                     t.facts[t.find(arm.value)].accesses.all({ access => whole_element_access(f, access, of) }))
         }) { continue }
         let phi = f.op(value) == .Phi
@@ -761,6 +760,61 @@ priv fn declare_parameter_offset_choices(
             t.declare(value, of, .{ kind: .NullPointerChoice, value, source: .Some(literal), width: .Some(t.pointer_size) })
         }
         let _ = t.trusted_pointer_values.insert(value)
+    }
+}
+
+priv fn stack_pointer_slot(f: gutted.ir.Function, effect: gutted.ir.ValueId, width: u8) -> Option<i64> {
+    let address = f.settled(f.arg(effect, 0))
+    if f.width(address) != width { return .None }
+    let slot = frame_offset(f, address)?
+    if slot <= -width.to_i64() && slot % width.to_i64() == 0 { .Some(slot) } else { .None }
+}
+
+/// A stack reload gets its pointer type from the stores that actually reach it.
+/// Keep it out of the same-address join even when that proof fails.
+priv fn declare_stack_reloaded_pointers(
+    mut t: Typing, plan: Plan, values: [gutted.ir.ValueId], live: [bool], locks: Map<gutted.ir.ValueId, CType>,
+) {
+    let f = plan.f
+    let width = t.pointer_size
+    if !(width is 4 | 8) { return }
+    let slots: Set<i64> = Set.new()
+    for store in values {
+        if f.op(store) != .Store { continue }
+        let stored = f.settled(f.arg(store, 1))
+        if f.width(stored) != width { continue }
+        let of = t.facts[t.find(stored)].declared ?? continue
+        if !of.is_pointer() { continue }
+        let slot = stack_pointer_slot(f, store, width) ?? continue
+        let _ = slots.insert(slot)
+    }
+    if slots.is_empty() { return }
+    let frame_is_private = private_spill_frame(f)
+    let offsets = if frame_is_private { lift_stack_addresses(f, width) } else { [] }
+    let budget = MOST_SPILL_PROOF_STEPS
+    for block in plan.order {
+        let effects = f.blocks[block.index].effects
+        for at in 0..effects.len() {
+            let load = effects[at]
+            if !live[load.index] || f.op(load) != .Load || f.width(load) != width { continue }
+            let slot = stack_pointer_slot(f, load, width) ?? continue
+            if !slots.contains(slot) { continue }
+            t.facts[t.find(load)].declared_pointer_choice = true
+            if !frame_is_private || f.is_volatile(load) || offsets[f.arg(load, 0).index] != .At(slot) { continue }
+            let writes = reaching_stack_stores(f, offsets, block, at, slot, width, mut budget, Set.new(), false) ?? continue
+            let first = f.settled(f.arg(writes[0], 1))
+            let of = t.facts[t.find(first)].declared ?? continue
+            if of.stars != 1 || of.target().size() == 0 || of.size() != width || !pointer_type_agrees(t, locks, load, of) { continue }
+            if !writes.all({ store =>
+                let stored = f.settled(f.arg(store, 1))
+                f.width(stored) == width && !f.is_volatile(store) && t.trusted_pointer_values.contains(stored) &&
+                    t.facts[t.find(stored)].declared == .Some(of) && pointer_type_agrees(t, locks, stored, of)
+            }) { continue }
+            for store in writes {
+                t.declare(load, of, .{ kind: .MemoryAccess, value: load, source: .Some(store), offset: .Some(slot), width: .Some(width) })
+            }
+            let _ = t.trusted_pointer_values.insert(load)
+        }
     }
 }
 

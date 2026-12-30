@@ -1,0 +1,103 @@
+namespace gutted.tools.decompile
+
+@derive(Copy)
+priv enum X64RuntimeStackFill { Private, Aliased, Escaped }
+
+priv fn x64_runtime_stack_fill_bytes(which: X64RuntimeStackFill) -> Vec<u8> {
+    let code: Vec<u8> = [
+        0x40, 0x0f, 0xb6, 0xc7,                 // movzx eax, dil
+        0x48, 0xb9, 1, 1, 1, 1, 1, 1, 1, 1,   // movabs rcx, 0x0101010101010101
+        0x48, 0x0f, 0xaf, 0xc1,                 // imul rax, rcx
+        0x48, 0x89, 0x44, 0x24, 0xe8,           // 0x1012: mov [rsp-24], rax
+    ]
+    let overlap: Vec<u8> = if which is .Aliased { [0xc6, 0x44, 0x24, 0xeb, 0x41] }
+        else { [0x90, 0x90, 0x90, 0x90, 0x90] } // 0x1017: mov byte [rsp-21], 0x41 or five NOPs
+    let second: Vec<u8> = [0x48, 0x89, 0x44, 0x24, 0xf0] // 0x101c: mov [rsp-16], rax
+    let escape: Vec<u8> = if which is .Escaped { [0x48, 0x8d, 0x4c, 0x24, 0xe8, 0x48, 0x89, 0x0a] }
+        else { [0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90] } // lea rcx, [rsp-24]; mov [rdx], rcx or eight NOPs
+    let tail: Vec<u8> = [
+        0x83, 0xfe, 15, 0x77, 8,       // cmp esi, 15; ja 0x1036
+        0x89, 0xf0,                    // mov eax, esi
+        0x0f, 0xb6, 0x44, 0x04, 0xe8, // 0x1030: movzx eax, byte [rsp+rax-24]
+        0xc3, 0x31, 0xc0, 0xc3,        // ret; xor eax, eax; ret
+    ]
+    code.append_copy(overlap)
+    code.append_copy(second)
+    code.append_copy(escape)
+    code.append_copy(tail)
+    move code
+}
+
+priv fn x64_runtime_stack_fill_ir(
+    f: gutted.ir.Function, which: X64RuntimeStackFill, sp: u64, arguments: [u64], expected: u64,
+) {
+    let inputs = [match input {
+        .StackPointer => sp,
+        .Register(0x38) => arguments[0],
+        .Register(0x30) => arguments[1],
+        .Register(0x10) => arguments[2],
+        _ => 0u64,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(sp, 8, 0x2000)
+    world.trace_limit = 10
+    assert f.run(inputs, mut world, 8) == .Returned(.Some(expected)) && !world.trace_overflow
+    let repeated = (arguments[0] & 255) * 0x0101_0101_0101_0101
+    let writes: Vec<(u64, u64, (u8, u64))> = [(sp - 24, repeated, (8u8, 0x1012u64))]
+    if which is .Aliased { writes.push((sp - 21, 0x41u64, (1u8, 0x1017u64))) }
+    writes.push((sp - 16, repeated, (8u8, 0x101cu64)))
+    if which is .Escaped { writes.push((arguments[2], sp - 24, (8u8, 0x1026u64))) }
+    assert [(event.address, event.value.low, (event.width, event.instruction ?? 0)) for event in world.trace
+        if event.op is .Store] == writes
+    if arguments[1] < 16 {
+        assert world.trace.any({ event => event.op == .Load && event.address == sp - 24 + arguments[1] &&
+            event.width == 1 && event.instruction == .Some(0x1030) && event.value.low == expected })
+    }
+}
+
+priv fn x64_runtime_stack_fill_check(cases: [X64RuntimeStackFill]) needs { std.sys.Fs, std.sys.Env } fails {
+    Failure, NotFound, gutted.decompile.NoConvention, gutted.ir.BadRule, gutted.emulate.MemoryFull,
+} {
+    let opened = open_program("samples/bin/linux-x86_64/control_flow-O2", "")?
+    let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+    let word = gutted.model.Type.Integer { signed: false, size: 4 }
+    for which in cases {
+        let code = x64_runtime_stack_fill_bytes(which)
+        let program = code_fragment(code.clone(), [
+            .Prototype { at: gutted.model.Address.new(0x1000), prototype: .{ result: word.clone(), parameters: [
+                .{ name: "fill_byte", of: .Integer { signed: false, size: 1 } }, .{ name: "index", of: word.clone() },
+                .{ name: "output", of: .Pointer(.Pointer(.Character(1))) },
+            ] } },
+        ])
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let before = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Lift) ?? fail NotFound {}
+        let after = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, .Optimized) ?? fail NotFound {}
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert troubles.is_empty() && before.faults().is_empty() && after.faults().is_empty() && source.troubles.is_empty()
+        let text = source.text.text
+        assert text.contains("__builtin_memset(") == (which is .Private)
+        if which is .Private {
+            assert text.contains("__builtin_memset(local_24,") && text.contains("fill_byte, 16);")
+            assert source.text.spans.any({ span => span.at == .Some(gutted.model.Address.new(0x1012)) &&
+                text[span.from..span.to] == "local_24" })
+        }
+        let sp = 0x5000_0008u64
+        for byte in [0u64, 0x2a, 0xa5, 0xff] {
+            for index in [0u64, 3, 8, 15, 16] {
+                let arguments = [0x1234_5678_aabb_cc00 | byte, index, 0x8000u64, 0, 0, 0, 0, 0]
+                let expected = if index >= 16 { 0u64 } else if which is .Aliased && index == 3 { 0x41u64 } else { byte }
+                assert x64_realigned_machine_run(opened.processor, code, sp, arguments)? == expected
+                x64_runtime_stack_fill_ir(before, which, sp, arguments, expected)
+                x64_runtime_stack_fill_ir(after, which, sp, arguments, expected)
+            }
+        }
+    }
+}
+
+test "System V x64 renders repeated scalar stores as one runtime byte fill" {
+    provide { std.sys.Host } { x64_runtime_stack_fill_check([.Private])? }
+}
+
+test "System V x64 keeps repeated scalar stores when the frame fill aliases or escapes" {
+    provide { std.sys.Host } { x64_runtime_stack_fill_check([.Aliased, .Escaped])? }
+}

@@ -137,7 +137,7 @@ priv fn x64_register_leaf_body(
     rendered: [u64], pristine: bool, maximum: u64, complement_width: Option<u8> = .None,
     allow_private_saves: bool = false,
     track_incoming_bytes: bool = false,
-    allow_branch: bool = false,
+    source_witness: bool = false,
 ) -> Option<(UnusedLeafParameters, gutted.ir.Function)> {
     if rendered.len() > maximum { return .None }
     let start = gutted.model.Address.new(address)
@@ -150,11 +150,14 @@ priv fn x64_register_leaf_body(
         !rendered.is_empty() && listing.instructions.len() != rendered.len() { return .None }
     if complement_width.is_some() && listing.instructions.len() != 3 { return .None }
     let windows = abi.shared_slots && abi.name == "__fastcall"
-    let branching = allow_branch && (is_sysv64(abi) || windows) && listing.code.ops.any({ op => op.opcode == .BranchIf })
+    let branching = source_witness && (is_sysv64(abi) || windows) && listing.code.ops.any({ op => op.opcode == .BranchIf })
     let windows_branch = windows && branching
     let indices = [i for i in 0..listing.instructions.len()]
     if branching { indices.sort_by { a, b => listing.instructions[a].address.cmp(listing.instructions[b].address) } }
-    let track_bytes = track_incoming_bytes || branching
+    let red_zone = source_witness && is_sysv64(abi) && !branching && listing.code.ops.any({ op => op.opcode == .Store })
+    let slot: Option<u8> = .None
+    let reloaded = false
+    let track_bytes = track_incoming_bytes || branching || red_zone
     let next = address
     let unused = Vec.filled(count, true)
     let incoming_bytes = Vec.filled(if track_bytes { count } else { 0 }, 0xffu8)
@@ -203,6 +206,14 @@ priv fn x64_register_leaf_body(
         let terminal = if branching { ins.length == 1 && bytes[0] == 0xc3 } else { i + 1 == indices.len() }
         fallthrough = !terminal
         guard = if branching { x64_unused_branch_guard(p, listing.code, ins, bytes[..ins.length]) } else { .None }
+        let spill: Option<X64UnusedSpill> = if red_zone && !terminal {
+            x64_unused_red_zone_move(p, abi, listing.code, ins, bytes[..ins.length])
+        } else { .None }
+        if spill is .Some(access) {
+            if slot is .Some(offset) && offset != access.offset || access.load && slot.is_none() { return .None }
+            slot = .Some(access.offset)
+            reloaded = reloaded || access.load
+        }
         let zero_xor = false
         if terminal {
             if ins.length != 1 || bytes[0] != 0xc3 || ins.next.is_some() ||
@@ -223,7 +234,7 @@ priv fn x64_register_leaf_body(
             saw_body = true
             if complement_width is .Some(width) {
                 if !x64_inline_complement_instruction(bytes[..ins.length], i, width) { return .None }
-            } else if guard.is_none() && (!sysv_overwrites ||
+            } else if guard.is_none() && spill.is_none() && (!sysv_overwrites ||
                 !x64_unused_immediate_write(abi, argument_numbers, listing.code, ins.first, ins.end, bytes[..ins.length])) {
                 zero_xor = x64_unused_instruction(bytes[..ins.length], argument_numbers, mut unused, track_bytes, sysv_overwrites)?
             }
@@ -233,7 +244,8 @@ priv fn x64_register_leaf_body(
             let complement = !terminal && complement_width.is_some()
             if complement {
                 if !(op.opcode is .Copy | .IntZeroExtend | .IntNot | .SubPiece) { return .None }
-            } else if !x64_unused_opcode(op.opcode) && !(terminal && op.opcode is .Load | .Return) { return .None }
+            } else if !x64_unused_opcode(op.opcode) && !(terminal && op.opcode is .Load | .Return) &&
+                !(spill.is_some() && op.opcode is .Load | .Store) { return .None }
             if op.output is .Some(output) {
                 if !unused_leaf_varnode(spaces, abi, output) { return .None }
                 if complement && output.space == abi.registers && (output.offset != abi.result || !(output.size is 4 | 8)) { return .None }
@@ -243,7 +255,7 @@ priv fn x64_register_leaf_body(
                     }
                     if output.offset == abi.result && output.size >= bound.width.to_u32() { writes_result = true }
                 }
-            } else if !terminal { return .None }
+            } else if !terminal && spill.is_none() { return .None }
             let inputs = listing.code.inputs(op)
             // x ^ x contributes zero independently of the old bytes. The
             // decoder's write and any zero-extension are still tracked below.
@@ -255,7 +267,7 @@ priv fn x64_register_leaf_body(
                 if input.space != abi.registers { continue }
                 if complement && (!(input.offset == abi.result || input.offset == abi.arguments[0]) ||
                     !(input.size is 4 | 8)) { return .None }
-                if !terminal && unused_parameter_overlap(input, abi.stack_pointer) { return .None }
+                if !terminal && spill.is_none() && unused_parameter_overlap(input, abi.stack_pointer) { return .None }
                 if cancels_inputs { continue }
                 for p in 0..count {
                     let argument = abi.arguments[p]
@@ -263,6 +275,7 @@ priv fn x64_register_leaf_body(
                         let read = incoming_bytes[p] & x64_argument_byte_mask(input, argument)
                         // A dword formal gives no evidence about the upper incoming half.
                         if windows_branch && bound.arguments[p].1 == 4 && read & 0xf0 != 0 { return .None }
+                        if spill.is_some() && read != 0 && bound.arguments[p].1 != 4 { return .None }
                         read != 0
                     } else { unused_parameter_overlap(input, argument) }
                     if reads_incoming { unused[p] = false }
@@ -278,8 +291,9 @@ priv fn x64_register_leaf_body(
         }
     }
     if branching && (!saw_branch || pending.is_some() || fallthrough) { return .None }
+    if slot.is_some() && !reloaded { return .None }
     if !saved.is_empty() || restoring && !writes_result ||
-        !unused_leaf_executable(mut lens, p, start, next - address, start, pristine || restoring || branching) { return .None }
+        !unused_leaf_executable(mut lens, p, start, next - address, start, pristine || restoring || branching || red_zone) { return .None }
 
     let widths = [item.1 for item in bound.arguments]
     let issues: Vec<Trouble> = []
@@ -290,6 +304,9 @@ priv fn x64_register_leaf_body(
         if !x64_unused_branch_ir(leaf.f, order, abi, unused) { return .None }
     } else if order.len() != 2 || !(leaf.f.blocks[order[1].index].end is .Return { .. }) { return .None }
     if restoring && (!leaf.f.unmodeled.is_empty() || !(leaf.f.blocks[order[1].index].end is .Return { value: .Some(_) })) { return .None }
+    if red_zone && (!reloaded || !leaf.f.unmodeled.is_empty() ||
+        !(leaf.f.blocks[order[1].index].end is .Return { value: .Some(_) }) ||
+        !x64_unused_observed_inputs(leaf.f, order, abi, unused)) { return .None }
     .Some((UnusedLeafParameters { unused: move unused, widths: move widths }, move leaf.f))
 }
 
@@ -375,6 +392,12 @@ priv fn x64_unused_branch_ir(
             f.op(effect) != .Load || f.values[effect.index].access != .Ordinary ||
             f.width(effect) != abi.word_size || !x64_unused_return_stack(f, f.arg(effect, 0)) }) { return false }
     }
+    x64_unused_observed_inputs(f, order, abi, unused)
+}
+
+priv fn x64_unused_observed_inputs(
+    f: gutted.ir.Function, order: [gutted.ir.BlockId], abi: Convention, unused: [bool],
+) -> bool {
     let (live, _) = f.live_values(order)
     // A dword write merges with the old high half before its explicit
     // zero-extension. Ignore the old bytes only if no exit or effect sees them.
@@ -398,6 +421,55 @@ priv fn x64_unused_return_stack(f: gutted.ir.Function, address: gutted.ir.ValueI
     if f.op(address) != .Phi { return false }
     let inputs = f.args(address)
     inputs.len() == 2 && inputs.all({ input => is_stack_pointer(f, input) })
+}
+
+@derive(Copy)
+priv struct X64UnusedSpill { offset: u8, load: bool }
+
+/// An aligned dword MOV through the SysV red zone, with no index or address
+/// override. Verify the complete lowering before accepting its memory access.
+priv fn x64_unused_red_zone_move(
+    p: gutted.processors.Processor, abi: Convention, code: gutted.pcode.Code, ins: Decoded, bytes: [u8],
+) -> Option<X64UnusedSpill> {
+    let extended = bytes.len() == 5 && bytes[0] == 0x44
+    let at = if extended { 1u64 } else { 0 }
+    if bytes.len() != at + 4 || !(bytes[at] is 0x89 | 0x8b) ||
+        bytes[at + 1] & 0xc7 != 0x44 || bytes[at + 2] != 0x24 { return .None }
+    let offset = bytes[at + 3]
+    if offset < 0x80 || offset % 4 != 0 { return .None }
+    let number = (bytes[at + 1] >> 3 & 7).to_u64() + if extended { 8 } else { 0 }
+    if number == 4 { return .None }
+    let full = p.register_named(X64_UNUSED_REGISTERS[number])?
+    let word = gutted.pcode.Varnode { size: 4, ..full }
+    let load = bytes[at] == 0x8b
+    if ins.end - ins.first != (if load { 4u32 } else { 3 }) { return .None }
+
+    let spaces = p.spaces()
+    let add = code.ops[ins.first]
+    let address = add.output?
+    let sp = gutted.pcode.Varnode { space: abi.registers, offset: abi.stack_pointer, size: 8 }
+    let displacement = gutted.pcode.Varnode {
+        space: gutted.pcode.CONSTANT, offset: gutted.ir.signed(offset.to_u64(), 1).to_u64(), size: 8,
+    }
+    if add.opcode != .IntAdd || code.inputs(add) != [displacement, sp] ||
+        !x64_unused_spill_temporary(spaces, address, 8) { return .None }
+    let memory = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, offset: spaces[p.code_space().index].code, size: 4 }
+    let first = code.ops[ins.first + 1]
+    let second = code.ops[ins.first + 2]
+    let temporary = first.output?
+    if !x64_unused_spill_temporary(spaces, temporary, 4) { return .None }
+    if load {
+        let extend = code.ops[ins.first + 3]
+        if first.opcode != .Load || code.inputs(first) != [memory, address] ||
+            second.opcode != .Copy || second.output != .Some(word) || code.inputs(second) != [temporary] ||
+            extend.opcode != .IntZeroExtend || extend.output != .Some(full) || code.inputs(extend) != [word] { return .None }
+    } else if first.opcode != .Copy || code.inputs(first) != [word] || second.opcode != .Store ||
+        second.output.is_some() || code.inputs(second) != [memory, address, temporary] { return .None }
+    .Some(.{ offset, load })
+}
+
+priv fn x64_unused_spill_temporary(spaces: [gutted.pcode.Space], node: gutted.pcode.Varnode, size: u32) -> bool {
+    node.size == size && node.space.index < spaces.len() && spaces[node.space.index].kind == .Unique
 }
 
 /// A canonical full-register push/pop must use only the private RSP slot.

@@ -1,0 +1,148 @@
+namespace gutted.tools.decompile
+
+@derive(Copy, Eq)
+priv enum I386ShiftCall { Logical, Arithmetic, Left, Variable, Overlap }
+
+priv const I386_SHIFT_INPUT: u64 = 0xfedc_ba98
+
+priv fn i386_shift_call_fixture(mode: I386ShiftCall) -> (gutted.model.Program, Vec<u8>, u64) fails { NotFound } {
+    let code: Vec<u8> = [
+        0x53, 0x83, 0xec, 4,                      // save ebx and reserve the second slot
+        0x8b, 0x44, 0x24, 12, 0x89, 0x04, 0x24,   // mov eax,[esp+12]; mov [esp],eax
+    ]
+    match mode {
+        .Logical | .Overlap => code.append_copy([0xc1u8, 0xe8, 37]), // shr eax,37
+        .Arithmetic => code.append_copy([0xc1u8, 0xf8, 5]),         // sar eax,5
+        .Left => code.append_copy([0xc1u8, 0xe0, 5]),               // shl eax,5
+        .Variable => code.append_copy([0x8bu8, 0x4c, 0x24, 16, 0xd3, 0xe8]), // mov ecx,[esp+16]; shr eax,cl
+    }
+    code.push(0x50)
+    if mode == .Overlap { code.append_copy([0xc6u8, 0x44, 0x24, 1, 0x66]) } // mov byte [esp+1],0x66
+    code.append_copy([
+        0xf3u8, 0x0f, 0x7e, 0x04, 0x24, // movq xmm0,[esp]
+        0x66, 0x0f, 0x7e, 0xc3,        // movd ebx,xmm0
+    ])
+    let site = 0x1000 + code.len()
+    code.append_copy([0xe8u8, (0x1080 - site - 5).to_u8(), 0, 0, 0])
+    code.append_copy([0x89u8, 0xd8, 0x83, 0xc4, 8, 0x5b, 0xc3]) // mov eax,ebx; add esp,8; pop ebx; ret
+    while code.len() < 0x80 { code.push(0x90) }
+    code.append_copy([0x8bu8, 0x44, 0x24, 4, 0x8b, 0x54, 0x24, 8, 0xc3])
+
+    let word = gutted.model.Type.Integer { size: 4, signed: false }
+    let entry = gutted.model.Address.new(0x1000)
+    let target = gutted.model.Address.new(0x1080)
+    let facts = gutted.model.Draft.new()
+    facts.say(.Function(entry))
+    facts.say(.Function(target))
+    facts.say(.Name { at: target, name: .{ text: "consume_shifted_copy", role: .Function } })
+    facts.say(.Prototype { at: entry, prototype: .{ result: word.clone(), parameters: [
+        .{ name: "value", of: word.clone() },
+        .{ name: "count", of: word.clone() },
+    ] } })
+    facts.say(.Prototype { at: target, prototype: .{ result: .Void, parameters: [
+        .{ name: "shifted", of: word.clone() },
+        .{ name: "value", of: move word },
+    ] } })
+    (mapped_register_call(code.clone(), move facts)?, move code, site)
+}
+
+priv fn i386_shift_call_machine(p: gutted.processors.Processor, code: [u8], expected: u64)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let machine = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let memory = p.code_space()
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    machine.state.write(gutted.pcode.Varnode { space: memory, size: 0, offset: 0x1000 }, code)?
+    machine.state.set(esp, 0x8000)?
+    machine.state.set(ebx, 0xdead_beef)?
+    machine.state.set(p.register_named("XMM0") ?? fail NotFound {}, 0)?
+    for (offset, value) in [(0u64, 0x9000u64), (4u64, I386_SHIFT_INPUT), (8u64, 37u64)] {
+        machine.state.set(gutted.pcode.Varnode { space: memory, size: 4, offset: 0x8000 + offset }, value)?
+    }
+    machine.finish_at(0x9000)
+    machine.jump(p, 0x1000)
+    machine.set_breakpoints([0x1080])
+    assert machine.run(p, 64) == .Breakpoint(0x1080)
+    let stack = machine.state.get(esp) ?? fail NotFound {}
+    assert stack == 0x7ff0
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 4 }) == .Some(expected)
+    assert machine.state.get(gutted.pcode.Varnode { space: memory, size: 4, offset: stack + 8 }) == .Some(I386_SHIFT_INPUT)
+    machine.set_breakpoints([])
+    assert machine.run(p, 64) == .Finished
+    assert machine.state.get(eax) == .Some(expected) && machine.state.get(ebx) == .Some(0xdead_beef)
+    assert machine.state.get(esp) == .Some(0x8004)
+}
+
+priv fn i386_shift_call_check(p: gutted.processors.Processor, d: gutted.decompile.Decompiler, mode: I386ShiftCall, expected: u64)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let (program, machine, site) = i386_shift_call_fixture(mode)?
+    let shift: Option<gutted.ir.Op> = match mode {
+        .Logical => .Some(.Shr),
+        .Arithmetic => .Some(.Sar),
+        .Left => .Some(.Shl),
+        .Variable | .Overlap => .None,
+    }
+    i386_shift_call_machine(p, machine, expected)?
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        let troubles: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut troubles, stage) ?? fail NotFound {}
+        let call = register_call_instruction(f, site) ?? fail NotFound {}
+        assert f.faults() == [] && troubles.is_empty()
+        assert [f.width(arg) for arg in f.args(call)] == [4u8, 4]
+        if stage == .Lift {
+            let shifted = f.arg(call, 0)
+            let original = f.arg(call, 1)
+            assert f.op(original) == .Load && f.addresses(f.values[original.index].source_origin()) == [0x1004u64]
+            if shift is .Some(op) {
+                assert f.op(shifted) == op && f.arg(shifted, 0) == original
+            } else {
+                assert f.op(shifted) == .Load && f.addresses(f.values[shifted.index].source_origin()) == [site]
+            }
+        }
+        let world = gutted.ir.World.new()
+        world.counted.insert(0x1080, [4, 4])
+        world.store(0x8000, 4, 0x9000)
+        world.store(0x8004, 4, I386_SHIFT_INPUT)
+        world.store(0x8008, 4, 37)
+        world.trace_limit = 24
+        let inputs = [match input {
+            .StackPointer => 0x8000u64,
+            .Stack(4) | .Parameter(0) => I386_SHIFT_INPUT,
+            .Stack(8) | .Parameter(1) => 37u64,
+            _ => 0u64,
+        } for input in f.inputs]
+        assert f.run(inputs, mut world, 100) == .Returned(.Some(expected))
+        assert world.calls.len() == 1 && world.calls[0].target == 0x1080
+        assert world.calls[0].arguments == [expected, I386_SHIFT_INPUT]
+        assert world.trace.any({ event => event.op == .Load && event.width == 8 &&
+            event.address == 0x7ff4 && event.value.low == ((I386_SHIFT_INPUT << 32) | expected) })
+    }
+    if shift.is_some() {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("consume_shifted_copy(")
+    }
+}
+
+test "i386 cdecl recovers immediate shifted stack arguments at a typed call" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        i386_shift_call_check(p, d, .Logical, 0x07f6_e5d4)?
+        i386_shift_call_check(p, d, .Arithmetic, 0xfff6_e5d4)?
+        i386_shift_call_check(p, d, .Left, 0xdb97_5300)?
+    } }
+}
+
+test "i386 cdecl keeps shifted argument reads for a variable count or overlapping byte store" {
+    provide { std.sys.Host } { provide { gutted.host.Library.Folder("library") } {
+        let opened = gutted.library.open_machine(.Some(.{ container: .Elf, bits: 32, number: 3 }))?
+        let p = opened.processor
+        let abi = gutted.library.open_convention(p, opened.compiler) ?? fail NotFound {}
+        let d = gutted.decompile.Decompiler.for_convention(p, abi)?
+        i386_shift_call_check(p, d, .Variable, 0x07f6_e5d4)?
+        i386_shift_call_check(p, d, .Overlap, 0x07f6_66d4)?
+    } }
+}

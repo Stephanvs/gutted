@@ -1,0 +1,132 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum PointerReloadCase { Agree, PreservedCall, ClobberingCall, Escaped, Conflicting, Partial, Dynamic, Missing, Weak }
+
+priv fn stack_pointer_reload_fixture(
+    width: u8, example: PointerReloadCase,
+) -> (gutted.model.Program, gutted.ir.Function, gutted.ir.ValueId, gutted.ir.ValueId) {
+    let f = gutted.ir.Function.new(64)
+    let scalar = gutted.model.Type.Integer { size: 4, signed: false }
+    let pointer = gutted.model.Type.Pointer(.Const(.Volatile(scalar.clone())))
+    let alternate: gutted.model.Type = if example == .Conflicting { .Pointer(.Const(scalar.clone())) } else { pointer.clone() }
+    let strength: gutted.model.Strength = if example == .Weak { .Suggested } else { .Debug }
+    let program = gutted.model.Program.new([], [("origin", strength), ("person", .Stated)])
+    says(mut program, "origin", 0, [.Prototype { at: at(f.address), prototype: .{ result: move scalar, parameters: [
+        .{ name: "left", of: move pointer }, .{ name: "right", of: move alternate },
+        .{ name: "choose", of: .Bool }, .{ name: "delta", of: .Integer { signed: true, size: width } },
+    ] } }])
+    let left = f.input(.Register(0), width)
+    let right = f.input(.Register(1), width)
+    let choose = f.input(.Register(2), 1)
+    let delta = f.input(.Register(3), width)
+    let sp = f.input(.StackPointer, width)
+    let distance = f.literal(width, 0u64.wrapping_sub(16) & gutted.ir.mask_of(width), gutted.ir.NOWHERE)
+    let slot = f.push(.Add, width, [sp, distance], 0, gutted.ir.NOWHERE)
+    let save_left = f.push(.Store, 0, [slot, left], 0, f.one_origin(68))
+    let save_right = f.push(.Store, 0, [slot, right], 0, f.one_origin(72))
+    let effects: Vec<gutted.ir.ValueId> = []
+    if example is .PreservedCall | .ClobberingCall | .Escaped {
+        let preserved_frame_from: Option<i64> = if example == .ClobberingCall { .None } else { .Some(-16) }
+        f.calls.push(.{ target: .Some(f.address + 256), instruction: 76, preserved_frame_from })
+        let args: Vec<gutted.ir.ValueId> = if example == .Escaped { [slot] } else { [] }
+        effects.push(f.push(.Call, 0, args, 0, f.one_origin(76)))
+    }
+    if example is .Partial | .Dynamic {
+        let address = if example == .Partial {
+            let half = f.literal(width, (width / 2).to_u64(), gutted.ir.NOWHERE)
+            f.push(.Add, width, [slot, half], 0, gutted.ir.NOWHERE)
+        } else { f.push(.Add, width, [sp, delta], 0, f.one_origin(76)) }
+        let narrow = f.literal(width / 2, 0, gutted.ir.NOWHERE)
+        effects.push(f.push(.Store, 0, [address, narrow], 0, f.one_origin(76)))
+    }
+    let reload = f.push(.Load, width, [slot], 0, f.one_origin(80))
+    f.values[reload.index].access = .PreserveRead
+    effects.push(reload)
+    let null_bits = f.literal(width, 0, gutted.ir.NOWHERE)
+    let present = f.push(.Ne, 1, [reload, null_bits], 0, f.one_origin(84))
+    let read = f.push(.Load, 4, [reload], 0, f.one_origin(88))
+    f.mark_volatile(read)
+    let absent = f.literal(4, 0, gutted.ir.NOWHERE)
+    let first = gutted.ir.BlockId { index: 1 }
+    let second = gutted.ir.BlockId { index: 2 }
+    let join = gutted.ir.BlockId { index: 3 }
+    let read_block = gutted.ir.BlockId { index: 4 }
+    let empty = gutted.ir.BlockId { index: 5 }
+    let right_effects: Vec<gutted.ir.ValueId> = if example == .Missing { [] } else { [save_right] }
+    f.blocks.push(.{ end: .Branch { condition: choose, yes: first, no: second } })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: [save_left], end: .Jump(join) })
+    f.blocks.push(.{ before: [gutted.ir.ENTRY], effects: move right_effects, end: .Jump(join) })
+    f.blocks.push(.{ before: [first, second], effects: move effects, end: .Branch { condition: present, yes: read_block, no: empty } })
+    f.blocks.push(.{ before: [join], effects: [read], end: .Return { value: .Some(read) } })
+    f.blocks.push(.{ before: [join], end: .Return { value: .Some(absent) } })
+    (move program, move f, reload, read)
+}
+
+test "exact reaching stack stores keep the qualified reloaded pointer in C" {
+    for width in [4u8, 8] {
+        for example in [PointerReloadCase.Agree, .PreservedCall] {
+            let (program, f, reload, read) = stack_pointer_reload_fixture(width, example)
+            assert f.faults().is_empty()
+            let view = null_choice_report(program, f.clone(), width)?
+            let scalar = CType.integer(4, false)
+            let pointer = CType { points_to_const: true, points_to_volatile: true, ..scalar.pointer_with_size(width) }
+            let loaded = class_of(view, reload)?
+            let dereferenced = class_of(view, read)?
+            assert loaded.values[0].of == pointer && loaded.values[0].basis == .DeclaredType
+            for writer in [68u64, 72] {
+                assert loaded.evidence.any({ fact => fact.kind == .MemoryAccess && fact.op == .Some(.Store) &&
+                    fact.at == .Some(at(writer)) && fact.offset == .Some(-16) && fact.width == .Some(width) && fact.proposed == .Some(pointer) })
+            }
+            assert dereferenced.values[0].of == scalar && dereferenced.evidence.any({ fact => fact.kind == .Pointee })
+
+            let (tree, source) = make_tree(mut gutted.model.Lens.new(program), null_choice_abi(width), false, [], move f)
+            assert tree.expressions.any({ exp => exp.form is .Follow(address) && tree.type_of(address) == pointer &&
+                exp.of == scalar && source.first_address(exp.origin) == .Some(88) })
+            assert tree.write_c(source).text.contains("const volatile unsigned *")
+
+            for (condition, address, expected) in [(0u64, 0x3000u64, 0x8400_0123u64), (1, 0x2000, 0xfedc_ba98)] {
+                let world = gutted.ir.World.new()
+                world.trace_limit = 4
+                world.store(address, 4, expected)
+                assert view.listing().function().run([0x2000, 0x3000, condition, 0, 0x9000], mut world, 6) == .Returned(.Some(expected))
+                assert world.trace.len() == 3 && world.trace[0].op == .Store && world.trace[0].width == width &&
+                    world.trace[1].address == 0x8ff0 && world.trace[1].width == width && world.trace[1].access == .PreserveRead &&
+                    world.trace[2].address == address && world.trace[2].width == 4 && world.trace[2].access == .Volatile
+            }
+        }
+    }
+}
+
+test "stack pointer reload inference refuses clobbers and conflicting or missing writers" {
+    for example in [PointerReloadCase.ClobberingCall, .Escaped, .Conflicting, .Partial, .Dynamic, .Missing, .Weak] {
+        let (program, f, reload, read) = stack_pointer_reload_fixture(8, example)
+        assert f.faults().is_empty()
+        let view = null_choice_report(program, move f, 8)?
+        let loaded = class_of(view, reload)?
+        let dereferenced = class_of(view, read)?
+        assert loaded.values[0].basis != .DeclaredType
+        assert !loaded.evidence.any({ fact => fact.kind == .MemoryAccess && fact.proposed.is_some() })
+        assert !dereferenced.evidence.any({ fact => fact.kind == .Pointee })
+    }
+}
+
+test "stack pointer reload inference preserves opaque and scalar local locks" {
+    for opaque in [false, true] {
+        let (program, f, reload, _) = stack_pointer_reload_fixture(8, .Agree)
+        let abi = null_choice_abi(8)
+        let known = raw_prototype_source(mut gutted.model.Lens.new(program), at(f.address)) ?? fail NotFound {}
+        let declared: Option<gutted.model.Prototype> = .Some(known.1.clone())
+        let parameters = find_parameters(f, abi, declared, InputLayout {})
+        let (_, variables, slots) = source_plan(mut gutted.model.Lens.new(program), f.clone(), parameters, false, .Some(reload))
+        let variable = variables.of[reload.index] ?? fail NotFound {}
+        let local = slots[variable.index].current
+        let of: gutted.model.Type = if opaque { .Pointer(.Void) } else { .Integer { signed: false, size: 8 } }
+        says(mut program, "person", 0, [.LocalType { local, of: move of }])
+
+        let view = null_choice_report(program, move f, 8, .Some(reload))?
+        let loaded = class_of(view, reload)?
+        assert loaded.evidence.any({ fact => fact.kind == .LocalType && fact.local == .Some(local) })
+        assert !loaded.evidence.any({ fact => fact.kind == .MemoryAccess && fact.proposed.is_some() })
+    }
+}

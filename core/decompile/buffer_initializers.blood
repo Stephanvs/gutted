@@ -10,6 +10,7 @@ priv enum BufferContent {
     Text(str)
     Fill { byte: u8, count: u64 }
     FrameCopy { from: i64, count: u64, read: gutted.ir.OriginId }
+    FrameFill { byte: gutted.ir.ValueId, count: u64 }
 }
 
 priv struct BufferInitializer {
@@ -59,6 +60,15 @@ priv fn vector_halves(f: gutted.ir.Function, value: gutted.ir.ValueId, named: [b
     .None
 }
 
+priv fn buffer_temporary(
+    mut lens: gutted.model.Lens, e: Expresser, slots: [LocalSlots], value: gutted.ir.ValueId,
+) -> bool {
+    if !e.plan.is_named[value.index] { return true }
+    let local = e.variables.of[value.index] ?? return false
+    e.variables.values[local.index].len() == 1 && chosen_name(mut lens, slots[local.index]).is_none() &&
+        chosen_type(mut lens, slots[local.index]).is_none()
+}
+
 /// Gather memory bytes in address order. A whole vector copy never interprets
 /// the individual lanes, even when the target is big endian.
 priv fn buffer_write(
@@ -74,11 +84,7 @@ priv fn buffer_write(
     let (destination, offset) = buffer_destination(e, inputs, address, width)?
     if offset > 256 - width { return .None }
     let bytes: [u8; 16] = [0; 16]
-    if e.plan.is_named[value.index] {
-        let local = e.variables.of[value.index]?
-        if e.variables.values[local.index].len() != 1 || chosen_name(mut lens, slots[local.index]).is_some() ||
-            chosen_type(mut lens, slots[local.index]).is_some() { return .None }
-    }
+    if !buffer_temporary(mut lens, e, slots, value) { return .None }
     if f.op(value) is .Load {
         if !fold_read_only_scalars || f.values[value.index].access != .Ordinary { return .None }
         if width == 16 || !e.readable.scalar_loads.contains(value) {
@@ -304,6 +310,54 @@ priv fn interleaved_stack_text(
     .Some((move init, consumed, skipped))
 }
 
+/// Multiplying a zero-extended byte by one in each lane repeats the byte
+/// without carries. Keep only a byte that can be read from an input again.
+priv fn stack_fill_byte(f: gutted.ir.Function, value: gutted.ir.ValueId) -> Option<gutted.ir.ValueId> {
+    let width = f.width(value)
+    if !(width is 2 | 4 | 8) || f.op(value) != .Mul { return .None }
+    let (a, b) = (f.arg(value, 0), f.arg(value, 1))
+    let (byte, scale) = if f.constant(b) is .Some(scale) { (a, scale) } else { (b, f.constant(a)?) }
+    if scale != gutted.ir.mask_of(width) / 255 { return .None }
+    for _ in 0u32..3 {
+        if f.op(byte) != .ZeroExtend { break }
+        byte = f.arg(byte, 0)
+    }
+    if f.width(byte) != 1 { return .None }
+    if f.op(byte) is .Input || (f.op(byte) is .Truncate && f.op(f.arg(byte, 0)) is .Input) { .Some(byte) }
+    else { .None }
+}
+
+/// Ordinary adjacent stores may fill a complete private frame object with
+/// one runtime byte. No store can cover a neighbor or skip part of the fill.
+priv fn runtime_stack_fill(
+    mut lens: gutted.model.Lens, e: Expresser, slots: [LocalSlots], effects: [gutted.ir.ValueId],
+) -> Option<(BufferInitializer, u64)> {
+    let f = e.plan.f
+    if effects.len() < 2 || f.op(effects[0]) != .Store { return .None }
+    let start = frame_offset(f, f.arg(effects[0], 0))?
+    let (first, end, _) = e.object_at(start)?
+    if first != start || start < -128 || end > 0 { return .None }
+    let byte = stack_fill_byte(f, f.arg(effects[0], 1))?
+    let covered = start
+    let origins: Vec<gutted.ir.OriginId> = []
+    for at in 0..std.num.min(effects.len(), 16u64) {
+        let id = effects[at]
+        if f.op(id) != .Store || f.values[id.index].access != .Ordinary || e.plan.is_named[id.index] { return .None }
+        let (address, value) = (f.arg(id, 0), f.arg(id, 1))
+        let width = f.width(value).to_i64()
+        if f.width(address) != 8 || frame_offset(f, address) != .Some(covered) || width > end - covered ||
+            stack_fill_byte(f, value) != .Some(byte) || !buffer_temporary(mut lens, e, slots, value) { return .None }
+        let last = f.values[id.index].effect_origin
+        origins.push(last)
+        covered += width
+        if covered != end { continue }
+        if at == 0 || !private_spill_frame(f) { return .None }
+        return .Some((BufferInitializer { destination: .Frame(start), last,
+            content: .FrameFill { byte, count: (end - start).to_u64() }, write_origins: move origins }, at + 1))
+    }
+    .None
+}
+
 priv fn stack_copy_pair(
     f: gutted.ir.Function, uses: [u32], load: gutted.ir.ValueId, store: gutted.ir.ValueId,
 ) -> Option<(i64, i64, i64)> {
@@ -390,7 +444,9 @@ priv fn recover_buffer_initializers(
     let uses = count_uses(e.plan.f)
     let hidden: Set<gutted.ir.ValueId> = Set.new()
     let buffers: Set<i64> = Set.new()
-    let stack_copies = native_x64_frame && e.objects.len() >= 2 && e.plan.f.calls.is_empty() && e.plan.f.unmodeled.is_empty()
+    let private_leaf = native_x64_frame && e.plan.f.calls.is_empty() && e.plan.f.unmodeled.is_empty()
+    let stack_copies = private_leaf && e.objects.len() >= 2
+    let stack_fills = private_leaf && !e.objects.is_empty()
     for block in e.plan.order {
         let effects = e.plan.f.blocks[block.index].effects.view_of()
         let writes: Map<gutted.ir.ValueId, BufferWrite> = Map.new()
@@ -399,7 +455,7 @@ priv fn recover_buffer_initializers(
                 writes.insert(id, move write)
             }
         }
-        if writes.is_empty() && !stack_copies { continue }
+        if writes.is_empty() && !stack_copies && !stack_fills { continue }
         let at: u64 = 0
         while at < effects.len() {
             let first = effects[at]
@@ -407,6 +463,9 @@ priv fn recover_buffer_initializers(
                 if buffer_initializer(e, writes, effects[at..]) is .Some((one, count)) { (move one, count, .None, first) }
                 else if stack_copies && e.plan.f.op(first) is .Load && local_stack_copy(e, uses, effects[at..]) is .Some((one, count)) {
                     (move one, count, .None, effects[at + 1])
+                }
+                else if stack_fills && runtime_stack_fill(mut lens, e, slots, effects[at..]) is .Some((one, count)) {
+                    (move one, count, .None, first)
                 }
                 else {
                     if !native_x64_frame || !e.shows_texts { at += 1; continue }
@@ -470,6 +529,7 @@ pub fn Expresser.initialize_buffer(mut e: Expresser, move init: BufferInitialize
             ("__builtin_memset", value, count)
         },
         .FrameCopy { from, count, read } => ("__builtin_memcpy", e.frame_address(from, read), count),
+        .FrameFill { byte, count } => ("__builtin_memset", e.convert_silently(e.read(byte), CType.integer(4, true)), count),
     }
     let count = e.number(size, CType.integer(8, false))
     let origin = first

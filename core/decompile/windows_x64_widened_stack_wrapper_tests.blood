@@ -1,0 +1,171 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum Win64WidenedStack { SignedWord, UnsignedByte, WrongSign, Padding, HomeAlias }
+
+priv fn win64_widened_stack_bytes(case: Win64WidenedStack) -> Vec<u8> {
+    let frame: u8 = if case is .HomeAlias { 16 } else { 48 }
+    let opcode: u8 = match case { .UnsignedByte => 0xb6, .WrongSign => 0xb7, _ => 0xbf }
+    let store: u8 = if case is .Padding { 0x4c } else { 0x44 }
+    let code: Vec<u8> = [
+        0x41, 0x54,                           // push r12
+        0x48, 0x83, 0xec, frame,               // sub rsp,frame
+        0x44, 0x0f, opcode, 0x64, 0x24, frame + 48, // movsx/movzx r12d,[rsp+frame+48]
+        store, 0x89, 0x64, 0x24, 0x20,         // mov [rsp+32],r12d/r12
+    ]
+    let distance = WIN64_DIRECT_STACK_TARGET - (WIN64_DIRECT_STACK_ENTRY + code.len() + 5)
+    code.append_copy([0xe8, distance.to_u8(), 0, 0, 0, 0x48, 0x83, 0xc4, frame, 0x41, 0x5c, 0xc3])
+    while code.len() < WIN64_DIRECT_STACK_TARGET - WIN64_DIRECT_STACK_ENTRY { code.push(0x90) }
+    code.append_copy([0x8b, 0x44, 0x24, 0x28, 0xf2, 0x0f, 0x2a, 0xc0, 0xc3]) // mov eax,[rsp+40]; cvtsi2sd xmm0,eax; ret
+    move code
+}
+
+priv fn win64_widened_stack_signature(case: Win64WidenedStack) -> gutted.model.Prototype {
+    let known = win64_direct_stack_signature(4)
+    known.parameters[4].of = .Integer { signed: !(case is .UnsignedByte), size: 4 }
+    move known
+}
+
+priv fn win64_widened_stack_program(move code: Vec<u8>, case: Win64WidenedStack) -> gutted.model.Program {
+    let length = code.len()
+    let entry = at(WIN64_DIRECT_STACK_ENTRY)
+    let worker = at(WIN64_DIRECT_STACK_TARGET)
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: ".text", size: length, file_size: length, file_offset: 0, access: .{ read: true, execute: true } } },
+        .Function(entry), .Function(worker), .Name { at: worker, name: .{ text: "widened_worker", role: .Function } },
+        .Prototype { at: worker, prototype: win64_widened_stack_signature(case) },
+    ])
+    move program
+}
+
+priv fn win64_widened_stack_machine(p: gutted.processors.Processor, code: [u8], case: Win64WidenedStack)
+    -> (Vec<u64>, u64) fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    let space = p.code_space()
+    let rsp = p.register_named("RSP") ?? fail NotFound {}
+    let r12 = p.register_named("R12") ?? fail NotFound {}
+    let frame = if case is .HomeAlias { 16u64 } else { 48u64 }
+    let callee_sp = WIN64_DIRECT_STACK_SP - frame - 16
+    let outgoing = callee_sp + 40
+    let saved = WIN64_DIRECT_STACK_SP - 8
+    e.state.write(.{ space, offset: WIN64_DIRECT_STACK_ENTRY, size: code.len().to_u32() }, code)?
+    for (name, bits) in [("RSP", WIN64_DIRECT_STACK_SP), ("RCX", WIN64_DIRECT_STACK_GP), ("R8", WIN64_DIRECT_STACK_INTEGER),
+        ("XMM0_Qa", 0u64), ("XMM0_Qb", WIN64_DIRECT_STACK_CANARY), ("XMM1_Qa", WIN64_DIRECT_STACK_DOUBLE),
+        ("XMM1_Qb", WIN64_DIRECT_STACK_CANARY), ("XMM3_Qa", WIN64_DIRECT_STACK_SINGLE),
+        ("XMM3_Qb", WIN64_DIRECT_STACK_CANARY)] { e.state.set(p.register_named(name) ?? fail NotFound {}, bits)? }
+    e.state.set(r12, WIN64_DIRECT_STACK_CANARY)?
+    e.state.set(.{ space, offset: WIN64_DIRECT_STACK_SP, size: 8 }, WIN64_DIRECT_STACK_EXIT)?
+    e.state.set(.{ space, offset: WIN64_DIRECT_STACK_SP + 40, size: 8 }, WIN64_DIRECT_STACK_VALUE)?
+    for offset in [8u64, 16, 24, 32] {
+        e.state.set(.{ space, offset: WIN64_DIRECT_STACK_SP + offset, size: 8 }, WIN64_DIRECT_STACK_CANARY + offset)?
+        if callee_sp + offset < saved { e.state.set(.{ space, offset: callee_sp + offset, size: 8 }, WIN64_DIRECT_STACK_CANARY + offset)? }
+    }
+    if !(case is .HomeAlias) { e.state.set(.{ space, offset: outgoing, size: 8 }, WIN64_DIRECT_STACK_CANARY)? }
+    e.jump(p, WIN64_DIRECT_STACK_ENTRY)
+    e.finish_at(WIN64_DIRECT_STACK_TARGET)
+    assert e.run(p, 32) == .Finished && e.state.get(rsp) == .Some(callee_sp)
+    assert e.state.get(.{ space, offset: saved, size: 8 }) == .Some(WIN64_DIRECT_STACK_CANARY)
+    let arguments: Vec<u64> = []
+    for (name, size) in [("RCX", 4u32), ("XMM1_Qa", 8), ("R8", 8), ("XMM3_Qa", 4)] {
+        let lane = p.register_named(name) ?? fail NotFound {}
+        arguments.push(e.state.get(.{ size, ..lane }) ?? fail NotFound {})
+    }
+    arguments.push(e.state.get(.{ space, offset: outgoing, size: 4 }) ?? fail NotFound {})
+    let padding = if case is .Padding { 0u64 } else { WIN64_DIRECT_STACK_CANARY & 0xffff_ffff_0000_0000 }
+    assert e.state.get(.{ space, offset: outgoing, size: 8 }) == .Some(padding | arguments[4])
+    e.finish_at(WIN64_DIRECT_STACK_EXIT)
+    assert e.run(p, 32) == .Finished && e.state.get(rsp) == .Some(WIN64_DIRECT_STACK_SP + 8)
+    assert e.state.get(r12) == .Some(WIN64_DIRECT_STACK_CANARY)
+    assert e.state.get(.{ space, offset: WIN64_DIRECT_STACK_SP, size: 8 }) == .Some(WIN64_DIRECT_STACK_EXIT)
+    assert e.state.get(.{ space, offset: WIN64_DIRECT_STACK_SP + 40, size: 8 }) == .Some(WIN64_DIRECT_STACK_VALUE)
+    for offset in [8u64, 16, 24, 32] {
+        let canary = WIN64_DIRECT_STACK_CANARY + offset
+        let expected = if case is .HomeAlias && offset == 8 { padding | arguments[4] } else { canary }
+        assert e.state.get(.{ space, offset: WIN64_DIRECT_STACK_SP + offset, size: 8 }) == .Some(expected)
+        if callee_sp + offset < saved { assert e.state.get(.{ space, offset: callee_sp + offset, size: 8 }) == .Some(canary) }
+    }
+    let result = e.state.get(p.register_named("XMM0_Qa") ?? fail NotFound {}) ?? fail NotFound {}
+    (move arguments, result)
+}
+
+priv fn check_win64_widened_stack(d: Decompiler, p: gutted.processors.Processor, case: Win64WidenedStack)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let code = win64_widened_stack_bytes(case)
+    let (machine, result) = win64_widened_stack_machine(p, code, case)?
+    let fifth: u64 = match case { .UnsignedByte => 0xdc, .WrongSign => 0xfedc, _ => 0xffff_fedc }
+    assert machine == [0xffff_ffd6u64, WIN64_DIRECT_STACK_DOUBLE, WIN64_DIRECT_STACK_INTEGER, 0x3fc0_0000, fifth]
+    let expected: u64 = match case { .UnsignedByte => 0x406b_8000_0000_0000, .WrongSign => 0x40ef_db80_0000_0000, _ => 0xc072_4000_0000_0000 }
+    assert result == expected
+    let program = win64_widened_stack_program(move code, case)
+    let abi = d.convention
+    let r12 = p.register_named("R12") ?? fail NotFound {}
+    let inferred = case is .SignedWord | .UnsignedByte
+    let width: u8 = if case is .UnsignedByte { 1 } else { 2 }
+    for stage in [IrStage.Lift, .Optimized] {
+        let troubles: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY, mut troubles, stage) ?? fail NotFound {}
+        assert troubles.is_empty() && f.faults().is_empty() && f.calls.len() == 1 && !f.calls[0].is_jump
+        let index = f.values.find_index({ v => v.op == .Call && v.number == 0 }) ?? fail NotFound {}
+        let call = gutted.ir.ValueId { index: index.to_u32() }
+        assert [f.width(arg) for arg in f.args(call)] == [4u8, 8, 8, 4, 4]
+        if stage == .Optimized {
+            let known = win64_widened_stack_signature(case)
+            let bound = bind_call_type(abi, known, true).ok() ?? fail NotFound {}
+            let payloads = declared_stack_payloads(mut gutted.model.Lens.new(program), abi, known, bound)
+            let widening: Map<i64, (u8, bool)> = Map.new()
+            widening.insert(40, (width, !(case is .UnsignedByte)))
+            assert win64_direct_stack_wrapper_frame(mut gutted.model.Lens.new(program), f, f.calls[0], payloads,
+                abi.popped.to_u8(), widening) == inferred
+            assert win64_direct_stack_wrapper_inputs(mut gutted.model.Lens.new(program), f, abi).is_some() == inferred
+        }
+        let inputs = [match input {
+            .StackPointer => WIN64_DIRECT_STACK_SP,
+            .Stack(40) => WIN64_DIRECT_STACK_VALUE,
+            .Register(offset) if offset == abi.arguments[0] => WIN64_DIRECT_STACK_GP,
+            .Register(offset) if offset == abi.float_arguments[1] => WIN64_DIRECT_STACK_DOUBLE,
+            .Register(offset) if offset == abi.arguments[2] => WIN64_DIRECT_STACK_INTEGER,
+            .Register(offset) if offset == abi.float_arguments[3] => WIN64_DIRECT_STACK_SINGLE,
+            .Register(offset) if offset == r12.offset => WIN64_DIRECT_STACK_CANARY,
+            _ => 0u64,
+        } for input in f.inputs]
+        let world = gutted.ir.World.new()
+        world.trace_limit = 16
+        world.counted.insert(WIN64_DIRECT_STACK_TARGET, [4, 8, 8, 4, 4])
+        world.store(WIN64_DIRECT_STACK_SP, 8, WIN64_DIRECT_STACK_EXIT)
+        world.store(WIN64_DIRECT_STACK_SP + 40, 8, WIN64_DIRECT_STACK_VALUE)
+        let returned = f.run(inputs, mut world, 32)
+        assert world.calls.len() == 1 && world.calls[0].target == WIN64_DIRECT_STACK_TARGET && world.calls[0].arguments == machine
+        if inferred { assert f.float_result == .Some(8) && returned == .Returned(.Some(world.calls[0].answer)) }
+        if stage == .Lift {
+            let outgoing = if case is .HomeAlias { WIN64_DIRECT_STACK_SP + 8 } else { WIN64_DIRECT_STACK_SP - 24 }
+            let store_width: u8 = if case is .Padding { 8 } else { 4 }
+            assert world.trace.any({ event => event.op == .Store && event.address == outgoing && event.width == store_width &&
+                event.value.low == fifth && event.instruction == .Some(WIN64_DIRECT_STACK_ENTRY + 12) })
+            assert world.trace.any({ event => event.op == .Load && event.address == WIN64_DIRECT_STACK_SP + 40 && event.width == width &&
+                event.instruction == .Some(WIN64_DIRECT_STACK_ENTRY + 6) })
+        }
+    }
+    if inferred {
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), WIN64_DIRECT_STACK_ENTRY)
+        let found = source.tree.recovered_prototype().ok() ?? fail NotFound {}
+        assert source.text.text.contains("return widened_worker(") && found.result == .Float(8) && found.parameters.len() == 5
+        assert found.parameters[4].of == .Integer { signed: !(case is .UnsignedByte), size: width }
+    }
+}
+
+test "Windows x64 mixed wrappers recover signed and unsigned widened stack inputs" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64WidenedStack.SignedWord, .UnsignedByte] { check_win64_widened_stack(d, p, case)? }
+    }
+}
+
+test "Windows x64 widened stack wrapper recovery refuses wrong signedness padding and home writes" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.for_convention(p, windows_override_spec(p)?)?
+        for case in [Win64WidenedStack.WrongSign, .Padding, .HomeAlias] { check_win64_widened_stack(d, p, case)? }
+    }
+}

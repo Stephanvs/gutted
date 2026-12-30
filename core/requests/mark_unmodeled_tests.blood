@@ -1,0 +1,147 @@
+namespace gutted
+
+// Replace only the in-memory sample body, then reopen so analysis and replay
+// see the same instructions. RDTSC is a fallback. MOVMSKPS has semantics.
+priv fn unmodeled_session() -> Session
+    needs { std.sys.Fs, gutted.model.Library, gutted.analysis.Monitor, std.tasks.Tasks }
+    fails { std.sys.IoError, Refusal, NotFound } {
+    let source = sample()?
+    let offset = source.program.file_address(source.place("gcd")?) ?? fail NotFound {}
+    let bytes = source.program.file.clone()
+    let code = b"\x0f\x31\x0f\x31\x0f\x50\xc0\x0f\x31\xc3"
+    for i in 0..code.len() { bytes[offset.offset() + i] = code[i] }
+    let session = Session.open(move bytes, Saved {})?
+    assert session.analyze() == .Finished
+    move session
+}
+
+test "unmodeled preview keeps three instruction sites for one warning without marking the modeled neighbor" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = unmodeled_session()?
+        let before = session.program.revision()
+        let cmd = cli.parse<Request>(["mark-unmodeled", "gcd", "gcd+2"])?
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(cmd))?, asker("sites"))?
+        assert reply.additions == Saved {} && std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .Unmodeled(page) = reply.answer else { fail NotFound {} }
+        assert page.functions.len() == 1 && page.functions[0].failure.is_none() && page.functions[0].warnings.len() == 1
+        let addresses = [at(0x1001f40), at(0x1001f42), at(0x1001f47)]
+        assert page.functions[0].instructions == addresses
+        assert page.available == 3 && page.marks.len() == 3 && page.more.is_none()
+        for i in 0..page.marks.len() {
+            let mark = page.marks[i]
+            assert mark.site.at == addresses[i] && !mark.occupied
+            assert mark.site.operations == ["rdtsc"] && !mark.site.missing_semantics
+        }
+        let text = reply.answer.to_text()
+        assert text.contains("0x1001f42") && text.contains("rdtsc") && text.contains("--apply")
+        assert session.program.revision() == before && session.saved == Saved {}
+    } }
+}
+
+test "unmodeled bookmarks preserve user notes and survive replay as one undoable change" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = unmodeled_session()?
+        let _ = session.ask(.Bookmark { place: "gcd+2", text: "keep me", group: .Some("mine") }, asker("prior"))?
+        let preview = session.unmodeled_page(["gcd"])?
+        assert preview.available == 2 && preview.marks[1].occupied
+        let cmd = cli.parse<Request>(["mark-unmodeled", "gcd", "--apply"])?
+        let result = session.ask(cmd, asker("apply"))?
+        assert result.answer == .Done("Bookmarked 2 unmodeled instructions.")
+        assert !result.additions.journal.is_empty() && result.additions.suggestions.is_empty()
+        assert session.ask(cmd, asker("apply"))?.additions == Saved {}
+        let nothing = session.ask(cmd, asker("again"))?
+        assert nothing.additions == Saved {} && session.journal.entries().len() == 2
+        let later = Session.open(session.program.file.clone(), session.saved)?
+        assert later.analyze() == .Finished
+        let sites = later.unmodeled_page(["gcd"])?
+        assert sites.available == 0 && sites.marks.len() == 3
+        for location in [at(0x1001f40), at(0x1001f47)] {
+            let known = later.program.bookmark_at(location) ?? fail NotFound {}
+            assert known.value.kind == .Analysis && known.value.group == "Decompiler" && known.value.text == "Unmodeled operation: rdtsc"
+        }
+        assert later.program.bookmark_at(at(0x1001f44)).is_none()
+        let _ = later.ask(.Undo, asker("undo"))?
+        assert later.unmodeled_page(["gcd"])?.available == 2
+        assert later.program.bookmark_at(at(0x1001f42)) is .Some(old) && old.value.text == "keep me" && old.value.group == "mine"
+        let _ = later.ask(.Redo, asker("redo"))?
+        assert later.unmodeled_page(["gcd"])?.available == 0
+    } }
+}
+
+test "unmodeled project pages advance over functions even when no bookmarks are available" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let all = export_starts(session, [], .Some(64), .None)?
+        assert all.len() > 5 && all.len() <= 64
+        let cursor: Option<str> = .None
+        let entries: Vec<gutted.model.Address> = []
+        for _ in 0..all.len() {
+            let page = session.unmodeled_page([], .Some(3), cursor)?
+            assert !page.functions.is_empty() && page.functions.len() <= 3
+            for row in page.functions { entries.push(row.at) }
+            cursor = page.more.clone()
+            if cursor.is_none() { break }
+            assert cursor == .Some(entries[entries.len() - 1].offset_text()) && page.functions.len() == 3
+        }
+        assert entries == all && cursor.is_none()
+        let no_op = session.ask(.MarkUnmodeled { functions: ["gcd"], apply: true }, asker("clean"))?
+        assert no_op.additions == Saved {} && no_op.answer == .Done("Bookmarked 0 unmodeled instructions.")
+        assert session.saved == Saved {}
+    } }
+}
+
+test "unmodeled previews with overlong or excessive new marks explain the apply limit" {
+    let site = gutted.decompile.UnmodeledSite { at: at(32), operations: [std.text.join(Vec.filled(4096, "x"), "")] }
+    let page = UnmodeledPage { marks: [.{ site: move site, occupied: false }], available: 1 }
+    assert page.apply_refusal() is .Some(why) && why.message.contains("4096")
+    assert !unmodeled_text(page).contains("--apply")
+    page.marks[0].occupied = true
+    page.available = 0
+    assert page.apply_refusal().is_none()
+    for i in 0u64..1001 {
+        page.marks.push(.{ site: .{ at: at(100 + i), missing_semantics: true }, occupied: false })
+        page.available += 1
+        if page.available == 1000 { assert page.apply_refusal().is_none() }
+    }
+    assert page.apply_refusal() is .Some(why) && why.message.contains("1000")
+    assert !unmodeled_text(page).contains("--apply")
+}
+
+test "unmodeled apply refuses bad pages and interrupted scans before any journal change" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = unmodeled_session()?
+        for request in [
+            Request.MarkUnmodeled { functions: ["gcd", "absent"], apply: true },
+            .MarkUnmodeled { functions: ["gcd"], limit: .Some(1), apply: true },
+            .MarkUnmodeled { functions: ["gcd"], after: .Some("digits"), apply: true },
+            .MarkUnmodeled { limit: .Some(0), apply: true },
+            .MarkUnmodeled { limit: .Some(65), apply: true },
+            .MarkUnmodeled { functions: Vec.filled(65, "gcd"), apply: true },
+        ] { assert (try session.ask(request, asker("bad"))).is_err() }
+        let cmd = Request.MarkUnmodeled { functions: ["gcd"], apply: true }
+        provide { Monitor.Stopping } {
+            assert (try session.ask(cmd, asker("cancelled"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        assert session.saved == Saved {} && session.program.bookmark_from(at(0)).is_none()
+        let proposed = session.ask(cmd, assistant("suggest"))?
+        assert proposed.additions.journal.is_empty() && !proposed.additions.suggestions.is_empty()
+        assert session.unmodeled_page(["gcd"])?.available == 0
+        let _ = session.ask(.Undo, assistant("undo"))?
+        assert session.unmodeled_page(["gcd"])?.available == 3
+    } }
+}
+
+test "unmodeled apply leaves successful functions unmarked if another selected lift fails" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = unmodeled_session()?
+        let offset = session.program.file_address(session.place("days_in_month")?) ?? fail NotFound {}
+        // PUSHA is unavailable in 64-bit mode.
+        session.program.file[offset.offset()] = 0x60
+        let names: Vec<str> = ["gcd", "days_in_month"]
+        let page = session.unmodeled_page(names)?
+        assert page.functions.len() == 2 && page.functions[1].failure.is_some() && page.available == 3
+        let cmd = Request.MarkUnmodeled { functions: move names, apply: true }
+        assert (try session.ask(cmd, asker("mixed"))).is_err()
+        assert session.saved == Saved {} && session.program.bookmark_from(at(0)).is_none()
+    } }
+}
