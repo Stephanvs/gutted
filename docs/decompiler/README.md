@@ -794,6 +794,26 @@ In `gcd`, block 4 takes inputs from blocks 1 and 3. Its branch at `0x1001f4e` te
 
 In JSON, `IrBlock.page` gives the predecessors, operations with their direct inputs and `live` flags, terminator, successors and warnings. In `days_in_month`, `terminator.Switch` at `0x1001d81` uses `v148` to select one of twelve cases. The default destination is block 19. The case list preserves every mapping, while `successors` lists each destination once. Inspection is limited to 10,000 items and 2 MiB per block.
 
+## Replay control flow structuring
+
+Use `ir-structure` to see how the decompiler groups blocks into the C function. Step zero shows the original graph for this pass. Each later step shows one placement decision, the region heads it absorbed and the remaining graph. A decision can change the shape of the C without reducing the number of blocks.
+
+```sh
+gut ir-structure gcd --step 0
+gut ir-structure gcd --step 1
+gut ir-structure gcd
+gut --json ir-structure days_in_month
+gut ir-structure gcd --work-limit 0
+```
+
+In the Linux x86-64 `control_flow-O0` sample, the first step of `gcd` tests block 1. The next step places the loop, folds block 3 into block 1 and leaves block 2 as the exit. In `days_in_month`, twelve case values share three targets. The switch records every case and the default, even when several edges lead to the same block.
+
+In `IrStructure.page`, `recorded` counts available steps. `steps` ends at the selected step. Each item in `regions` lists the original blocks and the distinct successor heads. The identifiers come from the IR used to prepare the C. Other stages can assign different block numbers. A jump records both the original edge target and the label used after empty blocks were skipped.
+
+Use `--limit N` to retain at most N decisions, up to 4,096. A truncated trace still shows the graph at its last recorded step. Use `--work-limit N` to cap the structurer's work. Zero asks for an explicit layout with jumps. The outcome distinguishes that fallback from a depth limit or a failed flow check. Inspection allows 10,000 blocks, 10,000 distinct edges, 10,000 case entries and 2 MiB of JSON.
+
+For a retained capture, set `SourceOptions.structuring.trace_steps` and call `report.view.structure_trace()`. Use `trace.members(i)` with a zero-based decision index and `report.view.structure_ir()` for the corresponding blocks.
+
 [`structure_ir_with_trace`](../../core/decompile/shape/structuring_trace.blood) records how the structurer placed branches, loops, switches and jumps. Read `tree.structuring_trace` alongside the returned IR to resolve the block and table numbers. If the layout fails its control-flow check or reaches the depth limit, the trace lists the explicit transfers used instead. `truncated` reports when the trace reaches its limit of up to 4,096 steps. The limit leaves the C unchanged.
 
 Set [`StructuringOptions.work_limit`](../../core/decompile/shape/structuring_work.blood) to bound the work spent nesting control flow and checking the resulting layout. The limit counts graph visits. A zero or exhausted budget selects explicit jumps and preserves the original edge assignments and effects.
@@ -835,6 +855,27 @@ These numbers use the x86-64 sample above. Operand slots start at zero. A phi re
 
 A fresh snapshot includes the project comments for that stage. Calling `set_comment` edits only the snapshot. Pass `.None` to remove its copy of a comment. Literals printed inside other operations have no row of their own. The writer adjusts the constant offsets for comments and keeps control characters and comment delimiters from changing the listing.
 
+## Trace recovered types across functions
+
+```sh
+gut ir-types gcd
+gut ir-types 0x1001f41 v5
+gut --json ir-types main
+gut ir-type-users external:0x6
+gut ir-type-users 0x1002400
+gut ir-type-users 0x10021d1 --limit 5
+```
+
+In the Linux x86-64 `control_flow-O0` sample, `v5` is the remainder at `0x1001f55`. Its class also contains the loop inputs. The unsigned operation contributes a signedness vote. Another class gets an integer type from width alone. Use the IDs shown by `ir-types` when selecting a class. A type class groups values that share evidence. Their final types can differ.
+
+In `main`, call `v16` at `0x10021d1` passes `v15` to `0x1002400`. The prototype at `external:0x6` supplies `char *` for parameter zero. Search any of those three addresses to find the call as a witness. `IrTypeUsers.page` identifies the role of the match. Follow the returned function and value with `ir-types` to read the whole class.
+
+Use `gut ir-type-users --record 'struct Readout'` in a project that declares that record. The search uses the stored declaration, so another struct with identical fields stays separate. Witnesses carry the stored name even when the C writer has escaped it.
+
+A page examines up to 25 functions by default. Change that with `--limit` from 1 to 128. Pass the returned `more` address to `--after` until `more` is null. A page may have no matches and still have a continuation. A function with warnings or a refusal stays visible even without matches. Check these diagnostics before concluding that a declaration has no users.
+
+Both type views are read-only. A reply is limited to 2 MiB and 10,000 values and observations or 10,000 matches. In Blood, use [`Session.ir_type_users`](../../core/requests/ir_type_users.blood) to search across functions.
+
 To see why a type was chosen, call [`Session.ir_types`](../../core/requests/ir_types.blood). The report keeps the exact IR used to prepare C, which can include a recognized string operation in place of a loop. Bind value numbers through `report.view.listing()` and use `typed_value` for the chosen type or `class_of` for the observations behind it. These can include an argument declaration, a call site and its prototype owner, memory accesses, a checked record field or a signedness vote. Two equally sized loads from different offsets can have different signedness. A declaration attached to a value at one offset does not automatically apply to its neighbor. A width-based default means the decompiler lacked stronger evidence. The report covers one function.
 
 ## Follow a value through the C
@@ -864,6 +905,10 @@ To format one switch, call [`select_switch`](../../core/decompile/source_switch.
 Set [`Style.named_pieces`](../../core/decompile/named_piece.blood) to display an unsigned extraction from a named integer as `GUTTED_BYTE_PIECE(x, 2, 2)`. The arguments after `x` give a byte offset and a byte count. This view requires a little-endian target, a constant byte boundary and a declared unsigned result or argument. Selecting the opening parenthesis follows the truncation in the IR.
 
 To annotate a unique local declaration, call [`select_local_comment`](../../core/decompile/source_local_comment.blood) on a linked name and pass the selection to `set_local_comment(selection, .Some(text))`. Comments stay in the current render and can contain up to 4,096 bytes. The writer escapes comment delimiters and line breaks. After an edit, select the name again and pass `.None` to remove the comment.
+
+For a selected scalar, [`local_location`](../../core/decompile/source_local_location.blood) reports its storage and whether the function takes its address. [`local_references`](../../core/decompile/source_local_references.blood) lists reads, writes, updates and address uses in source order. Each item identifies the name's byte range and its known instruction origins. A shared address can have several origins. Check `incomplete` for unclassified uses and `truncated` for a result limit.
+
+To save a reviewed suggestion in the project, enable `editable_locals` when calling `Session.source_render`. Pass the same report, selection and suggested spelling to [`Session.accept_quick_local_name`](../../core/requests/quick_name_session.blood). The session rechecks the current source, the name and possible collisions. A successful rename is one undoable edit.
 
 Use [`select_local`](../../core/decompile/source_local_comment.blood) or `select_quick_name` to choose a local by its name. Call `suggest_quick_name(mut lens, selected)` to preview a name inferred from the current declarations. Apply it with `set_quick_name(mut lens, selected, true)`. Select the new spelling and pass `false` to restore the previous one. Conflicting suggestions and names that shadow a linked global are unavailable.
 

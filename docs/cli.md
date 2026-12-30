@@ -278,6 +278,11 @@ The planned MCP server will read the same `Request` from a message. A graphical 
 | `--keep-unused-reads` | [Keep discarded data reads](decompiler/README.md#keep-memory-reads-visible) in decompiled C, IR inspection and C, HTML or IR exports. |
 | `--keep-unused-divisions` | [Keep discarded x86 divisions that could divide by zero](decompiler/README.md#keep-divisions-that-could-fault) in the same source and IR views. |
 | `ir FUNCTION [--stage STAGE]` | [Inspect a decompiler stage](decompiler/README.md#choose-an-ir-stage) and [trace constants to instructions](decompiler/README.md#trace-a-constant-to-an-instruction) |
+| `ir FUNCTION --detail --value-numbers` | Inspect widths, origins, inputs, users and shared values in the [IR listing](decompiler/README.md#choose-an-ir-stage). |
+| `ir-comment FUNCTION` | [Read or edit notes](decompiler/README.md#save-a-comment-on-an-ir-operation) on the operations of one IR stage. |
+| `ir-types FUNCTION [VALUE]` | [Inspect a recovered type](decompiler/README.md#trace-recovered-types-across-functions) and the evidence behind it. |
+| `ir-type-users PLACE`, `ir-type-users --record NAME` | Find functions that depend on a declaration, call, instruction or stored record. |
+| `ir-structure FUNCTION [--step N]` | [Replay the grouping of blocks](decompiler/README.md#replay-control-flow-structuring) into branches, switches and loops. |
 | `ir-uses FUNCTION VALUE` | [Follow a live value](decompiler/README.md#follow-an-ir-value) to its definition, ordered inputs and direct users |
 | `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Use the same `--stage` on all three commands. |
 | `discovery` | Review [accepted and rejected function entries](analysis/README.md#review-function-entry-decisions) from the leftover code pass |
