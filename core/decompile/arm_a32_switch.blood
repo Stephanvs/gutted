@@ -38,10 +38,12 @@ priv fn arm_a32_switch(
     if p.id != ARM32 || p.is_big_endian() || !arm_a32_address(entry) || limit < 7 || maximum < 2 ||
         lens.was_limited() { return .None }
     let start = gutted.model.Address.new(entry)
-    // Stripped ARM ELF unwind entries supply an inferred mode. Require
-    // positive entry evidence and check every decoded word against it.
-    if !lens.given_function_at(start) { return .None }
-    if !lens.mode_agrees(start, "TMode", 0, true) &&
+    // Unwind entries supply an inferred mode. If both are missing, require
+    // an independently recovered function and a matching A32 frame below.
+    let framed = !lens.given_function_at(start)
+    if framed {
+        if !lens.function_at(start) || !lens.modes_at(start).is_empty() { return .None }
+    } else if !lens.mode_agrees(start, "TMode", 0, true) &&
         !lens.modes_at(start).any({ m => m.variable == "TMode" && m.value == 0 && m.evidence == .Inferred }) { return .None }
     let mapped = lens.region_at(start)?
     let text = mapped.extent
@@ -53,6 +55,7 @@ priv fn arm_a32_switch(
     let pending: Vec<u64> = [entry]
     let words: Map<u64, u32> = Map.new()
     let branches: Map<u64, gutted.model.LinkKind> = Map.new()
+    let tails: Vec<(u64, u64)> = []
     let found: Option<A32Switch> = .None
     let instruction = gutted.processors.Instruction.new()
     let targets: Vec<gutted.pcode.Address> = []
@@ -91,7 +94,10 @@ priv fn arm_a32_switch(
                 if flow.kind == .Call {
                     if never_returns(mut lens, to) { continue }
                 } else if to == entry || !lens.given_function_at(destination) {
-                    if text.contains(destination) {
+                    if framed && text.contains(destination) && to < entry {
+                        if flow.kind != .Jump || word >> 24 != 0xea || to + 8 > entry { return .None }
+                        tails.push((at, to))
+                    } else if text.contains(destination) {
                         pending.push(to)
                     } else {
                         // An unconditional tail branch can leave .text for
@@ -115,8 +121,36 @@ priv fn arm_a32_switch(
     }
 
     let table = move found ?? return .None
+    if framed {
+        let lower = arm_a32_frame_mask(words.lookup(entry)?.to_u64(), words.lookup(entry + 4)?.to_u64())?
+        // A branch to an earlier function can end a path after POP.
+        // Check for bypasses after walking every case, including joins.
+        for (at, to) in tails {
+            if at < entry + 4 || branches.contains(at) || words.lookup(at - 4)?.to_u64() != (0xe8bd_4800 | lower) ||
+                !a32_framed_tail(p, mut lens, at, to) { return .None }
+        }
+        let restored = false
+        words.for_each { _, word =>
+            if word.to_u64() == (0xe8bd_4800 | lower) || word.to_u64() == (0xe8bd_8800 | lower) { restored = true }
+        }
+        if !restored { return .None }
+    }
     if !a32_switch_edges(mut lens, table, words, branches) || lens.was_limited() { return .None }
     .Some(move table)
+}
+
+priv fn a32_framed_tail(p: gutted.processors.Processor, mut lens: gutted.model.Lens, at: u64, to: u64) -> bool {
+    let destination = gutted.model.Address.new(to)
+    if !lens.function_at(destination) { return false }
+    for (_, kind) in lens.links_to(gutted.model.Address.new(at)) { if kind is .Call | .Jump { return false } }
+    let frame: [u8; 8] = [0; 8]
+    for i in [0u64, 4] {
+        let context = arm_a32_context(mut lens, p, to + i, false) ?? return false
+        let part: A32SwitchPart = if i == 0 { .Entry } else { .Code }
+        if context != p.default_context(to + i) ||
+            !a32_switch_bytes(mut lens, gutted.model.Address.new(to + i), part, mut frame[i..i + 4]) { return false }
+    }
+    arm_a32_frame_mask(arm_a32_word(frame).to_u64(), arm_a32_word(frame[4..]).to_u64()).is_some()
 }
 
 /// Read only original bytes. Even an equal replacement or relocation
@@ -131,8 +165,11 @@ priv fn a32_switch_bytes(
         if !lens.step() || lens.has_byte_patch(byte) || lens.given_thunk_at(byte).is_some() ||
             (part != .Entry || i != 0) && lens.given_function_at(byte) { return false }
         if part == .Data {
-            if !lens.modes_at(byte).is_empty() || !lens.decode_kind_agrees(byte, .Data) ||
-                lens.given_cover_at(byte) is .Some(cover) && !(cover.value is .Data { .. }) { return false }
+            if !lens.modes_at(byte).is_empty() || !lens.decode_kind_agrees(byte, .Data) { return false }
+            if lens.given_cover_at(byte) is .Some(cover) {
+                let .Data { of, .. } = cover.value else { return false }
+                if volatile_storage(mut lens, of) { return false }
+            }
             for (_, kind) in lens.links_to(byte) { if kind is .Call | .Jump | .Write { return false } }
             for (_, kind) in lens.links_from(byte) { if kind is .Call | .Jump { return false } }
         }
