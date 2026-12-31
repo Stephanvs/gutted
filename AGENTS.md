@@ -1,5 +1,10 @@
 # Working on Gutted
 
+## Development priorities
+
+- Prioritize x86 (32-bit), x64 (x86-64) and ARM (A32, Thumb and AArch64) for new instruction coverage, analysis and decompilation. Defer new work on other architectures and keep their existing regression tests running.
+- Prefer Blood for new implementation, tooling and tests when it can do the job. Reuse existing Python checks where appropriate.
+
 ## Verification during development
 
 - Use Hawaii as the primary host for builds and tests. Keep implementing related changes and writing tests together. Review the diff as you go. Skip routine rebuilds and full checks after individual edits, commits, or handoffs.

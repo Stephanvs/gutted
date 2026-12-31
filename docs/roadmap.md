@@ -45,7 +45,9 @@ Finish the smallest change that lets someone complete the next task. A wrong ans
 | 5 | Automate a repeatable review | Expose the tested requests through [scripting](scripting/README.md) and a local [MCP interface](assistants/README.md). Check that clients receive the same rows, links, warnings and continuation cursors as the CLI. |
 | 6 | Work in a live desktop project | Build the editable [interface](interface/README.md) around the shared request API. Open, navigate, edit, save and reopen the same project from either client. |
 
-Add processor and format support alongside these tasks when a sample exposes a gap. The [scoreboard](features.md) tracks all 19 areas, including work outside this sequence. A partial row still needs work even if one sample passes.
+Focus new processor work on **x86 (32-bit), x64 (x86-64) and ARM (A32, Thumb and AArch64)**. Use sample programs to expose gaps in instruction decoding, analysis and decompilation. Keep testing the other supported architectures and defer expanding them until later.
+
+The [scoreboard](features.md) tracks all 19 areas, including work outside this sequence. A partial row still needs work even if one sample passes.
 
 ### Prioritize by sample results
 
