@@ -1,0 +1,141 @@
+namespace gutted.tools.decompile
+
+priv fn i386_x87_call_branch_code(body: [u8]) -> Vec<u8> {
+    // Reuse the aligned caller frame (tag in EBX) and the leaf returning 1 + 2^-63 in ST0.
+    let sample = x87m_code(true)
+    let code = sample[..X87M_CALL - X87M_ENTRY].to_vec()
+    code.append_copy(body.to_vec())
+    code.append_copy([
+        0xDE, 0xE9                       // fsubp st(1),st(0)
+        0xDB, 0x3D, 0xFB, 0x5F, 0, 0    // fstp tbyte ptr [5FFB]
+        0x83, 0xC4, 8, 0x89, 0xD8, 0x5B, 0xC3 // add esp,8; mov eax,ebx; pop ebx; ret
+    ])
+    while code.len() < X87M_CALLEE - X87M_ENTRY { code.push(0x90) }
+    code.append_copy(sample[X87M_CALLEE - X87M_ENTRY..].to_vec())
+    move code
+}
+
+priv fn i386_x87_call_branch_machine(
+    p: gutted.processors.Processor, code: [u8], resume: u64, tag: u64, called: bool,
+) -> Vec<u8> fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, gutted.emulate.Options {})
+    let esp = p.register_named("ESP") ?? fail NotFound {}
+    let eax = p.register_named("EAX") ?? fail NotFound {}
+    let ebx = p.register_named("EBX") ?? fail NotFound {}
+    let control = p.register_named("FPUControlWord") ?? fail NotFound {}
+    for i in 0..8u64 { e.state.set(p.register_named("ST$i") ?? fail NotFound {}, 0)? }
+    e.state.set(control, 0x037F)?
+    e.state.set(p.register_named("FPUStatusWord") ?? fail NotFound {}, 0)?
+    e.state.set(p.register_named("FPUTagWord") ?? fail NotFound {}, 0xFFFF)?
+    e.state.set(esp, X87M_STACK)?
+    e.state.set(ebx, X87M_EBX)?
+    e.state.set(x87m_memory(p, X87M_STACK, 4), X87M_STOP)?
+    e.state.set(x87m_memory(p, X87M_STACK + 4, 4), tag)?
+    e.state.write(x87m_memory(p, X87M_ENTRY, 0), code)?
+    let guard = x87m_memory(p, X87M_DEST - 1, 18)
+    e.state.write(guard, x87m_guard(false))?
+    e.jump(p, X87M_ENTRY)
+    e.finish_at(X87M_STOP)
+    e.set_breakpoints([X87M_CALLEE, resume])
+    if called {
+        assert e.run(p, 40) == .Breakpoint(X87M_CALLEE)
+        assert e.state.get(esp) == .Some(X87M_STACK - 16)
+        assert e.state.get(x87m_memory(p, X87M_STACK - 16, 4)) == .Some(resume)
+        assert e.run(p, 40) == .Breakpoint(resume)
+        let st0 = p.register_named("ST0") ?? fail NotFound {}
+        assert e.state.read(st0) == .Some(X87M_SUM[..].to_vec())
+        assert e.state.get(eax) == .Some(X87M_EAX) && e.state.get(ebx) == .Some(tag)
+    }
+    assert e.run(p, 40) == .Finished
+    assert e.state.get(eax) == .Some(tag) && e.state.get(ebx) == .Some(X87M_EBX)
+    assert e.state.get(esp) == .Some(X87M_STACK + 4) && e.state.get(control) == .Some(0x037F)
+    e.state.read(guard) ?? fail NotFound {}
+}
+
+priv fn check_i386_x87_call_branch(
+    p: gutted.processors.Processor, d: gutted.decompile.Decompiler, code: Vec<u8>,
+    call_at: u64, size: u8, cases: [(u64, bool, u64)],
+) fails { NotFound, gutted.emulate.MemoryFull } {
+    let program = x87m_program(code.clone(), size)
+    let runs: Vec<(u64, bool, Vec<u8>)> = []
+    for (tag, called, sign_exponent) in cases {
+        let observed = i386_x87_call_branch_machine(p, code, call_at + 5, tag, called)?
+        let expected = x87m_guard(false)
+        let delta = i386_x87_call_word_bytes(.{ low: 0x8000_0000_0000_0000, high: sign_exponent })
+        for i in 0..delta.len() { expected[i + 1] = delta[i] }
+        assert observed == expected
+        runs.push((tag, called, move observed))
+    }
+    for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+        // Execute the local leaf separately to supply this stage's wide call answer.
+        let leaf = x87m_stage(d, program, X87M_CALLEE, stage)?
+        let memory = x87m_world()
+        let arguments = x87m_inputs(leaf, memory)
+        let .Returned(.Some(answer)) = leaf.run_wide(arguments, mut memory, 32) else { fail NotFound {} }
+        assert leaf.float_result == .Some(10) && answer == X87M_BITS
+
+        let f = x87m_stage(d, program, X87M_ENTRY, stage)?
+        let call = register_call_instruction(f, call_at) ?? fail NotFound {}
+        assert f.calls.len() == 1 && f.calls[0].target == .Some(X87M_CALLEE) && f.calls[0].x87_result == .Some(size)
+        assert f.width(call) == 16 && f.args(call).is_empty() && f.float_result.is_none()
+        let (live, _) = f.live_values(f.order())
+        assert live.any({ id => f.extended_float(id) == .Some(.FloatSub) &&
+            f.float_widths.lookup(f.values[id.index].number) == .Some(.{ inputs: [10, 10], output: 10 }) })
+        if stage == .Lift {
+            assert f.blocks.any({ block => block.end is .Branch { .. } })
+            assert f.blocks.any({ block => block.before.len() == 2 })
+        }
+        for (tag, called, observed) in runs {
+            let world = x87m_world()
+            for i in 0..code.len() { world.write(X87M_ENTRY + i, code[i]) }
+            world.store(X87M_STACK + 4, 4, tag)
+            world.set_wide_answer(X87M_CALLEE, answer)
+            let inputs = x87m_inputs(f, world, tag)
+            assert f.run_wide(inputs, mut world, 40) == .Returned(.Some(.{ low: tag }))
+            assert world.calls.is_empty()
+            if called {
+                assert world.wide_calls == [.{ target: X87M_CALLEE, arguments: [], answer }]
+            } else { assert world.wide_calls.is_empty() }
+            for i in 0..observed.len() { assert world.read(X87M_DEST - 1 + i) == observed[i] }
+        }
+    }
+}
+
+test "i386 x87 call branch preserves both stack positions through conditional FXCH" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let code = i386_x87_call_branch_code([
+            0xE8, 0x33, 0, 0, 0 // 1008 call 1040
+            0xD9, 0xE8          // 100D fld1
+            0x85, 0xDB          // 100F test ebx,ebx
+            0x74, 2             // 1011 je 1015
+            0xD9, 0xC9          // 1013 fxch st(1)
+        ])
+        check_i386_x87_call_branch(opened.processor, d, code, X87M_CALL, 8, [
+            (0, true, 0x3FC0),           // (1 + 2^-63) - 1
+            (0x8000_0000, true, 0xBFC0), // 1 - (1 + 2^-63)
+        ])?
+    }
+}
+
+test "i386 x87 call branch joins a conditional ST0 result with an extended load" {
+    provide { std.sys.Host } {
+        let opened = open_program("samples/bin/linux-x86/control_flow-O2", "")?
+        let d = gutted.decompile.Decompiler.for_convention(opened.processor, opened.convention)?
+        let code = i386_x87_call_branch_code([
+            0x85, 0xDB                     // 1008 test ebx,ebx
+            0x74, 7                        // 100A je 1013
+            0xE8, 0x2F, 0, 0, 0            // 100C call 1040
+            0xEB, 6                        // 1011 jmp 1019
+            0xDB, 0x2D, 0x5A, 0x10, 0, 0   // 1013 fld tbyte ptr [105A]
+            0xD9, 0xE8                     // 1019 fld1
+        ])
+        // The two predecessors differ in both halves of ST0 but round to the same binary64 value.
+        code.append_copy(i386_x87_call_word_bytes(.{ low: 0xFFFF_FFFF_FFFF_FFFF, high: 0x3FFE }))
+        check_i386_x87_call_branch(opened.processor, d, code, 0x100C, 10, [
+            (0, false, 0xBFBF),          // (1 - 2^-64) - 1
+            (0x1357_9BDF, true, 0x3FC0), // (1 + 2^-63) - 1
+        ])?
+    }
+}
