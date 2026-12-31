@@ -1,0 +1,169 @@
+namespace gutted.decompile
+
+/// Use the same scalar spelling for the declaration, parameters and field
+/// expressions. An opaque pointer approximation could change the signature.
+priv fn linux_arm64_result_scalar(sizes: gutted.types.Sizes, of: gutted.model.Type) -> Option<CType> {
+    if of is .Bool { return .Some(BOOL) }
+    let (typed, qualifiers) = mixed_record_field(sizes, of)?
+    if qualifiers.read_only || qualifiers.is_volatile { return .None }
+    .Some(typed)
+}
+
+/// The storage proof checked the natural AAPCS64 layout and every typedef.
+/// The C writer emits the underlying struct and links its tag and members.
+priv fn linux_arm64_result_record(
+    mut lens: gutted.model.Lens, tag: gutted.model.TypeId, sizes: gutted.types.Sizes,
+) -> Option<Record> {
+    let aliases = linux_arm64_c_field_aliases(mut lens, tag)?
+    let declared = lens.declaration_view(tag)?
+    let .Struct { size, fields } = declared.shape else { return .None }
+    let name = gutted.types.source_tag(declared.name, "struct")
+    if !linux_arm64_result_identifier(name) { return .None }
+    let record = Record { name: move name, size, fields: [], declaration: .Some(tag) }
+    let names: Set<str> = Set.new()
+    for field in fields {
+        if !linux_arm64_result_identifier(field.name) || !names.insert(field.name.clone()) { return .None }
+        let of = if field.of is .Named(id) { linux_arm64_result_scalar(sizes, aliases.get_view(id)?)? }
+            else { linux_arm64_result_scalar(sizes, field.of)? }
+        record.fields.push((field.offset, of))
+        record.names.insert(field.offset, field.name.clone())
+    }
+    .Some(move record)
+}
+
+priv fn linux_arm64_result_constructor(
+    mut tree: Tree, mut origins: gutted.ir.Function, writes: [LinuxArm64ResultFieldWrite], ret: u64,
+) -> Option<ExpressionId> {
+    let result = VariableId { index: tree.variables.len().to_u32() }
+    tree.variables.push(.{ name: "result", of: tree.result })
+    let declaration = tree.state(.Declare { variable: result, value: .None })
+    tree.body.push(declaration)
+    if writes.len() != tree.records[0].fields.len() { return .None }
+    for write in writes {
+        let parameter = tree.parameters[write.parameter]
+        let of = tree.variables[parameter.index].of
+        if of.size() != write.size || !tree.records[0].fields.contains((write.offset, of)) { return .None }
+        let origin = origins.one_origin(write.instruction)
+        let base = tree.express(.Variable(result), tree.result, origin)
+        let to = tree.express(.Field { base, offset: write.offset }, of, origin)
+        let value = tree.express(.Variable(parameter), of, origin)
+        let assignment = tree.state(.Assign { to, value })
+        tree.body.push(assignment)
+    }
+    .Some(tree.express(.Variable(result), tree.result, origins.one_origin(ret)))
+}
+
+priv fn linux_arm64_result_forward(
+    d: Decompiler, mut lens: gutted.model.Lens, mut tree: Tree, mut f: gutted.ir.Function, ret: u64,
+) -> Option<ExpressionId> {
+    let target = f.calls[0].target?
+    let site = f.calls[0].instruction
+    let origin = f.one_origin(site)
+    let name = symbol_of(mut lens, target)
+    if name.len() <= 256 { tree.call_source_names.insert(target, name.clone()) }
+    if d.argument_names {
+        let entry = gutted.model.Address.new(target)
+        let (callee, _) = lens.prototype_declaration_at(entry)?
+        for i in 0..callee.parameters.len() {
+            let label = callee.parameters[i].name
+            if label.len() <= LONGEST_ARGUMENT_NAME && !label.trim().is_empty() {
+                tree.argument_names.insert((target, i), (entry, label.clone()))
+            }
+        }
+    }
+    let arguments: Vec<ExpressionId> = []
+    for i in 0..tree.parameters.len() {
+        let id = tree.parameters[i]
+        let argument = tree.express(.Variable(id), tree.variables[id.index].of, origin)
+        arguments.push(argument)
+    }
+    let returned = f.one_origin(ret)
+    let result = f.join_origins(origin, returned)
+    .Some(tree.express(.Call { name: identifier(name), at: .Some(target), arguments: move arguments }, tree.result, result))
+}
+
+/// Scalar binding refused a by-value result. Only replace that diagnostic
+/// after proving a complete constructor or an unchanged pair call.
+priv fn linux_arm64_record_source(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, layout: Option<gutted.types.Target>,
+    interrupted: () -> bool, mut troubles: Vec<Trouble>,
+) -> Option<(Tree, gutted.ir.Function)> {
+    if d.assume_indirect_target.is_some() || d.force_call_type.is_some() || d.integer_variadic_count.is_some() ||
+        interrupted() { return .None }
+    let target = source_field_target(d.convention, false, layout)
+    if target.rules != .SystemV || target.big_endian || target.pointer != 8 || target.pointer_alignment != 8 ||
+        target.integer != 4 || target.long != 8 || target.single != 4 || target.double != 8 ||
+        target.alignments[1] != 1 || target.alignments[2] != 2 || target.alignments[4] != 4 || target.alignments[8] != 8 {
+        return .None
+    }
+    let storage = d.linux_arm64_c_result_storage(mut lens, address)?
+    let (declaration, maximum) = match storage {
+        .Registers { declaration, pieces, .. } if pieces.len() >= 2 => (declaration, 17u64),
+        .Indirect { declaration, .. } => (declaration, 33u64),
+        _ => return .None,
+    }
+    let inputs = linux_arm64_result_inputs(d, mut lens, address)?
+    let bounds = lift_bounds(d)
+    let listing = list_code_until(interrupted, mut lens, d.processor, address, Map.new(), Map.new(), .Discover(maximum),
+        false, false, .None, .None, .None, bounds)
+    if interrupted() { return .None }
+    if listing.exceeded_limit {
+        troubles = move listing.troubles
+        return .None
+    }
+    if listing.mode_refused || !listing.troubles.is_empty() || listing.instructions.len() < 2 { return .None }
+    let sizes = gutted.types.Sizes { target }
+    let record = linux_arm64_result_record(mut lens, declaration, sizes)?
+    let entry = gutted.model.Address.new(address)
+    let tree = Tree {
+        name: name_of(mut lens, address), convention: d.convention.name.clone(),
+        result: .{ base: .Record(0) }, records: [move record],
+    }
+    if inputs.explicit_convention { tree.convention_owner = .Some(entry) }
+    for i in 0..inputs.parameters.len() {
+        let parameter = inputs.parameters[i]
+        let of = linux_arm64_result_scalar(sizes, parameter.of)?
+        let (.Register(offset), width) = inputs.arguments[i] else { return .None }
+        if of.size() != width { return .None }
+        let index = i.to_u32()
+        let name = if parameter.name.is_empty() { "" } else { identifier(parameter.name) }
+        tree.parameters.push(.{ index })
+        tree.variables.push(.{ name: move name, of, about: .Some(.Prototype(entry)) })
+        if d.style.variable_locations && location_register(d.processor, d.convention, offset, width.to_u32()) is .Some(location) {
+            tree.locations.insert(index, move location)
+        }
+    }
+    let (value, origins) = if listing.code.ops.any({ op => op.opcode == .Call }) {
+        // The wrapper hides a load of the saved link register. Constructors have no loads.
+        if d.keep_unused_reads || !(storage is .Registers { .. }) { return .None }
+        let caller = linux_arm64_result_caller(d, mut lens, address)?
+        let proof = linux_arm64_result_call_from_listing(d, mut lens, address, move caller, move listing,
+            interrupted, bounds, mut troubles)?
+        let .Forwarded { instruction } = proof.expression else { return .None }
+        if proof.record != declaration { return .None }
+        let f = move proof.f
+        let call = linux_arm64_result_forward(d, mut lens, mut tree, mut f, instruction)?
+        (call, move f)
+    } else {
+        let writes = if storage is .Registers { pieces, .. } {
+            linux_arm64_register_result_writes(d, mut lens, address, declaration, pieces, inputs, listing, interrupted)?
+        } else {
+            // The X8 proof rechecks the bounded body, including every store
+            // and the final RET. Never expose the hidden buffer as a parameter.
+            if interrupted() { return .None }
+            let proof = d.linux_arm64_indirect_result_writes(mut lens, address)?
+            if interrupted() || proof.declaration != declaration { return .None }
+            move proof.writes
+        }
+        let f = gutted.ir.Function.new(address)
+        f.instructions = [ins.address for ins in listing.instructions]
+        let ret = f.instructions[f.instructions.len() - 1]
+        let result = linux_arm64_result_constructor(mut tree, mut f, writes, ret)?
+        (result, move f)
+    }
+    let last = tree.state(.Return(.Some(value)))
+    tree.body.push(last)
+    number_names(mut tree, address, [])
+    if lens.was_limited() || interrupted() { return .None }
+    .Some((move tree, move origins))
+}
