@@ -46,18 +46,22 @@ Gutted groups matches after restricting both sets of entries. A pair can be uniq
 
 ### Track function matches across builds
 
-Use the two Linux projects above. The destination project keeps the review, and `control_flow-O0` supplies the source functions. Tracking runs support `bytes` and `mnemonics`. Use `pair` to record a signature match after review. The example compares `gcd` with the optimized function at `0x1001ad0`, records the pair and accepts it after reviewing the diff.
+Use the two Linux projects above. The destination project keeps the review, and `control_flow-O0` supplies the source functions. Run any combination of `bytes`, `mnemonics` and `signatures`. The example lists the candidates for the old `snprintf` stub, then compares `gcd` with the optimized function at `0x1001ad0` and accepts that pair after review.
 
 ```sh
 gut --project control_flow-O2 track control_flow-O0 --run bytes
 gut --project control_flow-O2 track control_flow-O0 --run mnemonics
+gut --project control_flow-O2 track control_flow-O0 --run signatures
+gut --project control_flow-O2 track control_flow-O0 --source-at 0x10023e0
 gut --project control_flow-O2 diff control_flow-O0 gcd 0x1001ad0
 gut --project control_flow-O2 pair control_flow-O0 gcd 0x1001ad0 --tag reviewed
 gut --project control_flow-O2 pair control_flow-O0 gcd 0x1001ad0 --decision accept
 gut --project control_flow-O2 track control_flow-O0 --source-at gcd --state accepted --tag reviewed
 ```
 
-Both `pair` and the address filters take local function names or entry addresses from the project on their side. Omit `--decision` to create an open manual pair or edit an existing pair's tag. A comparison run adds all candidate pairings from ambiguous groups, including the jump stubs in the mnemonic comparison above. Each row shows its recorded evidence, which can include `manual`, `bytes` and `mnemonics`. Runs add evidence to existing pairs, preserve review decisions and tags, and skip functions already in accepted pairs on their respective sides.
+The `signatures` run uses the same [matching rules](../signatures/README.md#recognize-functions-in-another-build) as `compare --by signatures`. For `0x10023e0`, look for `signatures` beside the destination `snprintf` stub at `0x1002060`. The byte match at `0x1002040` leads to `puts`. In JSON, a row in `Tracking.page.rows` has `"signatures":true` only when a signature run matched the pair. Other rows omit the field.
+
+Both `pair` and the address filters take local function names or entry addresses from the project on their side. Omit `--decision` to create an open manual pair or edit an existing pair's tag. A comparison run adds every pairing from ambiguous groups, including the jump stubs in the mnemonic comparison above. Runs add evidence to existing pairs, preserve review decisions and tags, and skip functions already in accepted pairs on their respective sides. Repeating a run that adds no evidence leaves the journal unchanged.
 
 Use `--decision accept` to reserve both functions for a pair. If either function already has an accepted match on that side, use `--decision replace` to reopen conflicting accepted pairs and accept this one. Open alternatives that share either endpoint then appear as `blocked`, even when filters hide the accepted pair. Rejected alternatives keep their `rejected` state. On an existing pair, use `--decision open` to reopen it, `reject` to reject it, or `remove` to delete it. Use `--tag LABEL` to set a tag of 1–64 UTF-8 bytes after trimming or `--untag` to clear it.
 
