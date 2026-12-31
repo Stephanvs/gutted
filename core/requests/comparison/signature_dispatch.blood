@@ -1,0 +1,119 @@
+namespace gutted
+
+priv struct SignatureDispatch {
+    at: gutted.model.Address
+    call: bool
+    edges: Vec<u64>
+}
+
+/// A near indirect CALL through a scaled index may return to this body,
+/// so it has no switch edges. Let the IR establish its base and bound.
+priv fn indexed_x86_call(id: str, bytes: [u8]) -> bool {
+    if !id.starts_with("x86:LE:") || bytes.len() < 3 { return false }
+    let rex = id.starts_with("x86:LE:64:") && bytes[0] & 0xf0 == 0x40
+    let i: u64 = if rex { 1 } else { 0 }
+    if bytes.len() < i + 3 || bytes[i] != 0xff || bytes[i + 1] & 0x3f != 0x14 || bytes[i + 1] >= 0xc0 { return false }
+    let sib = bytes[i + 2]
+    sib >> 6 >= 2 && (sib & 0x38 != 0x20 || rex && bytes[0] & 2 != 0)
+}
+
+priv fn record_dispatch(
+    session: Session, id: str, at: gutted.model.Address, call: bool, bytes: [u8],
+    mut decoder: BodyDecoder, mut work: ComparisonWork,
+) -> bool needs { gutted.model.Monitor } fails { Refusal } {
+    if at.space != gutted.model.Space.main() ||
+        !(id.starts_with("x86:LE:") || id.starts_with("AARCH64:LE:") || id == "ARM:LE:32:v8") ||
+        call && !indexed_x86_call(id, bytes) { return true }
+    let lens = gutted.model.Lens.new(session.program, work.steps)
+    let links = lens.links_from(at)
+    if lens.is_exhausted() { fail comparison_limit() }
+    work.steps -= lens.spent()
+    let edges: Vec<u64> = []
+    let conflicting = false
+    for (link, kind) in links {
+        if !(kind is .Call | .Jump) { continue }
+        if link.to.space != at.space || call != (kind == .Call) { conflicting = true; continue }
+        spend_comparison(mut work, 8)?
+        edges.push(link.to.offset())
+    }
+    edges.sort()
+    edges.dedup()
+    if !call && edges.len() < 2 { return true }
+    if conflicting { return false }
+    spend_comparison(mut work, std.mem.size_of<SignatureDispatch>())?
+    decoder.dispatches.push(.{ at, call, edges: move edges })
+    true
+}
+
+priv fn a32_dispatch(
+    session: Session, mut lens: gutted.model.Lens, entry: gutted.model.Address, at: gutted.model.Address,
+) -> Option<gutted.decompile.DispatchTable> {
+    let .Some(p) = session.knowledge.processor else { return .None }
+    let targets = if entry.plus(44) == .Some(at) &&
+        gutted.analysis.arm_callback_targets(session.knowledge, mut lens, entry) is .Some(callbacks) && callbacks.jump == at {
+        [to.offset() for to in callbacks.targets]
+    } else {
+        gutted.decompile.arm_a32_switch_targets(p, mut lens, entry.offset(), at.offset())?
+    }
+    .Some(.{ call: false, selectors: [i for i in 0..targets.len()], targets: move targets })
+}
+
+priv fn signature_tables(
+    session: Session, entry: gutted.model.Address, sites: [SignatureDispatch],
+    mut lens: gutted.model.Lens, mut cached: Option<gutted.decompile.JumpResolver>,
+) -> Map<u64, gutted.decompile.DispatchTable> {
+    let .Some(p) = session.knowledge.processor else { return Map.new() }
+    if p.id == "ARM:LE:32:v8" {
+        if sites.len() != 1 { return Map.new() }
+        let table = a32_dispatch(session, mut lens, entry, sites[0].at) ?? return Map.new()
+        let tables: Map<u64, gutted.decompile.DispatchTable> = Map.new()
+        tables.insert(sites[0].at.offset(), move table)
+        return move tables
+    }
+    let .Some(abi) = session.knowledge.convention else { return Map.new() }
+    if cached.is_none() { cached = (try gutted.decompile.JumpResolver.new(p, abi)).ok() }
+    let .Some(resolver) = cached else { return Map.new() }
+    resolver.ordered_dispatches(p, mut lens, entry.offset(), 4096)
+}
+
+/// Signatures retain the relation between selector and destination, not
+/// just the set of addresses reached. Relative offsets survive rebasing.
+/// A callback outside the dispatcher contributes its ordinary one-hop
+/// callee evidence as well, even when it lies outside the requested range.
+priv fn signature_dispatches(
+    session: Session, entry: gutted.model.Address, parts: [gutted.model.Extent],
+    mut decoder: BodyDecoder, mut work: ComparisonWork,
+) -> bool needs { gutted.model.Monitor } fails { Refusal } {
+    let lens = gutted.model.Lens.new(session.program, work.steps)
+    let tables = signature_tables(session, entry, decoder.dispatches, mut lens, mut work.resolver)
+    if lens.is_exhausted() { fail comparison_limit() }
+    work.steps -= lens.spent()
+    for site in std.mem.replace(mut decoder.dispatches, []) {
+        let table = tables.remove(site.at.offset()) ?? return false
+        if table.call != site.call || table.targets.len() != table.selectors.len() { return false }
+        spend_comparison(mut work, 14 + 24 * table.targets.len())?
+        if !site.edges.is_empty() {
+            let edges = table.targets.clone()
+            edges.sort()
+            edges.dedup()
+            if edges != site.edges { return false }
+        }
+        decoder.tokens.push_byte('D')
+        decoder.tokens.push_byte(if site.call { 'C' } else { 'J' })
+        decoder.tokens.push_u64_le(site.at.offset().wrapping_sub(entry.offset()))
+        decoder.tokens.push_u32_le(table.targets.len().to_u32())
+        for i in 0..table.targets.len() {
+            let to = entry.space.at(table.targets[i])
+            decoder.tokens.push_u64_le(table.selectors[i])
+            decoder.tokens.push_u64_le(to.offset().wrapping_sub(entry.offset()))
+            let part = parts.partition_point { span => span.last() < to }
+            if part < parts.len() && parts[part].contains(to) { continue }
+            if session.program.function_at(to).is_none() { return false }
+            if decoder.collect_calls {
+                spend_comparison(mut work, std.mem.size_of<gutted.model.Address>())?
+                decoder.callees.push(to)
+            }
+        }
+    }
+    true
+}
