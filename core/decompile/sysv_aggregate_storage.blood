@@ -1,0 +1,147 @@
+namespace gutted.decompile
+
+/// Each set bit marks one byte in the INTEGER class. Keep byte positions
+/// until the outermost object is laid out. A nested struct can start halfway
+/// through an eightbyte, changing which floats share an integer register.
+@derive(Copy)
+priv struct SysvObject {
+    size: u64
+    alignment: u64
+    integer_bytes: u16
+}
+
+// Leave room for all 64 parameters, rounding and the return address.
+priv const MAX_SYSV_OBJECT: u64 = 0x00ff_ffff_ffff_ffff
+
+priv fn sysv_scalar_object(size: u8, floating: bool = false) -> SysvObject {
+    let mask = if floating { 0u16 } else { ((1u32 << size.to_u32()) - 1).to_u16() }
+    .{ size: size.to_u64(), alignment: size.to_u64(), integer_bytes: mask }
+}
+
+priv fn sysv_record_object(
+    program: gutted.model.Program, target: gutted.types.Target, tag: gutted.model.TypeId,
+    size: u64, fields: [gutted.model.Field], union: bool, mut budget: u64, depth: u64,
+) -> Option<SysvObject> {
+    if fields.is_empty() || fields.len() > 64 || size == 0 || size > MAX_SYSV_OBJECT { return .None }
+    if fields.any({ field => field.bits.is_some() }) {
+        if union || size != 4 { return .None }
+        let _ = sysv_integer_record(mut gutted.model.Lens.new(program), tag, target)?
+        return .Some(sysv_scalar_object(4))
+    }
+    let alignment = 1u64
+    let end = 0u64
+    let integers = 0u16
+    for field in fields {
+        let part = sysv_object(program, target, field.of, mut budget, depth, true)?
+        let align = part.alignment
+        let offset = if union { 0u64 } else { (end + align - 1) / align * align }
+        if field.offset != offset || offset > size || part.size > size - offset { return .None }
+        alignment = std.num.max(alignment, align)
+        end = std.num.max(end, offset + part.size)
+        if size <= 16 { integers |= part.integer_bytes << offset.to_u16() }
+    }
+    if (end + alignment - 1) / alignment * alignment != size { return .None }
+    .Some(.{ size, alignment, integer_bytes: integers })
+}
+
+/// Only classify natural C layouts whose scalar leaves we know. Pointers
+/// stop the traversal. Direct cycles and repeated by-value nesting are bounded.
+priv fn sysv_object(
+    program: gutted.model.Program, target: gutted.types.Target, of: gutted.model.Type,
+    mut budget: u64, depth: u64 = 0, field: bool = false,
+) -> Option<SysvObject> {
+    if depth >= MOST_TYPE_PARTS || budget == 0 { return .None }
+    budget -= 1
+    match of {
+        .Bool => .Some(sysv_scalar_object(1)),
+        .Character(width) if width is 1 | 2 | 4 => .Some(sysv_scalar_object(width)),
+        .Integer { size, .. } if size is 1 | 2 | 4 | 8 | 16 => .Some(sysv_scalar_object(size)),
+        .Pointer(_) => .Some(sysv_scalar_object(8)),
+        .Float(width) if width is 4 | 8 => .Some(sysv_scalar_object(width, true)),
+        .Const(inner) | .Volatile(inner) => sysv_object(program, target, inner, mut budget, depth + 1, field),
+        .Array { of: element, count } if field && count > 0 => {
+            let item = sysv_object(program, target, element, mut budget, depth + 1, true)?
+            if count > MAX_SYSV_OBJECT / item.size { return .None }
+            let size = count * item.size
+            let integers = 0u16
+            if size <= 16 {
+                for i in 0..count { integers |= item.integer_bytes << (i * item.size).to_u16() }
+            }
+            .Some(.{ size, alignment: item.alignment, integer_bytes: integers })
+        },
+        .Named(tag) => {
+            let declared = program.declaration(tag)?
+            if !authoritative_declaration(program.layer(declared.by).strength) || declared.value.name == "__bf16" { return .None }
+            match declared.value.shape {
+                .Alias(inner) => sysv_object(program, target, inner, mut budget, depth + 1, field),
+                .Enum { size, .. } if size is 1 | 2 | 4 | 8 => .Some(sysv_scalar_object(size)),
+                .Struct { size, fields } => sysv_record_object(program, target, tag, size, fields, false, mut budget, depth + 1),
+                .Union { size, fields } => sysv_record_object(program, target, tag, size, fields, true, mut budget, depth + 1),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct SysvInputs { integers: u64, floats: u64 = 0, stack: u64 }
+
+/// The scalar leaves above cannot form SSEUP or X87 classes. INTEGER wins
+/// within each eightbyte. Commit both banks only when the whole value fits.
+priv fn SysvInputs.place(
+    mut slots: SysvInputs, abi: Convention, value: SysvObject,
+) -> (gutted.ir.Input, Option<UpperHalf>) {
+    if value.size <= 16 {
+        let integers = slots.integers
+        let floats = slots.floats
+        let registers: [u64; 2] = [0; 2]
+        let count = (value.size + 7) / 8
+        let assigned = 0u64
+        for i in 0..count {
+            if value.integer_bytes & (0xffu16 << (i * 8).to_u16()) != 0 {
+                if integers == abi.arguments.len() { break }
+                registers[i] = abi.arguments[integers]
+                integers += 1
+            } else {
+                if floats == abi.float_arguments.len() { break }
+                registers[i] = abi.float_arguments[floats]
+                floats += 1
+            }
+            assigned += 1
+        }
+        if assigned == count {
+            slots.integers = integers
+            slots.floats = floats
+            return (.Register(registers[0]), if count == 2 { .Some(.Register(registers[1])) } else { .None })
+        }
+    }
+    // RSP + 8 is aligned at entry. A pair of ordinary words has eight-byte
+    // alignment, even when it takes the same space as a 16-byte integer.
+    let align = std.num.max(8u64, value.alignment)
+    let offset = abi.stack_arguments + (slots.stack - abi.stack_arguments + align - 1) / align * align
+    slots.stack = offset + (value.size + 7) / 8 * 8
+    (.Stack(offset.to_i64()), .None)
+}
+
+priv fn sysv_aggregate_locations(
+    program: gutted.model.Program, abi: Convention, target: gutted.types.Target, known: gutted.model.Prototype,
+) -> Result<Vec<(gutted.ir.Input, Option<UpperHalf>)>, AggregateStorageError> {
+    if target.pointer_alignment != 8 || target.single != 4 || target.double != 8 ||
+        target.long != 8 || target.long_long != 8 { return .Err(.UnsupportedAbi) }
+    for width in [1u8, 2, 4, 8, 16] {
+        if target.alignments[width] != width { return .Err(.UnsupportedAbi) }
+    }
+    let budget = 4096u64
+    let indirect = if known.result is .Void { false } else {
+        let result = sysv_object(program, target, known.result, mut budget) ?? return .Err(.UnknownResult)
+        result.size > 16
+    }
+    let slots = SysvInputs { integers: if indirect { 1 } else { 0 }, stack: abi.stack_arguments }
+    let locations: Vec<(gutted.ir.Input, Option<UpperHalf>)> = []
+    for parameter in known.parameters {
+        let object = sysv_object(program, target, parameter.of, mut budget) ?? return .Err(.UnsupportedParameters)
+        locations.push(slots.place(abi, object))
+    }
+    .Ok(move locations)
+}
