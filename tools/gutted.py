@@ -893,8 +893,7 @@ class Gutted(CliClient):
             'place\n'
             '    Source function entry or, for comments and bookmarks, an instruction address\n'
             'by\n'
-            '    Match exact bytes or use signatures at function entries\n'
-            "    CLI default is 'bytes'.\n"
+            '    Match exact bytes (default) or use signatures at function entries\n'
             'apply\n'
             '    Apply the change shown by this review token'
         )
