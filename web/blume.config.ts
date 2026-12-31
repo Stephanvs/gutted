@@ -89,6 +89,8 @@ export default defineConfig({
             label: "Decompilation",
             items: [
               "/docs/decompiler",
+              "/docs/decompiler/proposals",
+              "/docs/decompiler/suggest-prototypes",
               "/docs/design/decompiler",
               "/docs/decompiler/targets",
             ],
