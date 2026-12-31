@@ -489,7 +489,7 @@ class Gutted(CliClient):
             'source\n'
             '    Source project to compare with the current destination project\n'
             'by\n'
-            '    Match exact instruction bytes or mnemonic sequences\n'
+            '    Match exact bytes, relocation-aware signatures or mnemonic sequences\n'
             "    CLI default is 'bytes'.\n"
             'source_from\n'
             '    First source function entry to include (name or address)\n'
@@ -4244,7 +4244,7 @@ class Gutted(CliClient):
                 ('source', 'str', source),
             ),
             options=(
-                ('run', 'Option<MatchBy>', run),
+                ('run', 'Option<TrackingMethod>', run),
                 ('source_at', 'Option<str>', source_at),
                 ('destination_at', 'Option<str>', destination_at),
                 ('state', 'Option<PairState>', state),
