@@ -1,0 +1,115 @@
+namespace gutted.analysis
+
+/// Possible tail calls in unsigned index order. Each address starts a
+/// complete A32 leaf of leaf_size bytes, including its frame and return.
+pub struct ArmCallbackTargets {
+    pub jump: gutted.model.Address
+    pub targets: Vec<gutted.model.Address>
+    pub leaf_size: u64
+}
+
+/// Prove the whole dispatch from the image. A function, body or edge
+/// inferred by a walk of this same code must never supply the proof.
+pub fn arm_callback_targets(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, entry: gutted.model.Address,
+) -> Option<ArmCallbackTargets> {
+    if lens.was_limited() || arm_elf_pointer_size(knowledge) != .Some(4) ||
+        entry.space != gutted.model.Space.main() || entry.offset() % 4 != 0 ||
+        !in_a32(knowledge, knowledge.default_context(entry)) { return .None }
+    let dispatch: [u8; 52] = [0; 52]
+    if lens.read(entry, mut dispatch) != dispatch.len() { return .None }
+    let (table, count) = arm_callback_table(entry, dispatch)?
+    let used: Vec<gutted.model.Extent> = []
+    let slots: Vec<u8> = Vec.filled(count * 4, 0)
+    if !arm_callback_span(mut lens, entry, dispatch.len(), 48, mut used) ||
+        !arm_callback_span(mut lens, table, slots.len(), 0, mut used) ||
+        lens.read(table, mut slots) != slots.len() { return .None }
+
+    // Exclude the next 256 bytes as possible local cases, as in discovery.
+    // Check both ends in case a leaf starts before the dispatcher.
+    let local = gutted.model.Extent.new(entry, dispatch.len() + 256)?
+    let targets: Vec<gutted.model.Address> = []
+    let leaf: [u8; 16] = [0; 16]
+    for i in 0..count {
+        let target = entry.space.at(word_at(slots[4 * i..4 * i + 4], false))
+        if local.contains(target) || local.contains(target.plus(leaf.len() - 1)?) ||
+            !arm_callback_span(mut lens, target, leaf.len(), leaf.len(), mut used) ||
+            lens.read(target, mut leaf) != leaf.len() || !arm_callback_leaf(leaf) { return .None }
+        targets.push(target)
+    }
+    if lens.was_limited() { return .None }
+    .Some(ArmCallbackTargets { jump: entry.plus(44)?, targets: move targets, leaf_size: leaf.len() })
+}
+
+/// PUSH {r11,lr} and MOV r11,sp save exactly the pair restored on both paths.
+priv fn arm_callback_frame(bytes: [u8]) -> bool {
+    word_at(bytes[..4], false) == 0xe92d_4800 && word_at(bytes[4..8], false) == 0xe1a0_b00d
+}
+
+priv fn arm_callback_table(entry: gutted.model.Address, bytes: [u8]) -> Option<(gutted.model.Address, u64)> {
+    // CMP r0,#last with an unrotated immediate. MOVHI r0,#0 leaves the
+    // flags intact for POPHI {r11,pc}, so only r0 <= last reaches the LDR.
+    let cmp = word_at(bytes[8..12], false)
+    let count = (cmp & 0xff) + 1
+    if !arm_callback_frame(bytes) || cmp & 0xffff_ff00 != 0xe350_0000 || count < 2 || count > 16 ||
+        word_at(bytes[12..16], false) != 0x83a0_0000 || word_at(bytes[16..20], false) != 0x88bd_8800 { return .None }
+
+    // LDR r3,[pc,#20] reads the word immediately after BX (20 + 8 + 20).
+    // ADD r3,pc,r3 uses its own PC. LDR r3,[r3,r0,LSL #2] precedes both
+    // argument moves. POP {r11,lr} leaves that r3 intact for BX r3.
+    if word_at(bytes[20..24], false) != 0xe59f_3014 || word_at(bytes[24..28], false) != 0xe08f_3003 ||
+        word_at(bytes[28..32], false) != 0xe793_3100 || word_at(bytes[32..36], false) != 0xe1a0_0001 ||
+        word_at(bytes[36..40], false) != 0xe1a0_1002 || word_at(bytes[40..44], false) != 0xe8bd_4800 ||
+        word_at(bytes[44..48], false) != 0xe12f_ff13 { return .None }
+    let pc = entry.plus(24 + 8)?
+    let delta = word_at(bytes[48..52], false)
+    if delta < 0x8000_0000 { return .Some((pc.plus(delta)?, count)) }
+    let distance = 0x1_0000_0000 - delta
+    if distance > pc.offset() { return .None }
+    .Some((pc.space.at(pc.offset() - distance), count))
+}
+
+/// Unconditional ADD, SUB or MUL of r0 and r1 into r0, in either order,
+/// then POP {r11,pc}. No branch back into the dispatcher is possible.
+priv fn arm_callback_leaf(bytes: [u8]) -> bool {
+    if !arm_callback_frame(bytes) || word_at(bytes[12..16], false) != 0xe8bd_8800 { return false }
+    word_at(bytes[8..12], false) is 0xe080_0001 | 0xe081_0000 | 0xe040_0001 | 0xe041_0000 | 0xe000_0091 | 0xe000_0190
+}
+
+/// Only the instruction prefix is code. The literal shares its executable
+/// mapping, while the guarded slots can be followed by unrelated data.
+/// Require disjoint file ranges even for distinct virtual addresses.
+priv fn arm_callback_span(
+    mut lens: gutted.model.Lens, at: gutted.model.Address, size: u64, code_size: u64, mut used: Vec<gutted.model.Extent>,
+) -> bool {
+    let span = gutted.model.Extent.new(at, size) ?? return false
+    if at.offset() < LOWEST_ADDRESS || at.offset() % 4 != 0 || span.last().offset() > 0xffff_ffff { return false }
+    let mapped = lens.region_at(at) ?? return false
+    let access = mapped.value.access
+    if mapped.strength != .Loaded || !access.read || access.write || access.execute != (code_size != 0) ||
+        mapped.value.hex_pairs || mapped.value.file_size > mapped.value.size ||
+        gutted.model.Extent.new(mapped.extent.start, mapped.value.size) != .Some(mapped.extent) ||
+        !mapped.extent.contains(span.last()) || !lens.fixups_in(span).is_empty() { return false }
+    if code_size != 0 {
+        if leftover_exclusion(mapped.value).is_some() { return false }
+    } else if !is_program_data(mapped.value) || mapped.extent.start != at { return false }
+    let file = lens.file_address(at) ?? return false
+    let backing = gutted.model.Extent.new(file, size) ?? return false
+    if lens.file_address(span.last()) != .Some(backing.last()) ||
+        used.any({ other => other.contains(file) || backing.contains(other.start) }) { return false }
+    for i in 0..size {
+        let byte = at.plus(i) ?? return false
+        if !lens.step() || lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() ||
+            (i != 0 || code_size == 0) && lens.given_function_at(byte) { return false }
+        if !lens.given_mode_agrees(byte, "TMode", 0) { return false }
+        if i < code_size {
+            if !lens.decode_kind_agrees(byte, .A32) { return false }
+        } else {
+            // Neither instruction mode may be specified on data. With no
+            // mode claim, both values agree with the available evidence.
+            if !lens.given_mode_agrees(byte, "TMode", 1) || !lens.decode_kind_agrees(byte, .Data) { return false }
+        }
+    }
+    used.push(backing)
+    !lens.was_limited()
+}
