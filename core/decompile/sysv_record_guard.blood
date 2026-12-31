@@ -1,0 +1,225 @@
+namespace gutted.decompile
+
+/// A framed two-field update can copy its completed dword through up to
+/// four private temporaries before the canary check.
+priv const MOST_SYSV_GUARD_INSTRUCTIONS: u64 = 25 + 2 * 4
+priv const SYSV_CANARY_OFFSET: u64 = 0x28
+
+@derive(Copy)
+priv struct SysvRecordGuard {
+    success: gutted.ir.BlockId
+    target: u64
+    reload: u64
+    first: u8
+}
+
+/// Lifting drops the address-space selector. Verify it and every transfer
+/// before interpreting the resulting effects as ordinary x64 memory.
+priv fn sysv_guard_operations(p: gutted.processors.Processor, listing: Listing, reload: u64) -> bool {
+    let space = p.code_space()
+    let ram = p.spaces()[space.index]
+    if ram.kind != .Memory || ram.layout != .Flat || ram.word_size != 1 || ram.pointer_size != 8 { return false }
+    let selector = gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size: 4, offset: ram.code }
+    for i in 0..listing.instructions.len() {
+        let ins = listing.instructions[i]
+        for index in ins.first..ins.end {
+            let op = listing.code.ops[index]
+            if op.address.space != space || op.address.offset != ins.address || op.index != index - ins.first { return false }
+            match op.opcode {
+                .Load | .Store => {
+                    let args = listing.code.inputs(op)
+                    if args.len() != (if op.opcode == .Load { 2u64 } else { 3u64 }) ||
+                        args[0] != selector || args[1].size != 8 { return false }
+                },
+                .BranchIf | .Return | .Call => {
+                    let expected = match op.opcode { .BranchIf => reload + 3, .Return => reload + 7, _ => reload + 8 }
+                    if i != expected || index + 1 != ins.end || op.output.is_some() { return false }
+                },
+                .Branch | .BranchIndirect | .CallIndirect | .CallOther => return false,
+                _ => (),
+            }
+        }
+    }
+    true
+}
+
+/// Each instruction in the admitted forms has at most one memory access.
+/// Match each one by its own origin, including the implicit stack traffic.
+priv struct SysvGuardFrame {
+    f: view gutted.ir.Function
+    code: [Vec<u8>]
+    size: i64
+    offsets: Vec<StackAddress>
+    effects: Map<u64, gutted.ir.ValueId> = Map.new()
+}
+
+priv fn SysvGuardFrame.access(
+    mut frame: SysvGuardFrame, i: u64, op: gutted.ir.Op, width: u8,
+) -> Option<gutted.ir.ValueId> {
+    let id = frame.effects.remove(i)?
+    if frame.f.op(id) != op || memory_access_width(frame.f, id)? != width ||
+        frame.f.width(frame.f.arg(id, 0)) != 8 { return .None }
+    .Some(id)
+}
+
+priv fn SysvGuardFrame.stack(
+    mut frame: SysvGuardFrame, i: u64, op: gutted.ir.Op, width: u8, offset: i64,
+) -> Option<gutted.ir.ValueId> {
+    let id = frame.access(i, op, width)?
+    if frame.offsets[frame.f.arg(id, 0).index] != .At(offset) { return .None }
+    .Some(id)
+}
+
+/// RBP is entry RSP minus eight. The ModRM prefix selects the exact
+/// register, direction and width, and the lift must agree on every byte.
+priv fn SysvGuardFrame.local(
+    mut frame: SysvGuardFrame, i: u64, prefix: [u8], op: gutted.ir.Op, width: u8,
+) -> Option<i64> {
+    let bytes = frame.code[i].view_of()
+    if bytes.len() != prefix.len() + 1 || bytes[..prefix.len()] != prefix { return .None }
+    let offset = gutted.ir.signed(bytes[prefix.len()].to_u64(), 1)
+    if offset < -frame.size || offset > -width.to_i64() || offset % width.to_i64() != 0 { return .None }
+    let _ = frame.stack(i, op, width, offset - 8)?
+    .Some(offset)
+}
+
+priv fn SysvGuardFrame.canary(mut frame: SysvGuardFrame, i: u64, fs: u64) -> Option<gutted.ir.ValueId> {
+    if frame.code[i].view_of() != [0x64u8, 0x48, 0x8b, 0x04, 0x25, SYSV_CANARY_OFFSET.to_u8(), 0, 0, 0] { return .None }
+    let read = frame.access(i, .Load, 8)?
+    let (base, offset) = stack_adjustment(frame.f, frame.f.arg(read, 0), true)?
+    if offset != SYSV_CANARY_OFFSET.to_i64() || direct_pointer_input(frame.f, base, 8) != .Some(.Register(fs)) { return .None }
+    .Some(read)
+}
+
+/// The low word store truncates the shifted parameter, preserving exactly
+/// the low 'first' bits. The following byte store changes only bit zero.
+priv fn sysv_guard_fields(mut frame: SysvGuardFrame, guard: i64, reload: u64) -> Option<u8> {
+    let record = frame.local(5, [0x89, 0x7d], .Store, 4)?
+    let payload = frame.local(6, [0x89, 0x75], .Store, 4)?
+    let used: Set<i64> = Set.new()
+    for slot in [guard, guard + 4, record, payload] { if !used.insert(slot) { return .None } }
+    if frame.local(7, [0x8b, 0x4d], .Load, 4)? != payload ||
+        frame.local(8, [0x0f, 0xb7, 0x45], .Load, 2)? != record { return .None }
+    let shift = frame.code[9].view_of()
+    if shift.len() != 3 || shift[..2] != [0xc1u8, 0xe1] { return .None }
+    let first = shift[2]
+    // AND r32,imm8 sign-extends. Only a positive low mask is valid here.
+    if first == 0 || first > 7 || frame.code[10].view_of() != [0x83u8, 0xe0, (1u8 << first) - 1] ||
+        frame.code[11].view_of() != [0x09u8, 0xc8] ||
+        frame.local(12, [0x66, 0x89, 0x45], .Store, 2)? != record ||
+        frame.local(13, [0x8a, 0x45], .Load, 1)? != record ||
+        frame.code[14].view_of() != [0x0cu8, 1] ||
+        frame.local(15, [0x88, 0x45], .Store, 1)? != record { return .None }
+    let active = record
+    let i = 16u64
+    while i < reload {
+        if frame.local(i, [0x8b, 0x45], .Load, 4)? != active { return .None }
+        active = frame.local(i + 1, [0x89, 0x45], .Store, 4)?
+        if !used.insert(active) { return .None }
+        i += 2
+    }
+    if frame.local(reload + 4, [0x8b, 0x45], .Load, 4)? != active { return .None }
+    .Some(first)
+}
+
+/// CMP sets ZF from the full-width difference. JNE consumes its negation.
+priv fn sysv_guard_mismatch(
+    f: gutted.ir.Function, condition: gutted.ir.ValueId, current: gutted.ir.ValueId, saved: gutted.ir.ValueId,
+) -> bool {
+    if f.op(condition) != .Eq || f.constant(f.arg(condition, 1)) != .Some(0) { return false }
+    let equal = f.arg(condition, 0)
+    if f.op(equal) != .Eq || f.constant(f.arg(equal, 1)) != .Some(0) { return false }
+    let difference = f.arg(equal, 0)
+    f.op(difference) == .Sub && f.width(difference) == 8 && f.args(difference) == [current, saved]
+}
+
+priv fn sysv_guard_frame(
+    l: Lifter, code: [Vec<u8>], body: gutted.ir.BlockId, success: gutted.ir.BlockId, failure: gutted.ir.BlockId,
+    condition: gutted.ir.ValueId, reload: u64,
+) -> Option<u8> {
+    let f = l.f
+    let fs = l.convention.elf_thread_register?
+    let rbp = l.convention.x64_sysv_frame_pointer?
+    let reserve = code[2].view_of()
+    if code[0].view_of() != [0x55u8] || code[1].view_of() != [0x48u8, 0x89, 0xe5] ||
+        reserve.len() != 4 || reserve[..3] != [0x48u8, 0x83, 0xec] ||
+        reserve[3] == 0 || reserve[3] >= 128 || reserve[3] % 16 != 0 ||
+        code[reload + 5].view_of() != [0x48u8, 0x83, 0xc4, reserve[3]] || code[reload + 6].view_of() != [0x5du8] { return .None }
+    let frame = SysvGuardFrame { f, code, size: reserve[3].to_i64(), offsets: lift_stack_addresses(f, 8, true) }
+    let failed = f.blocks[failure.index].effects
+    if failed.len() != 2 || f.op(failed[1]) != .Call || f.width(failed[1]) != 0 || !f.args(failed[1]).is_empty() { return .None }
+    for block in [body, success, failure] {
+        for id in f.blocks[block.index].effects {
+            if id == failed[1] { continue }
+            let at = f.first_address(f.values[id.index].source_origin())?
+            let index = l.listing.by_address.lookup(at)?.to_u64()
+            let owner = if index < reload + 4 { body } else if index < reload + 8 { success } else { failure }
+            if block != owner || frame.effects.contains(index) || f.values[id.index].access != .Ordinary { return .None }
+            frame.effects.insert(index, id)
+        }
+    }
+    let push = frame.stack(0, .Store, 8, -8)?
+    let pop = frame.stack(reload + 6, .Load, 8, -8)?
+    let _ = frame.stack(reload + 7, .Load, 8, 0)?
+    let call = frame.stack(reload + 8, .Store, 8, -16 - reserve[3].to_i64())?
+    let rsp = sysv_exit_register(l, success, l.convention.stack_pointer)?
+    if direct_pointer_input(f, f.arg(push, 1), 8) != .Some(.Register(rbp)) ||
+        sysv_exit_register(l, success, rbp)? != pop || frame.offsets[rsp.index] != .At(8) ||
+        call != failed[0] || f.constant(f.arg(call, 1)) != .Some(f.calls[0].instruction + 5) { return .None }
+
+    let initial = frame.canary(3, fs)?
+    let current = frame.canary(reload, fs)?
+    for i in 0u64..2 {
+        let spill = frame.effects.lookup(5 + i)?
+        if f.op(spill) != .Store ||
+            direct_pointer_input(f, f.arg(spill, 1), 4) != .Some(.Register(l.convention.arguments[i])) { return .None }
+    }
+    let spill = frame.effects.lookup(4)?
+    let saved = frame.effects.lookup(reload + 1)?
+    let guard = frame.local(4, [0x48, 0x89, 0x45], .Store, 8)?
+    if f.arg(spill, 1) != initial || frame.local(reload + 1, [0x48, 0x8b, 0x4d], .Load, 8)? != guard ||
+        code[reload + 2].view_of() != [0x48u8, 0x39, 0xc8] || !sysv_guard_mismatch(f, condition, current, saved) { return .None }
+    let first = sysv_guard_fields(mut frame, guard, reload)?
+    if !frame.effects.is_empty() { return .None }
+    .Some(first)
+}
+
+/// The only branch must enter the final non-returning CALL on mismatch.
+/// Its fallthrough reloads EAX, restores the frame and returns normally.
+priv fn sysv_record_guard(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, code: [Vec<u8>], tree: Tree,
+    interrupted: () -> bool,
+) -> Option<SysvRecordGuard> {
+    let f = l.f
+    if code.len() < 25 || code.len() > MOST_SYSV_GUARD_INSTRUCTIONS || code.len() % 2 == 0 ||
+        tree.parameters.len() != 2 || tree.variables[1].of != CType.integer(4, false) ||
+        tree.records[0].size != 4 || tree.records[0].bit_fields.is_empty() ||
+        f.blocks.len() != 4 || l.points.len() != 4 || f.calls.len() != 1 || f.calls[0].is_jump || f.calls[0].overridden { return .None }
+    let reload = code.len() - 9
+    if !sysv_guard_operations(p, l.listing, reload) { return .None }
+    let branch = l.listing.instructions[reload + 3]
+    let site = l.listing.instructions[reload + 8]
+    let call = l.listing.code.ops[site.end - 1]
+    let target = f.calls[0].target?
+    let stub = gutted.model.Address.new(target)
+    let failure_at = gutted.model.Address.new(site.address)
+    if branch.length != 2 || code[reload + 3][0] != 0x75 ||
+        x64_unused_branch_target(p, l.listing.code, branch, code[reload + 3], .Compare { flags: true })? != site.address ||
+        site.length != 5 || f.calls[0].instruction != site.address ||
+        call.opcode != .Call || call.input_count != 1 || l.listing.code.inputs(call)[0].space != p.code_space() ||
+        l.listing.code.inputs(call)[0].offset != target || x64_unused_near_target(mut lens, failure_at, 0xe8)? != stub ||
+        target >= f.address && target < site.address + 5 { return .None }
+    let .Jump(body) = f.blocks[gutted.ir.ENTRY.index].end else { return .None }
+    let .Branch { condition, yes: failure, no: success } = f.blocks[body.index].end else { return .None }
+    if l.points[body.index] != (Point { instruction: 0, operation: 0 }) ||
+        l.points[failure.index] != (Point { instruction: (reload + 8).to_u32(), operation: 0 }) ||
+        l.points[success.index] != (Point { instruction: (reload + 4).to_u32(), operation: 0 }) ||
+        !(f.blocks[failure.index].end is .Stop) || f.blocks[failure.index].end_origin != gutted.ir.NOWHERE ||
+        !(f.blocks[success.index].end is .Return { value: .Some(_) }) { return .None }
+    let edges: Vec<(u64, gutted.model.LinkKind, gutted.model.Address)> =
+        [(branch.address, .Jump, failure_at), (site.address, .Call, stub)]
+    if !sysv_guard_context(mut lens, p, gutted.model.Address.new(f.address), site.address + 5 - f.address, edges, interrupted) { return .None }
+    sysv_guard_failure(mut lens, p, l.convention, stub, interrupted)?
+    let first = sysv_guard_frame(l, code, body, success, failure, condition, reload)?
+    .Some(.{ success, target, reload, first })
+}

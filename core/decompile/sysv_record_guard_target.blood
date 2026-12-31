@@ -1,0 +1,82 @@
+namespace gutted.decompile
+
+/// The listing uses the default x64 context. Check mode claims even in
+/// instruction interiors, and reject any other way into or out of the body.
+priv fn sysv_guard_context(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, start: gutted.model.Address, length: u64,
+    edges: [(u64, gutted.model.LinkKind, gutted.model.Address)], interrupted: () -> bool,
+) -> bool {
+    let variables = p.context_variables()
+    for i in 0..length {
+        if !lens.step() || i % 16 == 0 && interrupted() { return false }
+        let at = start.plus(i) ?? return false
+        if lens.decode_range_at(at).is_some() || !lens.mode_agrees(at, "longMode", 1) ||
+            lens.call_type_at(call_type_key(start.offset(), at.offset())).is_some() { return false }
+        for mode in lens.modes_at(at) {
+            let index = variables.find_index({ variable => variable.name == mode.variable }) ?? return false
+            let variable = variables[index]
+            if variable.last_bit < variable.first_bit || variable.last_bit - variable.first_bit >= 32 ||
+                !lens.mode_agrees(at, variable.name, p.default_context(at.offset()).get(variable).to_u64()) { return false }
+        }
+        if i != 0 {
+            if lens.prototype_at(at).is_some() || lens.thunk_at(at).is_some() || lens.import_at(at).is_some() { return false }
+            for (link, kind) in lens.links_to(at) {
+                if kind is .Call | .Jump && (link.from.space != start.space ||
+                    !edges.contains((link.from.offset(), kind, at))) { return false }
+            }
+        }
+        for (link, kind) in lens.links_from(at) {
+            if kind is .Call | .Jump && !edges.contains((at.offset(), kind, link.to)) { return false }
+        }
+    }
+    !lens.was_limited()
+}
+
+priv const SYSV_STACK_FAILURE: str = "__stack_chk_fail"
+
+/// A name or no-return annotation on a local function is insufficient.
+/// Follow the decoded PLT jump through its exact ELF import relocation,
+/// independently of the thunk analysis used when listing the caller.
+priv fn sysv_guard_failure(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    stub: gutted.model.Address, interrupted: () -> bool,
+) -> Option<()> {
+    let external = lens.thunk_at(stub)?
+    if external.space != gutted.model.Space.external() || !lens.function_at(stub) || !lens.function_at(external) ||
+        lens.import_at(stub).is_some() || lens.prototype_at(stub).is_some() || lens.thunk_at(external).is_some() ||
+        lens.returns_at(stub) == .Some(true) || lens.returns_at(external) != .Some(false) { return .None }
+    let (name, authority) = lens.name_declaration_at(external)?
+    let import = lens.import_at(external)?
+    let (prototype, strength) = lens.prototype_declaration_at(external)?
+    if authority != .Loaded || name.role != .Import || name.text != SYSV_STACK_FAILURE ||
+        import.library != "libc.so.6" || import.ordinal.is_some() || import.version is .Some(version) && version != "GLIBC_2.4" ||
+        !authoritative_declaration(strength) || prototype.result != .Void || prototype.variadic ||
+        !prototype.parameters.is_empty() || !prototype.convention.is_empty() && prototype.convention != abi.name ||
+        lens.name_at(stub) is .Some(alias) && alias.text != name.text { return .None }
+
+    // JMP qword ptr [RIP + disp32]. A patch, a second relocation touching
+    // the slot or a stale thunk to a different import invalidates the edge.
+    let bytes: [u8; 6] = [0; 6]
+    if stub.offset() > std.u64.MAX - 6 || !unused_leaf_executable(mut lens, p, stub, 6, stub, true) ||
+        !sysv_guard_context(mut lens, p, stub, 6, [(stub.offset(), .Jump, external)], interrupted) ||
+        lens.read(stub, mut bytes) != 6 || bytes[..2] != [0xffu8, 0x25] { return .None }
+    let instruction = gutted.processors.Instruction.new()
+    if !(try p.decode(bytes, stub.offset(), p.default_context(stub.offset()), mut instruction)).is_ok() ||
+        instruction.length() != 6 || !instruction.changes().is_empty() { return .None }
+    let targets: Vec<gutted.pcode.Address> = []
+    let flow = p.flow(mut instruction, mut targets)
+    if flow.kind != .ComputedJump || flow.next.is_some() || flow.delay_slot != .None || !targets.is_empty() { return .None }
+    let displacement = bytes[2].to_u32() | bytes[3].to_u32() << 8 | bytes[4].to_u32() << 16 | bytes[5].to_u32() << 24
+    let slot = unused_relative_target(stub.offset() + 6, displacement.to_i32().to_i64())?
+    let span = gutted.model.Extent.new(slot, 8)?
+    let mapping = lens.region_at(slot)?
+    let expected = gutted.model.Fixup.number(0, 8, false, .Some(external))?
+    if slot.offset() % 8 != 0 || mapping.strength != .Loaded || !mapping.value.access.read || mapping.value.access.execute ||
+        !mapping.extent.contains(span.last()) || lens.fixups_in(span) != [(slot, expected)] { return .None }
+    for i in 0u64..8 {
+        let at = slot.plus(i)?
+        if lens.has_byte_patch(at) || lens.region_at(at)?.extent != mapping.extent { return .None }
+    }
+    if lens.was_limited() || interrupted() { return .None }
+    .Some(())
+}

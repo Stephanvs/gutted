@@ -1,11 +1,13 @@
 namespace gutted.decompile
 
-/// Each instruction has one encoding and one fallthrough, up to the final RET.
+/// Contiguous instructions up to RET, optionally followed by the failure
+/// call. Only the guarded path can accept that second exit.
 /// No interior entry, changed context or relocation may invalidate the proof.
 priv fn sysv_record_instructions(
-    mut lens: gutted.model.Lens, p: gutted.processors.Processor, entry: gutted.model.Address, listing: Listing,
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, entry: gutted.model.Address, listing: Listing, guarded: bool,
 ) -> Option<Vec<Vec<u8>>> {
     if listing.mode_refused || listing.exceeded_limit || !listing.troubles.is_empty() || listing.instructions.is_empty() { return .None }
+    let tail = if guarded { 2u64 } else { 1u64 }
     let code: Vec<Vec<u8>> = []
     let next = entry.offset()
     for i in 0..listing.instructions.len() {
@@ -17,7 +19,7 @@ priv fn sysv_record_instructions(
         let bytes: [u8; 10] = [0; 10]
         if lens.read(at, mut bytes[..ins.length]) != ins.length.to_u64() { return .None }
         next += ins.length.to_u64()
-        if i + 1 == listing.instructions.len() {
+        if i + tail == listing.instructions.len() {
             if ins.next.is_some() || ins.length != 1 || bytes[0] != 0xc3 ||
                 listing.code.ops[ins.end - 1].opcode != .Return { return .None }
         } else if ins.next != .Some(next) { return .None }
@@ -82,6 +84,16 @@ priv fn sysv_record_bit_update(
     let mask = (1u32 << first.to_u32()) - 2
     if code[4][2] != mask.to_u8() || code[4][3] != (mask >> 8).to_u8() ||
         code[4][4] != 0xff || code[4][5] != 0xff { return .None }
+    sysv_record_assign_bits(listing, mut tree, mut origins, first, 5, 2, 6, 6)?
+    .Some(tree.express(.Variable(tree.parameters[0]), tree.result, origins.one_origin(listing.instructions[8].address)))
+}
+
+/// Both updates must replace whole, naturally laid out unsigned members.
+/// Keep the lvalue and its new value linked to their own instructions.
+priv fn sysv_record_assign_bits(
+    listing: Listing, mut tree: Tree, mut origins: gutted.ir.Function, first: u8,
+    write: u64, source: u64, set: u64, one: u64,
+) -> Option<()> {
     let low = tree.records[0].bit_fields.get_view(0)?
     if low.bits.first != 0 || low.bits.count != 1 { return .None }
     let index: Option<u32> = .None
@@ -91,15 +103,16 @@ priv fn sysv_record_bit_update(
     }
     let payload_index = index?
     let word = CType.integer(4, false)
-    for (member, ins) in [(payload_index, 5u64), (0, 6)] {
+    for (member, ins, input) in [(payload_index, write, source), (0, set, one)] {
         let origin = origins.one_origin(listing.instructions[ins].address)
+        let from = origins.one_origin(listing.instructions[input].address)
         let base = tree.express(.Variable(tree.parameters[0]), tree.result, origin)
         let to = tree.express(.BitField { base, index: member }, word, origin)
-        let value = if member == 0 { tree.express(.Number(1), word, origin) }
-            else { tree.express(.Variable(tree.parameters[1]), word, origins.one_origin(listing.instructions[2].address)) }
+        let value = if member == 0 { tree.express(.Number(1), word, from) }
+            else { tree.express(.Variable(tree.parameters[1]), word, from) }
         tree.body.push(tree.state(.Assign { to, value }))
     }
-    .Some(tree.express(.Variable(tree.parameters[0]), tree.result, origins.one_origin(listing.instructions[8].address)))
+    .Some(())
 }
 
 @derive(Copy)
@@ -183,9 +196,12 @@ priv fn sysv_record_source(
     let entry = gutted.model.Address.new(address)
     let caller = sysv_record_signature(mut lens, abi, target, entry, .Entry)?
     let bounds = lift_bounds(d)
-    let listing = list_code_until(interrupted, mut lens, p, address, Map.new(), Map.new(), .Discover(12),
+    let maximum = if abi.elf_thread_register.is_some() && !caller.record.bit_fields.is_empty() &&
+        caller.known.parameters.len() == 2 { MOST_SYSV_GUARD_INSTRUCTIONS } else { 12u64 }
+    let listing = list_code_until(interrupted, mut lens, p, address, Map.new(), Map.new(), .Discover(maximum),
         false, false, .None, .None, .None, bounds)
-    let code = sysv_record_instructions(mut lens, p, entry, listing)?
+    let guarded = listing.instructions.len() > 12
+    let code = sysv_record_instructions(mut lens, p, entry, listing, guarded)?
     let tree = Tree {
         name: name_of(mut lens, address), convention: abi.name.clone(), result: .{ base: .Record(0) },
     }
@@ -206,12 +222,18 @@ priv fn sysv_record_source(
     let (lifted, _, order, exits) = lift_registers_until(interrupted, mut lens, p, abi, address,
         move listing, Map.new(), signature, mut issues)?
     if interrupted() || !issues.is_empty() || !lifted.listing.troubles.is_empty() || !exits.is_empty() ||
-        order.len() != 2 || !lifted.f.unmodeled.is_empty() || !lifted.f.faults().is_empty() ||
+        order.len() != (if guarded { 4u64 } else { 2u64 }) || !lifted.f.unmodeled.is_empty() || !lifted.f.faults().is_empty() ||
         stack_limit_failure(lifted, bounds).is_some() { return .None }
+    let guard: Option<SysvRecordGuard> = if guarded {
+        .Some(sysv_record_guard(mut lens, p, lifted, code, tree, interrupted)?)
+    } else { .None }
+    let exit = if guard is .Some(checked) { checked.success } else { order[1] }
     let f = move lifted.f
     f.instructions = [ins.address for ins in lifted.listing.instructions]
-    let .Return { value: .Some(returned) } = f.blocks[order[1].index].end else { return .None }
-    let result = if destination is .Some(to) {
+    let .Return { value: .Some(returned) } = f.blocks[exit.index].end else { return .None }
+    let result = if guard is .Some(checked) {
+        sysv_guarded_update(checked, lifted.listing, mut tree, mut f)?
+    } else if destination is .Some(to) {
         let site = lifted.listing.instructions[1].address
         if f.calls.len() != 1 || f.calls[0].target != .Some(to) || f.calls[0].instruction != site ||
             f.op(returned) != .Call || f.width(returned).to_u64() != tree.records[0].size ||
