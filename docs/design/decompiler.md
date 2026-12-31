@@ -224,6 +224,8 @@ Splitting and joining variables, the field of a union, a number format, and the 
 
 An unprefixed x86 or x86-64 `UD2` and an unconditional little-endian ARM `UDF` (A32, narrow Thumb or AArch64) stop the current path. The [lifter](../../core/decompile/undefined_trap.blood) checks the encoding and the complete pair of p-code operations that produces and branches to the exception destination. It emits an ordered `__builtin_trap()` followed by a stop. The interpreter retains earlier effects and records no call for the trap. A warning at the instruction explains that exception handlers are outside the model. The instruction does not count against the missing-code limit.
 
+The [flow pass](../../core/analysis/flow.blood) and control-flow graph use the same check for instructions in initialized executable memory. An explicit jump still takes precedence. If every reachable path ends in a trap, callers stop at the call. A separate branch can still reach a normal return, as the [Windows x64 samples](../../core/requests/undefined_trap_tests.blood) demonstrate. Predicated ARM instructions and uninitialized AArch64 zeros cannot establish this result.
+
 The tree of dominators decides where a block goes.
 
 - A block with one way in goes where the jump to it was.
