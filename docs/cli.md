@@ -130,7 +130,7 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `signatures make`, `signatures apply` | Recognize the functions of known libraries | [signatures](signatures/README.md) |
 | `compare SOURCE` | Find matching, ambiguous and unmatched functions across two projects | [comparison](comparison/README.md) |
 | `diff SOURCE OLD NEW` | Read two functions side by side and see which instructions changed | [comparison](comparison/README.md#compare-two-functions) |
-| `transfer SOURCE KIND PLACE` | Review a name, prototype, comment or bookmark before copying it to a unique byte match | [comparison](comparison/README.md#review-and-copy-an-annotation) |
+| `transfer SOURCE KIND PLACE` | Review a name, prototype, comment or bookmark before copying it to a unique byte or signature match | [comparison](comparison/README.md#review-and-copy-an-annotation) |
 | `merge OTHER` | Join the work of two people on one file | [collaboration](collaboration/README.md) |
 | **Take it further** | | |
 | `graph KIND PLACE` | Export call, control flow, IR or reference graphs in twelve formats, including interactive HTML | [graphs](graphs/README.md) |

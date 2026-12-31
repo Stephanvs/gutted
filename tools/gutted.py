@@ -878,10 +878,11 @@ class Gutted(CliClient):
         kind: str,
         place: str,
         *,
+        by: str | None = None,
         apply: str | None = None,
     ) -> JsonValue:
         (
-            'Review or apply one annotation from a unique byte match\n'
+            'Review or apply one annotation from a unique function match\n'
             '\n'
             'Parameters\n'
             '----------\n'
@@ -891,6 +892,9 @@ class Gutted(CliClient):
             '    Which annotation to copy\n'
             'place\n'
             '    Source function entry or, for comments and bookmarks, an instruction address\n'
+            'by\n'
+            '    Match exact bytes or use signatures at function entries\n'
+            "    CLI default is 'bytes'.\n"
             'apply\n'
             '    Apply the change shown by this review token'
         )
@@ -902,6 +906,7 @@ class Gutted(CliClient):
                 ('place', 'str', place),
             ),
             options=(
+                ('by', 'TransferMethod', by),
                 ('apply', 'Option<str>', apply),
             ),
         )

@@ -337,7 +337,9 @@ gut --project control_flow-O2 transfer control_flow-O0 comment 0x10023a4
 
 The preview shows `POP RBP` at `0x10023a4` and `0x1002024`. Check the two instructions before applying the token. Gutted pairs instruction starts in body order, skipping gaps. It requires the same instruction boundaries, mnemonics and entry positions. It refuses a shared instruction or an address inside an instruction. Names still require a function entry.
 
-The annotation must be a personal edit. Accept a source suggestion first if you want to use it. A transfer requires a unique byte match and excludes stubs. The command replaces the selected annotation only. It cannot infer whether a call reaches the same code in both projects.
+The annotation must be a personal edit. Accept a source suggestion first if you want to use it. A transfer requires a unique match across both full projects and excludes stubs. The command replaces the selected annotation only.
+
+The default method compares exact bytes. At a function entry you can use `--by signatures` on both preview and apply to allow [relocated calls and pointers](../signatures/README.md#recognize-functions-in-another-build). Check their targets in both projects. A unique signature can still describe wrappers for different local functions. Interior annotations require exact bytes.
 
 Run `python tools/check_transfer.py PATH_TO_GUT` to test transfers, stale reviews and journal history.
 
