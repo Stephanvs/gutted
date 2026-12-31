@@ -96,6 +96,8 @@ Run `gut show countdown` to inspect the ranges that make up one function. The sa
 
 The [pointer pass](../../core/analysis/pointers.blood) looks for addresses in readable data backed by the file. Evidence includes a relocation, a known function entry or a second pointer in the next slot. The [code search](../../core/analysis/leftovers.blood) also checks gaps in executable code, including bytes after returns and padding. It uses alignment, function prologues and a trial decode to judge possible entries. A trial that reaches an invalid instruction or data defined by the user fails.
 
+On macOS, the executable `__TEXT` segment can contain strings, constants and unwind tables. Gutted keeps the segment permissions visible in `gut list regions` and skips these sections when guessing function starts. The string and pointer passes can still read the literals. Run `gut list strings --matching '%s%s'` on `macos-aarch64/control_flow-O0` to see the format string at `0x100002066`. Linker metadata in `__LINKEDIT` stays out of the string list.
+
 The [prologue matcher](../../core/analysis/prologues.blood) can use library patterns for 32- and 64-bit x86, little-endian AArch64, ARM and MIPS. Analysis still runs when the library lacks patterns for the processor.
 
 These guesses can miss a function that shares its last instructions with another. A case after an unresolved jump can look like a separate function. Check `gut list problems` for unresolved jumps when reviewing a surprising result. Coverage measures how Gutted classified the file. It cannot tell you which functions ran or how many entries are correct.
@@ -114,7 +116,7 @@ gut discovery --outcome rejected --limit 5
 gut --json discovery --from 0x1000004b0 --through 0x1000004b0
 ```
 
-The macOS sample has one accepted trial and 187 rejected trials. The pass found a function at `0x100001aec`, the start of `__TEXT,__stub_helper`. The trial at `0x1000004b0` found an isolated instruction without enough evidence for another entry. On ARM, an accepted trial can instead confirm the processor mode at a known function.
+The macOS sample has one accepted trial and 52 rejected trials. The pass found a function at `0x100001aec`, the start of `__TEXT,__stub_helper`. The trial at `0x1000004b0` found an isolated instruction without enough evidence for another entry. On ARM, an accepted trial can instead confirm the processor mode at a known function.
 
 The list covers the final trials in the current analysis. It excludes the preliminary scan, alignment padding and addresses skipped because the file or a person already supplied code or data. An unlisted address has no recorded outcome. Other passes can still find functions there. The [offline report](../interface/README.md#inspect-unexplained-bytes) shows the same reasons in **Coverage**.
 

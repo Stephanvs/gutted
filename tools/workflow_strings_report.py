@@ -59,6 +59,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gut", type=Path, help="path to the built gut executable")
     executable = parser.parse_args().gut.resolve(strict=True)
-    for arch, needle in (("linux-x86_64", "%s%s"), ("macos-aarch64", "printf")):
+    for arch in ("linux-x86_64", "macos-aarch64"):
         with TemporaryDirectory(prefix="gutted-strings-") as temp:
-            verify(Path(temp), executable, arch, needle)
+            verify(Path(temp), executable, arch, "%s%s")

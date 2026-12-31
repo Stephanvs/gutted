@@ -111,7 +111,7 @@ def verify(folder, executable, sample, name, at, declaration, result, parameters
         check.assertEqual(preview_main["declaration"], "int32_t main(int32_t a, char **b)")
         gut("prototype", "_start", refused="CannotDecompile")
     if sample == "macos-aarch64/control_flow-O0":
-        gut("prototype", "0x100001ff0", refused="BadInput")  # incomplete flow
+        gut("prototype", "0x100001ff0", refused="NotFound")  # __TEXT,__const
     check_caller(False)
 
     before = journals()

@@ -112,11 +112,11 @@ def run(folder, executable):
     error = gut("--project", "macos-aarch64-O2", "diff", "linux-x86_64-O0", "gcd", "_fibonacci", refused=True)
     check.assertEqual(error["reason"], "BadInput")
     check.assertIn("processor", error["message"])
-    incomplete = gut(
+    constant = gut(
         "--project", "macos-aarch64-O2", "diff", "macos-aarch64-O0", "0x100001ff0", "_fibonacci", refused=True,
     )
-    check.assertEqual(incomplete["reason"], "BadInput")
-    check.assertIn("complete function", incomplete["message"])
+    check.assertEqual(constant["reason"], "BadInput")
+    check.assertIn("not a local function entry", constant["message"])
     check.assertEqual(journals(), before)
 
 
