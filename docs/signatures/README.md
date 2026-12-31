@@ -43,6 +43,21 @@ To reuse a personal edit, [preview a transfer](../comparison/README.md#review-an
 
 In Blood, call `build_signatures(source)` once and pass the result to `match_signatures(signatures, destination)` for each project. The in-memory snapshot owns the source keys and labels. Look up the source addresses from each group in `signatures.functions()`, which returns labels in address order. Rebuild the snapshot after changing the source if you want those edits included.
 
+### Compare shared Windows runtime code
+
+The two optimized Windows x64 programs share runtime code. Open them from the repository root in a directory without existing projects of the same names.
+
+```sh
+gut open samples/bin/windows-x86_64/control_flow-O2.exe
+gut open samples/bin/windows-x86_64/data_types-O2.exe
+gut --project data_types-O2.exe compare control_flow-O2.exe --by bytes --unique
+gut --project data_types-O2.exe compare control_flow-O2.exe --by signatures --unique
+```
+
+The byte comparison finds 41 unique pairs. One pairs the six-byte `fwrite` stub at `0x14000e150` with `_exit` at `0x14000e070`. The signature comparison finds 95 unique pairs and connects `fwrite` to `fwrite` at `0x14000e090`. Look for the 790-byte function at `0x140005b00` too. Its counterpart at `0x140005a40` uses the same four selectors with a relocated table.
+
+The 32-bit files in `samples/bin/windows-x86/` have the same basenames. Use a separate directory for their projects. They give 55 unique byte pairs and 102 unique signature pairs.
+
 ## Reuse a signature file
 
 Save a set once and use it after closing the source project. With the two projects above, choose a new local file and look for the stripped function at `0x1002020`.
