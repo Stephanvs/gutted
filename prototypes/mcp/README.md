@@ -9,7 +9,7 @@ An external agent can investigate a binary from file identification to a cited i
 Use the repository's [Blood and Clang prerequisites](../../README.md#try-it). Run from the repository root with both tools on `PATH`.
 
 ```sh
-blood run pototypes/mcp/build.blood
+blood run prototypes/mcp/build.blood
 ```
 
 The [Blood build script](build.blood) stages the sources and a copy of the lockfile in a temporary workspace. Blood narrows that copy to the staged packages, so the server needs no workbench UI dependencies or native callbacks. The repository's workspace and lockfile stay unchanged. The server is built at `build/gutted-mcp` and uses the repository's `library/` folder.
@@ -86,7 +86,7 @@ Before allowing edits, introduce a shared project owner that checks a revision a
 Run the [native stdio integration tests](mcp_tests.blood) from the repository root.
 
 ```sh
-blood run pototypes/mcp/build.blood -- test
+blood run prototypes/mcp/build.blood -- test
 ```
 
 This command builds the server and a temporary CLI from the same checkout, then runs the MCP tests with `blood test`. They follow a real span to its instruction, compare complete answers with the CLI, exercise two programs, and check errors and framing. The server processes requests serially. Cancellation, live synchronization and persistent edits remain future work.
