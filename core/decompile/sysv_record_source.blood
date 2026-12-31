@@ -1,0 +1,239 @@
+namespace gutted.decompile
+
+/// Each instruction has one encoding and one fallthrough, up to the final RET.
+/// No interior entry, changed context or relocation may invalidate the proof.
+priv fn sysv_record_instructions(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, entry: gutted.model.Address, listing: Listing,
+) -> Option<Vec<Vec<u8>>> {
+    if listing.mode_refused || listing.exceeded_limit || !listing.troubles.is_empty() || listing.instructions.is_empty() { return .None }
+    let code: Vec<Vec<u8>> = []
+    let next = entry.offset()
+    for i in 0..listing.instructions.len() {
+        let ins = listing.instructions[i]
+        let at = gutted.model.Address.new(next)
+        if !lens.step() || !ins.decoded || ins.address != next || ins.first >= ins.end ||
+            ins.fusion.is_some() || ins.tail.is_some() || ins.length == 0 || ins.length > 10 ||
+            next > std.u64.MAX - ins.length.to_u64() || !lens.mode_agrees(at, "longMode", 1) { return .None }
+        let bytes: [u8; 10] = [0; 10]
+        if lens.read(at, mut bytes[..ins.length]) != ins.length.to_u64() { return .None }
+        next += ins.length.to_u64()
+        if i + 1 == listing.instructions.len() {
+            if ins.next.is_some() || ins.length != 1 || bytes[0] != 0xc3 ||
+                listing.code.ops[ins.end - 1].opcode != .Return { return .None }
+        } else if ins.next != .Some(next) { return .None }
+        code.push(bytes[..ins.length].to_vec())
+    }
+    if !unused_leaf_executable(mut lens, p, entry, next - entry.offset(), entry, true) { return .None }
+    .Some(move code)
+}
+
+/// A fixed direct call between matching declarations. SUB/ADD or PUSH/POP
+/// accounts for the eight bytes required to align the stack before CALL.
+priv fn sysv_record_forward(
+    d: Decompiler, mut lens: gutted.model.Lens, target: gutted.types.Target, caller: SysvRecordSignature,
+    mut listing: Listing, code: [Vec<u8>], mut tree: Tree,
+) -> Option<u64> {
+    if code.len() != 4 || code[1].len() != 5 || code[1][0] != 0xe8 { return .None }
+    let reserve = code[0].view_of()
+    let restore = code[2].view_of()
+    if !(reserve == [0x48u8, 0x83, 0xec, 8] && restore == [0x48u8, 0x83, 0xc4, 8] ||
+        reserve == [0x55u8] && restore == [0x5du8]) { return .None }
+    let address = listing.instructions[0].address
+    let site = listing.instructions[1]
+    let call = listing.code.ops[site.end - 1]
+    if call.opcode != .Call || listing.code.inputs(call).len() != 1 ||
+        lens.call_type_at(call_type_key(address, site.address)).is_some() { return .None }
+    let destination = listing.code.inputs(call)[0]
+    if destination.space != d.processor.code_space() || destination.offset == address { return .None }
+    let to = destination.offset
+    let entry = gutted.model.Address.new(to)
+    let callee = sysv_record_signature(mut lens, d.convention, target, entry, .Callee)?
+    if callee.known.result != caller.known.result || callee.bound.arguments != caller.bound.arguments { return .None }
+    for i in 0..caller.known.parameters.len() {
+        let parameter = callee.known.parameters[i]
+        if parameter.of != caller.known.parameters[i].of { return .None }
+        if d.argument_names && parameter.name.len() <= LONGEST_ARGUMENT_NAME && !parameter.name.trim().is_empty() {
+            tree.argument_names.insert((to, i), (entry, parameter.name.clone()))
+        }
+    }
+    listing.call_type_targets.insert(site.address, to)
+    listing.call_types.insert(site.address, .{ bound: move callee.bound, returns: .None, windows_split: false })
+    .Some(to)
+}
+
+/// Map a negative RBP displacement to one of two complete 32-bit fields.
+/// Both aligned slots must be in the red zone below the saved frame pointer.
+priv fn sysv_record_word(slot: u8, displacement: u8) -> Option<u64> {
+    if slot < 0x80 || slot % 8 != 0 { return .None }
+    if displacement == slot { .Some(0) } else if displacement == slot + 4 { .Some(4) } else { .None }
+}
+
+/// The two additions act as ORs only when the old flags, shifted payload
+/// and low bit are disjoint. The MOVZX caps the payload at bit 15.
+priv fn sysv_record_bit_update(
+    listing: Listing, code: [Vec<u8>], mut tree: Tree, mut origins: gutted.ir.Function,
+) -> Option<ExpressionId> {
+    if code.len() != 9 || tree.parameters.len() != 2 || tree.variables[1].of != CType.integer(4, false) ||
+        code[2].len() != 3 || code[2].view_of()[..2] != [0xc1u8, 0xe6] || code[3].view_of() != [0x0fu8, 0xb7, 0xc6] ||
+        code[4].len() != 6 || code[4].view_of()[..2] != [0x81u8, 0xe7] || code[5].view_of() != [0x01u8, 0xf8] ||
+        code[6].view_of() != [0x83u8, 0xc0, 1] { return .None }
+    let first = code[2][2]
+    if first == 0 || first >= 16 { return .None }
+    let mask = (1u32 << first.to_u32()) - 2
+    if code[4][2] != mask.to_u8() || code[4][3] != (mask >> 8).to_u8() ||
+        code[4][4] != 0xff || code[4][5] != 0xff { return .None }
+    let low = tree.records[0].bit_fields.get_view(0)?
+    if low.bits.first != 0 || low.bits.count != 1 { return .None }
+    let index: Option<u32> = .None
+    for i in 1u32..tree.records[0].fields.len().to_u32() {
+        let bits = tree.records[0].bit_fields.get_view(i)?.bits
+        if bits.first == first && bits.count == 16 - first { index = .Some(i) }
+    }
+    let payload_index = index?
+    let word = CType.integer(4, false)
+    for (member, ins) in [(payload_index, 5u64), (0, 6)] {
+        let origin = origins.one_origin(listing.instructions[ins].address)
+        let base = tree.express(.Variable(tree.parameters[0]), tree.result, origin)
+        let to = tree.express(.BitField { base, index: member }, word, origin)
+        let value = if member == 0 { tree.express(.Number(1), word, origin) }
+            else { tree.express(.Variable(tree.parameters[1]), word, origins.one_origin(listing.instructions[2].address)) }
+        tree.body.push(tree.state(.Assign { to, value }))
+    }
+    .Some(tree.express(.Variable(tree.parameters[0]), tree.result, origins.one_origin(listing.instructions[8].address)))
+}
+
+@derive(Copy)
+priv struct SysvWordNegation { from: u64, offset: u64, read: u64, write: u64 }
+
+priv fn sysv_record_negations(code: [Vec<u8>]) -> Option<Vec<SysvWordNegation>> {
+    if code.len() == 9 {
+        // NEG EAX clears the upper word. Subtracting a multiple of 2^32
+        // then negates only the upper word, with no borrow from the low one.
+        if code[2].view_of() != [0x48u8, 0x89, 0xf8] ||
+            code[3].view_of() != [0x48u8, 0xb9, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff] ||
+            code[4].view_of() != [0x48u8, 0x21, 0xf9] || code[5].view_of() != [0xf7u8, 0xd8] ||
+            code[6].view_of() != [0x48u8, 0x29, 0xc8] { return .None }
+        return .Some([.{ from: 0, offset: 0, read: 5, write: 5 }, .{ from: 4, offset: 4, read: 4, write: 6 }])
+    }
+    if code.len() != 12 || code[2].len() != 4 || code[2].view_of()[..3] != [0x48u8, 0x89, 0x7d] ||
+        code[9].len() != 4 || code[9].view_of()[..3] != [0x48u8, 0x8b, 0x45] { return .None }
+    let input = code[2][3]
+    let output = code[9][3]
+    if input == output { return .None }
+    let writes: Vec<SysvWordNegation> = []
+    for i in [3u64, 6] {
+        // xor eax,eax; sub eax,[rbp+disp8]; mov [rbp+disp8],eax
+        let read = code[i + 1].view_of()
+        let store = code[i + 2].view_of()
+        if code[i].view_of() != [0x31u8, 0xc0] || read.len() != 3 || read[..2] != [0x2bu8, 0x45] ||
+            store.len() != 3 || store[..2] != [0x89u8, 0x45] { return .None }
+        let from = sysv_record_word(input, read[2])?
+        let offset = sysv_record_word(output, store[2])?
+        if !writes.is_empty() && writes[0].offset == offset { return .None }
+        writes.push(.{ from, offset, read: i + 1, write: i + 2 })
+    }
+    .Some(move writes)
+}
+
+priv fn sysv_record_transform(
+    listing: Listing, code: [Vec<u8>], mut tree: Tree, mut origins: gutted.ir.Function,
+) -> Option<ExpressionId> {
+    if !(code.len() is 9 | 12) || code[0].view_of() != [0x55u8] || code[1].view_of() != [0x48u8, 0x89, 0xe5] ||
+        code[code.len() - 2].view_of() != [0x5du8] { return .None }
+    if !tree.records[0].bit_fields.is_empty() { return sysv_record_bit_update(listing, code, mut tree, mut origins) }
+    let record = tree.records[0]
+    if tree.parameters.len() != 1 || record.fields.len() != 2 ||
+        record.fields[0].1.size() != 4 || record.fields[1].1.size() != 4 { return .None }
+    let writes = sysv_record_negations(code)?
+    let result = VariableId { index: tree.variables.len().to_u32() }
+    tree.variables.push(.{ name: "result", of: tree.result })
+    let declaration = tree.state(.Declare { variable: result, value: .None })
+    tree.body.push(declaration)
+    for write in writes {
+        let from = write.from
+        let offset = write.offset
+        let source = origins.one_origin(listing.instructions[write.read].address)
+        let sink = origins.one_origin(listing.instructions[write.write].address)
+        let parameter = tree.express(.Variable(tree.parameters[0]), tree.result, source)
+        let of = tree.records[0].fields[from / 4].1
+        let field = tree.express(.Field { base: parameter, offset: from }, of, source)
+        // Negate modulo 2^32, including the bit pattern for INT_MIN.
+        let word = CType.integer(4, false)
+        let bits = if of.is_signed() { tree.express(.Cast(field), word, source) } else { field }
+        let value = tree.express(.Negate(bits), word, source)
+        let base = tree.express(.Variable(result), tree.result, sink)
+        let to = tree.express(.Field { base, offset }, tree.records[0].fields[offset / 4].1, sink)
+        let assignment = tree.state(.Assign { to, value })
+        tree.body.push(assignment)
+    }
+    .Some(tree.express(.Variable(result), tree.result, origins.one_origin(listing.instructions[code.len() - 3].address)))
+}
+
+/// Keep scalar signature binding strict. Only a complete, verified body
+/// can replace the ordinary refusal for a named type passed by value.
+priv fn sysv_record_source(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, layout: Option<gutted.types.Target>, interrupted: () -> bool,
+) -> Option<(Tree, gutted.ir.Function)> {
+    let abi = d.convention
+    let p = d.processor
+    if !supports_call_types(p, abi) || d.assume_indirect_target.is_some() ||
+        d.force_call_type.is_some() || d.integer_variadic_count.is_some() || d.keep_unused_reads { return .None }
+    let target = source_field_target(abi, false, layout)
+    if target.rules != .SystemV || target.big_endian || target.pointer != 8 || target.integer != 4 { return .None }
+    let entry = gutted.model.Address.new(address)
+    let caller = sysv_record_signature(mut lens, abi, target, entry, .Entry)?
+    let bounds = lift_bounds(d)
+    let listing = list_code_until(interrupted, mut lens, p, address, Map.new(), Map.new(), .Discover(12),
+        false, false, .None, .None, .None, bounds)
+    let code = sysv_record_instructions(mut lens, p, entry, listing)?
+    let tree = Tree {
+        name: name_of(mut lens, address), convention: abi.name.clone(), result: .{ base: .Record(0) },
+    }
+    if !caller.known.convention.trim().is_empty() { tree.convention_owner = .Some(entry) }
+    for i in 0..caller.known.parameters.len() {
+        let parameter = caller.known.parameters[i]
+        let of = if i == 0 { tree.result } else { model_type(parameter.of, 0).ok()? }
+        let name = if parameter.name.is_empty() { "" } else { identifier(parameter.name) }
+        tree.parameters.push(.{ index: i.to_u32() })
+        tree.variables.push(.{ name: move name, of, about: .Some(.Prototype(entry)) })
+    }
+    let destination: Option<u64> = if code.len() == 4 {
+        .Some(sysv_record_forward(d, mut lens, target, caller, mut listing, code, mut tree)?)
+    } else { .None }
+    tree.records.push(move caller.record)
+    let issues: Vec<Trouble> = []
+    let signature: Option<BoundSignature> = .Some(move caller.bound)
+    let (lifted, _, order, exits) = lift_registers_until(interrupted, mut lens, p, abi, address,
+        move listing, Map.new(), signature, mut issues)?
+    if interrupted() || !issues.is_empty() || !lifted.listing.troubles.is_empty() || !exits.is_empty() ||
+        order.len() != 2 || !lifted.f.unmodeled.is_empty() || !lifted.f.faults().is_empty() ||
+        stack_limit_failure(lifted, bounds).is_some() { return .None }
+    let f = move lifted.f
+    f.instructions = [ins.address for ins in lifted.listing.instructions]
+    let .Return { value: .Some(returned) } = f.blocks[order[1].index].end else { return .None }
+    let result = if destination is .Some(to) {
+        let site = lifted.listing.instructions[1].address
+        if f.calls.len() != 1 || f.calls[0].target != .Some(to) || f.calls[0].instruction != site ||
+            f.op(returned) != .Call || f.width(returned).to_u64() != tree.records[0].size ||
+            f.args(returned).len() != tree.parameters.len() { return .None }
+        let origin = f.one_origin(site)
+        let arguments: Vec<ExpressionId> = []
+        for i in 0..tree.parameters.len() {
+            let id = tree.parameters[i]
+            let arg = tree.express(.Variable(id), tree.variables[id.index].of, origin)
+            arguments.push(arg)
+        }
+        tree.express(.Call { name: name_of(mut lens, to), at: .Some(to), arguments: move arguments }, tree.result, origin)
+    } else {
+        if !f.calls.is_empty() { return .None }
+        if code.len() == 2 && (tree.records[0].size == 8 && code[0].view_of() == [0x48u8, 0x89, 0xf8] ||
+            tree.records[0].size == 4 && code[0].view_of() == [0x89u8, 0xf8]) {
+            tree.express(.Variable(tree.parameters[0]), tree.result, f.one_origin(address))
+        } else { sysv_record_transform(lifted.listing, code, mut tree, mut f)? }
+    }
+    let last = tree.state(.Return(.Some(result)))
+    tree.body.push(last)
+    number_names(mut tree, address, [])
+    if lens.was_limited() || interrupted() { return .None }
+    .Some((move tree, move f))
+}
