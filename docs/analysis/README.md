@@ -134,9 +134,19 @@ In O0 the ELF file already identifies `gcd`. The call at `0x1002267` appears as 
 
 The heading names the source of the visible function entry. Each row names the source of a visible call or pointer. **Also claimed entry** means the same unit of work supplied both the reference and a function claim at the destination. Several references can support one claim. This records the current evidence and cannot establish which reference was found first. For entries visited by the leftover code pass, the command also prints its recorded decision.
 
+For a pointer supplied by the **pointers** pass, look for the reason below the row or in `rows[].pointer_reason` in JSON. The pass records the rule that accepted the slot when it scanned the data. A matching relocation takes precedence. Otherwise the destination may already be known, the preceding slot may hold another address, or a reference to the slot may support a code pointer. A following slot can also provide the missing evidence. On ARM the destination uses the entry address after the pass removes the Thumb bit.
+
+If a stronger layer supplies the same link, the row names the visible source. The separate `competing_pointer` field identifies the region piece where the pointers pass accepted that slot and gives its reason. The reference counts once.
+
+The pass can reject a slot even when another source establishes the function. For example, the slot might already contain user-defined data. `pointer_rejections` shows up to three examples, their source addresses and the total retained for this destination. These decisions do not increase the incoming reference count. If the destination has no function, `entry-evidence` still returns `NotFound` and includes the first recorded pointer rejection in the hint when available.
+
+The engine keeps up to 256 pointer decisions per region piece and 65,536 per project, separately from leftover code trials. `pointer_rejections.trace_truncated` warns when some pointer decisions could not be retained. The scan skips values such as unmapped addresses before recording a decision. A missing reason gives no evidence either way.
+
 Export with `--coverage` to include the first page of evidence for each exported function. In the [offline report](../interface/README.md#inspect-unexplained-bytes), select the function and open **Coverage** → **Function entry evidence**.
 
 In JSON, `EntryEvidence.page.total` counts incoming calls and pointers, and `claims` counts rows with `claims_entry` set. Both cover every page. The O2 stub at `0x1002040` has 13 calls. Continue with the returned `--after` value. The command refuses an incomplete analysis or a scan over 65,536 incoming reference records. Recheck after edits. For example, removing the O0 caller `main` withdraws its reference to `gcd` and undo restores it.
+
+The [stripped sample regression](../../core/requests/entry_evidence_tests.blood) checks the eleven starts from `classify` through `main` in [control_flow.c](../../samples/src/control_flow.c) on Linux x86, x86-64, ARM and AArch64. It compares the final function list with fixed addresses from each O2 binary’s unwind index, so an extra entry between two functions also fails the check. These binaries retain unwind information. The test excludes startup code, library helpers and import stubs.
 
 ## Terms
 

@@ -10,11 +10,13 @@ pub struct DiscoveryDecision {
 pub struct DiscoveryTrace {
     pub decisions: Vec<DiscoveryDecision> = []
     pub truncated: bool = false
+    pub pointers: Vec<PointerDecision> = []
+    pub pointers_truncated: bool = false
 }
 
 priv const TRIALS_PER_PIECE: u64 = 256
 priv const TRIALS_PER_ENGINE: u64 = 65_536
-priv const DISCOVERY_FORMAT: u32 = 1
+priv const DISCOVERY_FORMAT: u32 = 2
 
 /// Keep evidence outside the program. Observing a decision must not introduce
 /// another question, affect the fact budget or wake any dependent analysis.
@@ -27,19 +29,31 @@ priv struct DiscoveryLog {
     by_job: std.BTreeMap<Job, DiscoveryTrace> = std.BTreeMap.new()
     count: u64 = 0
     truncated: bool = false
+    pointer_count: u64 = 0
+    pointers_truncated: bool = false
 }
 
 /// A unit can reject every trial and write no facts. Always replace its old
 /// evidence on commit, even for empty drafts, confirmation and erasure.
 priv fn replace_discovery(mut log: DiscoveryLog, job: Job, move trace: DiscoveryTrace) {
-    if log.by_job.remove(job) is .Some(old) { log.count -= old.decisions.len() }
+    if log.by_job.remove(job) is .Some(old) {
+        log.count -= old.decisions.len()
+        log.pointer_count -= old.pointers.len()
+    }
     let left = TRIALS_PER_ENGINE - log.count
     if trace.decisions.len() > left {
         trace.decisions.truncate(left)
         log.truncated = true
     }
-    if trace.decisions.is_empty() { return }
+    // A dense pointer table must not crowd out leftover code trials.
+    let slots = TRIALS_PER_ENGINE - log.pointer_count
+    if trace.pointers.len() > slots {
+        trace.pointers.truncate(slots)
+        log.pointers_truncated = true
+    }
+    if trace.decisions.is_empty() && trace.pointers.is_empty() { return }
     log.count += trace.decisions.len()
+    log.pointer_count += trace.pointers.len()
     log.by_job.insert(job, move trace)
 }
 
@@ -47,11 +61,19 @@ priv fn replace_discovery(mut log: DiscoveryLog, job: Job, move trace: Discovery
 /// Overlapping pieces can visit the same address. Omit conflicting evidence.
 pub fn Engine.discovery<R: Roster>(engine: Engine<R>) -> Option<DiscoveryTrace> {
     if !engine.news.is_empty() || !settled(engine) || engine.is_damaged || engine.depends_on_order() { return .None }
-    let out = DiscoveryTrace { truncated: engine.discovery_log.truncated }
+    let out = DiscoveryTrace { truncated: engine.discovery_log.truncated, pointers_truncated: engine.discovery_log.pointers_truncated }
     let all: Vec<DiscoveryDecision> = []
     for (_, trace) in move engine.discovery_log.by_job.entries_cloned() {
-        out.truncated = out.truncated || trace.truncated
-        all.append_move(move trace.decisions)
+        let DiscoveryTrace { decisions, truncated, pointers, pointers_truncated } = move trace
+        out.truncated = out.truncated || truncated
+        all.append_move(move decisions)
+        out.pointers_truncated = out.pointers_truncated || pointers_truncated
+        out.pointers.append_move(move pointers)
+    }
+    // Keep distinct speakers for overlapping pieces. The visible link tells
+    // us which one supplied it. Rejections precede links for each target.
+    out.pointers.sort_by { a, b =>
+        a.to.cmp(b.to).then(a.reason.accepted().cmp(b.reason.accepted())).then(a.from.cmp(b.from)).then(a.piece.cmp(b.piece))
     }
     all.sort_by { a, b => a.at.cmp(b.at) }
     let i: u64 = 0
@@ -71,12 +93,16 @@ pub fn Engine.discovery<R: Roster>(engine: Engine<R>) -> Option<DiscoveryTrace> 
 priv fn pack_discovery(log: DiscoveryLog, mut out: Vec<u8>) {
     bind.Pack.pack(DISCOVERY_FORMAT, mut out.items)
     bind.Pack.pack(log.truncated, mut out.items)
+    bind.Pack.pack(log.pointers_truncated, mut out.items)
     bind.Pack.pack(log.by_job.len(), mut out.items)
     for (job, trace) in log.by_job.entries_cloned() {
         bind.Pack.pack(job, mut out.items)
         bind.Pack.pack(trace.truncated, mut out.items)
         bind.Pack.pack(trace.decisions.len(), mut out.items)
         for decision in trace.decisions { bind.Pack.pack(decision, mut out.items) }
+        bind.Pack.pack(trace.pointers_truncated, mut out.items)
+        bind.Pack.pack(trace.pointers.len(), mut out.items)
+        for pointer in trace.pointers { bind.Pack.pack(pointer, mut out.items) }
     }
 }
 
@@ -84,8 +110,9 @@ priv fn unpack_discovery(bytes: [u8], mut r: bind.Reader, passes: [Pass]) -> Dis
     let format: u32 = bind.Pack.unpack(bytes, mut r)?
     if format != DISCOVERY_FORMAT { fail Malformed { at: r.at } }
     let log = DiscoveryLog { truncated: bind.Pack.unpack(bytes, mut r)? }
+    log.pointers_truncated = bind.Pack.unpack(bytes, mut r)?
     let count: u64 = bind.Pack.unpack(bytes, mut r)?
-    if count > TRIALS_PER_ENGINE { fail Malformed { at: r.at } }
+    if count > 2 * TRIALS_PER_ENGINE { fail Malformed { at: r.at } }
     let previous: Option<Job> = .None
     for _ in 0..count {
         let job: Job = bind.Pack.unpack(bytes, mut r)?
@@ -99,7 +126,7 @@ priv fn unpack_discovery(bytes: [u8], mut r: bind.Reader, passes: [Pass]) -> Dis
         let .Place(start) = job.unit else { fail Malformed { at: r.at } }
         let trace = DiscoveryTrace { truncated: bind.Pack.unpack(bytes, mut r)? }
         let n: u64 = bind.Pack.unpack(bytes, mut r)?
-        if n == 0 || n > TRIALS_PER_PIECE || n > TRIALS_PER_ENGINE - log.count { fail Malformed { at: r.at } }
+        if n > TRIALS_PER_PIECE || n > TRIALS_PER_ENGINE - log.count { fail Malformed { at: r.at } }
         for i in 0..n {
             let item: DiscoveryDecision = bind.Pack.unpack(bytes, mut r)?
             if item.at.space != start.space || item.at < start || item.at.offset() / PIECE != start.offset() / PIECE ||
@@ -107,6 +134,22 @@ priv fn unpack_discovery(bytes: [u8], mut r: bind.Reader, passes: [Pass]) -> Dis
             trace.decisions.push(item)
         }
         log.count += n
+        trace.pointers_truncated = bind.Pack.unpack(bytes, mut r)?
+        let slots: u64 = bind.Pack.unpack(bytes, mut r)?
+        if slots > TRIALS_PER_PIECE || slots > TRIALS_PER_ENGINE - log.pointer_count { fail Malformed { at: r.at } }
+        if passes[job.pass].name == "pointers" {
+            if slots == 0 || n != 0 || trace.truncated { fail Malformed { at: r.at } }
+        } else if n == 0 || slots != 0 || trace.pointers_truncated {
+            fail Malformed { at: r.at }
+        }
+        for i in 0..slots {
+            let item: PointerDecision = bind.Pack.unpack(bytes, mut r)?
+            if item.piece != start || item.from.space != start.space || item.from < start ||
+                item.from.offset() / PIECE != start.offset() / PIECE ||
+                i > 0 && item.from <= trace.pointers[i - 1].from { fail Malformed { at: r.at } }
+            trace.pointers.push(item)
+        }
+        log.pointer_count += slots
         log.by_job.insert(job, move trace)
     }
     move log
