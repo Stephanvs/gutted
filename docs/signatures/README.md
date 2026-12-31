@@ -29,6 +29,26 @@ To reuse a personal edit, [preview a transfer](../comparison/README.md#review-an
 
 In Blood, call `build_signatures(source)` once and pass the result to `match_signatures(signatures, destination)` for each project. The in-memory snapshot owns the source keys and labels. Look up the source addresses from each group in `signatures.functions()`, which returns labels in address order. Rebuild the snapshot after changing the source if you want those edits included.
 
+## Reuse a signature file
+
+Save a set once and use it after closing the source project. With the two projects above, choose a new local file and look for the stripped function at `0x1002020`.
+
+```sh
+gut --project control_flow-O0 --output control-flow.json signatures make --minimum-length 6
+gut --project control_flow-O2 signatures apply control-flow.json --unique
+gut --project control_flow-O2 signatures apply control-flow.json --rename 0x1002020
+```
+
+The last command previews the name `__libc_csu_fini`. Check the file's origin, both addresses and the code before accepting it. Repeat the command with `--apply TOKEN` using the token from that preview. The token covers the file contents, destination program, symbols, journals and proposed edit. If any change, preview again. Use `gut --project control_flow-O2 undo` to remove the last edit.
+
+- **Make a set.** Use `--source-from` and `--source-through` for inclusive entry bounds. The minimum length defaults to one byte. Keeping unnamed functions in the file helps reveal collisions. Without `--output`, the command prints the set on standard output.
+- **Read matches.** Omit `--unique` to see collisions, or use `--unmatched` for missing functions. Continue with `--limit` and `--after` as for `compare`. The JSON result has the same `Comparison.page` rows, counts and cursor. Uniqueness is relative to the functions included in the file and all eligible destination entries.
+- **Review one name.** `--rename` takes the destination entry. A unique match can supply a name only for an unnamed local function. Gutted refuses stubs, generated names and names already in use. The preview is available in `Transfer.preview`. Add `--suggest` to both commands to put the rename in the suggestions journal.
+
+The [Blood file API](../../core/requests/comparison/signature_file.blood) uses `encode_signatures` and `decode_signatures`. A version 1 file contains a header and records with names, addresses, sizes and matching keys. It can reveal program bytes and symbol names. Treat it as sensitive and use a trusted source. The reader accepts up to 8 MiB of UTF-8. To reduce a large set, restrict the source range or increase the minimum length.
+
+To keep review decisions between two live projects, use [`track SOURCE --run signatures`](../comparison/README.md#track-function-matches-across-builds).
+
 ## What it covers
 
 - **Exact recognition of library functions.** A signature describes a function without the bytes that a linker changes. The engine compares each function in the program with the signatures and names the ones that match. Most of the work is in deciding between look-alike functions.

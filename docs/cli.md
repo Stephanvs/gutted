@@ -127,8 +127,9 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `edit-declaration NAME [--text C] [--save]` | Inspect a declaration, preview its new layout or save the change | [declaration editing](types/README.md#paste-and-edit-c-declarations) |
 | `preprocess-header FILE` | Inspect include and macro expansion before importing types | [expanded headers](types/README.md#inspect-an-expanded-header) |
 | `argument-storage PLACE` | Show parameter types and entry registers or stack offsets | [parameter locations](types/README.md#inspect-parameter-locations) |
-| `signatures make`, `signatures apply` | Recognize the functions of known libraries | [signatures](signatures/README.md) |
+| `signatures make`, `signatures apply FILE` | Save a signature set, list its matches or review a name with `--rename ENTRY` | [signature files](signatures/README.md#reuse-a-signature-file) |
 | `compare SOURCE` | Find matching, ambiguous and unmatched functions across two projects | [comparison](comparison/README.md) |
+| `track SOURCE [--run METHOD]`, `pair SOURCE OLD NEW` | Keep byte, mnemonic and signature evidence alongside review decisions | [tracking](comparison/README.md#track-function-matches-across-builds) |
 | `diff SOURCE OLD NEW` | Read two functions side by side and see which instructions changed | [comparison](comparison/README.md#compare-two-functions) |
 | `transfer SOURCE KIND PLACE` | Review a name, prototype, comment or bookmark before copying it to a unique byte or signature match | [comparison](comparison/README.md#review-and-copy-an-annotation) |
 | `merge OTHER` | Join the work of two people on one file | [collaboration](collaboration/README.md) |
