@@ -29,8 +29,8 @@ Each area links to an explanation. Each total links to the table of features.
 | [Search and navigation](search/README.md) | [159](search/features.tsv) | 83 | 67 | 9 | 90 | 11 |
 | [Signatures](signatures/README.md) | [184](signatures/features.tsv) | 77 | 52 | 55 | 0 | 13 |
 | [Symbols](symbols/README.md) | [193](symbols/features.tsv) | 96 | 64 | 33 | 31 | 21 |
-| [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 83 | 34 |
-| **Total** | 3950 | 1967 | 931 | 1052 | 737 | 514 |
+| [Types](types/README.md) | [252](types/features.tsv) | 147 | 51 | 54 | 83 | 35 |
+| **Total** | 3950 | 1967 | 931 | 1052 | 737 | 515 |
 
 ## By layer
 
@@ -38,7 +38,7 @@ The layer is the lowest part of Gutted that has to implement the feature.
 
 | Layer | Features | In both | Ghidra only | IDA Pro only | Done | Partial |
 |---|---:|---:|---:|---:|---:|---:|
-| Core library | 3262 | 1679 | 779 | 804 | 552 | 477 |
+| Core library | 3262 | 1679 | 779 | 804 | 552 | 478 |
 | Command line | 78 | 34 | 17 | 27 | 16 | 5 |
 | Graphical interface | 414 | 219 | 113 | 82 | 169 | 29 |
 | Server or network service | 196 | 35 | 22 | 139 | 0 | 3 |

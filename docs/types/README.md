@@ -154,7 +154,21 @@ The rows follow declaration order. A stack address such as `[RSP + 0x8]` uses th
 
 For a fixed ARM64 signature with eight pointer arguments followed by two bytes, a halfword and a four-byte integer, the first eight arguments use x0 through x7. On Apple Silicon the last four start at stack offsets 0, 1, 2 and 4. On Linux and Windows they start at 0, 8, 16 and 24. The [storage tests](../../core/requests/arm64_storage_tests.blood) load all three sample formats and compare the reported offsets.
 
-For functions that return a record, Gutted first checks the declared layout and calling convention. A small System V x86-64 record in the INTEGER class returns in RAX. On Linux ARM64 a larger record can use a separate result pointer in x8. That pointer has no parameter row and the first ordinary pointer still uses x0. The [aggregate storage tests](../../core/requests/argument_storage_aggregate_tests.blood) cover up to 64 declared parameters. An unverified return layout or an unsupported parameter list leaves the locations unknown.
+### Structures passed by value
+
+On System V x86-64, a structure can occupy both integer and floating-point registers. For example, consider this declaration.
+
+```c
+struct Reading { uint64_t id; double value; };
+struct Summary { uint64_t count; double low; double high; };
+struct Summary summarize(struct Reading item, unsigned limit);
+```
+
+`gut argument-storage summarize` shows `RSI:XMM0_Qa` for `item` and `RDX` for `limit`. The two locations follow the byte order of the fields. The 24-byte result needs a buffer, so the caller passes its address in RDI. The hidden pointer has no parameter row. On Linux ARM64 an indirect result uses the separate x8 register, leaving x0 available.
+
+For [verified System V layouts](../../core/requests/sysv_aggregate_storage_tests.blood), each eight-byte part of a small record uses an integer register if it contains any integer or pointer data. A part containing only floating-point fields uses one XMM register. When either register bank lacks room for the whole argument, the caller puts the entire record on the stack. A later argument can still use the remaining registers.
+
+The [storage checks](../../core/requests/argument_storage_aggregate_tests.blood) require a fixed prototype with at most 64 parameters. They check natural field offsets, nested structures, unions, fixed arrays and tail padding. Unknown types, unverified layouts and unsupported field types leave the locations uncertain. Showing a location does not imply that the decompiler can reconstruct the corresponding C expression.
 
 ## View a type as bits or source
 
