@@ -105,7 +105,10 @@ The first group makes Gutted useful for reading a program. Each later group open
 | `call-tree FUNCTION [--callers\|--callees] [--depth N]` | Trace each branch in call order, with recursion and import markers | [call trees](graphs/README.md#read-a-call-tree) |
 | `call-paths START [STOP...] END` | Find distinct call sites between each pair of stops, with optional exclusions and shortest paths | [call paths](graphs/README.md#find-call-paths) |
 | `name-history PLACE`, `search-old-names NAME` | Read visible renames or look up a former spelling | [symbol history](symbols/README.md#follow-a-rename) |
+| `prototypes [--limit N] [--after ADDRESS]` | List stored declarations, inferred prototypes and reasons recovery failed | [prototype proposals](decompiler/proposals.md) |
+| `prototype-dependencies FUNCTION [--limit N]` | Find callees to review first and trace unresolved calls | [review order](decompiler/proposals.md) |
 | `prototype FUNCTION [--void-result] [--apply TOKEN]` | Review the inferred declaration, optionally discard the return value, or save the reviewed declaration | [decompiler](decompiler/README.md#review-a-recovered-prototype) |
+| `suggest-prototypes FUNCTION... [--apply TOKEN]` | Review a selection and record all its prototypes as a single suggestion | [batch suggestions](decompiler/suggest-prototypes.md) |
 | `references PLACE` | List what uses a place, or what a place uses | [search](search/README.md) |
 | `find-listing QUERY` | Search individual fields of rendered listings by text or regular expression | [listing search](search/README.md#search-the-formatted-listing) |
 | `find KIND QUERY` | Search stored text, instructions, memory or the original file | [search](search/README.md#search-a-project) |

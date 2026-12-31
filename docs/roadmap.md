@@ -39,9 +39,9 @@ Finish the smallest change that lets someone complete the next task. A wrong ans
 | Order | Task | Work and acceptance check |
 |---|---|---|
 | 1 | Trust a result on optimized code | [Compare IR stages](decompiler/README.md#choose-an-ir-stage) to find where a value loses its origin or type. Check parameters and returns on both optimization levels and architectures. Every unsupported operation should have a visible diagnostic. |
-| 2 | Read an unfamiliar stripped file | [Explain an entry](analysis/README.md#explain-a-function-entry) using recorded trials, calls and pointers in the CLI and offline report. Extend the evidence to explain why an incoming pointer was accepted and how a competing entry was ruled out. |
+| 2 | Read an unfamiliar stripped file | [Explain an entry](analysis/README.md#explain-a-function-entry) using recorded trials, calls and pointers in the CLI and offline report. Compare accepted entries and competing pointer decisions with [known stripped samples](../core/requests/stripped_data_types_tests.blood). |
 | 3 | Refine the analysis and resume | Extend [types](types/README.md), local-variable edits and bookmarks. Reopen a project, verify the same names and types in every view, then undo an edit without losing unrelated work. |
-| 4 | Compare two builds | Review [matches](comparison/README.md) against the calls and data each function uses. Transfer a reviewed prototype, check the destination callers, then undo the transfer without losing other edits. |
+| 4 | Compare two builds | Review [matches](comparison/README.md) against the calls and data each function uses. Try a [saved signature set](signatures/README.md#reuse-a-signature-file) on a stripped build. Transfer a reviewed prototype, check the destination callers, then undo the transfer without losing other edits. |
 | 5 | Automate a repeatable review | Expose the tested requests through [scripting](scripting/README.md) and a local [MCP interface](assistants/README.md). Check that clients receive the same rows, links, warnings and continuation cursors as the CLI. |
 | 6 | Work in a live desktop project | Build the editable [interface](interface/README.md) around the shared request API. Open, navigate, edit, save and reopen the same project from either client. |
 
@@ -51,7 +51,7 @@ The [scoreboard](features.md) tracks all 19 areas, including work outside this s
 
 ### Prioritize by sample results
 
-Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). Before [undefined instruction traps](design/decompiler.md) were modeled, the 858 functions in 16 sample builds produced 24 warnings in 20 functions. Nine concerned `UndefinedInstructionException` and eight concerned `LOCK` or `UNLOCK`. The trap warning now explains the limit on exception handling. Compare the behavior of each affected path before drawing conclusions from warning counts.
+Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). Across 858 functions in 16 sample builds, 11 warnings remain. All 11 mark undefined-instruction traps where execution stops because exception handlers are outside the model. The [x86 atomic checks](../core/ir/atomic_tests.blood) verify ordering and the returned word. The [ARM64 conversion check](../core/requests/arm64_scalar_convert_tests.blood) follows an unsigned input into a double field in `_push`.
 
 With Clang or GCC installed, the last check compiles six recovered copies of `average_temperature` at two optimization levels. It compares each result bit for bit with the original C for 79 lists, including the empty list. It also checks the types and layout in `push` without executing its absolute-address write.
 

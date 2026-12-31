@@ -38,3 +38,5 @@ call links. Only selected functions can receive suggestions. If a caller needs
 a callee's prototype, review and apply the callee first, then preview the caller
 again. An unresolved dependency, an existing declaration or denial at a selected
 entry, or a failed recovery stops the whole batch.
+Run [`gut prototype-dependencies FUNCTION`](proposals.md) to see the review order
+and follow paths to unresolved calls.

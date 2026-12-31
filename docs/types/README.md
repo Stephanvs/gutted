@@ -154,6 +154,8 @@ The rows follow declaration order. A stack address such as `[RSP + 0x8]` uses th
 
 For a fixed ARM64 signature with eight pointer arguments followed by two bytes, a halfword and a four-byte integer, the first eight arguments use x0 through x7. On Apple Silicon the last four start at stack offsets 0, 1, 2 and 4. On Linux and Windows they start at 0, 8, 16 and 24. The [storage tests](../../core/requests/arm64_storage_tests.blood) load all three sample formats and compare the reported offsets.
 
+For functions that return a record, Gutted first checks the declared layout and calling convention. A small System V x86-64 record in the INTEGER class returns in RAX. On Linux ARM64 a larger record can use a separate result pointer in x8. That pointer has no parameter row and the first ordinary pointer still uses x0. The [aggregate storage tests](../../core/requests/argument_storage_aggregate_tests.blood) cover up to 64 declared parameters. An unverified return layout or an unsupported parameter list leaves the locations unknown.
+
 ## View a type as bits or source
 
 After importing `sample.h`, inspect the bits and export declarations for its record and typedef.

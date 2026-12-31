@@ -148,6 +148,8 @@ In JSON, `EntryEvidence.page.total` counts incoming calls and pointers, and `cla
 
 The [stripped sample regression](../../core/requests/entry_evidence_tests.blood) checks the eleven starts from `classify` through `main` in [control_flow.c](../../samples/src/control_flow.c) on Linux x86, x86-64, ARM and AArch64. It compares the final function list with fixed addresses from each O2 binary’s unwind index, so an extra entry between two functions also fails the check. These binaries retain unwind information. The test excludes startup code, library helpers and import stubs.
 
+The [data types regression](../../core/requests/stripped_data_types_tests.blood) checks another 15 entries on each of those four targets, including three functions reached through a table of callbacks. It also checks the four calls to `calloc` in each build and verifies that all four refer to the same import stub.
+
 ## Terms
 
 - **Basic block.** A run of instructions with one entry at the top and one exit at the bottom.

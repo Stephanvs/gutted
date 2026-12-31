@@ -45,13 +45,28 @@ The [decompiler](../design/decompiler.md) uses the program's calling convention 
 
 A read from part of a declared stack parameter can still refer to that parameter. For example, on [System V x86-64](../../tools/decompile_sysv_stack_part_tests.blood), reading four bytes at `RSP + 12` gives the high half of an eight-byte argument at `RSP + 8`. If the declaration gives that argument only four bytes, the same read comes from padding. Gutted keeps that read separate.
 
-On System V x86-64, whole-function pseudocode can show a declared struct passed in RDI and returned in RAX. The [Linux data types examples](../../tools/decompile_sysv_record_tests.blood) supply the declarations for both builds of `mirror` and the optimized build of `set_room`. In `mirror`, the low and high halves of the register become `p.x` and `p.y`. Unsigned negation preserves the machine result even for the most negative integer. In `set_room`, the mask must preserve every priority bit before Gutted prints `f.room = room;` and `f.open = 1;`.
+On System V x86-64, whole-function pseudocode can show a declared struct passed in RDI and returned in RAX. The [Linux data types examples](../../tools/decompile_sysv_record_tests.blood) supply the declarations for both builds of `mirror` and `set_room`. In `mirror`, the low and high halves of the register become `p.x` and `p.y`. Unsigned negation preserves the machine result even for the most negative integer. In `set_room`, the mask must preserve every priority bit before Gutted prints `f.room = room;` and `f.open = 1;`.
 
-The [record check](../../core/decompile/sysv_integer_record.blood) requires a fixed prototype and a trusted definition of the same named struct for the first argument and result. It accepts four or eight bytes of naturally aligned integer fields without gaps, or unsigned bitfields in one four-byte unit. An [aligned direct wrapper](../../core/decompile/sysv_record_source_tests.blood) can forward the record and trailing 32- or 64-bit integers unchanged when both declarations agree. A different record name, a call-site override, or an unrecognized body leaves the function unsupported. This includes the stack-protector branch in unoptimized `set_room`. The proof is local to the C rendering and does not change scalar IR inspection.
+The [record check](../../core/decompile/sysv_integer_record.blood) requires a fixed prototype and a trusted definition of the same named struct for the first argument and result. It accepts four or eight bytes of naturally aligned integer fields without gaps, or unsigned bitfields in one four-byte unit. An [aligned direct wrapper](../../core/decompile/sysv_record_source_tests.blood) can forward the record and trailing 32- or 64-bit integers unchanged when both declarations agree. A different record name, a call-site override, or an unrecognized body leaves the function unsupported. The proof is local to the C rendering and does not change scalar IR inspection.
+
+The unoptimized Linux x86-64 build of `set_room` also checks a [stack guard](../../core/decompile/sysv_record_guard_tests.blood). Its C reads the guard at `FS:0x28` twice, saves and reloads a volatile copy, and calls `__stack_chk_fail` on a mismatch. Recovery requires the original stack layout and a verified link to the non-returning glibc import. If the link is missing or the slot has been patched, the decompiler refuses the reconstruction.
 
 On [Windows x64](../../tools/decompile_win64_stack_payload_names_tests.blood), the return address and 32 bytes of home space put the fifth argument at `RSP + 40` on entry. If it occupies four bytes, a read at `RSP + 44` does not use its name.
 
 Some functions save `RBP` and align `RSP` to a wider boundary. On [Windows x64](../../tools/decompile_win64_realigned_input_tests.blood) and [Intel macOS](../../tools/decompile_intel_realigned_incoming_tests.blood), Gutted can still recover incoming arguments through the saved frame pointer. If a spill can overwrite an argument at any valid entry alignment, the read stays in memory. A [Windows x64 home slot](../../tools/decompile_win64_realigned_home_tests.blood) can supply a value after control flow rejoins when one exact store reaches the load along every path.
+
+On Linux ARM64, `gut decompile` and `gut tree` can show a function that builds a declared structure in several registers or stores it through the hidden x8 result pointer. For example, [`reverse_pair`](../../core/requests/elf_arm64_result_source_tests.blood) swaps its two integer inputs. Each assignment links back to the instruction that supplied the field.
+
+```c
+struct Pair reverse_pair(int64_t a, int64_t b) {
+    struct Pair result;
+    result.left = b;
+    result.right = a;
+    return result;
+}
+```
+
+The [ARM64 checks](../../core/decompile/elf_arm64_result_source_tree_tests.blood) cover packed fields, homogeneous floating-point results and a caller that returns an entire register pair unchanged. The function needs a verified declaration, a complete body and a known source for every field. The hidden result pointer stays out of the C parameter list. A partial write or ambiguous layout leaves the diagnostic in place.
 
 ### Inspect and edit a reconstruction in Blood
 
@@ -729,6 +744,14 @@ The option works on `decompile`, `ir`, `ir-comment`, `ir-uses`, `ir-storage`, `i
 
 A declared volatile object has different semantics. Gutted keeps each recognized read and write in instruction order even with the default settings. A global data declaration can cover any byte of the transfer. A declared `volatile unsigned *p` also protects direct accesses and supported integer offsets through that parameter. A qualifier on the pointer variable alone does not qualify its target. A pointer can also survive a complete store and reload through a private stack slot across blocks. At a join, every incoming path must agree on the slot and the kind of value it contains. An overlapping write, an escaped slot, a call, an unresolved loop edge or an unsupported address calculation can defeat that proof. Use the IR listing to check the `volatile` marker or inspect `is_volatile` on a JSON value.
 
+## Read atomic exchanges
+
+On x86 and x64, a native-width memory `XCHG` or `LOCK CMPXCHG` can appear as a single ordered operation. In C, `__atomic_exchange_n(address, value, __ATOMIC_SEQ_CST)` and `__sync_val_compare_and_swap(address, expected, value)` both return the old word. The compare-and-swap updates memory only when the old word equals the expected word. The [Windows examples](../../core/decompile/x86_atomic_tests.blood) check how the following instructions use both the old word and the comparison flags.
+
+The current proof covers 32-bit words on x86 and 64-bit words on x64 with a simple register address. Other sizes, displacements and unsupported prefixes keep the diagnostic for unmodeled ordering. Look for the `atomic` marker in the IR listing. In `ir-uses` JSON the `atomic` field identifies `ExchangeSeqCst` or `CompareExchangeSeqCst`. An operation name alone does not establish atomicity.
+
+The [IR interpreter](../../core/ir/atomic_tests.blood) records one event with the observed and written words, including the original word written back after a failed comparison. It requires naturally aligned little-endian memory and models a single execution history. It cannot simulate races between threads or alignment faults.
+
 ## Read thread-local variables
 
 On System V x86-64 ELF, Gutted recognizes the thread pointer at function entry. When a load or store covers one named scalar in the main executable's static thread block, the source links to that object. For example, `gut export c replace_count --globals` can show the following code.
@@ -1331,6 +1354,8 @@ With `--hide-nan-checks`, the [comparison pass](../../core/decompile/nan_checks.
 Run `python tools/workflow_style.py PATH_TO_GUT` to check the display options and instruction links on the x86-64 and AArch64 control flow samples.
 
 ## Review a recovered prototype
+
+Start with [`gut prototypes`](proposals.md) to see which functions already have a declaration. For a caller with missing types, use `gut prototype-dependencies FUNCTION` to find callees to review first. Use [`gut suggest-prototypes`](suggest-prototypes.md) to review several functions and save the selection as one undoable suggestion.
 
 When a function has no declaration, you can review the parameters and return type that Gutted inferred. Saving the prototype lets Gutted use those types when decompiling callers. A byte-wide result can become `bool` when a comparison or a direct call declared to return `bool` contributes to the result and all reachable returns agree. Returning a literal 0 or 1 alone leaves the integer type. Floating-point parameter inference can follow joins and loop back edges when every use agrees on the interpretation.
 

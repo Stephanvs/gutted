@@ -8,17 +8,17 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 123 | 338 |
-| [x86-64 instructions](#x86-64-instructions) | 47 | 127 |
-| [Linux x86-64](#linux-x86-64) | 39 | 109 |
-| [Windows x64](#windows-x64) | 13 | 60 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 125 | 341 |
+| [x86-64 instructions](#x86-64-instructions) | 47 | 128 |
+| [Linux x86-64](#linux-x86-64) | 39 | 110 |
+| [Windows x64](#windows-x64) | 14 | 60 |
 | [Intel macOS](#intel-macos) | 9 | 10 |
-| [ARM64 instructions](#arm64-instructions) | 27 | 94 |
-| [Apple Silicon](#apple-silicon) | 7 | 46 |
-| [Linux ARM64](#linux-arm64) | 17 | 58 |
+| [ARM64 instructions](#arm64-instructions) | 27 | 95 |
+| [Apple Silicon](#apple-silicon) | 8 | 46 |
+| [Linux ARM64](#linux-arm64) | 18 | 59 |
 | [Windows ARM64](#windows-arm64) | 7 | 65 |
 | [Linux i386](#linux-i386) | 16 | 89 |
-| [Windows x86 (32-bit)](#windows-x86-32-bit) | 7 | 47 |
+| [Windows x86 (32-bit)](#windows-x86-32-bit) | 8 | 47 |
 | [Linux ARM32](#linux-arm32) | 18 | 126 |
 
 ## Shared analysis and rendering
@@ -26,6 +26,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Feature | Tested behavior | Scope |
 |---|---|---|
 | [bit-counting](features.tsv#L75) | [Counts leading zeroes at the operand width, including zero](../../core/decompile/arithmetic_tests.blood#L33) | Narrow and zero inputs |
+| [atomics](features.tsv#L220) | [Keeps atomic exchanges ordered with surrounding loads and stores](../../core/ir/atomic_tests.blood#L54) | Single memory history with aligned native words |
+| [atomics](features.tsv#L220) | **Refused** [Refuses unsupported atomic execution and leaves ordinary named operations opaque](../../core/ir/atomic_tests.blood#L87) | Unaligned words and big-endian memory |
 | [boolean-null-constants](features.tsv#L145) | [Renders Boolean constants at returns and call arguments](../../core/decompile/bool_literal_tests.blood#L3) | Uses declared types |
 | [boolean-simplification](features.tsv#L55) | [Turns a full Boolean mask into a conditional choice](../../core/ir/masked_choice_tests.blood#L3) | The masked operands share a base |
 | [conditional-constants](features.tsv#L46) | [Propagates a comparison into a store on the equal path](../../core/decompile/conditional_constants_tests.blood#L3) | A single equality edge |
@@ -172,8 +174,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [split-expression](features.tsv#L81) | [Splits a 64-bit comparison into two linked halves and undoes the change](../../core/decompile/source_split_expression_tests.blood#L47) | Unsigned parameter compared with a literal |
 | [split-expression](features.tsv#L81) | **Refused** [Rejects ordered, signed and memory-backed comparisons](../../core/decompile/source_split_expression_tests.blood#L96) | One selected comparison |
 | [split-expression](features.tsv#L81) | **Refused** [Refuses ambiguous selections and rolls back an over-limit reprint](../../core/decompile/source_split_expression_tests.blood#L109) | Shared syntax and selected literals |
-| [float-expressions](features.tsv#L194) | [Retains processor-specific scalar NaN selection through normalization](../../core/ir/float_run_tests.blood#L40) | ARM, x86, RISC-V and unspecified p-code |
-| [float-expressions](features.tsv#L194) | [Preserves sign-only operations, conversion payloads and integer results](../../core/ir/float_run_tests.blood#L60) | Scalar processor rules |
+| [float-expressions](features.tsv#L194) | [Retains processor-specific scalar NaN selection through normalization](../../core/ir/float_run_tests.blood#L59) | ARM, x86, RISC-V and unspecified p-code |
+| [float-expressions](features.tsv#L194) | [Preserves sign-only operations, conversion payloads and integer results](../../core/ir/float_run_tests.blood#L79) | Scalar processor rules |
+| [float-expressions](features.tsv#L194) | [Recovers a floating-point parameter from a comparison with a masked magnitude](../../core/decompile/pool_comparison_tests.blood#L18) | Single and double precision with an immutable sign mask |
+| [float-expressions](features.tsv#L194) | **Refused** [Keeps the original computation when a sign mask cannot be proved constant](../../core/decompile/pool_comparison_tests.blood#L51) | Incomplete or mutable memory and extra uses of the mask |
+| [parameter-pass](features.tsv#L171) | [Orders prototype reviews from the innermost callee to the caller](../../core/requests/prototype_listing_tests.blood#L89) | Recorded calls and visible declarations |
+| [parameter-pass](features.tsv#L171) | **Refused** [Identifies a blocked dependency and retains the call site and path](../../core/requests/prototype_listing_tests.blood#L126) | Unresolved calls, denials and recursion |
+| [save-prototype](features.tsv#L159) | [Records selected prototype suggestions together and recognizes a retried request after reopening](../../core/requests/suggest_prototypes_tests.blood#L40) | Explicitly selected functions and one suggestions journal entry |
 | [export-globals](features.tsv#L295) | [Declares a shared array once and links its name to the program data](../../core/requests/export_globals_tests.blood#L41) | Exact typed references in the emitted functions |
 | [export-globals](features.tsv#L295) | **Refused** [Declines ambiguous names even outside the exported selection](../../core/requests/export_globals_tests.blood#L83) | An unselected object has the same spelling |
 | [filter-exported-functions](features.tsv#L297) | [Pages through matching function entries in address order](../../core/requests/export_filter_tests.blood#L31) | An exact bookmark group on the entry |
@@ -870,6 +877,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | Feature | Tested behavior | Scope |
 |---|---|---|
 | [intrinsics-avx](features.tsv#L208) | [Prints scalar VEX arithmetic as C operators](../../tools/decompile_x64_scalar_arithmetic_tests.blood#L3) | Four operators at both precisions on Linux, Windows and Intel macOS |
+| [atomics](features.tsv#L220) | **Refused** [Reports lost atomicity and memory ordering on unsupported lock sequences](../../core/decompile/x86_atomic_tests.blood#L181) | Other widths, a displaced address and locked addition |
 | [intrinsics-sse](features.tsv#L206) | [Prints scalar SSE addition, subtraction, multiplication and division as C operators](../../tools/decompile_x64_scalar_arithmetic_tests.blood#L3) | Register operands with float and double on Linux, Windows and Intel macOS |
 | [vector-lanes](features.tsv#L106) | [Keeps both input lanes when an AVX half move aliases either source](../../core/decompile/vex_half_move_tests.blood#L53) | Six register encodings |
 | [vector-lanes](features.tsv#L106) | [Stores only the selected half of a vector](../../core/decompile/vex_half_move_tests.blood#L122) | Eight-byte AVX stores |
@@ -1311,6 +1319,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | [Edits one recursive call and restores source on undo](../../tools/decompile_sysv64_loaded_override_tests.blood#L23) | One call edit in an O0 ELF sample |
 | [override-call-type](features.tsv#L160) | [Binds mixed parameters in separate banks and keeps an XMM result across another call](../../core/decompile/call_type_sysv64_float_tests.blood#L87) | Built-in System V bank, both scalar precisions |
 | [parameter-recovery](features.tsv#L150) | [Infers floating parameter types from scalar arithmetic](../../tools/decompile_float_inputs_x86_tests.blood#L27) | Two short instruction fixtures |
+| [parameter-recovery](features.tsv#L150) | [Locates declared parameters of functions that return a small integer record](../../core/requests/argument_storage_aggregate_tests.blood#L74) | One INTEGER eightbyte with a verified layout |
 | [parameter-recovery](features.tsv#L150) | [Keeps a spilled 128-bit argument together and assigns the next integer to R9](../../tools/decompile_sysv_partial_wide_location_tests.blood#L22) | Declared parameters and location annotations for a partial read |
 | [realigned-frames](features.tsv#L98) | [Recovers a spill after two pushes and a 64-byte alignment mask](../../tools/decompile_x64_realigned_frame_tests.blood#L61) | All four legal entry residues for one mask |
 | [return-recovery](features.tsv#L151) | [Infers a wrapper's scalar argument and result from the edited call](../../tools/decompile_forwarded_override_tests.blood#L13) | Single float or double forwarded unchanged |
@@ -1590,13 +1599,16 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Keeps a partial destination write visible within a local copy](../../tools/decompile_x64_local_slice_copy_tests.blood#L115) | Intervening store to the destination array |
 | [parameter-recovery](features.tsv#L150) | [Forwards a typed record through a direct call](../../core/decompile/sysv_record_source_tests.blood#L43) | Matching fixed declarations and an aligned stack |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Rejects mismatched record types and invalid stack alignment](../../core/decompile/sysv_record_source_tests.blood#L83) | One integer register for the record |
-| [return-recovery](features.tsv#L151) | [Returns a two-field point and updates a packed flag record](../../tools/decompile_sysv_record_tests.blood#L3) | Declared mirror at O0 and O2 and set_room at O2 |
+| [return-recovery](features.tsv#L151) | [Returns a two-field point and updates a packed flag record](../../tools/decompile_sysv_record_tests.blood#L3) | Declared mirror and set_room at O0 and O2 with an analyzed stack failure import at O0 |
+| [return-recovery](features.tsv#L151) | [Preserves the stack guard around a record update](../../core/decompile/sysv_record_guard_tests.blood#L196) | Two volatile thread guard reads, a saved copy and a resolved glibc failure call |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects a changed record frame or stack check](../../core/decompile/sysv_record_guard_tests.blood#L64) | Checks the layout, writes, guard slots and paths before printing C |
 
 ## Windows x64
 
 | Feature | Tested behavior | Scope |
 |---|---|---|
 | [decompile-function](features.tsv#L23) | [Decompiles a PE function with its declared Windows x64 parameter](../../tools/decompile_tests.blood#L119) | One O0 PE function and explicit prototype |
+| [atomics](features.tsv#L220) | [Reads the previous owner during 64-bit compare-exchange and exchange](../../core/decompile/x86_atomic_tests.blood#L26) | Instruction bytes from four Windows x64 executables |
 | [ir-stages](features.tsv#L7) | [Checks Windows argument registers against machine behavior for two functions](../../tools/decompile_check_tests.blood#L38) | Bounded generated inputs and two O0 PE functions |
 | [override-call-type](features.tsv#L160) | [Retypes one direct call and keeps its sibling unchanged](../../core/decompile/call_type_windows_tests.blood#L55) | Four integer registers and a pointer result |
 | [override-call-type](features.tsv#L160) | [Relabels one recursive call and restores the original C on undo](../../tools/decompile_windows_x64_loaded_override_tests.blood#L16) | Two calls in one unoptimized PE function |
@@ -2028,6 +2040,8 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [vector-lanes](features.tsv#L106) | **Refused** [Rejects an inconsistent indexed multiply](../../core/decompile/aarch64_indexed_multiply_tests.blood#L3) | Mismatched selected element, lane product or upper clear |
 | [vector-lanes](features.tsv#L106) | [Reads an aliased indexed multiplier before updating any lane](../../tools/decompile_arm64_indexed_multiply_tests.blood#L15) | NEON MUL on halfwords or words in D and Q vectors |
 | [vector-lanes](features.tsv#L106) | [Links upper-word products to their indexed multiply](../../tools/decompile_arm64_indexed_multiply_tests.blood#L68) | Default source for NEON MUL |
+| [lift-instructions](features.tsv#L3) | [Converts signed and unsigned scalar SIMD integers to floating point](../../tools/decompile_arm64_scalar_convert_tests.blood#L3) | Unscaled SCVTF and UCVTF on S and D registers |
+| [lift-instructions](features.tsv#L3) | **Refused** [Rejects malformed scalar SIMD conversion evidence](../../core/decompile/aarch64_scalar_convert_tests.blood#L3) | The decoder must clear all unused bytes above the destination |
 
 ## Apple Silicon
 
@@ -2142,6 +2156,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Keeps a vector load that includes padding or overwritten bytes](../../core/decompile/arm64_apple_entry_vector_tests.blood#L164) | One Q register copy |
 | [parameter-recovery](features.tsv#L150) | [Recovers an incoming register pair after a helper call](../../core/decompile/arm64_apple_entry_pair_tests.blood#L172) | The helper preserves the packed frame |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Keeps paired loads across a possible write](../../core/decompile/arm64_apple_entry_pair_tests.blood#L178) | Helper can write through an incoming alias |
+| [lift-instructions](features.tsv#L3) | [Uses a converted unsigned identifier to compute a temperature](../../core/requests/arm64_scalar_convert_tests.blood#L3) | The double field at offset 40 in data_types-O0 |
 
 ## Linux ARM64
 
@@ -2150,6 +2165,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [bit-counting](features.tsv#L75) | [Recovers a single population count through a signed widening sum](../../tools/decompile_arm64_neon_tests.blood#L21) | CNT and SADDLV on eight or sixteen bytes |
 | [bitfields](features.tsv#L133) | [Prints an unsigned UBFX extraction as a named structure field](../../tools/decompile_bitfield_arm_tests.blood#L3) | Declared structure and one field read |
 | [float-expressions](features.tsv#L194) | [Renders scalar fused multiply-add forms with the correct operand signs and one rounding](../../tools/decompile_fma_arm_tests.blood#L30) | Declared float and double leaf signatures |
+| [multi-register-returns](features.tsv#L152) | [Shows a declared record in pseudocode and the syntax tree with field links](../../core/requests/elf_arm64_result_source_tests.blood#L3) | Two integer fields swapped between x0 and x1 |
+| [multi-register-returns](features.tsv#L152) | [Links assignments to packed fields and homogeneous floating-point fields](../../core/decompile/elf_arm64_result_source_tree_tests.blood#L50) | Verified register constructors |
+| [multi-register-returns](features.tsv#L152) | [Returns a record directly from a call that forwards both result registers](../../core/decompile/elf_arm64_result_source_tree_tests.blood#L87) | One direct call with unchanged arguments and result |
+| [multi-register-returns](features.tsv#L152) | **Refused** [Rejects incomplete or ambiguous structure constructors](../../core/decompile/elf_arm64_result_source_tree_tests.blood#L144) | Little-endian System V LP64 only |
+| [decompile-function](features.tsv#L23) | [Prints field stores in order and leaves the hidden result pointer out of the parameter list](../../core/decompile/elf_arm64_result_source_tree_tests.blood#L122) | Complete indirect result constructor |
 | [inline-string-operations](features.tsv#L86) | [Prints a byte scan as strlen before a later store and retains the loop in IR](../../tools/decompile_strlen_arm_tests.blood#L41) | One scalar byte loop |
 | [multi-register-returns](features.tsv#L152) | [Returns x0 and x1 as one signed 128-bit value in pseudocode and executable IR](../../tools/decompile_wide_arm_tests.blood#L37) | Declared identity signature |
 | [override-call-type](features.tsv#L160) | [Applies a signature and fall-through change to one direct call](../../core/decompile/call_type_aarch64_linux_tests.blood#L150) | Fixed single-register arguments in LP64 ELF |
@@ -2162,6 +2182,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [override-call-type](features.tsv#L160) | **Refused** [Rejects an unwritten ninth float and variadic edits](../../core/decompile/call_type_aarch64_linux_float_tests.blood#L78) | Also checks the original fall-through |
 | [override-call-type](features.tsv#L160) | [Reads spilled scalars in signature order and keeps later register arguments](../../core/decompile/call_type_aarch64_linux_stack_tests.blood#L123) | Direct BL on little-endian LP64 ELF |
 | [parameter-recovery](features.tsv#L150) | [Distinguishes reads of an incoming argument from reads of padding](../../tools/decompile_source_parameter_use_tests.blood#L192) | The ninth integer occupies four bytes |
+| [parameter-recovery](features.tsv#L150) | [Keeps a hidden result pointer separate from declared parameter locations](../../core/requests/argument_storage_aggregate_tests.blood#L3) | Verified indirect result on little-endian LP64 ELF |
 | [parameter-recovery](features.tsv#L150) | [Recovers the upper word of an integer beside a spilled floating-point parameter](../../tools/decompile_aapcs64_stack_part_tests.blood#L33) | Fixed scalar signature with two stack slots |
 | [volatile-memory](features.tsv#L60) | [Keeps two reads of a volatile incoming argument through a stack adjustment](../../tools/decompile_aapcs64_stack_part_tests.blood#L143) | One unused read and one live read |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Keeps reads crossing the end of a parameter in memory](../../tools/decompile_aapcs64_stack_part_tests.blood#L117) | Unaligned four-byte and eight-byte reads |
@@ -2624,6 +2645,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---|---|
 | [parameter-recovery](features.tsv#L150) | [Locates fixed cdecl and stdcall scalar parameters relative to entry ESP](../../core/requests/windows_i386_storage_tests.blood#L23) | PE32 compiler metadata and the imported Sleep declaration |
 | [target-x86](features.tsv#L223) | [Recovers an explicitly declared cdecl integer addition in C and IR](../../core/requests/windows_i386_leaf_tests.blood#L35) | PE32 add with two incoming stack words and a matched EBP frame |
+| [atomics](features.tsv#L220) | [Reads the previous owner during 32-bit compare-exchange and exchange](../../core/decompile/x86_atomic_tests.blood#L26) | Instruction bytes from two Windows x86 executables |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines unsupported conventions, variadic declarations and uncertain sizes](../../core/requests/windows_i386_storage_tests.blood#L58) | No generic slot guesses after an unknown argument |
 | [target-x86](features.tsv#L223) | **Refused** [Rejects a GCC layout relabeled with the wrong machine metadata](../../tools/decompile_i386_convention_tests.blood#L44) | The default Windows specification alone does not establish cdecl |
 | [target-x86](features.tsv#L223) | **Refused** [Refuses a cdecl leaf with callee cleanup, a nested call or an incomplete frame](../../core/requests/windows_i386_leaf_tests.blood#L139) | A bounded straight-line instruction subset |

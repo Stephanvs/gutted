@@ -65,7 +65,7 @@ To save the first 16 bytes of the sample function, run `./gut --output gcd.bin e
 
 Run `./gut tree gcd` to inspect the [syntax tree](docs/decompiler/README.md#inspect-a-syntax-tree). The `Binary %` row links the remainder calculation to `0x1001f55`. Use `./gut comment gcd+0x15 "Compute the remainder" --position before` to leave a note above that calculation. You can [list the notes and review their history](docs/disassembly/README.md#annotate-a-program).
 
-Run `./gut prototype gcd` to [review the inferred return type and parameters](docs/decompiler/README.md#review-a-recovered-prototype). You can save the declaration as one undoable edit after checking it against the callers.
+Run `./gut prototype gcd` to [review the inferred return type and parameters](docs/decompiler/README.md#review-a-recovered-prototype). You can save the declaration as one undoable edit after checking it against the callers. To review a group, start with [`./gut prototypes`](docs/decompiler/proposals.md) and check which callees need declarations before [saving selected suggestions](docs/decompiler/suggest-prototypes.md).
 
 Use `./gut calls gcd` to see which arguments the caller passes. Run `./gut metrics gcd` to count blocks, edges and callers, or `./gut diagnose --problems` to list incomplete decompilations across the project.
 
@@ -97,6 +97,7 @@ Open the optimized build to [compare both projects](docs/comparison/README.md#co
 ./gut open samples/bin/linux-x86_64/control_flow-O2
 ./gut --project control_flow-O2 compare control_flow-O0
 ./gut --project control_flow-O2 compare control_flow-O0 --by mnemonics
+./gut --project control_flow-O2 compare control_flow-O0 --by signatures
 ./gut --project control_flow-O2 compare control_flow-O0 --unmatched
 ./gut --project control_flow-O2 match-symbols control_flow-O0
 ./gut --project control_flow-O2 match-data control_flow-O0 --unique
@@ -107,7 +108,7 @@ Open the optimized build to [compare both projects](docs/comparison/README.md#co
 
 The last command shows how optimization changed `gcd`. The two `DIV` instructions line up even though one reads from the stack and the other reads a register. Use `diff` to inspect a pair before [copying a name, prototype, comment or bookmark](docs/comparison/README.md#review-and-copy-an-annotation). Identical bytes can still refer to different addresses.
 
-The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
+The [signature example](docs/signatures/README.md#reuse-a-signature-file) shows how to save a reusable set, find the stripped counterpart of `__libc_csu_fini` and review the name before applying it. The [sample programs](samples/README.md) include source code so you can check what the decompiler recovered.
 
 ## The plan
 
@@ -135,7 +136,7 @@ One library holds all of the logic. Everything that a person or a program uses i
 |---|---|---|
 | [`core/`](core) | The library. It takes bytes and returns facts about them. | Started |
 | [`cli/`](cli) | The `gut` command. | Started |
-| MCP server | Lets AI agents use the library. | Planned |
+| [MCP server](docs/assistants/README.md#try-the-read-only-mcp-prototype) | Lets clients inspect the binaries selected at launch over stdio. | Read-only prototype |
 | [Native workbench](docs/design/workbench.md) | Compare linked pseudocode and assembly across windows. | Read-only prototype |
 
 The library cannot open files, use the network or start programs. Its package asks for no capabilities, and the Blood compiler rejects code that needs one. That matters because people point tools like this one at files that they do not trust.
@@ -145,6 +146,7 @@ The library cannot open files, use the network or start programs. Its package as
 | Directory | Contents |
 |---|---|
 | [`core/`](core), [`cli/`](cli) | The library and the command |
+| [`prototypes/mcp/`](prototypes/mcp) | Read-only analysis tools and stdio tests |
 | [`prototypes/workbench/`](prototypes/workbench) | Three native Blood layouts for the control flow sample |
 | [`docs/`](docs) | The feature index, with a folder for each area |
 | [`samples/`](samples) | Small programs, compiled for eleven systems |

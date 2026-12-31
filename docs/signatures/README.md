@@ -19,7 +19,7 @@ Look for `__libc_csu_fini` at `0x10023a0`. Its counterpart has only the generate
 
 The signature keeps the body length, instruction boundaries, entry position and instruction bytes. It makes the following allowances for addresses on little-endian x86, x86-64, ARM and AArch64.
 
-- A direct call to a recovered function can have a different displacement. This covers x86 near calls, A32 and Thumb `BL`, and AArch64 `BL`. Check the local callee yourself. Two wrappers that call different local functions can still look alike.
+- A direct call to a recovered function can have a different displacement. This covers x86 near calls, A32 and Thumb `BL`, and AArch64 `BL`. For each local call in order, Gutted compares the normalized body of the callee. It stops after one level. A known entry without a body contributes only the fact that the call is local. An incomplete body rules out the caller. Check deeper calls before relying on a match.
 - A resolved import stub matches another stub of the same size by import name, library, version and ordinal when available. Direct calls and supported jumps through such stubs also carry the import identity. This separates the identical jumps to `snprintf` and `puts` in the [comparison example](../comparison/README.md#compare-two-builds).
 - A pointer relocation can change the immediate in an x86 register `MOV` when the fixup covers that whole field and the visible bytes still agree with it. Ordinary constants, local branch displacements and unrecognized encodings stay literal.
 
