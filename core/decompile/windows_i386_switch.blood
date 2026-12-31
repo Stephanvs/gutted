@@ -1,0 +1,207 @@
+namespace gutted.decompile
+
+/// PE i386 lifting needs a declared ABI for a leaf. A local jump through
+/// relocated pointers can be checked without interpreting any call's ABI.
+priv fn windows_i386_switch(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: u64, limit: u64, maximum: u64,
+) -> Option<(u64, DispatchTable)> {
+    if p.id != I386 || p.is_big_endian() || entry > 0xffff_ffff || maximum < 2 || lens.was_limited() { return .None }
+    let text = pe_image_region(mut lens, gutted.model.Address.new(entry), true)?
+    if text.last().offset() > 0xffff_ffff { return .None }
+    let budget = std.num.min(limit, 4096)
+    let mode = LiftMode.Discover(budget)
+    let first = list_code(mut lens, p, entry, Map.new(), Map.new(), mode)
+    let jump = windows_switch_jump(mut lens, first)?
+    let site = jump.address
+    if site <= entry || site > 0xffff_fff8 || jump.length != 7 { return .None }
+    let bytes: [u8; 7] = [0; 7]
+    let at = gutted.model.Address.new(site)
+    if lens.read(at, mut bytes) != 7 || bytes[0] != 0xff || bytes[1] != 0x24 ||
+        bytes[2] & 0xc7 != 0x85 { return .None }
+    // mod=00, /4, SIB scale=4, no base. An ESP index means no index.
+    let index = bytes[2] >> 3 & 7
+    if index == 4 { return .None }
+    let guard = windows_switch_guard(p, mut lens, first, site, index)?
+    if guard.start < entry || guard.count > switch_entry_limit(maximum) { return .None }
+    let table = pe_image_pointer(mut lens, at.plus(3)?, 4)?
+    let slots = windows_switch_slots(mut lens, text, entry, guard, site, table)?
+    let jumps: Map<u64, Vec<u64>> = Map.new()
+    jumps.insert(site, slots.clone())
+    // Cases may jump back past the check or decode across another case.
+    // Validate the expanded graph before publishing even a single edge.
+    let full = list_code(mut lens, p, entry, jumps, Map.new(), mode)
+    if windows_switch_jump(mut lens, full)?.address != site ||
+        !windows_switch_paths(p, mut lens, full, text, entry, guard, site, slots, budget) || lens.was_limited() { return .None }
+    .Some((site, DispatchTable { call: false, selectors: [i for i in 0..slots.len()],
+        targets: move slots, relocated_base: .Some(table.offset()) }))
+}
+
+priv fn windows_switch_jump(mut lens: gutted.model.Lens, code: Listing) -> Option<Decoded> {
+    if !code.troubles.is_empty() || lens.was_limited() { return .None }
+    let found: Option<Decoded> = .None
+    for line in code.instructions {
+        if !lens.step() || !line.decoded { return .None }
+        if line.undefined_trap { continue }
+        for i in line.first..line.end {
+            if code.code.ops[i].opcode != .BranchIndirect { continue }
+            if found.is_some() || line.next.is_some() || i + 1 != line.end { return .None }
+            found = .Some(line)
+        }
+    }
+    found
+}
+
+@derive(Copy)
+priv struct WindowsSwitchGuard {
+    start: u64
+    count: u64
+    /// The JA instruction and its default destination. A mask needs neither.
+    outside: Option<(u64, u64)> = .None
+}
+
+/// Accept a mask selecting a contiguous range, or CMP and unsigned JA.
+/// Walk decoded instruction boundaries backwards. Other work in the same
+/// block may cross the bound only if it preserves every byte of the index.
+priv fn windows_switch_guard(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, code: Listing, site: u64, index: u8,
+) -> Option<WindowsSwitchGuard> {
+    let names = ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"]
+    let register = p.register_named(names[index.to_u64()])?
+    if register.size != 4 || register.offset != 4 * index.to_u64() { return .None }
+    let before: Map<u64, u32> = Map.new()
+    for i in 0..code.instructions.len() {
+        let line = code.instructions[i]
+        if line.next is .Some(next) && next <= site && next == line.address + line.length.to_u64() {
+            if before.contains(next) { return .None }
+            before.insert(next, i.to_u32())
+        }
+    }
+    let end = site
+    let branch: Option<(u64, u64)> = .None
+    let bytes: [u8; 15] = [0; 15]
+    for _ in 0u64..64 {
+        let line = code.instructions[before.lookup(end)?]
+        let n = line.length.to_u64()
+        let at = gutted.model.Address.new(line.address)
+        if !lens.step() || n == 0 || n > bytes.len() || lens.read(at, mut bytes[..n]) != n { return .None }
+        let bound = n == 3 && bytes[0] == 0x83 && bytes[2] > 0 && bytes[2] < 128
+        if branch.is_some() || bound && bytes[1] == (0xe0 | index) {
+            let count = bytes[2].to_u64() + 1
+            if !bound || branch.is_some() && bytes[1] != (0xf8 | index) ||
+                branch.is_none() && count & (count - 1) != 0 { return .None }
+            return .Some(WindowsSwitchGuard { start: line.address, count, outside: branch })
+        }
+        if n == 2 && bytes[0] == 0x77 || n == 6 && bytes[0] == 0x0f && bytes[1] == 0x87 {
+            if line.end == line.first { return .None }
+            let op = code.code.ops[line.end - 1]
+            let args = code.code.inputs(op)
+            if op.opcode != .BranchIf || args.len() != 2 || args[0].space != p.code_space() ||
+                args[0].offset < site + 7 { return .None }
+            branch = .Some((line.address, args[0].offset))
+        } else {
+            for i in line.first..line.end {
+                let op = code.code.ops[i]
+                if op.opcode is .Branch | .BranchIf | .BranchIndirect | .Call | .CallIndirect | .CallOther | .Return | .Unimplemented { return .None }
+                if op.output is .Some(out) && out.space == register.space && out.offset < register.offset + 4 &&
+                    register.offset < out.offset.saturating_add(out.size.to_u64()) { return .None }
+            }
+        }
+        end = line.address
+    }
+    .None
+}
+
+priv fn windows_switch_slots(
+    mut lens: gutted.model.Lens, text: gutted.model.Extent, entry: u64, guard: WindowsSwitchGuard,
+    site: u64, table: gutted.model.Address,
+) -> Option<Vec<u64>> {
+    if !pe_read_only_data(mut lens, table, 4 * guard.count, 4, false) { return .None }
+    let slots: Vec<u64> = []
+    for i in 0..guard.count {
+        let slot = table.plus(i * 4)?
+        let target = pe_image_pointer(mut lens, slot, 4)?
+        if !text.contains(target) || target.offset() <= entry || target.offset() - entry >= 65536 ||
+            target.offset() >= guard.start && target.offset() < site + 7 ||
+            lens.given_function_at(target) || lens.has_call_to(target) || lens.given_thunk_at(target).is_some() { return .None }
+        slots.push(target.offset())
+    }
+    if slots.all({ to => to == slots[0] }) { return .None }
+    .Some(move slots)
+}
+
+priv fn windows_switch_paths(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, full: Listing, text: gutted.model.Extent,
+    entry: u64, guard: WindowsSwitchGuard, site: u64, slots: [u64], budget: u64,
+) -> bool {
+    let end = site + 7
+    if guard.outside is .Some((_, target)) && !full.by_address.contains(target) { return false }
+    let targets: Set<u64> = Set.new()
+    for to in slots {
+        if !full.by_address.contains(to) { return false }
+        let _ = targets.insert(to)
+    }
+    let starts = [line.address for line in full.instructions]
+    starts.sort()
+    let after = starts.view_of().partition_point { at => at < end }
+    if after == starts.len() || starts.len() > budget ||
+        !windows_switch_boundary(p, mut lens, entry, end, starts[after], budget - starts.len()) { return false }
+    let behind: u64 = 0
+    for at in starts {
+        let line = full.instructions[full.by_address.lookup(at) ?? return false]
+        if !lens.step() || at < behind || line.length == 0 || !text.contains(gutted.model.Address.new(at)) { return false }
+        behind = at + line.length.to_u64()
+        if !text.contains(gutted.model.Address.new(behind - 1)) { return false }
+        // A case can reach the start of the guard, never its interior.
+        for i in line.first..line.end {
+            let op = full.code.ops[i]
+            if !(op.opcode is .Branch | .BranchIf | .Call) { continue }
+            let args = full.code.inputs(op)
+            if args.is_empty() || args[0].space != p.code_space() { continue }
+            let to = args[0].offset
+            if to > guard.start && to < end || op.opcode == .Call && targets.contains(to) { return false }
+        }
+        if (targets.contains(at) || at >= guard.start && at < end) &&
+            !pe_original_code(mut lens, gutted.model.Address.new(at), line.length.to_u64(), entry) { return false }
+    }
+    let linked: Set<u64> = Set.new()
+    for offset in guard.start..end {
+        let here = gutted.model.Address.new(offset)
+        if offset != guard.start {
+            for (_, kind) in lens.links_to(here) { if kind is .Jump | .Call { return false } }
+        }
+        for (link, kind) in lens.links_from(here) {
+            if !(kind is .Call | .Jump) { continue }
+            if kind != .Jump || link.to.space != here.space { return false }
+            if guard.outside == .Some((offset, link.to.offset())) { continue }
+            if offset != site || !targets.contains(link.to.offset()) { return false }
+            let _ = linked.insert(link.to.offset())
+        }
+    }
+    linked.is_empty() || linked.len() == targets.len()
+}
+
+/// A repeated selector can leave an entire block between the JMP and
+/// the first reachable case unused. Check the boundary by decoding that
+/// short gap separately. Never add those instructions to the function.
+priv fn windows_switch_boundary(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: u64, end: u64, first: u64, spare: u64,
+) -> bool {
+    if first == end { return true }
+    let bytes: [u8; 64] = [0; 64]
+    if first < end || first - end > bytes.len() { return false }
+    let length = first - end
+    let start = gutted.model.Address.new(end)
+    if !pe_original_code(mut lens, start, length, entry) || lens.read(start, mut bytes[..length]) != length { return false }
+    let instruction = gutted.processors.Instruction.new()
+    let offset = 0u64
+    let left = spare
+    while offset < length {
+        let at = end + offset
+        if left == 0 || !lens.step() ||
+            !(try p.decode(bytes[offset..length], at, p.default_context(at), mut instruction)).is_ok() ||
+            !instruction.changes().is_empty() || instruction.length() == 0 { return false }
+        offset += instruction.length().to_u64()
+        left -= 1
+    }
+    offset == length && !lens.was_limited()
+}

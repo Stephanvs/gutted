@@ -157,6 +157,20 @@ The wrapper at `0x20d44` ends with `ldr pc,[sp],#4`. Its call passes a pointer t
 
 In the Linux A32 `data_types-O2` project, run `gut graph flow 0x206d8`. The [dispatch at 0x20704](../../core/analysis/arm_callback_targets.blood) jumps to three separate functions for addition, subtraction and multiplication. On AArch64, `gut graph flow 0x10109bc` shows the corresponding jumps from `0x10109e0`. During the earlier search for entry points, the [AArch64 callback check](../../core/analysis/arm64_callback_dispatch.blood) lets discovery try `0x10109e4` as a new function. It requires an unsigned bound, a read-only table of 2 to 16 distinct targets and a matching load and branch register. Editing a pointer withdraws that evidence. Undo restores it.
 
+### Follow a Windows x86 switch
+
+Open `samples/bin/windows-x86/control_flow-O2.exe` and inspect the helper and its inlined copy in `main`.
+
+```sh
+gut graph flow 0x401080 --format text
+gut graph flow 0x401340 --format text
+gut show 0x412000
+```
+
+In the helper, `CMP EAX,5` and unsigned `JA` send values above five to the default case. The jump at `0x401091` reads one of six pointers beginning at `0x412000`. The table in `main` starts immediately afterwards at `0x412018`. Its jump at `0x40141d` uses ESI. Both graphs show six computed edges. The case labels belong to the enclosing function.
+
+The [x86 check](../../core/decompile/windows_i386_switch.blood) also accepts an index masked to a range such as zero through three with `AND EAX,3`. It checks that intervening instructions preserve the register, including its low bytes. Each pointer needs a PE relocation in read-only, file-backed data. A branch into the middle of the check, a patched slot or a volatile table leaves the jump unresolved. The flow graph can show the cases even when the decompiler still needs an explicit calling convention and prototype.
+
 ### Recognize a stripped ARM64 linker thunk
 
 The linker can put a short jump at the end of the Mach-O code section to reach an import stub. Strip a copy of the previous sample with LLVM and inspect its first such jump. Choose a fresh output name so the original stays intact.

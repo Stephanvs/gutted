@@ -1,0 +1,290 @@
+namespace gutted
+
+priv const WINDOWS_X86_SWITCH_SAMPLE: str = "samples/bin/windows-x86/control_flow-O2.exe"
+priv const WINDOWS_X86_HELPER_SLOTS: [u64; 6] = [0x401098, 0x4010d3, 0x4010c6, 0x4010b9, 0x4010ac, 0x40109f]
+priv const WINDOWS_X86_MAIN_SLOTS: [u64; 6] = [0x401424, 0x401429, 0x401463, 0x401456, 0x401449, 0x40143c]
+
+priv fn check_windows_x86_switch(session: Session, entry: u64, site: u64, slots: [u64]) fails { NotFound, Refusal } {
+    let targets = slots.to_vec()
+    targets.sort()
+    targets.dedup()
+    assert dispatch_jump_links(session, site) == targets
+    assert !session.program.links_from(at(site)).any({ edge => edge.1 == .Call })
+    let unresolved = false
+    session.program.for_each_problem { _, place, problem =>
+        if place == at(site) && problem.subject == "computed jump" { unresolved = true }
+    }
+    assert unresolved == targets.is_empty()
+    let graph = flow_graph(session, at(entry), false)?
+    let edges: Vec<gutted.graph.NodeId> = []
+    for edge in graph.edges {
+        if edge.key != .Some(graph_key(at(site))) { continue }
+        assert edge.kind == .Computed
+        if !targets.is_empty() { assert graph.nodes[edge.from.index].kind == .Switch }
+        edges.push(edge.to)
+    }
+    if targets.is_empty() {
+        assert edges.len() == 1 && graph.nodes[edges[0].index].kind == .External && graph.nodes[edges[0].index].key.is_none()
+        return
+    }
+    assert edges.len() == targets.len()
+    for target in targets {
+        let node = graph.find(graph_key(at(target))) ?? fail NotFound {}
+        assert edges.contains(node) && graph.nodes[node.index].kind != .External
+        let byte = gutted.model.Extent.new(at(target), 1) ?? fail NotFound {}
+        assert session.program.functions_in(byte) == [at(entry)]
+        assert session.program.function_at(at(target)).is_none()
+        let link = gutted.model.Link { from: at(site), to: at(target) }
+        let (by, unit, claimed) = session.program.link_source(link) ?? fail NotFound {}
+        assert session.program.layer(by).author == "flow" && unit == .Function(at(entry)) && !claimed
+    }
+}
+
+/// Both PE32 fixtures have the same 33 library tables. The optimized
+/// control_flow image also has the helper and its inlined copy. Read every
+/// expected pointer from the original file, independently of flow or fixups.
+priv fn check_windows_x86_corpus(session: Session, control: bool)
+    needs { gutted.model.Monitor } fails { NotFound, Refusal, gutted.decompile.NoConvention, gutted.ir.BadRule } {
+    let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+    let resolver = gutted.decompile.JumpResolver.new(p, session.knowledge.convention ?? fail NotFound {})?
+    let file = session.program.file
+    let fields = gutted.load.Fields.new(file, false)
+    let data = if control { 0x10600u64 } else { 0x10a00u64 }
+    let sites = 0u64
+    let edges = 0u64
+    for i in 0x400u64..data - 6 {
+        if file[i] != 0xff || file[i + 1] != 0x24 || file[i + 2] & 0xc7 != 0x85 { continue }
+        let site = i - 0x400 + 0x401000
+        let span = gutted.model.Extent.new(at(site), 7) ?? fail NotFound {}
+        let owners = session.program.functions_in(span)
+        assert owners.len() == 1
+        let address = fields.number(i + 3, 4) ?? fail NotFound {}
+        assert address >= 0x412000
+        let offset = data + (address - 0x412000)
+        // From the sample disassembly, two six-way source switches,
+        // twelve four-way masks, twenty five-way tests and a four-way test.
+        let count = if site < 0x405000 { 6u64 } else if site < 0x40a000 || site >= 0x410d00 { 4u64 } else { 5u64 }
+        let expected: Vec<u64> = []
+        for slot in 0..count {
+            let target = fields.number(offset + slot * 4, 4) ?? fail NotFound {}
+            assert session.program.function_at(at(target)).is_none()
+            expected.push(target)
+        }
+        let lens = gutted.model.Lens.new(session.program)
+        let tables = resolver.ordered_dispatches(p, mut lens, owners[0].offset(), 4096)
+        let table = tables.remove(site) ?? fail NotFound {}
+        assert !table.call && table.selectors == [number for number in 0..count] && table.targets == expected
+        expected.sort()
+        assert dispatch_jump_links(session, site) == expected
+        sites += 1
+        edges += count
+    }
+    assert (sites, edges) == (if control { (35, 164) } else { (33, 152) })
+    let matches = match_signatures(build_signatures(session)?, session)?
+    let total = if control { 159u64 } else { 164u64 }
+    assert matches.source == ComparisonCounts { total } && matches.destination == matches.source
+    assert matches.groups.len() == total && matches.groups.all({ pair => pair.unique() && pair.source == pair.destination })
+}
+
+test "Windows x86 switch recovers the helper and inlined main with their original selector order" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?
+        let session = Session.open(file.clone(), Saved {})?
+        // PE32 .text starts at file+0x400, .rdata at file+0x10600.
+        assert file[0x487..0x491] == b"\x83\xf8\x05\x77\x53\xbe\x44\x20\x41\x00"
+        assert file[0x491..0x498] == b"\xff\x24\x85\x00\x20\x41\x00"
+        assert file[0x80f..0x81d] == b"\x83\xfe\x05\x0f\x87\xad\x00\x00\x00\xb8\x44\x20\x41\x00"
+        assert file[0x81d..0x824] == b"\xff\x24\xb5\x18\x20\x41\x00"
+        assert session.analyze() == .Finished
+        check_windows_x86_corpus(session, true)?
+        let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+        let abi = session.knowledge.convention ?? fail NotFound {}
+        let resolver = gutted.decompile.JumpResolver.new(p, abi)?
+        let expected: Vec<(u64, u64, u64, u64, Vec<u64>)> = [
+            (0x401080, 0x401091, 0x412000, 0x10600, WINDOWS_X86_HELPER_SLOTS.to_vec()),
+            (0x401340, 0x40141d, 0x412018, 0x10618, WINDOWS_X86_MAIN_SLOTS.to_vec()),
+        ]
+        for (entry, site, table, offset, slots) in expected {
+            assert session.program.file_address(at(table)) == .Some(gutted.model.Space.file().at(offset))
+            for i in 0..slots.len() {
+                assert gutted.load.Fields.new(file, false).number(offset + 4 * i, 4) == .Some(slots[i])
+            }
+            check_windows_x86_switch(session, entry, site, slots)?
+            let data = gutted.model.Extent.new(at(table), 4 * slots.len()) ?? fail NotFound {}
+            assert session.program.functions_in(data).is_empty()
+            let lens = gutted.model.Lens.new(session.program)
+            let tables = resolver.ordered_dispatches(p, mut lens, entry, 4096)
+            let dispatch = tables.remove(site) ?? fail NotFound {}
+            assert !dispatch.call && dispatch.selectors == [0u64, 1, 2, 3, 4, 5] && dispatch.targets == slots
+        }
+        compare_dispatch_table(session, file, 0x401080, 0x10600, 4, 0x401098, 0x4010d3)?
+    } }
+}
+
+test "Windows x86 switch rejects signed guards, mismatched or overwritten indexes and incorrect scaling" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?, Saved {})?
+        let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+        let resolver = gutted.decompile.JumpResolver.new(p, session.knowledge.convention ?? fail NotFound {})?
+        // Change only unrelocated instruction bytes. No analysis results are needed.
+        for (helper, first, main, second) in [
+            (0x48au64, 0x7fu8, 0x813u64, 0x8fu8), // Short and near JG instead of JA.
+            (0x493, 0x8d, 0x818, 0xbe), // Index ECX after CMP EAX, overwrite ESI after CMP ESI.
+            (0x48c, 0xb8, 0x81f, 0x75), // Overwrite EAX, scale ESI by two.
+        ] {
+            let old = (session.program.file[helper], session.program.file[main])
+            session.program.file[helper] = first
+            session.program.file[main] = second
+            let lens = gutted.model.Lens.new(session.program)
+            assert resolver.jump_targets(p, mut lens, 0x401080, 4096).is_empty()
+            assert resolver.jump_targets(p, mut lens, 0x401340, 4096).is_empty()
+            session.program.file[helper] = old.0
+            session.program.file[main] = old.1
+        }
+        let control = gutted.model.Lens.new(session.program)
+        assert resolver.jump_targets(p, mut control, 0x401080, 4096).len() == 1
+        assert resolver.jump_targets(p, mut control, 0x401340, 4096).len() == 1
+    } }
+}
+
+test "Windows x86 switch refuses a malformed last case only while the unsigned guard includes it" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?
+        assert gutted.load.Fields.new(file, false).number(0x10614, 4) == .Some(0x40109f)
+        file[0x10615] = 0x20
+        file[0x10616] = 0x41 // Point selector 5 at non-executable .rdata, 0x41209f.
+        let broken = Session.open(file.clone(), Saved {})?
+        assert broken.analyze() == .Finished
+        check_windows_x86_switch(broken, 0x401080, 0x401091, [])?
+        check_windows_x86_switch(broken, 0x401340, 0x40141d, WINDOWS_X86_MAIN_SLOTS)?
+
+        // Move MOV ESI and its HIGHLOW relocation ahead of CMP EAX,4.
+        // JA still skips to 0x4010df and now falls through directly to JMP.
+        assert gutted.load.Fields.new(file, false).number(0x13e08, 2) == .Some(0x308d)
+        file[0x13e08] = 0x88
+        let code = b"\xbe\x44\x20\x41\x00\x83\xf8\x04\x77\x4e"
+        for i in 0..code.len() { file[0x487 + i] = code[i] }
+        let bounded = Session.open(move file, Saved {})?
+        assert bounded.analyze() == .Finished
+        check_windows_x86_switch(bounded, 0x401080, 0x401091, WINDOWS_X86_HELPER_SLOTS[..5])?
+    } }
+}
+
+test "Windows x86 switch withdraws stale case edges and body on table edits and restores them on undo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?, Saved {})?
+        assert session.analyze() == .Finished
+        check_windows_x86_switch(session, 0x401080, 0x401091, WINDOWS_X86_HELPER_SLOTS)?
+        let entry = at(0x401080)
+        let original = body_of(session, entry)
+        for (id, fact) in [
+            ("patch", gutted.model.Fact.Byte { at: at(0x412015), value: 0x20 }),
+            ("volatile", .Cover { at: at(0x412014), cover: .Data { size: 4, of: .Volatile(.Integer { size: 4, signed: false }) } }),
+        ] {
+            let _ = change(mut session, asker(id), id, [.Say(fact.clone())])
+            check_windows_x86_switch(session, 0x401080, 0x401091, [])?
+            check_windows_x86_switch(session, 0x401340, 0x40141d, WINDOWS_X86_MAIN_SLOTS)?
+            // The default branch still jumps to the shared return path.
+            let body = body_of(session, entry)
+            assert !body.any({ part => part.contains(at(0x401098)) })
+            assert body.any({ part => part.contains(at(0x4010d3)) })
+            let _ = session.ask(.Undo, asker("undo-$id"))?
+            assert session.program.byte_at(at(0x412015)) == .Some(0x10) && body_of(session, entry) == original
+            check_windows_x86_switch(session, 0x401080, 0x401091, WINDOWS_X86_HELPER_SLOTS)?
+        }
+    } }
+}
+
+test "Windows x86 switch follows a masked index across arithmetic and rejects partial register writes" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?, Saved {})?
+        let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+        let abi = session.knowledge.convention ?? fail NotFound {}
+        let resolver = gutted.decompile.JumpResolver.new(p, abi)?
+        let full = gutted.model.Lens.new(session.program)
+        let tables = resolver.ordered_dispatches(p, mut full, 0x408530, 4096, 4)
+        let table = tables.remove(0x40861e) ?? fail NotFound {}
+        assert !table.call && table.selectors == [0u64, 1, 2, 3]
+        assert table.targets == [0x408625, 0x4087db, 0x4086b9, 0x40873e]
+        let limited = gutted.model.Lens.new(session.program, full.spent())
+        assert resolver.ordered_dispatches(p, mut limited, 0x408530, 4096, 4).is_empty() && limited.is_exhausted()
+        for (limit, slots) in [(0u64, 4u64), (12, 4), (4096, 3), (4096, 0)] {
+            assert resolver.jump_targets(p, mut full, 0x408530, limit, slots).is_empty()
+        }
+        assert session.program.file[0x7a0b..0x7a12] == b"\x83\xe0\x03\x66\x0f\x28\xd0"
+        session.program.file[0x7a0d] = 5 // Noncontiguous mask.
+        let mask = gutted.model.Lens.new(session.program)
+        assert resolver.jump_targets(p, mut mask, 0x408530, 4096).is_empty()
+        session.program.file[0x7a0d] = 3
+        // Replace MOVAPD XMM2,XMM0 with MOV AL,1 and padding.
+        let overwrite = b"\xb0\x01\x90\x90"
+        for i in 0..overwrite.len() { session.program.file[0x7a0e + i] = overwrite[i] }
+        let partial = gutted.model.Lens.new(session.program)
+        assert resolver.jump_targets(p, mut partial, 0x408530, 4096).is_empty()
+    } }
+}
+
+test "Windows x86 switch checks the newly reachable cases for jumps past the bound" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?, Saved {})?
+        let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+        let abi = session.knowledge.convention ?? fail NotFound {}
+        let resolver = gutted.decompile.JumpResolver.new(p, abi)?
+        assert session.program.file[0x49d..0x49f] == b"\xeb\x34"
+        for target in [0xf2u8, 0xed] { // The computed jump itself, then the MOV between JA and JMP.
+            session.program.file[0x49e] = target
+            let lens = gutted.model.Lens.new(session.program)
+            assert resolver.jump_targets(p, mut lens, 0x401080, 4096).is_empty()
+        }
+        session.program.file[0x49e] = 0x34
+        let restored = gutted.model.Lens.new(session.program)
+        assert resolver.jump_targets(p, mut restored, 0x401080, 4096).len() == 1
+    } }
+}
+
+test "Windows x86 switch keeps repeated selectors when the first physical case is unused" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?
+        assert file[0x10600..0x10608] == b"\x98\x10\x40\x00\xd3\x10\x40\x00"
+        file[0x10600] = 0xd3
+        let session = Session.open(file.clone(), Saved {})?
+        assert session.analyze() == .Finished
+        let slots = [0x4010d3u64, 0x4010d3, 0x4010c6, 0x4010b9, 0x4010ac, 0x40109f]
+        check_windows_x86_switch(session, 0x401080, 0x401091, slots)?
+        let hot = body_of(session, at(0x401080))
+        assert !hot.any({ span => span.contains(at(0x401098)) })
+        let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+        let resolver = gutted.decompile.JumpResolver.new(p, session.knowledge.convention ?? fail NotFound {})?
+        let lens = gutted.model.Lens.new(session.program)
+        let tables = resolver.ordered_dispatches(p, mut lens, 0x401080, 4096)
+        let table = tables.remove(0x401091) ?? fail NotFound {}
+        assert table.selectors == [0u64, 1, 2, 3, 4, 5] && table.targets == slots
+        // Swap two selectors without changing the set of five edges.
+        compare_dispatch_table(session, file, 0x401080, 0x10604, 4, 0x4010d3, 0x4010c6)?
+    } }
+}
+
+test "Windows x86 switch requires instruction boundaries, immutable data and complete HIGHLOW relocations" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read(WINDOWS_X86_SWITCH_SAMPLE)?
+        for (index, before, after) in [
+            (0x10600u64, 0x98u8, 0x99u8), // Interior of MOV ESI, immediately after JMP.
+            (0x10604, 0xd3, 0xd5), // Interior of the reachable CALL shared by the default path.
+            (0x1bf, 0x40, 0xc0), // Writable .rdata.
+            (0x13e0b, 0x30, 0), // Remove the relocation on the table base operand.
+            (0x14497, 0x30, 0), // Remove only the relocation on the last slot.
+        ] {
+            let changed = file.clone()
+            assert changed[index] == before
+            changed[index] = after
+            let session = Session.open(move changed, Saved {})?
+            let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+            let resolver = gutted.decompile.JumpResolver.new(p, session.knowledge.convention ?? fail NotFound {})?
+            let lens = gutted.model.Lens.new(session.program)
+            assert resolver.jump_targets(p, mut lens, 0x401080, 4096).is_empty()
+            if index != 0x1bf {
+                assert resolver.jump_targets(p, mut lens, 0x401340, 4096).len() == 1
+            }
+        }
+    } }
+}
