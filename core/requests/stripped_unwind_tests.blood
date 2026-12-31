@@ -1,0 +1,171 @@
+namespace gutted
+
+// Offsets in the pinned linux-*/{control_flow,data_types}-O2 ELF headers.
+// Hide only the loader's routes to the unwind tables. The bytes of the tables,
+// instructions, data, imports and relocations stay in place.
+priv fn hide_linux_unwind(mut bytes: [u8], cpu: str, control: bool) fails { NotFound } {
+    let rows: (u64, u64, u64) = match cpu {
+        "x86" => if control { (276, 4636, 4676) } else { (308, 4464, 4504) },
+        "x86_64" => if control { (456, 5688, 5752) } else { (512, 5472, 5536) },
+        "arm" => if control { (340, 4576, 0) } else { (372, 5404, 0) },
+        "aarch64" => if control { (456, 5424, 5488) } else { (512, 5168, 5232) },
+        _ => fail NotFound {},
+    }
+    let (segment, index, frame) = rows
+    if cpu == "arm" {
+        assert bytes[segment..segment + 4] == b"\x01\x00\x00\x70"
+        assert bytes[index + 4..index + 8] == b"\x01\x00\x00\x70"
+        // SHT_ARM_EXIDX becomes ordinary PROGBITS.
+        bytes[index + 7] = 0
+    } else {
+        assert bytes[segment..segment + 4] == b"\x50\xe5\x74\x64"
+        assert bytes[index] != 0 && bytes[frame] == bytes[index] + 14
+        for i in 0u64..4 { bytes[index + i] = 0; bytes[frame + i] = 0 }
+    }
+    for i in 0u64..4 { bytes[segment + i] = 0 }
+}
+
+priv fn linux_entries(program: gutted.model.Program) -> Vec<gutted.model.Address> {
+    let out: Vec<gutted.model.Address> = []
+    let cursor = at(0)
+    while program.function_from(cursor) is .Some(entry) && entry.space == cursor.space {
+        out.push(entry)
+        cursor = entry.plus(1) ?? break
+    }
+    out
+}
+
+priv fn check_without_unwind(original: Session, move file: Vec<u8>, cpu: str, control: bool, expected: [u64])
+    needs { gutted.model.Library, gutted.model.Monitor, std.tasks.Tasks }
+    fails { Refusal, NotFound } {
+    hide_linux_unwind(mut file, cpu, control)?
+    let stripped = Session.open(move file, Saved {})?
+    // The source functions must be found afresh, including dead helpers.
+    for start in expected { assert stripped.program.function_at(at(start)).is_none() }
+    assert stripped.analyze() == .Finished
+    let intact = linux_entries(original.program)
+    let recovered = linux_entries(stripped.program)
+    assert recovered == intact
+    assert stripped.place("main")? == original.place("main")?
+    if cpu == "aarch64" || cpu == "arm" {
+        let first = data_types_evidence(mut stripped, "${at(expected[0])}")?
+        assert first.decision is .Some(trial) && trial.accepted && trial.reason.contains("__libc_start_main")
+    }
+    if !control && cpu == "aarch64" {
+        let after = data_types_evidence(mut stripped, "0x10109e4")?
+        assert after.decision is .Some(trial) && trial.accepted && trial.reason.contains("read-only table")
+    }
+}
+
+test "stripped ARM startup closes only at an intact non-returning PLT call" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read("samples/bin/linux-aarch64/control_flow-O2")?
+        hide_linux_unwind(mut file, "aarch64", true)?
+        let session = Session.open(file.clone(), Saved {})?
+        let leaf = at(0x10108d0)
+        let stub = at(0x1010f80)
+        let fixup = (session.program.fixup_at(at(0x1021148)) ?? fail NotFound {}).value.to_owned()
+        let target = fixup.to() ?? fail NotFound {}
+        assert session.program.function_at(leaf).is_none() && session.analyze() == .Finished
+        let found = session.program.function_at(leaf) ?? fail NotFound {}
+        assert session.program.layer(found.by).author == "leftover code"
+        let cached = Session.open_packed(file.clone(), Saved {}, session.pack())?
+        assert cached.analyze() == .Finished && work_of(cached) == 0 && cached.program.function_at(leaf).is_some()
+        let imported = cached.program.import_at(target) ?? fail NotFound {}
+        for fact in [
+            gutted.model.Fact.Returns { at: target, returns: true },
+            .Returns { at: stub, returns: true },
+            .Import { at: target, import: imported.value.to_owned() },
+            .Fixup { at: at(0x1021148), fixup },
+            .Thunk { at: stub, to: gutted.model.Space.external().at(3) },
+            .CallType { call: .{ caller: at(0x1010898), instruction: at(0x10108cc) },
+                override: .{ target: stub, returns: .Some(true), prototype: .{ result: .Void, parameters: [] } } },
+            .Byte { at: at(0x10108cc), value: 0xad },
+            .Byte { at: at(0x1010f8c), value: 0x20 },
+            .Byte { at: at(0x1021148), value: 0 },
+            .DecodeRange { at: at(0x10108b0), mapping: .{ size: 4, kind: .Data } },
+        ] {
+            let edit = gutted.model.Draft.new()
+            edit.say(fact.clone())
+            tell(mut cached, PERSON, move edit)
+            assert cached.analyze() == .Finished && cached.program.function_at(leaf).is_none()
+            tell(mut cached, PERSON, gutted.model.Draft.new())
+            assert cached.analyze() == .Finished && cached.program.function_at(leaf).is_some()
+        }
+        // Change the final call to puts, the PLT jump register, or make a
+        // conditional bypass around the two calls. Keep the ELF imports intact.
+        for (offset, word) in [(0x8ccu64, 0x9400_01b1u64), (0xf8c, 0xd61f_0200), (0x8c4, 0x5400_0060)] {
+            let bytes = file.clone()
+            for i in 0u64..4 { bytes[offset + i] = (word >> (8 * i)).to_u8() }
+            let changed = Session.open(move bytes, Saved {})?
+            assert changed.analyze() == .Finished && changed.program.function_at(leaf).is_none()
+        }
+    } }
+}
+
+test "stripped ARM startup requires both A32 literal loads and their original data" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
+        hide_linux_unwind(mut file, "arm", true)?
+        let session = Session.open(file.clone(), Saved {})?
+        assert session.analyze() == .Finished
+        let range = Request.Discovery { from: .Some("0x205b0"), through: .Some("0x205b0") }
+        let intact = session.ask(range, asker("intact"))?.answer
+        assert intact is .Discovery(page) && page.accepted == 1 && page.rows[0].reason.contains("__libc_start_main")
+        for fact in [
+            gutted.model.Fact.Mode { at: at(0x20584), mode: .{ variable: "TMode", value: 1 } },
+            .DecodeRange { at: at(0x205ac), mapping: .{ size: 4, kind: .A32 } },
+            .Byte { at: at(0x205af), value: 0 },
+        ] {
+            let edit = gutted.model.Draft.new()
+            edit.say(fact.clone())
+            tell(mut session, PERSON, move edit)
+            assert session.analyze() == .Finished
+            assert session.ask(range, asker("edited"))?.answer != intact
+        }
+        tell(mut session, PERSON, gutted.model.Draft.new())
+        assert session.analyze() == .Finished && session.ask(range, asker("restored"))?.answer == intact
+        // Make either LDR reference the other word. A framed entry can
+        // still be found independently, but the startup proof must go away.
+        for (offset, original, changed) in [(0x584u64, 0x1cu8, 0x20u8), (0x598, 0x0c, 0x08)] {
+            let bytes = file.clone()
+            assert bytes[offset] == original
+            bytes[offset] = changed
+            let moved = Session.open(move bytes, Saved {})?
+            assert moved.analyze() == .Finished && moved.ask(range, asker("moved"))?.answer != intact
+        }
+    } }
+}
+
+test "stripped ARM callback evidence follows a table edit, replay, undo and redo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read("samples/bin/linux-aarch64/data_types-O2")?
+        hide_linux_unwind(mut file, "aarch64", false)?
+        let session = Session.open(file.clone(), Saved {})?
+        let leaf = at(0x10109e4)
+        assert session.analyze() == .Finished
+        let found = data_types_evidence(mut session, "$leaf")?
+        assert found.decision is .Some(trial) && trial.accepted && trial.reason.contains("read-only table")
+
+        // Change add's pointer to subtract. The previous proof of distinct
+        // callbacks is no longer valid, even though the branch never changed.
+        let slot = at(0x1020ed0)
+        assert session.program.byte_at(slot) == .Some(0xb4)
+        let _ = change(mut session, asker("edit"), "Duplicate a callback", [.Say(.Byte { at: slot, value: 0xbc })])
+        assert session.program.function_at(leaf).is_none()
+        let range = Request.Discovery { from: .Some("$leaf"), through: .Some("$leaf") }
+        let .Discovery(rejected) = session.ask(range, asker("rejected"))?.answer else { fail NotFound {} }
+        assert rejected.rows.len() == 1 && !rejected.rows[0].accepted && rejected.rows[0].reason.contains("unresolved jump")
+
+        let restored = Session.open_packed(file.clone(), session.saved, session.pack())?
+        assert restored.analyze() == .Finished && work_of(restored) == 0
+        assert restored.ask(range, asker("cached"))?.answer == .Discovery(rejected.clone())
+        let _ = restored.ask(.Undo, asker("undo"))?
+        assert data_types_evidence(mut restored, "$leaf")?.decision == found.decision
+        let _ = restored.ask(.Redo, asker("redo"))?
+        assert restored.program.function_at(leaf).is_none()
+        let replayed = Session.open(move file, restored.saved)?
+        assert replayed.analyze() == .Finished && replayed.program.function_at(leaf).is_none()
+        assert replayed.ask(range, asker("replay"))?.answer == .Discovery(rejected.clone())
+    } }
+}

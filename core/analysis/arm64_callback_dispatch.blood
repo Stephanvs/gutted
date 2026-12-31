@@ -1,0 +1,101 @@
+namespace gutted.analysis
+
+/// This BR still has no single destination. Only the search for neighbouring
+/// functions needs to know that none of its destinations can be local cases.
+priv fn closed_arm64_callback_dispatch(mut work: Work, candidate: Candidate) -> bool {
+    let entry = candidate.walk.entry
+    if candidate.verdict != .Sound || candidate.walk.instructions.len() != 10 ||
+        entry.space != gutted.model.Space.main() || entry.offset() % 4 != 0 || entry.plus(40) != .Some(candidate.end) ||
+        candidate.walk.unresolved.len() != 1 || candidate.walk.problems.len() != 1 ||
+        entry.plus(36) != .Some(candidate.walk.unresolved[0]) || candidate.walk.problems[0].0 != candidate.walk.unresolved[0] ||
+        !(candidate.walk.problems[0].1.cause is .Unsupported) || work.lens.was_limited() { return false }
+    if arm_elf_pointer_size(work.knowledge) != .Some(8) { return false }
+
+    let used: Vec<gutted.model.Extent> = []
+    let code: [u8; 40] = [0; 40]
+    if !callback_bytes(mut work.lens, entry, true, mut code, mut used) { return false }
+    let (table, count) = arm64_callback_table(entry, code) ?? return false
+    let slots: Vec<u8> = Vec.filled(count * 8, 0)
+    if table.offset() < LOWEST_ADDRESS || table.offset() % 8 != 0 ||
+        !callback_bytes(mut work.lens, table, false, mut slots, mut used) { return false }
+
+    // Include the entire leaf, even when its entry precedes the dispatcher.
+    let local = gutted.model.Extent.new(entry, 40 + 256) ?? return false
+    for i in 0..count {
+        let target = entry.space.at(word_at(slots[i * 8..i * 8 + 8], false))
+        let leaf: [u8; 8] = [0; 8]
+        if target.offset() < LOWEST_ADDRESS || target.offset() % 4 != 0 ||
+            local.contains(target) || local.contains(target.plus(7) ?? return false) ||
+            !callback_bytes(mut work.lens, target, true, mut leaf, mut used) || !arm64_callback_leaf(leaf) { return false }
+    }
+    !work.lens.was_limited()
+}
+
+/// CMP W0,#last and B.LS guard the index. The other path returns zero.
+/// LDR uses the ADR base and the unchanged W0, zero-extended and scaled
+/// by eight. Both scratch registers must be caller-saved and distinct
+/// from the three arguments, SP and the link register.
+priv fn arm64_callback_table(entry: gutted.model.Address, code: [u8]) -> Option<(gutted.model.Address, u64)> {
+    let cmp = word_at(code[..4], false)
+    let count = (cmp >> 10 & 0xfff) + 1
+    let adr = word_at(code[20..24], false)
+    let base = adr & 31
+    let load = word_at(code[24..28], false)
+    let target = load & 31
+    if cmp & 0xffc0_03ff != 0x7100_001f || count < 2 || count > 16 || word_at(code[4..8], false) != 0x5400_0069 ||
+        word_at(code[8..12], false) != 0x2a1f_03e0 || word_at(code[12..16], false) != 0xd65f_03c0 ||
+        word_at(code[16..20], false) != 0xd503_201f || adr & 0x9f00_0000 != 0x1000_0000 ||
+        base < 3 || base > 17 || target < 3 || target > 17 ||
+        load & 0xffff_fc00 != 0xf860_5800 || (load >> 5 & 31) != base ||
+        word_at(code[28..32], false) != 0x2a01_03e0 || word_at(code[32..36], false) != 0x2a02_03e1 ||
+        word_at(code[36..], false) != (0xd61f_0000 | target << 5) { return .None }
+
+    // ADR adds signed immhi:immlo to its own address, without page rounding.
+    let pc = entry.plus(20)?
+    let offset = (adr >> 5 & 0x7_ffff) << 2 | (adr >> 29 & 3)
+    if offset < 0x10_0000 { return .Some((pc.plus(offset)?, count)) }
+    let distance = 0x20_0000 - offset
+    if distance > pc.offset() { return .None }
+    .Some((pc.space.at(pc.offset() - distance), count))
+}
+
+/// Require a complete leaf that computes W0 from the two forwarded words
+/// and returns through X30. A distant branch could lead straight back into
+/// the switch. Accept unshifted ADD, SUB, AND, ORR, EOR and MUL, either order.
+priv fn arm64_callback_leaf(bytes: [u8]) -> bool {
+    if word_at(bytes[4..], false) != 0xd65f_03c0 { return false }
+    let op = word_at(bytes[..4], false)
+    let inputs = (op >> 5 & 31, op >> 16 & 31)
+    if inputs != (0, 1) && inputs != (1, 0) { return false }
+    (op & 0xffe0_fc1f) is 0x0b00_0000 | 0x4b00_0000 | 0x0a00_0000 | 0x2a00_0000 | 0x4a00_0000 | 0x1b00_7c00
+}
+
+/// The ELF loader already applies GNU RELRO to fully protected sections.
+/// Check the resulting permissions and actual file backing. Keeping the
+/// file ranges disjoint also rejects duplicate or aliased destinations.
+priv fn callback_bytes(
+    mut lens: gutted.model.Lens, at: gutted.model.Address, code: bool, mut bytes: [u8], mut used: Vec<gutted.model.Extent>,
+) -> bool {
+    let span = gutted.model.Extent.new(at, bytes.len()) ?? return false
+    let mapped = lens.region_at(at) ?? return false
+    let access = mapped.value.access
+    if mapped.strength != .Loaded || !access.read || access.write || access.execute != code || mapped.value.hex_pairs ||
+        mapped.value.file_size > mapped.value.size ||
+        gutted.model.Extent.new(mapped.extent.start, mapped.value.size) != .Some(mapped.extent) ||
+        !mapped.extent.contains(span.last()) || !lens.fixups_in(span).is_empty() { return false }
+    if code {
+        if leftover_exclusion(mapped.value).is_some() { return false }
+    } else if !is_program_data(mapped.value) || mapped.extent != span { return false }
+    let file = lens.file_address(at) ?? return false
+    let backing = gutted.model.Extent.new(file, bytes.len()) ?? return false
+    if lens.file_address(span.last()) != .Some(backing.last()) ||
+        used.any({ other => other.contains(file) || backing.contains(other.start) }) { return false }
+    for i in 0..bytes.len() {
+        let byte = at.plus(i) ?? return false
+        if !lens.step() || lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() ||
+            (!code || i != 0) && lens.given_function_at(byte) { return false }
+        if code && lens.decode_range_at(byte).is_some() || !code && !lens.decode_kind_agrees(byte, .Data) { return false }
+    }
+    used.push(backing)
+    lens.read(at, mut bytes) == bytes.len() && !lens.was_limited()
+}

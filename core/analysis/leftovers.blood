@@ -58,6 +58,7 @@ priv fn search_region(mut work: Work, first: gutted.model.Address, last: gutted.
     // A guessed Thumb mode can change the body of an existing ARM function. Decode those
     // entries independently, just as we do for the rest of the block.
     work.scratch.tries_thumb = if work.knowledge.processor is .Some(processor) { processor.id.starts_with("ARM:") } else { false }
+    let after_start: Option<gutted.model.Address> = if start == beginning { after_arm_elf_start(mut work, start) } else { .None }
     let known_entries: u64 = 0
     for is_collecting in [true, false] {
         let search = Search {
@@ -67,6 +68,13 @@ priv fn search_region(mut work: Work, first: gutted.model.Address, last: gutted.
         while search.at <= last && work.lens.step() {
             let known = work.lens.given_function_at(search.at)
             if known && is_collecting { search.known_entries += 1 }
+            if search.at == start && after_start is .Some(next) {
+                search.before.end = next
+                search.before.boundary = .Some(.ArmStartup)
+                search.at = next
+                search.is_padded = false
+                continue
+            }
             let next = if known && !work.scratch.tries_thumb || work.lens.given_cover_at(search.at).is_some() {
                 pass_given(mut work, mut search)
             } else { pass_candidate(mut work, mut search, known) }
@@ -96,7 +104,7 @@ priv fn pass_given(mut work: Work, mut search: Search) -> Option<gutted.model.Ad
 priv fn pass_candidate(mut work: Work, mut search: Search, known: bool) -> Option<gutted.model.Address> {
     let at = search.at
     let after_padding = search.is_padded && at.offset() % USUAL_ALIGNMENT == 0
-    if search.before.pool.contains(at) || has_place(search.before.places, at) && !after_padding && !begins_after_jump(search, at) {
+    if !known && search.before.pool.contains(at) || has_place(search.before.places, at) && !after_padding && !begins_after_jump(search, at) {
         search.is_padded = false
         search.at = at.plus(unit_of_code(work.knowledge))?
         return .Some(search.at)
@@ -135,7 +143,12 @@ priv fn pass_candidate(mut work: Work, mut search: Search, known: bool) -> Optio
             .PartOfAnother => .PartOfAnother,
             .Sound => if known { .KnownEntry } else if verified_macho_import_thunk(mut work, candidate) {
                 .MachOImportThunk
-            } else { entry_reason(work.knowledge, search, candidate) },
+            } else {
+                let decision = entry_reason(work.knowledge, search, candidate)
+                if decision is .UnalignedAfterLoss | .WeakAfterLoss && framed_a32_entry(mut work, candidate) {
+                    .A32FrameAfterLoss
+                } else { decision }
+            },
         }
         record_discovery(mut work.discovery, at, reason)
         if reason.accepted() {
@@ -155,12 +168,15 @@ priv fn pass_candidate(mut work: Work, mut search: Search, known: bool) -> Optio
     } else { next_start(work.knowledge, at)? }
     match candidate.verdict {
         .Sound => {
-            let is_open = candidate.walk.problems.any({ problem => problem.1.cause is .Unsupported })
+            let unresolved = candidate.walk.problems.any({ problem => problem.1.cause is .Unsupported })
+            let callbacks = unresolved && closed_arm64_callback_dispatch(mut work, candidate)
+            let is_open = unresolved && !callbacks
             if is_open { search.dispatch = .Some(search.at) }
             let last_jumps = last_jumps_of(candidate.walk)
             let Candidate { walk, pool, .. } = move candidate
             let Reached { places, .. } = move walk
             search.before = Neighbour { entry: at, end: search.at, places: move places, pool: move pool, last_jumps: move last_jumps, is_open }
+            if callbacks { search.before.boundary = .Some(.Arm64Callbacks) }
         }
         // Another case of the same `switch` can jump to this one.
         .PartOfAnother => {
@@ -208,7 +224,10 @@ priv fn entry_reason(knowledge: Knowledge, search: Search, candidate: Candidate)
     if candidate.walk.instructions.len() == 1 && !candidate.knows_others && !is_placed { return .IsolatedInstruction }
     // A case of a `switch` can return by itself. Behind a function that no walk has seen as a whole, it looks
     // like the next function.
-    if !search.before.is_open { return .ClosedPredecessor }
+    if !search.before.is_open {
+        if at == search.before.end && search.before.boundary is .Some(reason) { return reason }
+        return .ClosedPredecessor
+    }
     if is_placed { return .AlignedAfterPadding }
     if candidate.has_prologue { return .Prologue }
     .OpenPredecessor
@@ -238,11 +257,22 @@ priv fn hot_patch(knowledge: Knowledge, bytes: [u8]) -> bool {
 priv fn size_of_filler(mut work: Work, at: gutted.model.Address, context: gutted.processors.Context) -> Option<u64> {
     let unit = unit_of_code(work.knowledge)
     let filler = filler_byte(work.knowledge)
-    let from = look_at(mut work.scratch.window, mut work.lens, at, std.num.max(unit, 2))
+    let from = look_at(mut work.scratch.window, mut work.lens, at, std.num.max(unit, 4))
     if unit > work.scratch.window.count - from { return .None }
     if hot_patch(work.knowledge, work.scratch.window.bytes.view_of()[from..work.scratch.window.count]) { return .None }
     let bytes = work.scratch.window.bytes.view_of()[from..from + unit]
-    if bytes.all({ byte => byte == 0 }) || filler == .Some(bytes[0]) { return .Some(unit) }
+    if bytes.all({ byte => byte == 0 }) {
+        // ARM's minimum alignment also accommodates Thumb. The first halfword of
+        // an A32 instruction such as CMP r0,#0 can be zero on its own.
+        if unit == 2 && at.offset() % 4 == 0 && work.scratch.window.count - from >= 4 &&
+            in_a32(work.knowledge, context) && (work.scratch.window.bytes[from + 2] != 0 || work.scratch.window.bytes[from + 3] != 0) {
+            let next = at.plus(2)?
+            if !work.lens.given_function_at(next) && work.lens.given_cover_at(next).is_none() &&
+                work.lens.given_mode_agrees(next, "TMode", 0) && work.lens.decode_kind_agrees(next, .A32) { return .None }
+        }
+        return .Some(unit)
+    }
+    if filler == .Some(bytes[0]) { return .Some(unit) }
     let step = work.decode(at, context)?
     if !(step.kind is .Next) || step.size == 0 { return .None }
     work.scratch.state.held.clear()

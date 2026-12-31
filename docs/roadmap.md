@@ -57,7 +57,9 @@ With Clang or GCC installed, the last check compiles six recovered copies of `av
 
 Run the `float_recovery` and `extended_float_source` checks to distinguish source recovery from numerical execution. All 849 functions produce C without generic floating-point calls. The optimized graphs retain 2,788 tagged x87 operations in 32 functions. Of these, 1,496 have two ten-byte inputs and a ten-byte result. The interpreter evaluates the tagged operations with the software floating-point implementation. None of these graphs reports a missing numerical evaluator.
 
-Start with the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. Verify stack order across merges and calls. The [machine-code tests](../tools/decompile_x87_run_tests.blood) already exercise arithmetic, repeated pops and exact ten-byte stores on straight-line paths.
+Inspect the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-storage) at `0x140006936` in the Windows x86-64 `data_types-O0.exe` sample. The [machine-code tests](../tools/decompile_x87_run_tests.blood) exercise arithmetic, repeated pops and exact ten-byte stores. Separate tests check [two live stack positions at a join](../tools/decompile_x87_merge_tests.blood), [loops](../tools/decompile_x87_branch_tests.blood) and [i386 call results](../tools/decompile_i386_x87_machine_tests.blood). Check cases that combine a call with a live value across a branch.
+
+For stripped Linux binaries, run `blood test -k "stripped control_flow" -k "stripped data_types" -k "stripped ARM"`. The [paired checks](../core/requests/stripped_unwind_tests.blood) hide only the unwind headers in copies of the eight optimized files. [Compare the instruction set and evidence](analysis/README.md#check-an-arm-entry-against-the-instructions) when an entry changes. Equal totals can hide a lost function and an extra entry inside another.
 
 ## Work in parallel
 

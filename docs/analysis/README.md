@@ -122,6 +122,25 @@ The list covers the final trials in the current analysis. It excludes the prelim
 
 Both address bounds are inclusive and can use names. Use `--limit` and the returned `--after` value to page through one selection. In JSON, `Discovery.page.accepted` and `rejected` count all recorded trials in the range before the outcome filter. The engine retains at most 256 trials per analysis unit and 65,536 per project. Check `truncated` before using the counts. Reports include up to 1,000 decisions. An incomplete analysis can make the record unavailable.
 
+### Check an ARM entry against the instructions
+
+Open the Linux sample in a fresh directory. Its unwind index gives the address of `first_pair_with_sum` but leaves the instruction set uncertain.
+
+```sh
+gut open samples/bin/linux-arm/control_flow-O2
+gut show 0x207e4
+gut disassemble 0x207e4 --count 5 --bytes
+gut entry-evidence 0x207e4
+```
+
+Look for `TMode = 0` and a body ending at `0x20877`. The A32 instructions compare the second argument with one, set the result to −1 if it is smaller and return under that same condition. The remaining path saves registers and enters the loop. Reading the comparison as two Thumb instructions would send the second instruction into padding in the procedure linkage table.
+
+The [Linux sample checks](../../core/requests/stripped_unwind_tests.blood) also hide the unwind headers in memory. They compare every function address against the intact files and check 44 source entries in [control_flow](../../core/requests/entry_evidence_tests.blood) and 60 in [data_types](../../core/requests/stripped_data_types_tests.blood) across x86, x64, A32 and AArch64.
+
+Without those headers, the scanner can recognize a word-aligned A32 frame after a literal pool by matching the saved registers, frame pointer and return. It checks where startup ends by following the import stubs for `__libc_start_main` and `abort`. On A32 it also requires two loads that point to the two words immediately after the final call.
+
+In the AArch64 `data_types` sample, the branch at `0x10109e0` selects one of three arithmetic callbacks. All three table entries point to short routines outside the next block. This lets discovery try `0x10109e4` as a new function while the flow analysis still reports the indirect branch. The [callback check](../../core/analysis/arm64_callback_dispatch.blood) requires an unsigned bound, a read-only table of 2 to 16 distinct targets and a matching load and branch register. Changing a pointer withdraws that evidence. Undo restores it.
+
 ### Recognize a stripped ARM64 linker thunk
 
 The linker can put a short jump at the end of the Mach-O code section to reach an import stub. Strip a copy of the previous sample with LLVM and inspect its first such jump. Choose a fresh output name so the original stays intact.
