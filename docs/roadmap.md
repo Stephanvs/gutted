@@ -41,7 +41,7 @@ Finish the smallest change that lets someone complete the next task. A wrong ans
 | 1 | Trust a result on optimized code | [Compare IR stages](decompiler/README.md#choose-an-ir-stage) to find where a value loses its origin or type. Check parameters and returns on both optimization levels and architectures. Every unsupported operation should have a visible diagnostic. |
 | 2 | Read an unfamiliar stripped file | [Explain an entry](analysis/README.md#explain-a-function-entry) using recorded trials, calls and pointers in the CLI and offline report. Extend the evidence to explain why an incoming pointer was accepted and how a competing entry was ruled out. |
 | 3 | Refine the analysis and resume | Extend [types](types/README.md), local-variable edits and bookmarks. Reopen a project, verify the same names and types in every view, then undo an edit without losing unrelated work. |
-| 4 | Compare two builds | Save decisions about ambiguous [matches](comparison/README.md). Reopen both projects and verify which pairs were accepted, rejected or left for review. |
+| 4 | Compare two builds | Review [matches](comparison/README.md) against the calls and data each function uses. Transfer a reviewed prototype, check the destination callers, then undo the transfer without losing other edits. |
 | 5 | Automate a repeatable review | Expose the tested requests through [scripting](scripting/README.md) and a local [MCP interface](assistants/README.md). Check that clients receive the same rows, links, warnings and continuation cursors as the CLI. |
 | 6 | Work in a live desktop project | Build the editable [interface](interface/README.md) around the shared request API. Open, navigate, edit, save and reopen the same project from either client. |
 

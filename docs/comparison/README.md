@@ -320,6 +320,10 @@ gut --project control_flow-O2 redo
 
 Each transfer records a single edit in the destination. You can also choose `name` or `bookmark` in place of `comment`. A bookmark includes its group. Use `--suggest` on both preview and apply to write to the separate suggestions journal.
 
+Use `transfer SOURCE prototype ENTRY` to review a function declaration you saved in another project. The preview shows the current and proposed prototypes. Check the parameter order, result and calling convention against the destination's callers before applying the token. The transfer keeps the destination name and any separate no-return decision. Undo restores the previous prototype.
+
+Both projects must use compatible data layouts and calling conventions. Every named type in the declaration, including types reached through fields and callbacks, must already have the same definition in both projects. [Copy a missing type](#copy-a-saved-type) first. Resolve differing definitions before trying again.
+
 You can also copy a comment or bookmark at an instruction inside a function. Try the instruction that restores the frame pointer.
 
 ```sh
