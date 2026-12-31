@@ -68,7 +68,7 @@ The hard parts are these:
 
 Open `samples/bin/linux-x86_64/control_flow-O0` and run `gut graph flow countdown --format text`. Six computed edges lead to the arms of a switch. Run `gut graph calls countdown --format text` to see the seven calls to `puts` in the same function.
 
-The [flow pass](../../core/analysis/flow.blood) follows branches and calls from known starts. When it reaches an unresolved computed jump in a function with at most 4,096 instructions, it can ask the [decompiler](../../core/decompile/jumps.blood) to recover the table. The decompiler tracks the index, uses a bound from the code and checks the destinations. This works for integer code on x86-64 and little-endian AArch64. If it cannot establish a table within the budget, the first walk still supplies the known instructions. `gut list problems` shows the unresolved jump.
+The [flow pass](../../core/analysis/flow.blood) follows branches and calls from known starts. When it reaches an unresolved computed jump in a function with at most 4,096 instructions, it can ask the [decompiler](../../core/decompile/jumps.blood) to recover the table. The decompiler tracks the index, uses a bound from the code and checks the destinations. This works for integer code on x86-64 and little-endian AArch64. A separate [A32 check](../../core/decompile/arm_a32_switch.blood) recognizes a guarded jump through an inline table of relative offsets. If the check runs out of work or cannot establish the targets, the first walk still supplies the known instructions. `gut list problems` shows the unresolved jump.
 
 The [analysis engine](../../core/analysis/engine.blood) tracks which answers each unit used. After an edit it revisits the affected units. The library can report progress and check for cancellation between batches. The CLI runs synchronously. See [the project guide](../cli.md#projects) for cache settings and full reanalysis.
 
@@ -139,7 +139,23 @@ The [Linux sample checks](../../core/requests/stripped_unwind_tests.blood) also 
 
 Without those headers, the scanner can recognize a word-aligned A32 frame after a literal pool by matching the saved registers, frame pointer and return. It checks where startup ends by following the import stubs for `__libc_start_main` and `abort`. On A32 it also requires two loads that point to the two words immediately after the final call.
 
-In the AArch64 `data_types` sample, the branch at `0x10109e0` selects one of three arithmetic callbacks. All three table entries point to short routines outside the next block. This lets discovery try `0x10109e4` as a new function while the flow analysis still reports the indirect branch. The [callback check](../../core/analysis/arm64_callback_dispatch.blood) requires an unsigned bound, a read-only table of 2 to 16 distinct targets and a matching load and branch register. Changing a pointer withdraws that evidence. Undo restores it.
+### Follow an indirect ARM branch
+
+In the same A32 project, compare the destinations of a switch with a return through the stack.
+
+```sh
+gut graph flow 0x20640
+gut disassemble 0x20d44 --count 7 --bytes
+gut graph flow 0x20d44 --split-calls
+```
+
+The switch at `0x20660` selects one of six offsets relative to `0x20664`. Its first case starts at `0x2067c`. The table belongs to the data between instructions, so its six words stay outside the function body. The compiler also inlined this switch into `main` at `0x20a80`. Flow recovery checks the guard, register uses and all reachable paths for a branch that could bypass the guard. This check supplies graph edges only. The A32 decompiler still has its own instruction and mode requirements.
+
+Try `gut retype 0x20664 "volatile uint32_t"` on a copy. The first table entry could now change between reads, so `gut list problems` reports a computed jump at `0x20660`. The inlined copy still has six destinations. Run `gut undo` to restore the original graph.
+
+The wrapper at `0x20d44` ends with `ldr pc,[sp],#4`. Its call passes a pointer to a local word beside the saved return address. The [return check](../../core/analysis/arm_stack_return.blood) verifies the stack adjustments and follows the callee to check what it can write. With `--split-calls`, the block starting at `0x20d54` appears as a return. If a store can overwrite the saved link, the graph keeps the unknown target.
+
+In the Linux A32 `data_types-O2` project, run `gut graph flow 0x206d8`. The [dispatch at 0x20704](../../core/analysis/arm_callback_targets.blood) jumps to three separate functions for addition, subtraction and multiplication. On AArch64, `gut graph flow 0x10109bc` shows the corresponding jumps from `0x10109e0`. During the earlier search for entry points, the [AArch64 callback check](../../core/analysis/arm64_callback_dispatch.blood) lets discovery try `0x10109e4` as a new function. It requires an unsigned bound, a read-only table of 2 to 16 distinct targets and a matching load and branch register. Editing a pointer withdraws that evidence. Undo restores it.
 
 ### Recognize a stripped ARM64 linker thunk
 
