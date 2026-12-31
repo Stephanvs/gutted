@@ -193,7 +193,7 @@ let settings = DecompilerSettings { style: .{ indent: 2, numbers: .Hex } }
 let rows = session.pseudocode_batch(["gcd", "main", "gcd"], settings, .{ jobs: 3 })?
 ```
 
-Provide `std.tasks.Tasks` and `gutted.analysis.Monitor` in the caller. The [engine](../../core/decompile/pseudocode_batch.blood) accepts 1 to 16 jobs and defaults to four. It checks for cancellation between groups. Cancellation or an overrun of the overall retention budget discards the entire response. A stricter per-function output limit still applies. Set `CBatchLimits.timeout_ms`, `max_instructions`, `max_code_bytes`, `max_stack_depth` and `max_missing` for independent worker limits. When a saved limit and a batch limit both apply, the worker takes the smaller value. A row with `TimedOut` can be retried on its own.
+Provide `std.tasks.Tasks` and `gutted.model.Monitor` in the caller. The [engine](../../core/decompile/pseudocode_batch.blood) accepts 1 to 16 jobs and defaults to four. It checks for cancellation between groups. Cancellation or an overrun of the overall retention budget discards the entire response. A stricter per-function output limit still applies. Set `CBatchLimits.timeout_ms`, `max_instructions`, `max_code_bytes`, `max_stack_depth` and `max_missing` for independent worker limits. When a saved limit and a batch limit both apply, the worker takes the smaller value. A row with `TimedOut` can be retried on its own.
 
 To share analysis and layout choices, save [`DecompilerSettings.export_json`](../../core/requests/decompiler_settings.blood) and use `read_decompiler_settings` in another project. Call `settings.source_options()` for an interactive capture. A saved profile excludes edit permissions and selections tied to a particular function.
 
