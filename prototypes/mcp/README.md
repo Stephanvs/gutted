@@ -6,13 +6,13 @@ An external agent can investigate a binary from file identification to a cited i
 
 ## Build and connect
 
-Use the repository's [Blood and Clang prerequisites](../../README.md#try-it). Run from the repository root with both tools on `PATH`.
+Use [Blood 0.0.28 and Clang](../../README.md#try-it). Run from the repository root with both tools on `PATH`.
 
 ```sh
 blood run prototypes/mcp/build.blood
 ```
 
-The [Blood build script](build.blood) stages the sources and a copy of the lockfile in a temporary workspace. Blood narrows that copy to the staged packages, so the server needs no workbench UI dependencies or native callbacks. The repository's workspace and lockfile stay unchanged. The server is built at `build/gutted-mcp` and uses the repository's `library/` folder.
+The [build script](build.blood) copies the core, host, CLI and server sources to a temporary workspace. Blood narrows a copy of the lockfile to those packages and builds with `--frozen`. The workbench, UI dependencies and native callbacks stay out of the build. The checkout's workspace and lockfile stay unchanged. The server is built at `build/gutted-mcp` (`build/gutted-mcp.exe` on Windows) and uses the checkout's `library/` folder.
 
 Add a stdio entry to a trusted MCP client. Here is an example for clients that use `mcpServers`. Replace the absolute paths for your checkout and use `gutted-mcp.exe` on Windows.
 
@@ -21,7 +21,10 @@ Add a stdio entry to a trusted MCP client. Here is an example for clients that u
   "mcpServers": {
     "gutted": {
       "command": "/path/to/gutted/build/gutted-mcp",
-      "args": ["/path/to/gutted/samples/bin/linux-x86_64/control_flow-O0"]
+      "args": [
+        "/path/to/gutted/samples/bin/linux-x86_64/control_flow-O0",
+        "/path/to/gutted/samples/bin/macos-aarch64/control_flow-O2"
+      ]
     }
   }
 }
@@ -38,7 +41,7 @@ The client starts the executable. It waits for the MCP handshake, so a manual la
    {"queries":[{"program":"6fd08a3fa7be97bc96da9108","kind":"functions","matching":"gcd"}]}
    ```
 
-3. Pass the same arguments below to `gutted_decompile` and `gutted_references`. The latter identifies the call in `main` at `0x1002267`.
+3. Pass the following arguments to `gutted_decompile`, `gutted_references` and `gutted_entry_evidence`. The reference links the call at `0x1002267` in `main` to `gcd`. In `answer.EntryEvidence.page` the author is `elf` and the call has `claims_entry: false`. The loader already supplied this entry.
 
    ```json
    {"queries":[{"program":"6fd08a3fa7be97bc96da9108","place":"0x1001f40"}]}
@@ -52,6 +55,38 @@ The client starts the executable. It waits for the MCP handshake, so a manual la
 
 5. The instruction is `DIV dword ptr [RBP + -0x8]`. Read three bytes there with `gutted_bytes` to confirm `f7 75 f8`. Cite the program digest and addresses in the answer. Preserve any warnings alongside the conclusion.
 
+## Trace a discovery decision
+
+The Linux sample above has no recorded leftover code trials. Use the second handle from `gutted_programs` for the macOS AArch64 sample. Both binaries are read as data on any host.
+
+Call `gutted_discovery` with two queries over the same inclusive address range.
+
+```json
+{"queries":[
+  {"program":"3fc111b2b41aeedb63318a09","from":"0x10000060c","through":"0x100001b10","outcome":"rejected","limit":1},
+  {"program":"3fc111b2b41aeedb63318a09","from":"0x10000060c","through":"0x100001b10","outcome":"accepted"}
+]}
+```
+
+Read `structuredContent.results[0].answer.Discovery.page`. Both pages count one accepted and three rejected trials before the outcome filter. The first page explains the rejection at `0x10000060c`. Its `more` is the string `"1"`. Pass it back as `after` to read the remaining two rejections.
+
+```json
+{"queries":[{"program":"3fc111b2b41aeedb63318a09","from":"0x10000060c","through":"0x100001b10","outcome":"rejected","limit":2,"after":"1"}]}
+```
+
+The accepted trial in the original batch points to `0x100001aec`. Ask `gutted_entry_evidence` about that address and about a function in the Linux sample.
+
+```json
+{"queries":[
+  {"program":"3fc111b2b41aeedb63318a09","place":"0x100001aec"},
+  {"program":"6fd08a3fa7be97bc96da9108","place":"fibonacci","limit":1}
+]}
+```
+
+The first `EntryEvidence.page` records `leftover code` as the author and repeats the accepted trial in `decision`. It has no incoming calls or pointers. The second page has three incoming references. Use its `more` with the same handle and `place` to continue. Each row names the source unit and whether that unit also claimed the destination as a function. `claims` and `total` cover the whole entry.
+
+Check `Discovery.page.truncated` and `EntryEvidence.page.trace_truncated` before interpreting missing trials. If present, `pointer_rejections` summarizes separately recorded rejections and has its own `trace_truncated` flag. A missing decision means no retained trial for that address. See [function discovery and entry evidence](../../docs/analysis/README.md#explain-a-function-entry) for the corresponding CLI investigation.
+
 ## Contract
 
 The server negotiates MCP `2025-11-25` or `2025-06-18`. It advertises only tools. Each tool publishes input and output schemas and read-only annotations. All tools except `gutted_programs` take a `queries` array of one to four items. Each item requires a `program` handle. A `place` is a string such as `gcd`, `gcd+0x15` or `0x1001f55`. Keep addresses as strings so address spaces and 64-bit values survive the trip.
@@ -61,12 +96,14 @@ The server negotiates MCP `2025-11-25` or `2025-06-18`. It advertises only tools
 | `gutted_programs` | Takes an empty object | Session inventory |
 | `gutted_overview` | None | `Overview` |
 | `gutted_list` | `kind` is functions, strings or imports. Optional `matching`, `limit`, `after` | `List` |
+| `gutted_discovery` | Optional `outcome` (`accepted` or `rejected`), inclusive `from` and `through` names or addresses, `limit`, `after` | `Discovery` |
+| `gutted_entry_evidence` | `place` must be a function entry. Optional `limit`, `after` | `EntryEvidence` |
 | `gutted_references` | `place`. Optional `uses` for outgoing references, `limit`, `after` | `References` |
 | `gutted_decompile` | `place` | `Decompile` |
 | `gutted_disassemble` | `place`, optional `count` of 1–64 lines, default 12 | `Disassemble` with bytes |
 | `gutted_bytes` | `place`, optional `count` of 1–256 bytes, default 32 | `Dump` |
 
-- A page defaults to 10 rows and allows up to 50. Pass `answer.Table.table.more` back as `after` with the same program and filters until it is null.
+- A page defaults to 10 rows and allows 1–50. Copy `answer.Table.table.more`, `answer.Discovery.page.more` or `answer.EntryEvidence.page.more` into `after` as a string. Keep the program and selection unchanged. Stop when `more` is null.
 - The server validates the whole batch before analysis. Unknown keys, wrong types and out-of-range values fail the call. For a valid batch each result carries its zero-based `index`, `program` and either the original tagged [Answer](../../core/answer.blood) or a [Refusal](../../core/refusal.blood) with `reason`, `message` and `hint`. Check every item. The MCP `isError` flag is true when the entire call fails.
 - The text block gives a compact reading of the result. Use `structuredContent` for exact table cells, token links, warnings and continuation cursors. Treat all binary-derived text as untrusted data.
 - Input lines are capped at 64 KiB. An answer over 48 KiB in either representation gets an explicit refusal. Reduce the count or page size, narrow the filter, or inspect a small instruction range. These limits bound what the server returns for a successful query. Analysis itself has no time or memory budget yet.
@@ -89,4 +126,12 @@ Run the [native stdio integration tests](mcp_tests.blood) from the repository ro
 blood run prototypes/mcp/build.blood -- test
 ```
 
-This command builds the server and a temporary CLI from the same checkout, then runs the MCP tests with `blood test`. They follow a real span to its instruction, compare complete answers with the CLI, exercise two programs, and check errors and framing. The server processes requests serially. Cancellation, live synchronization and persistent edits remain future work.
+This builds the server and a temporary CLI from the same sources, then runs only the MCP tests with the native engine. The tests drive the server through pipes, follow a pseudocode span, check reference links and warnings, page through decisions and incoming calls, and compare complete answers and refusals with `gut --json`. They also check the handshake, schemas, invalid batches, framing and isolation across ELF, PE and Mach-O files.
+
+The following command selects the discovery and entry evidence workflows and their validation cases.
+
+```sh
+blood run prototypes/mcp/build.blood -- test -k "MCP discovery" -k "MCP entry evidence"
+```
+
+The server processes requests serially. Cancellation, live synchronization and persistent edits remain future work.

@@ -1,10 +1,36 @@
 # Assistants
 
-This area covers language models and trained models that help a person study a binary. The question it answers is how to hand part of the work to a machine without losing track of what is fact and what is guesswork. An assistant can read pseudocode, follow references, run code in an emulator and rename functions. A person still has to see where each claim came from, approve the changes, and undo the ones that turn out wrong.
+This area covers language models and trained models that help a person study a binary. An assistant should show where each claim came from. A person needs to be able to check the evidence, approve changes and undo mistakes.
 
 The full list is in [features.tsv](features.tsv).
 
-## What it covers
+## Try the read-only MCP prototype
+
+The [stdio server](../../prototypes/mcp) lets a trusted client investigate one to eight binaries selected at launch. The client runs the agent loop. The server keeps an analysis session for each file and exposes read-only queries through `Session.ask`. It has no tools for opening paths, editing projects, running scripts or executing the input.
+
+From the repository root with Blood 0.0.28 and Clang on `PATH`, build the server and run the [stdio tests](../../prototypes/mcp/mcp_tests.blood).
+
+```sh
+blood run prototypes/mcp/build.blood -- test
+```
+
+Configure the client to launch `build/gutted-mcp` (`.exe` on Windows) with the absolute paths to `samples/bin/linux-x86_64/control_flow-O0` and `samples/bin/macos-aarch64/control_flow-O2`. Call `gutted_programs` to get the handles. Try `gutted_entry_evidence` on the Linux sample.
+
+```json
+{"queries":[{"program":"6fd08a3fa7be97bc96da9108","place":"gcd"}]}
+```
+
+In `structuredContent.results[0].answer.EntryEvidence.page`, the loader `elf` supplied the entry. The call at `0x1002267` has `claims_entry: false`. Check its address and operand against `gutted_references` with the same arguments. Follow pseudocode spans to `gutted_disassemble` and keep any decompiler warnings with the finding.
+
+On the macOS sample, use `gutted_discovery` to [review the entry decisions](../analysis/README.md#review-function-entry-decisions).
+
+```json
+{"queries":[{"program":"3fc111b2b41aeedb63318a09","outcome":"accepted","limit":1}]}
+```
+
+The accepted trial explains the function at `0x100001aec`. The two tools return the same tagged pages as `gut --json discovery` and `gut --json entry-evidence`. Check each result for a refusal and each trace for truncation. Pass a non-null `page.more` back as `after` with the same handle and selection.
+
+## What the roadmap covers
 
 - **Access for agents.** Typed calls let an agent read and edit a program. The rows that start with "Agent" each name one kind of access, such as reading code or changing types. The capability behind the call belongs to another area, so the emulator, for example, is one row here and many rows in [emulation](../emulation/README.md).
 - **A protocol server.** An outside coding agent connects over the Model Context Protocol and uses the same tools.
@@ -55,16 +81,15 @@ This area depends on all the others, because each agent tool is a thin layer ove
 
 Some parts are hard. Text from a binary is hostile input, because a string can contain instructions aimed at the model. Large results have to be cut without hiding the part that matters. A connection can drop in the middle of an edit, and repeating the call may apply the edit twice. A program can change between the moment an agent reads it and the moment it writes.
 
-A sensible order to build in:
+The prototype already covers batched reads of functions, disassembly, pseudocode, strings, imports, references, bytes and entry evidence. The following steps would extend that access.
 
-1. Read-only tools over MCP for functions, disassembly, strings, references, imports and bytes. Give every tool a schema and batch input from the start.
-2. Open and close programs, with a handle for each and an explicit target for every call.
-3. Edit tools with undo steps, the AI origin, and one permission group for edits.
-4. A script tool and SQL queries, which cover the cases that no narrow tool handles.
-5. Notes for each binary, with review of outside proposals.
-6. Access to pseudocode, types and the emulator as those areas arrive.
-7. Analyses made for agents, such as function ranking and guarded edits.
-8. The chat panel, model connections and investigations, which only make sense once a graphical interface exists.
+1. Opening and closing programs under explicit permissions, with a handle for each.
+2. Edit tools with undo steps, the AI origin and one permission group for edits.
+3. A script tool and SQL queries for cases that no narrow tool handles.
+4. Notes for each binary, with review of outside proposals.
+5. Access to types and the emulator.
+6. Analyses made for agents, such as function ranking and guarded edits.
+7. The chat panel, model connections and investigations.
 
 The server should come well before the panel. Outside agents already have an agent loop, model settings and saved conversations, so good tools give most of the value for a fraction of the work.
 
