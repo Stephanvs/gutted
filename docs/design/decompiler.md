@@ -222,6 +222,8 @@ Splitting and joining variables, the field of a union, a number format, and the 
 
 ## 8. Control flow
 
+An unprefixed x86 or x86-64 `UD2` and an unconditional little-endian ARM `UDF` (A32, narrow Thumb or AArch64) stop the current path. The [lifter](../../core/decompile/undefined_trap.blood) checks the encoding and the complete pair of p-code operations that produces and branches to the exception destination. It emits an ordered `__builtin_trap()` followed by a stop. The interpreter retains earlier effects and records no call for the trap. A warning at the instruction explains that exception handlers are outside the model. The instruction does not count against the missing-code limit.
+
 The tree of dominators decides where a block goes.
 
 - A block with one way in goes where the jump to it was.
@@ -257,6 +259,8 @@ Small or round numbers appear in decimal. Tokens can carry their source address,
 | Machine code | `gutted.emulate`, with callees replaced by a function that mixes its arguments into its answer |
 | Every stage | `Function.run` or `Function.run_wide`, using the same operations as the simplifier |
 | Printed C | A generated C file with the same inputs, compiled with Clang |
+
+The Linux CI workflow runs `python -B tools/check_optimized.py build/gut.exe` against the CLI it just built. The [checker](../../tools/check_optimized.py) recompiles the recovered `main` functions from the stripped x86-64 and AArch64 `control_flow-O2` samples. It uses the original C helpers and each image's lookup tables, then compares output and return values with the source for no argument and inputs 0 through 26 at both `-O0` and `-O2`. CI also runs `blood run gutted.tools.roundtrip.main -- float_comparisons` for the same two architectures. This focused suite needs Clang and LLD.
 
 `tools/decompile_check.blood` compares the result, the calls with their arguments, and the memory. A wrong argument changes every later answer, so it does not stay hidden. For an i386 x87 return the checker reads ST0 and compares all ten significant bytes at each stage. Padding and the integer result registers do not participate. `blood run gutted.tools.roundtrip.main -- i386_x87` separately checks the [recovered C](../../tools/roundtrip/i386_x87.c) against the original single- and double-precision functions. The target uses SSE2 arithmetic and returns the result through ST0.
 

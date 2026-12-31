@@ -1,0 +1,124 @@
+namespace gutted.decompile
+
+priv fn trap_program(move code: Vec<u8>, thumb: Option<bool> = .None) -> gutted.model.Program {
+    let size = code.len()
+    let entry = at(0x1000)
+    let program = gutted.model.Program.new(move code, [("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(entry),
+    ])
+    if thumb is .Some(mode) {
+        says(mut program, "file", 1, [
+            .Mode { at: entry, mode: .{ variable: "TMode", value: if mode { 1 } else { 0 } } },
+            .DecodeRange { at: entry, mapping: .{ size, kind: if mode { .Thumb } else { .A32 } } },
+        ])
+    }
+    move program
+}
+
+priv fn check_undefined_trap(d: Decompiler, program: gutted.model.Program) fails { NotFound } {
+    for stage in [IrStage.Lift, .Optimized] {
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut issues, stage) ?? fail NotFound {}
+        assert f.faults().is_empty() && f.calls.is_empty() && f.unmodeled.is_empty()
+        assert issues.len() == 1 && issues[0].at == 0x1000 && issues[0].what.contains("undefined instruction")
+        let world = gutted.ir.World.new()
+        assert f.run(Vec.filled(f.inputs.len(), 0u64), mut world, 8) == .Stopped
+        assert world.calls.is_empty()
+        assert f.order().any({ block => f.blocks[block.index].end is .Stop })
+        assert !f.order().any({ block => f.blocks[block.index].end is .Return })
+    }
+    let rendered = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+    assert rendered.text.text.contains("__builtin_trap();")
+    assert rendered.troubles.any({ issue => issue.at == 0x1000 && issue.what.contains("Exception handlers") })
+}
+
+test "undefined instruction traps stop x86 and AArch64 without calling a synthetic destination" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        for id in [I386, "x86:LE:64:default", "AARCH64:LE:64:v8A"] {
+            let p = gutted.library.open_processor(id)?
+            let d = Decompiler.new(p)?
+            d.missing_code_limit = .Some(0)
+            let code: Vec<u8> = if id == "AARCH64:LE:64:v8A" {
+                [0x34, 0x12, 0, 0, 0xc0, 0x03, 0x5f, 0xd6] // udf #0x1234 then ret
+            } else { [0x0f, 0x0b, 0xc3] }
+            check_undefined_trap(d, trap_program(move code))?
+        }
+    } }
+}
+
+test "undefined instruction traps stop unpredicated A32 and Thumb UDF" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let cpu = gutted.library.Machine { container: .Elf, bits: 32, number: 40, detail: 0x0500_0200 }
+        let spec = gutted.library.open_convention(p, "default", .Some(cpu)) ?? fail NotFound {}
+        let d = Decompiler.for_convention(p, spec)?
+        check_undefined_trap(d, trap_program([0xf0, 0, 0xf0, 0xe7], .Some(false)))?
+        check_undefined_trap(d, trap_program([0x85, 0xde], .Some(true)))?
+    } }
+}
+
+test "undefined instruction traps preserve preceding stores and the other x64 return path" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let pointer = p.register_named("RDI") ?? fail NotFound {}
+        let flag = p.register_named("RSI") ?? fail NotFound {}
+        let program = trap_program([
+            0xc6, 0x07, 0x2a, // mov byte ptr [rdi],42
+            0x85, 0xf6,       // test esi,esi
+            0x74, 0x06,       // jz 0x100d
+            0xb8, 7, 0, 0, 0, 0xc3,
+            0x0f, 0x0b,
+        ])
+        for stage in [IrStage.Lift, .Optimized] {
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x1000, mut issues, stage) ?? fail NotFound {}
+            assert issues.len() == 1 && issues[0].at == 0x100d && f.faults().is_empty()
+            for value in [0u64, 1] {
+                let inputs = [match input {
+                    .Register(reg) if reg == pointer.offset => 0x4000u64,
+                    .Register(reg) if reg == flag.offset => value,
+                    .Parameter(0) => 0x4000u64,
+                    .Parameter(1) => value,
+                    .StackPointer => 0x8000u64,
+                    _ => 0u64,
+                } for input in f.inputs]
+                let world = gutted.ir.World.new()
+                let result = f.run(inputs, mut world, 16)
+                if value == 0 { assert result == .Stopped } else { assert result == .Returned(.Some(7)) }
+                assert world.calls.is_empty() && world.read(0x4000) == 42
+            }
+        }
+    }
+}
+
+test "undefined instruction traps retain the warning and site for an adjacent unsupported operation" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = trap_program([0x0f, 0x31, 0x0f, 0x0b]) // rdtsc then ud2
+        let issues: Vec<Trouble> = []
+        let f = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut issues) ?? fail NotFound {}
+        assert unmodeled_locations(f) == [gutted.ir.UnmodeledLocation { at: 0x1000, kind: .Named("rdtsc") }]
+        assert issues.any({ issue => issue.at == 0x1000 && issue.what.contains("rdtsc") })
+        assert issues.any({ issue => issue.at == 0x1002 && issue.what.contains("undefined instruction") })
+    }
+}
+
+test "undefined instruction traps require the exception result to be the exact jump target" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let bytes = [0x0fu8, 0x0b]
+        let instruction = gutted.processors.Instruction.new()
+        p.decode(bytes, 0x1000, p.default_context(0x1000), mut instruction)?
+        let code = gutted.pcode.Code.new()
+        p.write_pcode(mut instruction, mut code)
+        assert undefined_instruction_trap(p, code, 0, 0x1000, bytes, false)
+        assert !undefined_instruction_trap(p, code, 0, 0x1000, [0x0f, 0x31], false)
+        let target = code.ops[0].output ?? fail NotFound {}
+        code.ops[0].output = .Some(gutted.pcode.Varnode { offset: target.offset + 1, ..target })
+        assert !undefined_instruction_trap(p, code, 0, 0x1000, bytes, false)
+    }
+}
