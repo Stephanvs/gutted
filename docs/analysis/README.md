@@ -122,6 +122,21 @@ The list covers the final trials in the current analysis. It excludes the prelim
 
 Both address bounds are inclusive and can use names. Use `--limit` and the returned `--after` value to page through one selection. In JSON, `Discovery.page.accepted` and `rejected` count all recorded trials in the range before the outcome filter. The engine retains at most 256 trials per analysis unit and 65,536 per project. Check `truncated` before using the counts. Reports include up to 1,000 decisions. An incomplete analysis can make the record unavailable.
 
+### Recognize a stripped ARM64 linker thunk
+
+The linker can put a short jump at the end of the Mach-O code section to reach an import stub. Strip a copy of the previous sample with LLVM and inspect its first such jump. Choose a fresh output name so the original stays intact.
+
+```sh
+llvm-strip --strip-all -o stripped-flow samples/bin/macos-aarch64/control_flow-O2
+gut open stripped-flow
+gut --project stripped-flow entry-evidence 0x100001a5c
+gut --project stripped-flow show 0x100001a5c
+```
+
+The entry at `0x100001a5c` computes the address of the stub at `0x100001abc` and branches through register X16. That stub reads a lazy pointer to `_puts`. Gutted checks both three-instruction sequences and requires the pointer fixup to agree with the indirect symbol table. An instruction patch, a missing stub or a conflicting binding removes this evidence. Ordinary computed jumps still follow the dispatch rules.
+
+The [paired tests](../../core/requests/macho_thunk_discovery_tests.blood) remove 21 local thunk symbols from the O0 and O2 builds of `control_flow` and `data_types`. All 77 function starts in the four ARM64 samples agree with the named copies. This comparison checks the effect of stripping on these files. It cannot establish that every function in an arbitrary binary was found.
+
 ### Explain a function entry
 
 Open the two Linux x86-64 control flow builds in their own projects. Use an exact entry name or address.

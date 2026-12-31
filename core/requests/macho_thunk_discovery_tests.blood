@@ -1,0 +1,130 @@
+namespace gutted
+
+// In these pinned Mach-O files the first nlist_64 rows in LC_SYMTAB are
+// the local __thunk symbols in address order. Clear just those rows so
+// indices in the indirect symbol table keep referring to the same imports.
+priv fn strip_local_thunks(mut file: [u8], symbols: u64, first: u64, count: u64) {
+    for i in 0u64..count {
+        let row = symbols + 16 * i
+        assert file[row + 4] == 0x0e && file[row + 5] == 1
+        let entry = first + 12 * i
+        for j in 0u64..8 { assert file[row + 8 + j] == (entry >> (8 * j)).to_u8() }
+        for j in 0u64..16 { file[row + j] = 0 }
+    }
+}
+
+priv fn macho_starts(mut session: Session) -> Vec<gutted.model.Address>
+    needs { gutted.model.Monitor, std.tasks.Tasks } fails { Refusal, NotFound } {
+    let page = hits(mut session, .List { kind: .Functions, after: .None })?
+    assert page.more.is_none()
+    let out: Vec<gutted.model.Address> = []
+    for row in page.rows {
+        let .Some(.Function(start)) = row.cells[0].spans[0].about else { fail NotFound {} }
+        let mapped = session.program.region_at(start) ?? fail NotFound {}
+        assert mapped.value.name == "__TEXT,__text" || mapped.value.name == "__TEXT,__stubs" || mapped.value.name == "__TEXT,__stub_helper"
+        out.push(start)
+    }
+    out
+}
+
+priv fn check_macho_thunks(sample: str, symbols: u64, first: u64, targets: [u64])
+    needs { std.sys.Fs, gutted.model.Library, gutted.model.Monitor, std.tasks.Tasks }
+    fails { std.sys.IoError, Refusal, NotFound } {
+    let file = std.sys.Fs.read("samples/bin/macos-aarch64/$sample")?
+    let named = Session.open(file.clone(), Saved {})?
+    strip_local_thunks(mut file, symbols, first, targets.len())
+    let stripped = Session.open(file.clone(), Saved {})?
+    for i in 0..targets.len() {
+        let entry = at(first + 12 * i)
+        assert named.program.function_at(entry).is_some() && stripped.program.function_at(entry).is_none()
+        assert stripped.program.name_at(entry).is_none()
+    }
+    assert named.analyze() == .Finished && stripped.analyze() == .Finished
+    assert macho_starts(mut stripped)? == macho_starts(mut named)?
+
+    let range = Request.Discovery { from: .Some("${at(first)}"), through: .Some("${at(first + 12 * targets.len() - 1)}") }
+    let result = stripped.ask(range, asker("thunks"))?.answer
+    let .Discovery(page) = result else { fail NotFound {} }
+    assert !page.truncated && page.more.is_none() && page.accepted == targets.len() && page.rejected == 0
+    for i in 0..targets.len() {
+        let entry = at(first + 12 * i)
+        let stub = at(targets[i])
+        assert stripped.program.thunk_at(entry) is .Some(jump) && jump.value == stub
+        let imported = stripped.program.thunk_at(stub) ?? fail NotFound {}
+        assert stripped.program.import_at(imported.value).is_some()
+        let symbol = stripped.program.name_at(imported.value) ?? fail NotFound {}
+        let local = named.program.name_at(entry) ?? fail NotFound {}
+        assert local.value.text == "${symbol.value.text}__thunk"
+        let trial = page.rows[i]
+        assert trial.at == entry && trial.accepted && trial.reason.contains("Mach-O stub")
+        let answer = stripped.ask(.EntryEvidence { place: "$entry" }, asker("evidence"))?.answer
+        let .EntryEvidence(evidence) = answer else { fail NotFound {} }
+        assert evidence.author == "leftover code" && evidence.decision == .Some(trial.clone())
+    }
+    let resumed = Session.open_packed(move file, Saved {}, stripped.pack())?
+    assert resumed.analyze() == .Finished && work_of(resumed) == 0
+    assert resumed.ask(range, asker("cached"))?.answer == result
+}
+
+// llvm-objdump --macho --disassemble --indirect-symbols gives the stub
+// addresses below. Thunk order differs from import order on all four builds.
+test "stripped ARM64 Mach-O control flow thunks recover every entry and import at O0 and O2" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        check_macho_thunks("control_flow-O0", 49576, 0x100001e98,
+            [0x100001f1c, 0x100001f34, 0x100001eec, 0x100001f28, 0x100001f04, 0x100001f10, 0x100001ef8])?
+        check_macho_thunks("control_flow-O2", 49384, 0x100001a5c,
+            [0x100001abc, 0x100001ae0, 0x100001ac8, 0x100001ad4, 0x100001aa4, 0x100001ab0])?
+    } }
+}
+
+test "stripped ARM64 Mach-O data types thunks include a branch that crosses a page boundary" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        check_macho_thunks("data_types-O0", 49584, 0x100001fd8,
+            [0x100002038, 0x100002020, 0x100002014, 0x100002044, 0x10000202c])?
+        check_macho_thunks("data_types-O2", 49312, 0x1000019a0, [0x1000019d0, 0x1000019c4, 0x1000019dc])?
+    } }
+}
+
+test "stripped ARM64 Mach-O thunks require both exact jumps and a matching import" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let original = std.sys.Fs.read("samples/bin/macos-aarch64/control_flow-O0")?
+        strip_local_thunks(mut original, 49576, 0x100001e98, 7)
+        // Change the scratch register, jump into the middle of the stub,
+        // use another valid import's slot or branch with the wrong register.
+        for (offset, mask) in [(0x1e9cu64, 1u8), (0x1e9d, 0xf0), (0x1f21, 4), (0x1f24, 0x20)] {
+            let file = original.clone()
+            file[offset] ^= mask
+            let session = Session.open(move file, Saved {})?
+            assert session.analyze() == .Finished
+            assert session.program.function_at(at(0x100001e98)).is_none()
+            assert session.program.function_at(at(0x100001ea4)).is_some()
+        }
+    } }
+}
+
+test "stripped ARM64 Mach-O thunks follow user corrections and undo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read("samples/bin/macos-aarch64/control_flow-O0")?
+        strip_local_thunks(mut file, 49576, 0x100001e98, 7)
+        let session = Session.open(move file, Saved {})?
+        let entry = at(0x100001e98)
+        assert session.analyze() == .Finished && session.program.function_at(entry).is_some()
+        let _ = session.ask(.Remove { kind: .Function, place: "0x100001f1c" }, asker("remove stub"))?
+        assert session.analyze() == .Finished && session.program.function_at(entry).is_none()
+        let _ = session.ask(.Undo, asker("restore stub"))?
+        assert session.analyze() == .Finished && session.program.function_at(entry).is_some()
+        // A byte patch invalidates the proof even if it writes the same byte.
+        for fact in [
+            gutted.model.Fact.Byte { at: at(0x100008027), value: 0 }
+            .Byte { at: at(0x100001f1c), value: 0x30 }
+            .Cover { at: at(0x100001e9c), cover: .Data { size: 4, of: .Unknown(4) } }
+        ] {
+            let edit = gutted.model.Draft.new()
+            edit.say(fact.clone())
+            tell(mut session, PERSON, move edit)
+            assert session.analyze() == .Finished && session.program.function_at(entry).is_none()
+            tell(mut session, PERSON, gutted.model.Draft.new())
+            assert session.analyze() == .Finished && session.program.function_at(entry).is_some()
+        }
+    } }
+}

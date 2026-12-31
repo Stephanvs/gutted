@@ -1,0 +1,122 @@
+namespace gutted.analysis
+
+/// Some linkers put a row of short branches at the end of __text. After
+/// stripping, each BR looks like an unresolved dispatch. Only override that
+/// judgement when both jumps agree with the file's indirect symbol table.
+priv fn verified_macho_import_thunk(mut work: Work, candidate: Candidate) -> bool {
+    let entry = candidate.walk.entry
+    candidate.walk.instructions.len() == 3 && entry.plus(12) == .Some(candidate.end) &&
+        macho_import_thunk(work.knowledge, mut work.lens, entry).is_some()
+}
+
+pub fn arm64_macho(knowledge: Knowledge) -> bool {
+    let .Some(processor) = knowledge.processor else { return false }
+    if !processor.id.starts_with("AARCH64:LE:64:") { return false }
+    let .Some(abi) = knowledge.convention else { return false }
+    let machine = abi.machine ?? return false
+    machine.container == .MachO && machine.bits == 64 && !machine.big_endian && machine.number == 0x0100_000c
+}
+
+/// Return the local stub and its external target. Discovery and signature
+/// comparison use the same proof, even when a symbol already gives the entry.
+pub fn macho_import_thunk(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, entry: gutted.model.Address,
+) -> Option<(gutted.model.Address, gutted.model.Address)> {
+    if entry.space != gutted.model.Space.main() || entry.offset() % 4 != 0 || !arm64_macho(knowledge) { return .None }
+    let text = macho_section(mut lens, entry, "__TEXT,__text", true)?
+    let first = text.last().plus(1)?
+    let distance = first.since(entry)?
+    if distance < 12 || distance % 12 != 0 { return .None }
+    let stubs = macho_section(mut lens, first, "__TEXT,__stubs", true)?
+    let size = stubs.last().plus(1)?.since(first)?
+    if stubs.start != first || size % 12 != 0 || distance > size { return .None }
+
+    let scratch = new_scratch()
+    let stub = macho_jump(knowledge, mut lens, mut scratch, entry, .ToStub)?
+    if !stubs.contains(stub) { return .None }
+    .Some((stub, verified_stub(knowledge, mut lens, mut scratch, stub, stubs)?))
+}
+
+/// A symbol-table row alone cannot establish that the stub still jumps
+/// to the named import. A modified BR can use an entirely different register.
+pub fn macho_import_stub(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, stub: gutted.model.Address,
+) -> Option<gutted.model.Address> {
+    if stub.space != gutted.model.Space.main() || !arm64_macho(knowledge) { return .None }
+    let stubs = macho_section(mut lens, stub, "__TEXT,__stubs", true)?
+    verified_stub(knowledge, mut lens, mut new_scratch(), stub, stubs)
+}
+
+priv fn verified_stub(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch,
+    stub: gutted.model.Address, stubs: gutted.model.Extent,
+) -> Option<gutted.model.Address> {
+    if stub.offset() % 4 != 0 || stub.since(stubs.start)? % 12 != 0 ||
+        !stubs.contains(stub.plus(11)?) || !lens.given_function_at(stub) { return .None }
+    let target = lens.loaded_thunk_at(stub)?
+    if target.space != gutted.model.Space.external() || !lens.given_function_at(target) || lens.import_at(target).is_none() { return .None }
+    if macho_jump(knowledge, mut lens, mut scratch, stub, .ToImport)? != target || lens.is_exhausted() { return .None }
+    .Some(target)
+}
+
+priv fn macho_section(
+    mut lens: gutted.model.Lens, at: gutted.model.Address, name: str, code: bool,
+) -> Option<gutted.model.Extent> {
+    let mapped = lens.region_at(at)?
+    if mapped.strength != .Loaded || mapped.value.name != name || mapped.value.size != mapped.value.file_size ||
+        !mapped.value.access.read || mapped.value.access.execute != code ||
+        gutted.model.Extent.new(mapped.extent.start, mapped.value.size) != .Some(mapped.extent) { return .None }
+    .Some(mapped.extent)
+}
+
+@derive(Copy, Eq)
+priv enum MachOJump { ToStub, ToImport }
+
+/// Both sequences use X16. Match the fixed instruction fields, then let
+/// the processor evaluate page-relative arithmetic and the pointer load.
+priv fn macho_jump(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, mut scratch: Scratch, entry: gutted.model.Address, kind: MachOJump,
+) -> Option<gutted.model.Address> {
+    let span = gutted.model.Extent.new(entry, 12)?
+    let bytes: [u8; 12] = [0; 12]
+    if lens.read(entry, mut bytes) != 12 || !lens.fixups_in(span).is_empty() { return .None }
+    let middle = if kind == .ToStub { 0x9100_0210u64 } else { 0xf940_0210u64 }
+    // ADRP, unshifted ADD or unsigned-offset LDR, BR.
+    if word_at(bytes[..4], false) & 0x9f00_001f != 0x9000_0010 ||
+        word_at(bytes[4..8], false) & 0xffc0_03ff != middle || word_at(bytes[8..], false) != 0xd61f_0200 { return .None }
+    for i in 0u64..12 {
+        let at = entry.plus(i)?
+        if lens.has_byte_patch(at) || lens.given_cover_at(at).is_some() || i != 0 && lens.given_function_at(at) { return .None }
+    }
+
+    let context = knowledge.default_context(entry)
+    scratch.state = entry_state(knowledge, entry)
+    for i in 0u64..3 {
+        if !lens.step() { return .None }
+        let at = entry.plus(4 * i)?
+        let step = decode_step(knowledge, mut lens, mut scratch, at, context)?
+        if step.size != 4 || !(step.delay_slot is .None) || !step.changes.is_empty() { return .None }
+        let effects = run_step(knowledge, mut lens, mut scratch, at, context)?
+        if effects.calls || effects.returns || effects.writes_memory { return .None }
+        if i == 1 && kind == .ToImport {
+            if effects.uses.len() != 1 || !(effects.uses[0].kind is .Read) ||
+                !intact_lazy_pointer(mut lens, effects.uses[0].to) { return .None }
+        } else if !effects.uses.is_empty() { return .None }
+        if i == 2 && step.kind is .ComputedJump { return effects.target }
+        if !(step.kind is .Next) || step.next != at.plus(4) { return .None }
+    }
+    .None
+}
+
+priv fn intact_lazy_pointer(mut lens: gutted.model.Lens, slot: gutted.model.Address) -> bool {
+    if slot.space != gutted.model.Space.main() || slot.offset() % 8 != 0 { return false }
+    let table = macho_section(mut lens, slot, "__DATA,__la_symbol_ptr", false) ?? return false
+    let span = gutted.model.Extent.new(slot, 8) ?? return false
+    if table.start.offset() % 8 != 0 || !table.contains(span.last()) { return false }
+    let fixups = lens.fixups_in(span)
+    if fixups.len() != 1 || fixups[0].0 != slot || fixups[0].1.size() != 8 { return false }
+    for i in 0u64..8 {
+        if fixups[0].1.byte(i) != 0 || lens.has_byte_patch(slot.plus(i) ?? return false) { return false }
+    }
+    true
+}
