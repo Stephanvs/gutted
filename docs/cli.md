@@ -226,7 +226,7 @@ The library has one type for everything that a front end can ask, `Request`, and
 3. It writes the new line of the journal, if there is one.
 4. It prints the `Answer`.
 
-The planned MCP server will read the same `Request` from a message. A graphical interface will be able to make one from a click.
+The [MCP prototype](assistants/README.md#try-the-read-only-mcp-prototype) turns each supported tool query into a read-only `Request` and returns the structured answer to the client.
 
 ## What exists today
 

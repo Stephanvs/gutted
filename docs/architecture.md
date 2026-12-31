@@ -1,6 +1,6 @@
 # How Gutted is built
 
-The [core library](../core) turns program bytes and a journal of edits into answers for the command line and the [native workbench prototype](design/workbench.md). The planned MCP server and any future API can use the same requests.
+The [core library](../core) turns program bytes and a journal of edits into answers for the command line and the [native workbench prototype](design/workbench.md). The [MCP prototype](assistants/README.md#try-the-read-only-mcp-prototype) uses the same library for read-only queries about the files selected at launch.
 
 ## A program is bytes and a stack of layers
 
