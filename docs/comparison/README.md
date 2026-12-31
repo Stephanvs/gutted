@@ -12,6 +12,7 @@ Start in the repository root. Open both builds once. If you have already opened 
 gut open samples/bin/linux-x86_64/control_flow-O0
 gut open samples/bin/linux-x86_64/control_flow-O2
 gut --project control_flow-O2 compare control_flow-O0
+gut --project control_flow-O2 compare control_flow-O0 --by signatures
 gut --project control_flow-O2 compare control_flow-O0 --by mnemonics
 gut --project control_flow-O2 compare control_flow-O0 --unmatched
 ```
@@ -19,6 +20,8 @@ gut --project control_flow-O2 compare control_flow-O0 --unmatched
 The argument to `compare` names the source project. The current project is the destination. Both projects keep their edits and suggestions. The comparison reads one snapshot at a time and requires the same processor variant on both sides.
 
 The default comparison uses every byte in the recovered body, including byte edits. It reads body parts in address order, skips gaps and counts overlaps once. The sample has six unique byte pairs. One links `__libc_csu_fini` at `0x10023a0` to `function_1002020` at `0x1002020`. The other five show why you should check the operands. For example, the same six-byte jump at two addresses leads to `snprintf` in one build and `puts` in the other. The terminal marks these functions with `[stub]`.
+
+Use [`--by signatures`](../signatures/README.md#recognize-functions-in-another-build) when the linker has moved code or the destination has lost its symbols. This method checks the resolved imports of jump stubs. In the example it pairs `snprintf` at `0x10023e0` with `snprintf` at `0x1002060`. The match for `puts` at `0x1002040` comes from `0x10023c0`. Review local call targets with `diff` before using a match.
 
 With `--by mnemonics`, Gutted compares ordered instruction names and ignores operands. Seven jump stubs on the source side and six on the destination side share one sequence. Each appears separately in the ambiguous group identified by `0x10023c0`. Only a sequence that occurs once on each side produces a unique pair.
 
@@ -35,7 +38,7 @@ gut --project control_flow-O2 compare control_flow-O0 --by mnemonics --minimum-l
 gut --project control_flow-O2 compare control_flow-O0 --source-from 0x10023a0 --source-through 0x10023a0 --destination-from 0x1002020 --destination-through 0x1002020
 ```
 
-The first command omits one-instruction stubs and lists only unique pairs. The minimum uses bytes for the default method and instruction count for `--by mnemonics`. The summary counts short functions separately from incomplete and unmatched functions.
+The first command omits one-instruction stubs and lists only unique pairs. The minimum uses body bytes for `--by bytes` and `--by signatures` and instruction count for `--by mnemonics`. The summary counts short functions separately from incomplete and unmatched functions.
 
 The second command compares two six-byte bodies. Each range selects entries, so even a range containing just the entry address includes the entire body. Use any combination of the four inclusive bounds. Names resolve in the project on their side. The two bounds on one side must use the same address space.
 
@@ -43,7 +46,7 @@ Gutted groups matches after restricting both sets of entries. A pair can be uniq
 
 ### Track function matches across builds
 
-Use the two Linux projects above. The destination project keeps the review, and `control_flow-O0` supplies the source functions. Run either comparison method to add candidates. Then compare `gcd` with the optimized function at `0x1001ad0`, record the pair, and accept it after reviewing the diff.
+Use the two Linux projects above. The destination project keeps the review, and `control_flow-O0` supplies the source functions. Tracking runs support `bytes` and `mnemonics`. Use `pair` to record a signature match after review. The example compares `gcd` with the optimized function at `0x1001ad0`, records the pair and accepts it after reviewing the diff.
 
 ```sh
 gut --project control_flow-O2 track control_flow-O0 --run bytes

@@ -4,6 +4,29 @@ A program contains code that its authors did not write. A linker copies in a C r
 
 The full list of capabilities is in [features.tsv](features.tsv).
 
+## Recognize functions in another build
+
+Open a build with known names and a second build for the same processor variant. From the repository root, try the two Linux samples.
+
+```sh
+gut open samples/bin/linux-x86_64/control_flow-O0
+gut open samples/bin/linux-x86_64/control_flow-O2
+gut --project control_flow-O2 compare control_flow-O0 --by signatures
+gut --project control_flow-O2 diff control_flow-O0 0x10023a0 0x1002020
+```
+
+Look for `__libc_csu_fini` at `0x10023a0`. Its counterpart has only the generated name `function_1002020`. Gutted compares recovered functions, so the destination needs an analyzed entry and a complete body even when the symbol was stripped. The comparison leaves both projects unchanged.
+
+The signature keeps the body length, instruction boundaries, entry position and instruction bytes. It makes the following allowances for addresses on little-endian x86, x86-64, ARM and AArch64.
+
+- A direct call to a recovered function can have a different displacement. This covers x86 near calls, A32 and Thumb `BL`, and AArch64 `BL`. Check the local callee yourself. Two wrappers that call different local functions can still look alike.
+- A resolved import stub matches another stub of the same size by import name, library, version and ordinal when available. Direct calls and supported jumps through such stubs also carry the import identity. This separates the identical jumps to `snprintf` and `puts` in the [comparison example](../comparison/README.md#compare-two-builds).
+- A pointer relocation can change the immediate in an x86 register `MOV` when the fixup covers that whole field and the visible bytes still agree with it. Ordinary constants, local branch displacements and unrecognized encodings stay literal.
+
+Only one occurrence on each side gives a unique match. For an ambiguous signature, read every member with the same group address, including those on later pages. Use `--unique` to hide these groups or `--unmatched` to inspect functions without a counterpart. The [range and length filters](../comparison/README.md#narrow-a-match) apply before grouping. A match can appear unique after narrowing the search.
+
+In Blood, call `build_signatures(source)` once and pass the result to `match_signatures(signatures, destination)` for each project. The in-memory snapshot owns the source keys and labels. Look up the source addresses from each group in `signatures.functions()`, which returns labels in address order. Rebuild the snapshot after changing the source if you want those edits included.
+
 ## What it covers
 
 - **Exact recognition of library functions.** A signature describes a function without the bytes that a linker changes. The engine compares each function in the program with the signatures and names the ones that match. Most of the work is in deciding between look-alike functions.
