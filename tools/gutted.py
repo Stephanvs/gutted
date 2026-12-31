@@ -910,6 +910,69 @@ class Gutted(CliClient):
             ),
         )
 
+    def signatures(
+        self,
+        action: str,
+        file: str | None = None,
+        *,
+        source_from: str | None = None,
+        source_through: str | None = None,
+        minimum_length: int | None = None,
+        unique: bool = False,
+        unmatched: bool = False,
+        limit: int | None = None,
+        after: str | None = None,
+        rename: str | None = None,
+        apply: str | None = None,
+    ) -> JsonValue:
+        (
+            'Make a signature file or compare one with the current program\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'action\n'
+            '    Make a set with --output or apply a set to list matches\n'
+            'file\n'
+            '    Local signature file for apply\n'
+            'source_from\n'
+            '    First function to include when making the set\n'
+            'source_through\n'
+            '    Last function to include when making the set, inclusive\n'
+            'minimum_length\n'
+            '    Shortest body in bytes to include when making the set (default 1)\n'
+            'unique\n'
+            '    List only matches unique in the set and the destination\n'
+            'unmatched\n'
+            '    List functions without a match on the other side\n'
+            'limit\n'
+            '    Matches per page (1 to 1000)\n'
+            "    CLI default is '1000'.\n"
+            'after\n'
+            '    Continue from a previous page\n'
+            'rename\n'
+            '    Preview the name for this unnamed destination entry\n'
+            'apply\n'
+            '    Record the reviewed name shown by this token'
+        )
+        return self._invoke(
+            'signatures',
+            positionals=(
+                ('action', 'SignatureAction', action),
+                ('file', 'Option<str>', file),
+            ),
+            options=(
+                ('source_from', 'Option<str>', source_from),
+                ('source_through', 'Option<str>', source_through),
+                ('minimum_length', 'Option<u64>', minimum_length),
+                ('unique', 'bool', unique),
+                ('unmatched', 'bool', unmatched),
+                ('limit', 'u64', limit),
+                ('after', 'Option<str>', after),
+                ('rename', 'Option<str>', rename),
+                ('apply', 'Option<str>', apply),
+            ),
+        )
+
     def type_library(
         self,
         file: str,
@@ -2200,6 +2263,48 @@ class Gutted(CliClient):
                 ('problems', 'bool', problems),
                 ('limit', 'u64', limit),
                 ('after', 'Option<str>', after),
+            ),
+        )
+
+    def prototypes(self, *, limit: int | None = None, after: str | None = None) -> JsonValue:
+        (
+            'List stored and inferred function prototypes and individual recovery failures\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'limit\n'
+            '    Functions per page (1 to 100)\n'
+            "    CLI default is '20'.\n"
+            'after\n'
+            '    Continue after the last function address on the previous page'
+        )
+        return self._invoke(
+            'prototypes',
+            options=(
+                ('limit', 'u64', limit),
+                ('after', 'Option<str>', after),
+            ),
+        )
+
+    def prototype_dependencies(self, place: str, *, limit: int | None = None) -> JsonValue:
+        (
+            'Show which callees to review before a caller and what blocks prototype recovery\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    A function name or address inside it\n'
+            'limit\n'
+            '    Maximum functions in the call graph, including the caller (1 to 100)\n'
+            "    CLI default is '100'."
+        )
+        return self._invoke(
+            'prototype-dependencies',
+            positionals=(
+                ('place', 'str', place),
+            ),
+            options=(
+                ('limit', 'u64', limit),
             ),
         )
 
@@ -3911,6 +4016,32 @@ class Gutted(CliClient):
             ),
         )
 
+    def suggest_prototypes(
+        self,
+        functions: Sequence[str] = (),
+        *,
+        apply: str | None = None,
+    ) -> JsonValue:
+        (
+            'Review recovered prototypes and optionally record them together as suggestions\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'functions\n'
+            '    One or more distinct function names or addresses\n'
+            'apply\n'
+            '    Record the reviewed batch in the suggestions journal with this preview token'
+        )
+        return self._invoke(
+            'suggest-prototypes',
+            positionals=(
+                ('functions', 'Vec<str>', functions),
+            ),
+            options=(
+                ('apply', 'Option<str>', apply),
+            ),
+        )
+
     def accept(self, place: str) -> JsonValue:
         (
             'Make the suggestions of assistants for a place your own\n'
@@ -4227,7 +4358,7 @@ class Gutted(CliClient):
             'source\n'
             '    Source project paired with the current destination project\n'
             'run\n'
-            '    Add byte or mnemonic matches without changing earlier decisions\n'
+            '    Add byte, mnemonic or signature matches without changing earlier decisions\n'
             'source_at\n'
             '    List pairs for this source function\n'
             'destination_at\n'
