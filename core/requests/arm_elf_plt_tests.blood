@@ -1,0 +1,170 @@
+namespace gutted
+
+priv fn arm_plt_destination(session: Session, stub: u64) -> Option<gutted.model.Address> {
+    let lens = gutted.model.Lens.new(session.program)
+    gutted.analysis.arm_elf_plt_import(session.knowledge, mut lens, at(stub))
+}
+
+// llvm-objdump -d -j .plt and llvm-readobj --relocations give the two
+// independent address columns. No analysis has run on these sessions.
+test "ARM ELF PLT follows stripped A32 and AArch64 imports through the last entry" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (sample, first, table, width) in [
+            ("arm/control_flow", 0x20e20u64, 0x30f40u64, 4u64),
+            ("arm/data_types", 0x21150, 0x31270, 4),
+            ("aarch64/control_flow", 0x1010f70, 0x1021140, 8),
+            ("aarch64/data_types", 0x1010e70, 0x1021040, 8),
+        ] {
+            let session = Session.open(std.sys.Fs.read("samples/bin/linux-${sample}-O2")?, Saved {})?
+            let names: Vec<str> = if sample.ends_with("control_flow") {
+                ["__libc_start_main", "abort", "puts", "malloc", "snprintf", "free", "strtol", "printf"]
+            } else { ["__libc_start_main", "abort", "calloc", "strncpy", "free", "printf"] }
+            for i in 0..names.len() {
+                let stub = first + 16 * i
+                assert session.program.thunk_at(at(stub)).is_none()
+                let target = arm_plt_destination(session, stub) ?? fail NotFound {}
+                let relocation = session.program.fixup_at(at(table + width * i)) ?? fail NotFound {}
+                assert target.space == gutted.model.Space.external() && relocation.value.to() == .Some(target)
+                assert session.program.name_at(target) is .Some(symbol) && symbol.value.text == names[i]
+            }
+            // The AArch64 resolver itself has the same four-instruction suffix.
+            for other in [first - 32, first - 28, first + 2, first + 4, first + 16 * names.len(), table] {
+                assert arm_plt_destination(session, other).is_none()
+            }
+            let lens = gutted.model.Lens.new(session.program)
+            assert gutted.analysis.arm_elf_plt_import(session.knowledge, mut lens, gutted.model.Space.file().at(first)).is_none()
+            let full = gutted.model.Lens.new(session.program)
+            assert gutted.analysis.arm_elf_plt_import(session.knowledge, mut full, at(first)).is_some()
+            let limited = gutted.model.Lens.new(session.program, full.spent())
+            assert gutted.analysis.arm_elf_plt_import(session.knowledge, mut limited, at(first)).is_none() && limited.is_exhausted()
+        }
+    } }
+}
+
+test "ARM ELF PLT rejects modified scratch registers, mismatched offsets and conditional jumps" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let arm = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        // Change the ADD destination, rotate, condition or base, misalign
+        // the load, omit writeback, or make the jump conditional.
+        for (offset, mask) in [(1u64, 0x10u8), (1, 1), (3, 0x10), (6, 1), (8, 1), (10, 0x20), (11, 0x10)] {
+            arm.program.file[0xe30 + offset] ^= mask
+            assert arm_plt_destination(arm, 0x20e30).is_none()
+            arm.program.file[0xe30 + offset] ^= mask
+        }
+        assert arm_plt_destination(arm, 0x20e30) == .Some(gutted.model.Space.external().at(2))
+
+        let wide = Session.open(std.sys.Fs.read("samples/bin/linux-aarch64/control_flow-O2")?, Saved {})?
+        // Changing only the LDR offset selects another *valid* import.
+        // Changing only the ADD offset leaves the jump untouched.
+        for (offset, mask) in [(0u64, 1u8), (3, 0x20), (4, 1), (5, 4), (9, 0x20), (10, 0x40), (12, 0x20), (14, 0x20)] {
+            wide.program.file[0xf80 + offset] ^= mask
+            assert arm_plt_destination(wide, 0x1010f80).is_none()
+            wide.program.file[0xf80 + offset] ^= mask
+        }
+        assert arm_plt_destination(wide, 0x1010f80) == .Some(gutted.model.Space.external().at(2))
+
+        // With no symbol naming either stub, a consistent change to the
+        // preceding slot must follow the load, regardless of PLT row order.
+        arm.program.file[0xe38] ^= 4
+        wide.program.file[0xf85] ^= 4
+        wide.program.file[0xf89] ^= 0x20
+        assert arm_plt_destination(arm, 0x20e30) == .Some(gutted.model.Space.external().at(1))
+        assert arm_plt_destination(wide, 0x1010f80) == .Some(gutted.model.Space.external().at(1))
+    } }
+}
+
+test "ARM ELF PLT requires intact sections and one full-width file relocation without an addend" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let original = std.sys.Fs.read("samples/bin/linux-aarch64/control_flow-O2")?
+        let sections = gutted.load.Fields.new(original, false).number(40, 8) ?? fail NotFound {}
+        // The second .rela.plt record begins at 0x4a0. Move the fixup,
+        // make it ABS32, remove its symbol, add four, or overlap its last byte.
+        // Shrinking sh_size leaves the last BR or the slot readable in the
+        // same segment, just outside section 14 (.plt) or 17 (.got.plt).
+        for (offset, before, after) in [
+            (0x4a0u64, 0x48u8, 0x49u8), (0x4a9, 4, 1), (0x4ac, 2, 0), (0x4b0, 0, 4), (0x4b8, 0x50, 0x4f),
+            (sections + 14 * 64 + 32, 0xa0, 0x3c), (sections + 17 * 64 + 32, 0x58, 0x20),
+        ] {
+            let file = original.clone()
+            assert file[offset] == before
+            file[offset] = after
+            let changed = Session.open(move file, Saved {})?
+            assert arm_plt_destination(changed, 0x1010f80).is_none()
+            assert arm_plt_destination(changed, 0x1010f70) == .Some(gutted.model.Space.external().at(1))
+        }
+    } }
+}
+
+test "ARM ELF PLT refuses shadow fixups, patches, conflicting cover and withdrawn imports" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (cpu, stub, slot, width, size) in [
+            ("arm", 0x20e30u64, 0x30f44u64, 4u64, 12u64), ("aarch64", 0x1010f80, 0x1021148, 8, 16),
+        ] {
+            let session = Session.open(std.sys.Fs.read("samples/bin/linux-${cpu}/control_flow-O2")?, Saved {})?
+            let abort = gutted.model.Space.external().at(2)
+            let puts = gutted.model.Space.external().at(3)
+            assert arm_plt_destination(session, stub) == .Some(abort) && arm_plt_destination(session, stub + 16) == .Some(puts)
+            let replacement = gutted.model.Fixup.number(0, width, false, .Some(puts)) ?? fail NotFound {}
+            let last = at(stub + size - 1)
+            let byte = session.program.byte_at(last) ?? fail NotFound {}
+            let same = gutted.model.Fixup.number(byte.to_u64(), 1, false, .None) ?? fail NotFound {}
+            for fact in [
+                gutted.model.Fact.Fixup { at: at(slot), fixup: replacement },
+                .Fixup { at: last, fixup: same },
+                .Byte { at: last, value: byte },
+                .Byte { at: at(slot + width - 1), value: 0 },
+                .Cover { at: last, cover: .Data { size: 1, of: .Unknown(1) } },
+                .Cover { at: at(slot + 1), cover: .Code { size: 1 } },
+                .Function(at(stub + 4)),
+                .Thunk { at: at(stub), to: puts },
+                .Import { at: abort, import: .{ library: "replacement" } },
+            ] {
+                let edit = gutted.model.Draft.new()
+                edit.say(fact.clone())
+                tell(mut session, PERSON, move edit)
+                assert arm_plt_destination(session, stub).is_none()
+            }
+            for removed in [gutted.model.Slot.Fixup(at(slot)), .Import(abort), .Function(abort)] {
+                let edit = gutted.model.Draft.new()
+                edit.deny(removed)
+                tell(mut session, PERSON, move edit)
+                assert arm_plt_destination(session, stub).is_none()
+            }
+            tell(mut session, PERSON, gutted.model.Draft.new())
+            assert arm_plt_destination(session, stub) == .Some(abort)
+
+            let abi = session.knowledge.convention ?? fail NotFound {}
+            let machine = abi.machine ?? fail NotFound {}
+            session.knowledge.convention = .Some(.{ machine: .Some(.{ big_endian: true, ..machine }), ..abi.clone() })
+            assert arm_plt_destination(session, stub).is_none()
+            session.knowledge.convention = .Some(.{ machine: .Some(.{ container: .Pe, ..machine }), ..abi })
+            assert arm_plt_destination(session, stub).is_none()
+        }
+    } }
+}
+
+test "ARM ELF PLT honors A32 mode and mapping evidence without trusting analysis" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        let stub = 0x20e30u64
+        let guess = gutted.model.Draft.new()
+        guess.say(.Mode { at: at(stub), mode: .{ variable: "TMode", value: 1 } })
+        guess.say(.Function(at(stub + 4)))
+        guess.say(.Cover { at: at(stub), cover: .Code { size: 12 } })
+        guess.say(.Thunk { at: at(stub), to: gutted.model.Space.external().at(3) })
+        tell(mut session, "flow", move guess)
+        assert session.program.mode_at(at(stub), "TMode") is .Some(mode) && mode.value.value == 1
+        assert arm_plt_destination(session, stub) == .Some(gutted.model.Space.external().at(2))
+        for fact in [
+            gutted.model.Fact.Mode { at: at(stub), mode: .{ variable: "TMode", value: 1 } },
+            .Mode { at: at(stub + 8), mode: .{ variable: "TMode", value: 0, evidence: .Conflicting } },
+            .DecodeRange { at: at(stub - 4), mapping: .{ size: 8, kind: .Thumb } },
+            .DecodeRange { at: at(stub + 11), mapping: .{ size: 1, kind: .Data } },
+        ] {
+            let edit = gutted.model.Draft.new()
+            edit.say(fact.clone())
+            tell(mut session, PERSON, move edit)
+            assert arm_plt_destination(session, stub).is_none()
+        }
+    } }
+}

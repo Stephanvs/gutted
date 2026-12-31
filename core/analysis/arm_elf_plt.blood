@@ -1,0 +1,106 @@
+namespace gutted.analysis
+
+/// Pointer width for the little-endian ARM ELF instruction sets checked here.
+pub fn arm_elf_pointer_size(knowledge: Knowledge) -> Option<u64> {
+    let .Some(processor) = knowledge.processor else { return .None }
+    let .Some(abi) = knowledge.convention else { return .None }
+    let machine = abi.machine?
+    if machine.container != .Elf || machine.big_endian { return .None }
+    if machine.number == 40 && machine.bits == 32 && processor.id == "ARM:LE:32:v8" { return .Some(4) }
+    if machine.number == 183 && machine.bits == 64 && processor.id == "AARCH64:LE:64:v8A" { return .Some(8) }
+    .None
+}
+
+/// An undefined ELF symbol need not name its PLT entry. Follow the stub's
+/// one load and require its computed jump to agree with the file relocation.
+pub fn arm_elf_plt_import(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, stub: gutted.model.Address,
+) -> Option<gutted.model.Address> {
+    if lens.was_limited() || stub.space != gutted.model.Space.main() || stub.offset() % 4 != 0 { return .None }
+    let width = arm_elf_pointer_size(knowledge)?
+    let size: u64 = if width == 4 { 12 } else { 16 }
+    let span = gutted.model.Extent.new(stub, size)?
+    if width == 4 && span.last().offset() > 0xffff_ffff ||
+        !arm_plt_section(mut lens, span, ".plt", true, 4) || !lens.fixups_in(span).is_empty() { return .None }
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    if lens.read(stub, mut bytes) != size || !arm_plt_encoding(bytes) { return .None }
+    for i in 0..size {
+        let at = stub.plus(i)?
+        if lens.is_exhausted() || lens.has_byte_patch(at) || lens.given_cover_at(at).is_some() ||
+            i != 0 && lens.given_function_at(at) { return .None }
+        if width == 4 {
+            if !lens.given_mode_agrees(at, "TMode", 0) || !lens.decode_kind_agrees(at, .A32) { return .None }
+        } else if lens.decode_range_at(at).is_some() { return .None }
+    }
+
+    // Keep decoding inside the bytes just checked, even at the end of .plt.
+    let scratch = new_scratch()
+    scratch.window = Window { start: stub, count: size, is_all: true, bytes: move bytes }
+    scratch.state = entry_state(knowledge, stub)
+    let context = knowledge.default_context(stub)
+    let load = if width == 4 { 2u64 } else { 1 }
+    let target: Option<gutted.model.Address> = .None
+    for i in 0..size / 4 {
+        if !lens.step() { return .None }
+        let at = stub.plus(4 * i)?
+        let step = decode_step(knowledge, mut lens, mut scratch, at, context)?
+        if step.size != 4 || step.delay_slot != .None || !step.changes.is_empty() || !step.targets.is_empty() { return .None }
+        let effects = run_step(knowledge, mut lens, mut scratch, at, context)?
+        if effects.calls || effects.returns || effects.writes_memory { return .None }
+        if i == load {
+            if effects.uses.len() != 1 || effects.uses[0].kind != .Read || effects.uses[0].size.to_u64() != width { return .None }
+            target = .Some(arm_plt_slot(mut lens, effects.uses[0].to, width)?)
+        } else if !effects.uses.is_empty() { return .None }
+        if i + 1 == size / 4 {
+            if step.kind != .ComputedJump || step.next.is_some() || effects.target != target { return .None }
+            if lens.given_thunk_at(stub) is .Some(named) && target != .Some(named) { return .None }
+            if lens.was_limited() { return .None }
+            return target
+        }
+        if step.kind != .Next || step.next != at.plus(4) { return .None }
+    }
+    .None
+}
+
+priv fn arm_plt_section(
+    mut lens: gutted.model.Lens, span: gutted.model.Extent, name: str, execute: bool, alignment: u64,
+) -> bool {
+    let mapped = lens.region_at(span.start) ?? return false
+    mapped.strength == .Loaded && mapped.value.name == name && !mapped.value.hex_pairs &&
+        mapped.value.access.read && mapped.value.access.execute == execute && !(execute && mapped.value.access.write) &&
+        mapped.extent.start.offset() % alignment == 0 && mapped.value.size % alignment == 0 &&
+        mapped.value.file_size == mapped.value.size && gutted.model.Extent.new(mapped.extent.start, mapped.value.size) == .Some(mapped.extent) &&
+        mapped.extent.contains(span.last()) && lens.file_address(span.last()).is_some()
+}
+
+priv fn arm_plt_encoding(bytes: [u8]) -> bool {
+    let first = word_at(bytes[..4], false)
+    let second = word_at(bytes[4..8], false)
+    let third = word_at(bytes[8..12], false)
+    if bytes.len() == 12 {
+        // ADD ip,pc,#hi and ADD ip,ip,#mid with rotations 12 and 20, then LDR pc,[ip,#lo]!
+        return first & 0xffff_ff00 == 0xe28f_c600 && second & 0xffff_ff00 == 0xe28c_ca00 && third & 0xffff_f000 == 0xe5bc_f000
+    }
+    // ADRP X16, LDR X17,[X16,#off], ADD X16,X16,#off, BR X17.
+    // The load counts doublewords, the unshifted ADD counts bytes.
+    first & 0x9f00_001f == 0x9000_0010 && second & 0xffc0_03ff == 0xf940_0211 && third & 0xffc0_03ff == 0x9100_0210 &&
+        (second >> 10 & 0xfff) * 8 == (third >> 10 & 0xfff) && word_at(bytes[12..], false) == 0xd61f_0220
+}
+
+priv fn arm_plt_slot(
+    mut lens: gutted.model.Lens, slot: gutted.model.Address, width: u64,
+) -> Option<gutted.model.Address> {
+    if slot.space != gutted.model.Space.main() || slot.offset() % width != 0 { return .None }
+    let span = gutted.model.Extent.new(slot, width)?
+    if !arm_plt_section(mut lens, span, ".got.plt", false, width) { return .None }
+    let fixup = lens.loaded_fixup_at(slot)?
+    if fixup.size() != width || lens.fixups_in(span) != [(slot, fixup)] { return .None }
+    let target = fixup.to()?
+    if target.space != gutted.model.Space.external() || !lens.loaded_import_at(target) || !lens.given_function_at(target) { return .None }
+    for i in 0..width {
+        let at = slot.plus(i)?
+        if lens.is_exhausted() || fixup.byte(i) != 0 || lens.has_byte_patch(at) || lens.given_cover_at(at).is_some() ||
+            lens.given_function_at(at) || !lens.decode_kind_agrees(at, .Data) { return .None }
+    }
+    .Some(target)
+}
