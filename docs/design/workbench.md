@@ -8,7 +8,7 @@ The [UI design principles](workbench-design.md#ui-design-principles) define how 
 
 ## Run it
 
-Use Blood 0.0.25 and install the desktop prerequisites listed under **Add it to a project** in the [Blood UI guide](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/ui#add-it-to-a-project). Start in the repository root so the sample, library, and bundled OpenMono font resolve. On Windows and macOS, run
+Use Blood 0.0.28 and install the desktop prerequisites listed under **Add it to a project** in the [Blood UI guide](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/ui#add-it-to-a-project). Start in the repository root so the sample, library, and bundled OpenMono font resolve. On Windows and macOS, run
 
 ```sh
 blood pkg fetch
@@ -135,7 +135,7 @@ The Windows x86-64 gallery used Direct3D 12 and DirectWrite. The Linux x86-64 ru
 | Target | Checks still needed |
 |---|---|
 | Windows | Check visible dragging, Snap flyouts, keyboard focus after redock, mixed DPI, and Narrator. |
-| Linux | Check visible dragging, resizing, and decoration negotiation on desktop compositors. Blood 0.0.25 lists no screen reader support, no Wayland input method, and no horizontal scrolling. |
+| Linux | Check visible dragging, resizing, and decoration negotiation on desktop compositors. Blood 0.0.28 lists no screen reader support, no Wayland input method, and no horizontal scrolling. |
 | macOS | Build on Apple Silicon with macOS 15+ and Xcode Command Line Tools 16.3+. Check the system menu as focus changes, the three window controls, full screen, Option shortcuts, and VoiceOver. |
 
 The prototype has a fixed sample and a bounded instruction neighborhood. Very long lines can clip. Named layouts across restarts, monitor recovery, always-on-top windows, direct dragging between native windows, duplicate views, arbitrary files, and editing remain open. The [interface inventory](../interface/features.tsv) tracks product features separately.
