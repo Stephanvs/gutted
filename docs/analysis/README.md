@@ -169,7 +169,9 @@ gut show 0x412000
 
 In the helper, `CMP EAX,5` and unsigned `JA` send values above five to the default case. The jump at `0x401091` reads one of six pointers beginning at `0x412000`. The table in `main` starts immediately afterwards at `0x412018`. Its jump at `0x40141d` uses ESI. Both graphs show six computed edges. The case labels belong to the enclosing function.
 
-The [x86 check](../../core/decompile/windows_i386_switch.blood) also accepts an index masked to a range such as zero through three with `AND EAX,3`. It checks that intervening instructions preserve the register, including its low bytes. Each pointer needs a PE relocation in read-only, file-backed data. A branch into the middle of the check, a patched slot or a volatile table leaves the jump unresolved. The flow graph can show the cases even when the decompiler still needs an explicit calling convention and prototype.
+The [x86 check](../../core/decompile/windows_i386_switch.blood) also accepts an index masked to a range such as zero through three with `AND EAX,3`. It reads the full immediate and checks that intervening instructions preserve the register, including its low bytes. Each pointer needs a PE relocation in read-only, file-backed data. A branch into the middle of the check, a patched slot or a volatile table leaves the jump unresolved. The flow graph can show the cases even when the decompiler still needs an explicit calling convention and prototype.
+
+Several selectors can lead to the same case. The graph shows one edge per destination and the [signature](../signatures/README.md#recognize-functions-in-another-build) retains every selector. If a change leaves a gap before a case, Gutted decodes up to 64 skipped bytes to check the instruction boundary. The skipped instructions stay outside the function body.
 
 ### Recognize a stripped ARM64 linker thunk
 
