@@ -1,0 +1,133 @@
+namespace gutted.decompile
+
+priv fn x86_atomic_constant(size: u32, offset: u64) -> gutted.pcode.Varnode {
+    gutted.pcode.Varnode { space: gutted.pcode.CONSTANT, size, offset }
+}
+
+priv fn x86_atomic_marker(
+    p: gutted.processors.Processor, code: gutted.pcode.Code, index: u64, name: str,
+) -> Option<gutted.pcode.Varnode> {
+    let op = code.ops[index]
+    let args = code.inputs(op)
+    if op.opcode != .CallOther || op.output.is_some() || args.len() != 1 ||
+        args[0].space != gutted.pcode.CONSTANT || args[0].size != 4 ||
+        p.user_operation(args[0].offset)? != name { return .None }
+    .Some(args[0])
+}
+
+priv fn x86_atomic_op(
+    code: gutted.pcode.Code, index: u64, opcode: gutted.pcode.Opcode,
+    output: Option<gutted.pcode.Varnode>, args: [gutted.pcode.Varnode],
+) -> bool {
+    let op = code.ops[index]
+    op.opcode == opcode && op.output == output && code.inputs(op) == args
+}
+
+priv fn x86_atomic_temporaries(
+    spaces: [gutted.pcode.Space], nodes: [(gutted.pcode.Varnode, u32)],
+) -> bool {
+    for i in 0..nodes.len() {
+        let (node, width) = nodes[i]
+        if node.size != width || node.space.index >= spaces.len() || spaces[node.space.index].kind != .Unique ||
+            node.offset > std.u64.MAX - (width.to_u64() - 1) { return false }
+        for j in 0..i { if intersects_temporary(node, nodes[j].0) { return false } }
+    }
+    true
+}
+
+/// Only native-width [base] forms, with no displacement, SIB, segment or HLE hints.
+/// Check the entire expansion before replacing the two markers and memory accesses.
+/// The private listing keeps the register reads and writes visible to the SSA builder.
+priv fn lower_x86_atomic(
+    p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u64, at: u64, bytes: [u8],
+) -> Option<gutted.ir.MemoryAccess> {
+    if first >= code.ops.len() || code.ops[first].opcode != .CallOther || p.is_big_endian() ||
+        !(p.id == I386 || p.id == "x86:LE:64:default") || bytes.is_empty() { return .None }
+    let wide = p.id != I386
+    let width = if wide { 8u32 } else { 4u32 }
+    let prefix = bytes[..bytes.len() - 1]
+    let exchange = if wide { prefix == [0x48u8, 0x87] } else { prefix == [0x87u8] }
+    let compare = if wide { prefix == [0xf0u8, 0x48, 0x0f, 0xb1] } else { prefix == [0xf0u8, 0x0f, 0xb1] }
+    if !exchange && !compare { return .None }
+    let modrm = bytes[bytes.len() - 1]
+    let rm = modrm & 7
+    let reg = (modrm >> 3) & 7
+    if modrm & 0xc0 != 0 || rm is 4 | 5 || reg == 4 { return .None }
+    let count = if exchange { 7u64 } else { 18u64 }
+    if code.ops.len() - first != count { return .None }
+    let address = gutted.pcode.Address { space: p.code_space(), offset: at }
+    for i in 0..count {
+        let op = code.ops[first + i]
+        if op.address != address || op.index.to_u64() != i { return .None }
+    }
+    let selector = x86_atomic_marker(p, code, first, "LOCK")?
+    let _ = x86_atomic_marker(p, code, first + count - 1, "UNLOCK")?
+    let names = if wide { ["RAX", "RCX", "RDX", "RBX", "RSP", "RBP", "RSI", "RDI"] }
+        else { ["EAX", "ECX", "EDX", "EBX", "ESP", "EBP", "ESI", "EDI"] }
+    let base = p.register_named(names[rm.to_u64()])?
+    let source = p.register_named(names[reg.to_u64()])?
+    let spaces = p.spaces()
+    let ram = spaces[address.space.index]
+    if ram.kind != .Memory || ram.layout != .Flat || ram.word_size != 1 || ram.pointer_size != width ||
+        base.size != width || source.size != width || source.space != base.space ||
+        base.space.index >= spaces.len() || spaces[base.space.index].kind != .Register { return .None }
+    let space = x86_atomic_constant(4, ram.code)
+    let memory = code.ops[first + 1].output?
+    let old = code.ops[first + 2].output?
+    let update = first + (if exchange { 3u64 } else { 15u64 })
+    if !x86_atomic_op(code, first + 1, .Load, .Some(memory), [space, base]) ||
+        !x86_atomic_op(code, first + 2, .Copy, .Some(old), [memory]) ||
+        !x86_atomic_op(code, update, .Copy, .Some(memory), [source]) ||
+        !x86_atomic_op(code, update + 1, .Store, .None, [space, base, memory]) { return .None }
+    if exchange {
+        if !x86_atomic_temporaries(spaces, [(memory, width), (old, width)]) ||
+            !x86_atomic_op(code, first + 5, .Copy, .Some(source), [old]) { return .None }
+        code.truncate(first)
+        code.push(.CallOther, address, 0, .Some(source), [selector, base, source])
+        return .Some(.ExchangeSeqCst)
+    }
+
+    let acc = p.register_named(names[0])?
+    let cf = p.register_named("CF")?
+    let of = p.register_named("OF")?
+    let sf = p.register_named("SF")?
+    let zf = p.register_named("ZF")?
+    let pf = p.register_named("PF")?
+    let af = p.register_named("AF")?
+    if acc.size != width || acc.space != base.space ||
+        [cf, of, sf, zf, pf, af].any({ flag => flag.space != base.space || flag.size != 1 }) { return .None }
+    let diff = code.ops[first + 5].output?
+    let low = code.ops[first + 8].output?
+    let pop = code.ops[first + 9].output?
+    let parity = code.ops[first + 10].output?
+    let zero = x86_atomic_constant(width, 0)
+    let skip = x86_atomic_constant(4, 3)
+    if !x86_atomic_temporaries(spaces, [(memory, width), (old, width), (diff, width), (low, width), (pop, 1), (parity, 1)]) ||
+        !x86_atomic_op(code, first + 3, .IntLess, .Some(cf), [acc, old]) ||
+        !x86_atomic_op(code, first + 4, .IntSignedBorrow, .Some(of), [acc, old]) ||
+        !x86_atomic_op(code, first + 5, .IntSub, .Some(diff), [acc, old]) ||
+        !x86_atomic_op(code, first + 6, .IntSignedLess, .Some(sf), [diff, zero]) ||
+        !x86_atomic_op(code, first + 7, .IntEqual, .Some(zf), [diff, zero]) ||
+        !x86_atomic_op(code, first + 8, .IntAnd, .Some(low), [diff, x86_atomic_constant(width, 255)]) ||
+        !x86_atomic_op(code, first + 9, .PopCount, .Some(pop), [low]) ||
+        !x86_atomic_op(code, first + 10, .IntAnd, .Some(parity), [pop, x86_atomic_constant(1, 1)]) ||
+        !x86_atomic_op(code, first + 11, .IntEqual, .Some(pf), [parity, x86_atomic_constant(1, 0)]) ||
+        !x86_atomic_op(code, first + 12, .BranchIf, .None, [skip, zf]) ||
+        !x86_atomic_op(code, first + 13, .Copy, .Some(acc), [old]) ||
+        !x86_atomic_op(code, first + 14, .Branch, .None, [skip]) { return .None }
+
+    // The operation returns the observed word on either path. On success it
+    // already equals the accumulator. Compute the flags before replacing it.
+    let flags = [(op, code.inputs(op).to_vec()) for op in code.ops.view_of()[first + 3..first + 12]]
+    code.truncate(first)
+    code.push(.CallOther, address, 0, .Some(old), [selector, base, acc, source])
+    for (op, inputs) in flags { code.push(op.opcode, address, op.index - 2, op.output, inputs) }
+    // The decoder omits AF. Subtraction borrows from bit four exactly when
+    // the accumulator's low nibble is less than the observed low nibble.
+    let nibble = x86_atomic_constant(width, 15)
+    code.push(.IntAnd, address, 10, .Some(diff), [acc, nibble])
+    code.push(.IntAnd, address, 11, .Some(low), [old, nibble])
+    code.push(.IntLess, address, 12, .Some(af), [diff, low])
+    code.push(.Copy, address, 13, .Some(acc), [old])
+    .Some(.CompareExchangeSeqCst)
+}

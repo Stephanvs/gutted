@@ -1,0 +1,117 @@
+namespace gutted.ir
+
+priv fn atomic_test_effect(mut f: Function, access: MemoryAccess, width: u8, args: [ValueId], at: u64) -> ValueId {
+    let number = f.names.len()
+    f.names.push(access.atomic_name() ?? "")
+    let site = f.one_origin(at)
+    let id = f.push(.Named, width, args, number, site)
+    f.values[id.index].access = access
+    f.values[id.index].effect_origin = site
+    id
+}
+
+test "x86 atomic IR validates the operation, native word widths, arity and type annotations" {
+    let f = Function.new(0)
+    let address = f.input(.Parameter(0), 8)
+    let new_word = f.input(.Parameter(1), 8)
+    let short = f.input(.Parameter(2), 4)
+    let half = f.input(.Parameter(3), 2)
+    let id = atomic_test_effect(mut f, .ExchangeSeqCst, 8, [address, new_word], 0x10)
+    f.blocks.push(.{ effects: [id], end: .Return { value: .Some(id) } })
+    assert f.faults().is_empty()
+    let error: Vec<str> = ["${f.op(id).name()} ${id.index} has an invalid memory access requirement"]
+    for args in [[address, short], [short, new_word]] {
+        f.set_args(id, args)
+        assert f.faults() == error
+    }
+    f.set_args(id, [address, new_word, new_word])
+    assert f.faults() == error
+    f.values[id.index].access = .CompareExchangeSeqCst
+    assert f.faults() == error
+    f.names[0] = "atomic_compare_exchange_seq_cst"
+    assert f.faults().is_empty()
+    f.set_args(id, [address, new_word, short])
+    assert f.faults() == error
+    f.set_args(id, [address, new_word])
+    assert f.faults() == error
+    f.values[id.index].access = .ExchangeSeqCst
+    f.names[0] = "atomic_exchange_seq_cst"
+    f.set_args(id, [half, half])
+    f.values[id.index].width = 2
+    assert f.faults() == error
+    f.set_args(id, [address, new_word])
+    f.values[id.index].width = 8
+    f.float_widths.insert(0, .{ inputs: [8, 8], output: 8 })
+    assert f.faults() == error
+    let other = Function.new(0)
+    let pointer = other.input(.Parameter(0), 8)
+    let load = other.push(.Load, 8, [pointer], 0, NOWHERE)
+    other.values[load.index].access = .ExchangeSeqCst
+    other.blocks.push(.{ effects: [load], end: .Return { value: .Some(load) } })
+    assert !other.faults().is_empty()
+}
+
+test "x86 atomic IR preserves store exchange compare-exchange load order and discarded effects" {
+    let rules = Rules.new(true)?
+    for width in [4u8, 8] {
+        let f = Function.new(0)
+        let address = f.input(.Parameter(0), width)
+        let comparison = f.input(.Parameter(1), width)
+        let initial = f.push(.Constant, width, [], 11, NOWHERE)
+        let next = f.push(.Constant, width, [], 22, NOWHERE)
+        let last = f.push(.Constant, width, [], 33, NOWHERE)
+        let store = f.push(.Store, 0, [address, initial], 0, f.one_origin(0x10))
+        let exchange = atomic_test_effect(mut f, .ExchangeSeqCst, width, [address, next], 0x20)
+        let compare = atomic_test_effect(mut f, .CompareExchangeSeqCst, width, [address, comparison, last], 0x30)
+        let result = f.push(.Load, width, [address], 0, f.one_origin(0x40))
+        f.blocks.push(.{ effects: [store, exchange], end: .Jump(BlockId { index: 1 }) })
+        f.blocks.push(.{ before: [ENTRY], effects: [compare, result], end: .Return { value: .Some(result) } })
+        let stages = [f.clone(), f.clone().normalize(Rules.none()), f.simplify(rules)]
+        for stage in stages {
+            assert stage.faults().is_empty()
+            for (expected, final_word) in [(22u64, 33u64), (11, 22)] {
+                let world = World.new()
+                world.trace_limit = 4
+                assert stage.run([0x4000, expected], mut world, 2) == .Returned(.Some(final_word))
+                assert world.load(0x4000, width) == final_word && world.calls.is_empty() && !world.trace_overflow
+                assert [event.instruction for event in world.trace] == [.Some(0x10), .Some(0x20), .Some(0x30), .Some(0x40)]
+                assert [event.op for event in world.trace] == [.Store, .Named, .Named, .Load]
+                assert world.trace[1].access == .ExchangeSeqCst && world.trace[1].value.low == 11 && world.trace[1].written == .Some(22)
+                assert world.trace[2].access == .CompareExchangeSeqCst && world.trace[2].value.low == 22 &&
+                    world.trace[2].written == .Some(final_word)
+            }
+        }
+    }
+}
+
+test "x86 atomic IR refuses unaligned and big endian execution and treats the name alone as opaque" {
+    for access in [MemoryAccess.ExchangeSeqCst, .CompareExchangeSeqCst] {
+        let f = Function.new(0)
+        let address = f.input(.Parameter(0), 8)
+        let expected = f.push(.Constant, 8, [], 41, NOWHERE)
+        let next = f.push(.Constant, 8, [], 42, NOWHERE)
+        let args: Vec<ValueId> = if access == .ExchangeSeqCst { [address, next] } else { [address, expected, next] }
+        let id = atomic_test_effect(mut f, access, 8, args, 0x10)
+        f.blocks.push(.{ effects: [id], end: .Return { value: .Some(id) } })
+        assert f.faults().is_empty()
+        for (at, big) in [(0x4001u64, false), (0x4000, true)] {
+            let world = World.new()
+            world.big_endian = big
+            world.store(at, 8, 41)
+            world.trace_limit = 1
+            assert f.run([at], mut world, 1) == .Unsupported(.Named)
+            assert f.run_wide([Word { low: at }], mut world, 1) == .Unsupported(.Named)
+            assert world.load(at, 8) == 41 && world.calls.is_empty() && world.wide_calls.is_empty()
+            assert world.trace.is_empty() && !world.trace_overflow
+        }
+        let world = World.new()
+        world.store(0x4000, 8, 41)
+        assert f.run_wide([Word { low: 0x4000 }], mut world, 1) == .Returned(.Some(Word { low: 41 }))
+        assert world.load(0x4000, 8) == 42 && world.calls.is_empty()
+        f.values[id.index].access = .Ordinary
+        assert f.faults().is_empty()
+        world.store(0x4000, 8, 41)
+        let _ = f.run([0x4000], mut world, 1)
+        assert world.calls.len() == 1 && world.load(0x4000, 8) == 41
+    }
+}

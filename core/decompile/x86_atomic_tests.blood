@@ -1,0 +1,244 @@
+namespace gutted.decompile
+
+/// Initialize the base and proposed owner, then return the accumulator.
+priv fn x86_atomic_program(body: [u8], entry: u64 = 0x1000) -> gutted.model.Program {
+    let bytes: Vec<u8> = [0xbb, 0, 0x40, 0, 0, 0xbe, 42, 0, 0, 0] // mov ebx,0x4000; mov esi,42
+    bytes.append_copy(body)
+    bytes.push(0xc3)
+    let size = bytes.len()
+    let program = gutted.model.Program.new(move bytes, [("file", .Loaded)])
+    says(mut program, "file", 0, [
+        .Region { at: at(entry), mapped: .{ name: "code", size, file_offset: 0, file_size: size, access: .{ execute: true } } },
+        .Function(at(entry)),
+    ])
+    move program
+}
+
+priv fn x86_atomic_stage(
+    d: Decompiler, program: gutted.model.Program, stage: IrStage, entry: u64 = 0x1000,
+) -> gutted.ir.Function fails { NotFound } {
+    let issues: Vec<Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), entry, mut issues, stage) ?? fail NotFound {}
+    assert issues.is_empty() && f.faults().is_empty() && f.calls.is_empty() && f.unmodeled.is_empty()
+    move f
+}
+
+test "x86 atomic Windows sample instructions each lift as one ordered word returning the old value" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        // Raw offsets of xor eax,eax before each of the two acquisitions and the release.
+        // All six PE files map .text at RVA 0x1000 from file offset 0x400.
+        let samples: [(str, u64, u64, u64); 6] = [
+            ("windows-x86/control_flow-O2.exe", 0xa57, 0xa77, 0xaa7),
+            ("windows-x86/data_types-O2.exe", 0x9b7, 0x9d7, 0xa07),
+            ("windows-x86_64/control_flow-O0.exe", 0xae9, 0xb17, 0xb50),
+            ("windows-x86_64/control_flow-O2.exe", 0xa99, 0xac7, 0xb00),
+            ("windows-x86_64/data_types-O0.exe", 0xbe9, 0xc17, 0xc50),
+            ("windows-x86_64/data_types-O2.exe", 0xa39, 0xa67, 0xaa0),
+        ]
+        for id in [I386, "x86:LE:64:default"] {
+            let p = gutted.library.open_processor(id)?
+            let d = Decompiler.new(p)?
+            let narrow = id == I386
+            let width = if narrow { 4u8 } else { 8u8 }
+            let image = if narrow { 0x400000u64 } else { 0x140000000u64 }
+            let acquire: [u8] = if narrow { b"\x31\xc0\xf0\x0f\xb1\x33" } else { b"\x31\xc0\xf0\x48\x0f\xb1\x33" }
+            let release: [u8] = if narrow { b"\x31\xc0\x87\x03" } else { b"\x31\xc0\x48\x87\x03" }
+            for (file, first, retry, last) in samples {
+                if file.starts_with("windows-x86/") != narrow { continue }
+                let bytes = std.sys.Fs.read("samples/bin/$file")?
+                for start in [first, retry, last] {
+                    let expected = if start == last { release } else { acquire }
+                    let body = bytes.view_of()[start..start + expected.len()]
+                    assert body == expected
+                    let site = image + 0xc00 + start + 2
+                    let entry = site - 12
+                    let program = x86_atomic_program(body, entry)
+                    for stage in [IrStage.Lift, .Optimized] {
+                        let f = x86_atomic_stage(d, program, stage, entry)?
+                        let effects = [v for v in f.values if v.has_effect() && f.first_address(v.source_origin()) == .Some(site)]
+                        assert effects.len() == 1 && effects[0].op == .Named && effects[0].width == width
+                        let effect = effects[0]
+                        if start == last {
+                            assert effect.access == .ExchangeSeqCst && f.names[effect.number] == "atomic_exchange_seq_cst"
+                        } else {
+                            assert effect.access == .CompareExchangeSeqCst && f.names[effect.number] == "atomic_compare_exchange_seq_cst"
+                        }
+                        for old in [0u64, if narrow { 0x8000_0000u64 } else { 0x1_0000_0000u64 }] {
+                            let world = gutted.ir.World.new()
+                            world.trace_limit = 8
+                            world.store(0x4000, width, old)
+                            world.write(0x4000 + width.to_u64(), 0xa5)
+                            let written = if start == last { 0u64 } else if old == 0 { 42u64 } else { old }
+                            assert f.run(Vec.filled(f.inputs.len(), 0u64), mut world, 16) == .Returned(.Some(old))
+                            assert world.load(0x4000, width) == written && world.read(0x4000 + width.to_u64()) == 0xa5
+                            assert world.calls.is_empty() && !world.trace_overflow
+                            let events = [event for event in world.trace if event.address == 0x4000]
+                            assert events.len() == 1 && events[0].access == effect.access && events[0].width == width
+                            assert events[0].instruction == .Some(site) && events[0].value.low == old && events[0].written == .Some(written)
+                        }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+test "x86 atomic Windows owner check uses both the equality flag and the observed word" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        for id in [I386, "x86:LE:64:default"] {
+            let p = gutted.library.open_processor(id)?
+            let d = Decompiler.new(p)?
+            let narrow = id == I386
+            let width = if narrow { 4u8 } else { 8u8 }
+            let file = if narrow { "windows-x86" } else { "windows-x86_64" }
+            let bytes = std.sys.Fs.read("samples/bin/$file/control_flow-O2.exe")?
+            // xor eax,eax through the or of the two SETE results, before jne.
+            let body = if narrow { bytes[0xa57..0xa67].to_vec() } else { bytes[0xa99..0xaad].to_vec() }
+            body.append_copy([0x0f, 0xb6, 0xc0]) // movzx eax,al
+            let program = x86_atomic_program(body)
+            for stage in [IrStage.Lift, .Optimized] {
+                let f = x86_atomic_stage(d, program, stage)?
+                for (owner, taken, after) in [(0u64, 1u64, 42u64), (42, 1, 42), (99, 0, 99)] {
+                    let world = gutted.ir.World.new()
+                    world.store(0x4000, width, owner)
+                    assert f.run(Vec.filled(f.inputs.len(), 0u64), mut world, 32) == .Returned(.Some(taken))
+                    assert world.calls.is_empty() && world.load(0x4000, width) == after
+                }
+            }
+            let rendered = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert rendered.troubles.is_empty() && rendered.text.text.split("__sync_val_compare_and_swap(").len() == 2
+            assert rendered.text.text.contains(if narrow { "volatile unsigned *" } else { "volatile uint64_t *" })
+            assert rendered.text.spans.any({ span => span.at == .Some(at(0x100c)) &&
+                rendered.text.text[span.from..span.to] == "__sync_val_compare_and_swap" })
+        }
+    } }
+}
+
+test "x86 atomic CMPXCHG sets all arithmetic flags and a following XCHG leaves them intact" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        for id in [I386, "x86:LE:64:default"] {
+            let p = gutted.library.open_processor(id)?
+            let d = Decompiler.new(p)?
+            let narrow = id == I386
+            let width = if narrow { 4u8 } else { 8u8 }
+            let body: Vec<u8> = [0xb8, 0x10, 0, 0, 0, 0xf0]
+            if !narrow { body.push(0x48) }
+            body.append_copy([0x0f, 0xb1, 0x33, 0xb8, 0xef, 0xbe, 0, 0]) // cmpxchg [bx],si; mov eax,0xbeef
+            if !narrow { body.push(0x48) }
+            body.append_copy([
+                0x87, 0x03, 0x0f, 0x90, 0xc2, 0x9f, // xchg [bx],ax; seto dl; lahf
+                0x0f, 0xb6, 0xc4, 0x0f, 0xb6, 0xd2, // movzx eax,ah; movzx edx,dl
+                0xc1, 0xe2, 8, 0x09, 0xd0,           // shl edx,8; or eax,edx
+            ])
+            let program = x86_atomic_program(body)
+            let sign = if narrow { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+            for stage in [IrStage.Lift, .Optimized] {
+                let f = x86_atomic_stage(d, program, stage)?
+                for (old, flags) in [(16u64, 0x46u64), (1, 0x16), (18, 0x93), (sign, 0x183)] {
+                    let world = gutted.ir.World.new()
+                    world.trace_limit = 8
+                    world.store(0x4000, width, old)
+                    assert f.run(Vec.filled(f.inputs.len(), 0u64), mut world, 32) == .Returned(.Some(flags))
+                    let events = [event for event in world.trace if event.address == 0x4000]
+                    let observed = if old == 16 { 42u64 } else { old }
+                    assert events.len() == 2 && events[0].access == .CompareExchangeSeqCst && events[1].access == .ExchangeSeqCst
+                    assert events[0].written == .Some(observed) && events[1].value.low == observed
+                    assert world.load(0x4000, width) == 0xbeef && world.calls.is_empty()
+                }
+            }
+            let rendered = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            let text = rendered.text.text
+            assert text.split("__sync_val_compare_and_swap(").len() == 2 && text.split("__atomic_exchange_n(").len() == 2
+            assert text.split("__sync_val_compare_and_swap(")[1].contains("__atomic_exchange_n(")
+            assert text.contains("__ATOMIC_SEQ_CST)") && !text.contains("LOCK(")
+        }
+    } }
+}
+
+test "x86 atomic XCHG uses the original base and stays ordered when the old word is discarded" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        // mov rdx,0x100004000; xchg [rdx],rdx; mov rax,rdx
+        let aliased = x86_atomic_program(b"\x48\xba\0\x40\0\0\x01\0\0\0\x48\x87\x12\x48\x89\xd0")
+        // mov eax,7; xchg [rbx],rax; mov eax,9
+        let discarded = x86_atomic_program(b"\xb8\x07\0\0\0\x48\x87\x03\xb8\x09\0\0\0")
+        for stage in [IrStage.Lift, .Optimized] {
+            let f = x86_atomic_stage(d, aliased, stage)?
+            let world = gutted.ir.World.new()
+            world.store(0x1_0000_4000, 8, 0xabcdef0123456789)
+            assert f.run(Vec.filled(f.inputs.len(), 0u64), mut world, 8) == .Returned(.Some(0xabcdef0123456789))
+            assert world.load(0x1_0000_4000, 8) == 0x1_0000_4000 && world.load(0x4000, 8) == 0
+            let g = x86_atomic_stage(d, discarded, stage)?
+            assert g.run(Vec.filled(g.inputs.len(), 0u64), mut world, 8) == .Returned(.Some(9))
+            assert world.load(0x4000, 8) == 7 && world.calls.is_empty()
+        }
+        let rendered = d.pseudocode(mut gutted.model.Lens.new(discarded), 0x1000)
+        assert rendered.text.text.split("__atomic_exchange_n(").len() == 2 && rendered.text.text.contains("__ATOMIC_SEQ_CST);")
+    }
+}
+
+test "x86 atomic recognition leaves unsupported lock markers visible and ordinary operations alone" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let locked: [[u8]; 4] = [
+            b"\xf0\x48\x0f\xc1\x33", // lock xadd [rbx],rsi
+            b"\xf0\x0f\xb1\x33",     // lock cmpxchg [rbx],esi
+            b"\x48\x87\x43\x08",     // xchg [rbx+8],rax
+            b"\x66\x87\x03",         // xchg [rbx],ax
+        ]
+        for bytes in locked {
+            let issues: Vec<Trouble> = []
+            let program = x86_atomic_program(bytes)
+            let f = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut issues) ?? fail NotFound {}
+            assert !f.values.any({ v => v.access.is_atomic() })
+            assert unmodeled_locations(f) == [
+                gutted.ir.UnmodeledLocation { at: 0x100a, kind: .Named("LOCK") },
+                .{ at: 0x100a, kind: .Named("UNLOCK") },
+            ]
+            for name in ["LOCK", "UNLOCK"] {
+                assert issues.any({ issue => issue.at == 0x100a && issue.what.contains("x86 $name marker") &&
+                    issue.what.contains("atomicity or memory ordering") })
+            }
+        }
+        let ordinary: [[u8]; 2] = [b"\x48\x0f\xb1\x33", b"\x48\x87\xc3"]
+        for bytes in ordinary {
+            let issues: Vec<Trouble> = []
+            let program = x86_atomic_program(bytes)
+            let f = d.lifted(mut gutted.model.Lens.new(program), 0x1000, mut issues) ?? fail NotFound {}
+            assert !f.values.any({ v => v.access.is_atomic() }) && f.unmodeled.is_empty()
+        }
+    }
+}
+
+priv fn expect_x86_atomic_refusal(p: gutted.processors.Processor, mut code: gutted.pcode.Code, bytes: [u8]) {
+    let before = code.clone()
+    assert lower_x86_atomic(p, mut code, 0, 0x1000, bytes).is_none()
+    assert code.ops == before.ops
+    for op in code.ops { assert code.inputs(op) == before.inputs(op) }
+}
+
+test "x86 atomic recognition refuses altered bytes, markers, operands, flags and branch targets without rewriting" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let bytes = b"\xf0\x48\x0f\xb1\x33"
+        let code = gutted.pcode.Code.new()
+        let _ = decode_half_move(p, bytes, mut code)
+        assert code.ops.len() == 18
+        expect_x86_atomic_refusal(p, mut code, b"\x48\x0f\xb1\x33")
+        expect_x86_atomic_refusal(p, mut code, b"\xf0\x48\x0f\xb1\x31")
+        expect_x86_atomic_refusal(p, mut code, b"\xf0\x48\x0f\xb1\x13")
+        for index in [0u64, 1, 3, 5, 7, 9, 12, 14, 15, 16, 17] {
+            let changed = code.clone()
+            let offset = changed.inputs(changed.ops[index])[0].offset
+            changed.redirect(index, offset ^ 1)
+            expect_x86_atomic_refusal(p, mut changed, bytes)
+        }
+        let exchange = gutted.pcode.Code.new()
+        let _ = decode_half_move(p, b"\x48\x87\x03", mut exchange)
+        assert exchange.ops.len() == 7
+        exchange.ops[5].output = p.register_named("RCX")
+        expect_x86_atomic_refusal(p, mut exchange, b"\x48\x87\x03")
+    }
+}
