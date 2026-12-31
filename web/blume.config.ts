@@ -51,6 +51,75 @@ export default defineConfig({
       { label: "Docs", path: "/docs" },
       { label: "Roadmap", path: "/docs/roadmap" },
     ],
+    sidebar: [
+      {
+        label: "Docs",
+        root: "/docs",
+        items: [
+          {
+            label: "Using Gutted",
+            items: [
+              "/docs",
+              "/docs/cli",
+              "/docs/interface",
+              "/docs/search",
+              "/docs/graphs",
+            ],
+          },
+          {
+            label: "Binary analysis",
+            items: [
+              "/docs/loading",
+              "/docs/processors",
+              "/docs/disassembly",
+              "/docs/analysis",
+              "/docs/comparison",
+            ],
+          },
+          {
+            label: "Symbols and types",
+            items: [
+              "/docs/symbols",
+              "/docs/signatures",
+              "/docs/types",
+              "/docs/languages",
+            ],
+          },
+          {
+            label: "Decompilation",
+            items: [
+              "/docs/decompiler",
+              "/docs/design/decompiler",
+              "/docs/decompiler/targets",
+            ],
+          },
+          {
+            label: "Runtime analysis",
+            items: ["/docs/debugging", "/docs/emulation", "/docs/malware"],
+          },
+          {
+            label: "Automation and teamwork",
+            items: [
+              "/docs/scripting",
+              "/docs/assistants",
+              "/docs/collaboration",
+            ],
+          },
+          {
+            label: "Architecture and design",
+            items: [
+              "/docs/architecture",
+              "/docs/design/workbench",
+              "/docs/design/workbench-design",
+            ],
+          },
+          {
+            label: "Project status",
+            items: ["/docs/roadmap", "/docs/features", "/docs/feature-index"],
+          },
+        ],
+      },
+    ],
   },
   footer: {
     copyright: "Gutted · MIT license",

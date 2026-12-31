@@ -22,9 +22,11 @@ try {
   });
   const errors = new Set();
   page.on("pageerror", (err) => errors.add(err.message));
+  const docs = [];
   for (const file of globSync("**/index.html", { cwd: "dist" })) {
     const url =
       base + "/" + file.replaceAll("\\", "/").replace("index.html", "");
+    if (url.startsWith(base + "/docs/")) docs.push(url.slice(0, -1));
     await page.goto(url);
     for (const href of await page
       .locator("a")
@@ -53,6 +55,16 @@ try {
         errors.add(url + " overflow " + width);
     }
   }
+  await page.goto(base + "/docs");
+  const sidebar = await page
+    .locator("[data-blume-nav-tree] a")
+    .evaluateAll((links) => links.map((link) => link.href));
+  assert.deepEqual(
+    sidebar.sort(),
+    docs.sort(),
+    "Every doc appears once in the sidebar",
+  );
+
   for (const [width, dimensions] of [
     [1280, [2520, 1520]],
     [375, [960, 520]],

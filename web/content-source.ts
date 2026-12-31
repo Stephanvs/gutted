@@ -10,14 +10,6 @@ import { gfm } from "micromark-extension-gfm";
 const root = new URL("../", import.meta.url);
 const repo = "https://github.com/Stephanvs/gutted";
 const roadmap = new URL("./content/roadmap.mdx", import.meta.url);
-const sidebarOrder = new Map([
-  ["README.md", 1],
-  ["docs/cli.md", 2],
-  ["docs/features.md", 3],
-  ["docs/architecture.md", 4],
-  ["docs/roadmap.md", 5],
-  ["docs/README.md", 6],
-]);
 
 function route(file: string) {
   if (file === "README.md") return "/docs";
@@ -95,14 +87,7 @@ export const repositoryDocs: ContentSource = {
       return {
         ref,
         slug,
-        data: sidebarOrder.has(file)
-          ? {
-              sidebar: {
-                order: sidebarOrder.get(file),
-                ...(isIntro && { label: "Getting started" }),
-              },
-            }
-          : {},
+        data: isIntro ? { sidebar: { label: "Getting started" } } : {},
         body: { format: isIntro || isRoadmap ? "mdx" : "md", text },
         sourcePath: fileURLToPath(source),
         editUrl: `${repo}/edit/main/${file}`,
