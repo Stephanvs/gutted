@@ -126,7 +126,7 @@ Run the [native stdio integration tests](mcp_tests.blood) from the repository ro
 blood run prototypes/mcp/build.blood -- test
 ```
 
-This builds the server and a temporary CLI from the same sources, then runs only the MCP tests with the native engine. The tests drive the server through pipes, follow a pseudocode span, check reference links and warnings, page through decisions and incoming calls, and compare complete answers and refusals with `gut --json`. They also check the handshake, schemas, invalid batches, framing and isolation across ELF, PE and Mach-O files.
+This builds the server and CLI with `--dev` in the same temporary workspace, leaving any installed server untouched. The native tests drive the server through pipes, follow a pseudocode span, check reference links and warnings, page through decisions and incoming calls, and compare complete answers and refusals with `gut --json`. They also check the handshake, schemas, invalid batches, framing and isolation across ELF, PE and Mach-O files.
 
 The following command selects the discovery and entry evidence workflows and their validation cases.
 
