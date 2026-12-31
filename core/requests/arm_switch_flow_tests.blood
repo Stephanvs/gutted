@@ -1,0 +1,232 @@
+namespace gutted
+
+priv fn arm_switch_slots(session: Session, entry: u64 = 0x20640, site: u64 = 0x20660) -> Option<Vec<u64>> {
+    let .Some(p) = session.knowledge.processor else { return .None }
+    let lens = gutted.model.Lens.new(session.program)
+    gutted.decompile.arm_a32_switch_targets(p, mut lens, entry, site)
+}
+
+priv fn arm_switch_links(session: Session, site: u64) -> Vec<u64> {
+    let jumps = [link.to.offset() for (link, kind) in session.program.links_from(at(site)) if kind == .Jump]
+    jumps.sort()
+    move jumps
+}
+
+priv fn arm_switch_unresolved(session: Session, site: u64) -> bool {
+    let unresolved = false
+    session.program.for_each_problem { _, place, problem =>
+        if place == at(site) && problem.subject == "computed jump" { unresolved = true }
+    }
+    unresolved
+}
+
+// llvm-objdump -d shows each ADR base four bytes past ADD pc. Add the
+// six little-endian words in file order, independently of the flow links.
+test "A32 relative switch resolves the stripped helper and inlined main without decoding either table" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        let expected: Vec<(u64, u64, Vec<u64>)> = [
+            (0x20640, 0x20660, [0x2067c, 0x206b8, 0x206ac, 0x206a0, 0x20694, 0x20688]),
+            (0x2098c, 0x20a80, [0x20a9c, 0x20aa4, 0x20ad8, 0x20acc, 0x20ac0, 0x20ab4]),
+        ]
+        for (entry, site, slots) in expected {
+            let mode = session.program.mode_at(at(entry), "TMode") ?? fail NotFound {}
+            assert mode.value.value == 0 && mode.value.evidence == .Inferred
+            assert arm_switch_slots(session, entry, site) == .Some(slots.clone())
+        }
+        assert session.analyze() == .Finished
+        for (entry, site, slots) in expected {
+            assert !arm_switch_unresolved(session, site)
+            let ordered = arm_switch_slots(session, entry, site) ?? fail NotFound {}
+            assert ordered == slots
+            ordered.sort()
+            assert arm_switch_links(session, site) == ordered
+            for target in slots {
+                let word = gutted.model.Extent.new(at(target), 4) ?? fail NotFound {}
+                assert session.program.functions_in(word) == [at(entry)]
+                assert session.program.function_at(at(target)).is_none()
+                let link = gutted.model.Link { from: at(site), to: at(target) }
+                let (by, unit, claimed) = session.program.link_source(link) ?? fail NotFound {}
+                assert session.program.layer(by).author == "flow" && unit == .Function(at(entry)) && !claimed
+            }
+            let data = gutted.model.Extent.new(at(site + 4), 4 * slots.len()) ?? fail NotFound {}
+            assert session.program.functions_in(data).is_empty()
+            for i in 0..4 * slots.len() {
+                if session.program.cover_at(at(site + 4 + i)) is .Some(cover) { assert !(cover.value is .Code { .. }) }
+            }
+        }
+        assert arm_switch_slots(session, 0x20640, 0x20a80).is_none()
+        assert arm_switch_slots(session, 0x2098c, 0x20a7c).is_none()
+    } }
+}
+
+priv fn arm_switch_word(mut session: Session, offset: u64, word: u32) {
+    a32_session_put(mut session.program.file, offset, 4, word.to_u64())
+}
+
+test "A32 relative switch follows renamed registers and keeps repeated selectors separate from distinct links" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        // Use r3 for the index, r2 for the base and r0 for the offset.
+        arm_switch_word(mut session, 0x648, 0xe353_0005)
+        arm_switch_word(mut session, 0x654, 0xe28f_2008)
+        arm_switch_word(mut session, 0x658, 0xe792_0103)
+        arm_switch_word(mut session, 0x660, 0xe082_f000)
+        arm_switch_word(mut session, 0x668, 0x48)
+        assert arm_switch_slots(session) == .Some([0x2067cu64, 0x206ac, 0x206ac, 0x206a0, 0x20694, 0x20688])
+        let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+        let abi = session.knowledge.convention ?? fail NotFound {}
+        let resolver = gutted.decompile.JumpResolver.new(p, abi)?
+        let lens = gutted.model.Lens.new(session.program)
+        assert resolver.jump_targets(p, mut lens, 0x20640, 4096, 5).is_empty()
+        let jumps = resolver.jump_targets(p, mut lens, 0x20640, 4096, 6)
+        assert jumps.len() == 1 && jumps.lookup(0x20660) == .Some([0x2067cu64, 0x20688, 0x20694, 0x206a0, 0x206ac])
+        for i in 0u64..6 { arm_switch_word(mut session, 0x664 + 4 * i, 0x18) }
+        assert arm_switch_slots(session).is_none()
+        // A shorter table is valid when the code really does begin one
+        // word earlier. Replace the former last row with B 0x2067c.
+        arm_switch_word(mut session, 0x648, 0xe353_0004)
+        arm_switch_word(mut session, 0x664, 0x14)
+        arm_switch_word(mut session, 0x678, 0xeaff_ffff)
+        assert arm_switch_slots(session) == .Some([0x20678u64, 0x2067c, 0x2067c, 0x2067c, 0x2067c])
+    } }
+}
+
+test "A32 relative switch rejects a bypassed guard, clobbers, wrong scale, arbitrary ADD pc and bad targets" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        let changes: Vec<(u64, u32)> = [
+            // Unreachable dispatch, or a conditional edge around the comparison.
+            (0x644, 0xea00_001e), (0x644, 0x1a00_0001),
+            // Wrong register, rotation, count, signed condition or default inside the table.
+            (0x648, 0xe353_0005), (0x648, 0xe350_0105), (0x648, 0xe350_0004), (0x648, 0xe350_0006),
+            (0x64c, 0xca00_001c), (0x64c, 0x8a00_0004),
+            // Literal clobber, incorrect PC bias and base, index, shift, byte or writeback loads.
+            (0x650, 0xe59f_0078), (0x654, 0xe28f_1004), (0x654, 0xe28f_0008),
+            (0x658, 0xe792_0100), (0x658, 0xe791_0103), (0x658, 0xe791_0080), (0x658, 0xe791_0120),
+            (0x658, 0xe7d1_0100), (0x658, 0xe7b1_0100), (0x658, 0xe791_1100),
+            (0x65c, 0xe08f_1004), (0x660, 0xe082_f000), (0x660, 0xe081_f003), (0x660, 0x1081_f000),
+            // An offset into the table, Thumb, unaligned, overflowing, or beyond the default.
+            (0x678, 0x14), (0x678, 0x25), (0x678, 0x26), (0x678, 0xffff_fff0), (0x678, 0x88),
+            (0x67c, 0), (0x6c4, 0),
+            // A case jumps back into the dispatch or its table, or calls another case.
+            (0x684, 0xeaff_fff2), (0x684, 0xeaff_fff6), (0x690, 0xeb00_0005),
+        ]
+        for (offset, word) in changes {
+            let before = gutted.load.Fields.new(session.program.file, false).number(offset, 4) ?? fail NotFound {}
+            assert before != word.to_u64()
+            arm_switch_word(mut session, offset, word)
+            assert arm_switch_slots(session).is_none()
+            arm_switch_word(mut session, offset, before.to_u32())
+        }
+        assert arm_switch_slots(session).is_some()
+        arm_switch_word(mut session, 0xa78, 0xe791_2102)
+        assert arm_switch_slots(session, 0x2098c, 0x20a80).is_none()
+        assert session.analyze() == .Finished
+        assert arm_switch_links(session, 0x20a80).is_empty() && arm_switch_unresolved(session, 0x20a80)
+        assert arm_switch_links(session, 0x20660).len() == 6
+    } }
+}
+
+test "A32 relative switch respects conflicting modes, code and data boundaries, fixups and supplied edges" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        let fixup = gutted.model.Fixup.number(0, 1, false, .None) ?? fail NotFound {}
+        for fact in [
+            gutted.model.Fact.Mode { at: at(0x20640), mode: .{ variable: "TMode", value: 1 } },
+            .Mode { at: at(0x20654), mode: .{ variable: "TMode", value: 0, evidence: .Conflicting } },
+            .Mode { at: at(0x20697), mode: .{ variable: "TMode", value: 1 } },
+            .DecodeRange { at: at(0x20663), mapping: .{ size: 1, kind: .Data } },
+            .DecodeRange { at: at(0x2067b), mapping: .{ size: 1, kind: .A32 } },
+            .DecodeRange { at: at(0x2067c), mapping: .{ size: 4, kind: .Thumb } },
+            .Cover { at: at(0x20667), cover: .Code { size: 1 } },
+            .Cover { at: at(0x206ab), cover: .Data { size: 2, of: .Unknown(2) } },
+            .Function(at(0x20658)), .Function(at(0x20674)), .Function(at(0x20688)),
+            .Byte { at: at(0x20663), value: 0xe0 }, .Byte { at: at(0x2067b), value: 0 },
+            .Byte { at: at(0x2067f), value: 0xe5 }, .Fixup { at: at(0x2066b), fixup },
+            .Link { link: .{ from: at(0x206c8), to: at(0x20658) }, kind: .Jump },
+            .Link { link: .{ from: at(0x20660), to: at(0x20688) }, kind: .Jump },
+            .Link { link: .{ from: at(0x20660), to: at(0x20688) }, kind: .Call },
+            .Link { link: .{ from: at(0x2064c), to: at(0x206ac) }, kind: .Jump },
+            .Link { link: .{ from: at(0x20680), to: at(0x20664) }, kind: .Write },
+            .Link { link: .{ from: at(0x20670), to: at(0x20688) }, kind: .Jump },
+            .Link { link: .{ from: at(0x205ac), to: at(0x206ac) }, kind: .Call },
+            .Thunk { at: at(0x206ac), to: at(0x20e40) },
+        ] {
+            let edit = gutted.model.Draft.new()
+            edit.say(fact.clone())
+            tell(mut session, PERSON, move edit)
+            assert arm_switch_slots(session).is_none()
+        }
+        let mode = gutted.model.Fact.Mode { at: at(0x20640), mode: .{ variable: "TMode", value: 0 } }
+        for removed in [mode.slot(), .Function(at(0x20640))] {
+            let edit = gutted.model.Draft.new()
+            edit.deny(removed)
+            tell(mut session, PERSON, move edit)
+            assert arm_switch_slots(session).is_none()
+        }
+        tell(mut session, PERSON, gutted.model.Draft.new())
+        assert arm_switch_slots(session).is_some()
+    } }
+}
+
+test "A32 relative switch needs an intact read-only executable mapping through the last offset and all cases" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let original = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
+        // ELF32 PT_LOAD starts at 0x94. Section 13 (.text) starts at
+        // 0x2056c. A short sh_size leaves bytes in the following segment
+        // fragment, which is not part of this table's mapping.
+        for (field, value) in [
+            (0xacu64, 7u64), (0xac, 4), (0xac, 1),
+            (0xa4, 0x10f), (0x1294, 0x10f), (0x1294, 0x150),
+        ] {
+            let file = original.clone()
+            a32_session_put(mut file, field, 4, value)
+            let changed = Session.open(move file, Saved {})?
+            assert arm_switch_slots(changed).is_none()
+        }
+    } }
+}
+
+test "A32 relative switch refuses incomplete walks, exhausted lenses, other processors and unsupported ABIs" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = Session.open(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, Saved {})?
+        let .Some(p) = session.knowledge.processor else { fail NotFound {} }
+        let abi = session.knowledge.convention ?? fail NotFound {}
+        let resolver = gutted.decompile.JumpResolver.new(p, abi)?
+        let full = gutted.model.Lens.new(session.program)
+        assert resolver.jump_targets(p, mut full, 0x20640, 30, 6).len() == 1
+        let limited = gutted.model.Lens.new(session.program, full.spent())
+        assert resolver.jump_targets(p, mut limited, 0x20640, 30, 6).is_empty() && limited.is_exhausted()
+        for (limit, slots) in [(0u64, 6u64), (9, 6), (29, 6), (30, 0), (30, 5)] {
+            assert resolver.jump_targets(p, mut full, 0x20640, limit, slots).is_empty()
+        }
+        assert resolver.jump_targets(p, mut full, 0x2098c, 197, 6).is_empty()
+        assert resolver.jump_targets(p, mut full, 0x2098c, 198, 6).len() == 1
+        let other = Session.open(std.sys.Fs.read("samples/bin/linux-aarch64/control_flow-O2")?, Saved {})?
+        let .Some(wide) = other.knowledge.processor else { fail NotFound {} }
+        assert resolver.jump_targets(wide, mut full, 0x20640, 4096).is_empty()
+        assert gutted.decompile.arm_a32_switch_targets(wide, mut full, 0x20640, 0x20660).is_none()
+        let machine = abi.machine ?? fail NotFound {}
+        let changed = gutted.library.Convention { machine: .Some(.{ big_endian: true, ..machine }), ..abi.clone() }
+        assert (try gutted.decompile.JumpResolver.new(p, changed)).is_err()
+    } }
+}
+
+test "A32 relative switch flow withdraws stale links on edit and restores them on undo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
+        let session = Session.open(file.clone(), Saved {})?
+        assert session.analyze() == .Finished && arm_switch_links(session, 0x20660).len() == 6
+        let _ = change(mut session, asker("edit"), "Change a table slot", [.Say(.Byte { at: at(0x20668), value: 0x48 })])
+        assert arm_switch_links(session, 0x20660).is_empty() && arm_switch_unresolved(session, 0x20660)
+        assert arm_switch_links(session, 0x20a80).len() == 6
+        let cached = Session.open_packed(move file, session.saved, session.pack())?
+        assert cached.analyze() == .Finished && work_of(cached) == 0
+        assert arm_switch_links(cached, 0x20660).is_empty() && arm_switch_unresolved(cached, 0x20660)
+        let _ = cached.ask(.Undo, asker("undo"))?
+        assert arm_switch_links(cached, 0x20660).len() == 6 && !arm_switch_unresolved(cached, 0x20660)
+        let _ = cached.ask(.Redo, asker("redo"))?
+        assert arm_switch_links(cached, 0x20660).is_empty() && arm_switch_unresolved(cached, 0x20660)
+    } }
+}

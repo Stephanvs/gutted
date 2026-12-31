@@ -1,0 +1,231 @@
+namespace gutted.decompile
+
+/// One inline table, surrounded by the dispatch, the cases, the default
+/// and a literal pool. Keep selector order until flow asks for a set.
+priv struct A32Switch {
+    site: u64
+    otherwise: u64
+    literal: u64
+    slots: Vec<u64>
+}
+
+priv const A32_SWITCH_INSTRUCTIONS: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum A32SwitchPart { Entry, Code, Data }
+
+/// The destinations in selector order, including repeated destinations.
+/// An unordered set of jump links alone cannot establish this mapping.
+pub fn arm_a32_switch_targets(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: u64, site: u64,
+) -> Option<Vec<u64>> {
+    if p.id != ARM32 || !arm_a32_address(entry) || !arm_a32_address(site) || site < entry + 24 ||
+        site - entry >= 4 * A32_SWITCH_INSTRUCTIONS { return .None }
+    let bytes: [u8; 4] = [0; 4]
+    if lens.read(gutted.model.Address.new(site), mut bytes) != 4 ||
+        arm_a32_word(bytes) & 0xfff0_fff0 != 0xe080_f000 { return .None }
+    let table = arm_a32_switch(p, mut lens, entry, A32_SWITCH_INSTRUCTIONS, MAX_SWITCH_TABLE_ENTRIES)?
+    if table.site != site { return .None }
+    .Some(move table.slots)
+}
+
+/// Follow the direct paths first encountered from this entry and expand
+/// the switch in the same walk. A late branch from a case can bypass the
+/// guard, so finish the walk before publishing even one destination.
+priv fn arm_a32_switch(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: u64, limit: u64, maximum: u64,
+) -> Option<A32Switch> {
+    if p.id != ARM32 || p.is_big_endian() || !arm_a32_address(entry) || limit < 7 || maximum < 2 ||
+        lens.was_limited() { return .None }
+    let start = gutted.model.Address.new(entry)
+    // Stripped ARM ELF unwind entries supply an inferred mode. Require
+    // positive entry evidence and check every decoded word against it.
+    if !lens.given_function_at(start) { return .None }
+    if !lens.mode_agrees(start, "TMode", 0, true) &&
+        !lens.modes_at(start).any({ m => m.variable == "TMode" && m.value == 0 && m.evidence == .Inferred }) { return .None }
+    let mapped = lens.region_at(start)?
+    let text = mapped.extent
+    if mapped.strength != .Loaded || !mapped.value.access.read || !mapped.value.access.execute ||
+        mapped.value.access.write || mapped.value.hex_pairs || mapped.value.file_size != mapped.value.size ||
+        gutted.model.Extent.new(text.start, mapped.value.size) != .Some(text) ||
+        lens.file_address(text.last()).is_none() { return .None }
+
+    let pending: Vec<u64> = [entry]
+    let words: Map<u64, u32> = Map.new()
+    let branches: Map<u64, gutted.model.LinkKind> = Map.new()
+    let found: Option<A32Switch> = .None
+    let instruction = gutted.processors.Instruction.new()
+    let targets: Vec<gutted.pcode.Address> = []
+    let bytes: [u8; 4] = [0; 4]
+    while pending.try_pop() is .Some(at) {
+        if !lens.step() { return .None }
+        if words.contains(at) { continue }
+        if words.len() >= limit || at < entry || at - entry >= 4 * A32_SWITCH_INSTRUCTIONS ||
+            !arm_a32_address(at) || !text.contains(gutted.model.Address.new(at + 3)) { return .None }
+        if found is .Some(table) && (at == table.literal || at > table.site && at <= table.site + 4 * table.slots.len()) {
+            return .None
+        }
+        let context = arm_a32_context(mut lens, p, at, false)?
+        let here = gutted.model.Address.new(at)
+        let part: A32SwitchPart = if at == entry { .Entry } else { .Code }
+        if context != p.default_context(at) || !a32_switch_bytes(mut lens, here, part, mut bytes) ||
+            (try p.decode(bytes, at, context, mut instruction)).is_err() || instruction.length() != 4 ||
+            !instruction.changes().is_empty() { return .None }
+        let word = arm_a32_word(bytes)
+        words.insert(at, word)
+        let flow = p.flow(mut instruction, mut targets)
+        let next: Option<u64> = if flow.kind.continues() { .Some(at + 4) } else { .None }
+        if flow.delay_slot != .None || flow.next != next { return .None }
+        match flow.kind {
+            .Next => {},
+            .Call | .Jump | .ConditionalJump => {
+                let to = arm_a32_branch_target(at, word)?
+                if targets != [.{ space: p.code_space(), offset: to }] || word >> 28 == 15 ||
+                    (word >> 24 & 15) != (if flow.kind == .Call { 11 } else { 10 }) { return .None }
+                // A direct call also claims a function at its destination.
+                // Remember it even if a jump reaches the same instruction.
+                if flow.kind == .Call || !branches.contains(to) {
+                    branches.insert(to, if flow.kind == .Call { .Call } else { .Jump })
+                }
+                let destination = gutted.model.Address.new(to)
+                if flow.kind == .Call {
+                    if never_returns(mut lens, to) { continue }
+                } else if to == entry || !lens.given_function_at(destination) {
+                    if text.contains(destination) {
+                        pending.push(to)
+                    } else {
+                        // An unconditional tail branch can leave .text for
+                        // an unnamed PLT stub in a stripped ELF.
+                        let stub = lens.region_at(destination)?
+                        if flow.kind != .Jump || stub.strength != .Loaded || stub.value.name != ".plt" ||
+                            !stub.value.access.execute || stub.value.access.write { return .None }
+                    }
+                }
+            },
+            .ComputedJump => {
+                if found.is_some() || !targets.is_empty() || at < entry + 24 { return .None }
+                let table = a32_switch_table(mut lens, text, words, at, switch_entry_limit(maximum))?
+                pending.append_copy(table.slots)
+                found = .Some(move table)
+            },
+            .End | .ConditionalEnd if arm_a32_return_candidate(word) => {},
+            _ => return .None,
+        }
+        if next is .Some(behind) { pending.push(behind) }
+    }
+
+    let table = move found ?? return .None
+    if !a32_switch_edges(mut lens, table, words, branches) || lens.was_limited() { return .None }
+    .Some(move table)
+}
+
+/// Read only original bytes. Even an equal replacement or relocation
+/// invalidates the file evidence. A table word is never decoded as code.
+priv fn a32_switch_bytes(
+    mut lens: gutted.model.Lens, at: gutted.model.Address, part: A32SwitchPart, mut bytes: [u8],
+) -> bool {
+    let span = gutted.model.Extent.new(at, bytes.len()) ?? return false
+    if !lens.fixups_in(span).is_empty() { return false }
+    for i in 0..bytes.len() {
+        let byte = at.plus(i) ?? return false
+        if !lens.step() || lens.has_byte_patch(byte) || lens.given_thunk_at(byte).is_some() ||
+            (part != .Entry || i != 0) && lens.given_function_at(byte) { return false }
+        if part == .Data {
+            if !lens.modes_at(byte).is_empty() || !lens.decode_kind_agrees(byte, .Data) ||
+                lens.given_cover_at(byte) is .Some(cover) && !(cover.value is .Data { .. }) { return false }
+            for (_, kind) in lens.links_to(byte) { if kind is .Call | .Jump | .Write { return false } }
+            for (_, kind) in lens.links_from(byte) { if kind is .Call | .Jump { return false } }
+        }
+    }
+    lens.read(at, mut bytes) == bytes.len() && !lens.was_limited()
+}
+
+/// CMP index,#last and BHI precede two independent PC-relative chains.
+/// The literal's register survives until ADD scratch,pc,scratch. The
+/// indexed LDR may replace its index, but must preserve the table base.
+priv fn a32_switch_table(
+    mut lens: gutted.model.Lens, text: gutted.model.Extent, words: Map<u64, u32>, site: u64, maximum: u64,
+) -> Option<A32Switch> {
+    let cmp = words.lookup(site - 24)?
+    let guard = words.lookup(site - 20)?
+    let load = words.lookup(site - 16)?
+    let adr = words.lookup(site - 12)?
+    let indexed = words.lookup(site - 8)?
+    let add = words.lookup(site - 4)?
+    let jump = words.lookup(site)?
+    let count = (cmp & 255).to_u64() + 1
+    let index = cmp >> 16 & 15
+    let scratch = load >> 12 & 15
+    let base = adr >> 12 & 15
+    let offset = indexed >> 12 & 15
+    if cmp & 0xfff0_ff00 != 0xe350_0000 || guard >> 24 != 0x8a || count < 2 || count > maximum ||
+        index > 12 || scratch > 12 || base > 12 || offset > 12 || index == base || offset == base ||
+        scratch == index || scratch == base || scratch == offset ||
+        load & 0xffff_0003 != 0xe59f_0000 || adr & 0xffff_0fff != 0xe28f_0008 ||
+        indexed != (0xe790_0100 | base << 16 | offset << 12 | index) ||
+        add != (0xe08f_0000 | scratch << 12 | scratch) || jump != (0xe080_f000 | base << 16 | offset) { return .None }
+
+    // ADR reads PC as its own address + 8. Its #8 puts the first
+    // offset immediately after ADD pc. Restrict cases to forward A32
+    // words before the default, with no gap after the final table row.
+    let first = site + 4
+    let end = first + 4 * count
+    let otherwise = arm_a32_branch_target(site - 20, guard)?
+    let literal = site - 8 + (load & 0xfff).to_u64()
+    if end >= otherwise || otherwise >= literal || !arm_a32_address(literal) ||
+        !text.contains(gutted.model.Address.new(literal + 3)) { return .None }
+    let bytes: Vec<u8> = Vec.filled(4 * count, 0)
+    let pool: [u8; 4] = [0; 4]
+    if !a32_switch_bytes(mut lens, gutted.model.Address.new(first), .Data, mut bytes) ||
+        !a32_switch_bytes(mut lens, gutted.model.Address.new(literal), .Data, mut pool) { return .None }
+    let slots: Vec<u64> = []
+    for i in 0..count {
+        if !lens.step() { return .None }
+        let to = first + arm_a32_word(bytes[4 * i..4 * i + 4]).to_u64()
+        if to < end || to >= otherwise || !arm_a32_address(to) { return .None }
+        slots.push(to)
+    }
+    if !slots.contains(end) || slots.all({ to => to == end }) { return .None }
+    .Some(A32Switch { site, otherwise, literal, slots: move slots })
+}
+
+priv fn a32_switch_edges(
+    mut lens: gutted.model.Lens, table: A32Switch, words: Map<u64, u32>, branches: Map<u64, gutted.model.LinkKind>,
+) -> bool {
+    let site = table.site
+    if words.contains(table.literal) || branches.contains(table.literal) { return false }
+    let distinct: Set<u64> = Set.new()
+    let starts = table.slots.clone()
+    starts.push(table.otherwise)
+    for target in starts {
+        if !lens.step() { return false }
+        if !distinct.insert(target) { continue }
+        let word = words.lookup(target) ?? return false
+        let destination = gutted.model.Address.new(target)
+        if word >> 28 != 14 || branches.lookup(target) == .Some(.Call) || lens.has_call_to(destination) { return false }
+    }
+    let _ = distinct.remove(table.otherwise)
+    // No direct branch or independently supplied edge may skip CMP,
+    // enter midway through the dispatch or make the table executable.
+    for i in 0..table.slots.len() {
+        let at = site + 4 + 4 * i
+        if words.contains(at) || branches.contains(at) { return false }
+    }
+    let linked: Set<u64> = Set.new()
+    for at in site - 24..site + 4 {
+        if !lens.step() { return false }
+        let here = gutted.model.Address.new(at)
+        if at != site - 24 {
+            if branches.contains(at) { return false }
+            for (_, kind) in lens.links_to(here) { if kind is .Call | .Jump { return false } }
+        }
+        for (link, kind) in lens.links_from(here) {
+            if !(kind is .Call | .Jump) { continue }
+            if kind != .Jump || link.to.space != here.space { return false }
+            if at == site - 20 && link.to.offset() == table.otherwise { continue }
+            if at != site || !distinct.contains(link.to.offset()) { return false }
+            let _ = linked.insert(link.to.offset())
+        }
+    }
+    linked.is_empty() || linked.len() == distinct.len()
+}
