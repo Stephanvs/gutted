@@ -61,6 +61,8 @@ Inspect the [x87 widths](decompiler/README.md#distinguish-x87-precision-from-sto
 
 For stripped Linux binaries, run `blood test -k "stripped control_flow" -k "stripped data_types" -k "stripped ARM" -k "function signatures"`. The [paired checks](../core/requests/stripped_unwind_tests.blood) hide only the unwind headers in copies of the eight optimized files. They check each recovered entry and require a unique signature match at the original address. The [table tests](../core/requests/comparison/signature_dispatch_tests.blood) then exchange two switch cases or callbacks and require the signatures to differ even when the code bytes stay the same. [Compare the instruction set and evidence](analysis/README.md#check-an-arm-entry-against-the-instructions) when an entry changes.
 
+For Windows binaries, run `blood test -k "Windows x86 switch" -k "Windows constructor" -k "Windows literal"`. The [x86 checks](../core/requests/windows_x86_switch_tests.blood) compare 316 case destinations in 68 tables against the original PE pointers. They also require a unique match at the original address for all 323 functions in the two optimized x86 samples. The [constant checks](../core/requests/comparison/windows_literal_tests.blood) compare reads from different addresses on x86 and x64. Changing the last byte of a constant must break the match. Changing the next byte must leave it intact.
+
 ## Work in parallel
 
 Group related rows around a shared operation and a sample that proves it works. For example, one set of result columns supplies the report's filter rules, sort keys, clipboard values and CSV headings. A new list can reuse all four.
