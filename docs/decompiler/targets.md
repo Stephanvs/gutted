@@ -8,9 +8,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 
 | Platform | Features exercised | Refusal tests |
 |---|---:|---:|
-| [Shared analysis and rendering](#shared-analysis-and-rendering) | 122 | 338 |
+| [Shared analysis and rendering](#shared-analysis-and-rendering) | 123 | 338 |
 | [x86-64 instructions](#x86-64-instructions) | 47 | 127 |
-| [Linux x86-64](#linux-x86-64) | 39 | 108 |
+| [Linux x86-64](#linux-x86-64) | 39 | 109 |
 | [Windows x64](#windows-x64) | 13 | 60 |
 | [Intel macOS](#intel-macos) | 9 | 10 |
 | [ARM64 instructions](#arm64-instructions) | 27 | 94 |
@@ -19,7 +19,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Windows ARM64](#windows-arm64) | 7 | 65 |
 | [Linux i386](#linux-i386) | 16 | 89 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 7 | 47 |
-| [Linux ARM32](#linux-arm32) | 17 | 126 |
+| [Linux ARM32](#linux-arm32) | 18 | 126 |
 
 ## Shared analysis and rendering
 
@@ -863,6 +863,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [type-propagation](features.tsv#L118) | **Refused** [Preserves an explicit pointer type over inferred const](../../core/decompile/const_choice_call_tests.blood#L108) | Declared local or parameter type |
 | [instruction-as-call](features.tsv#L164) | **Refused** [Rejects invalid names, collisions and edits over the render limit](../../core/decompile/source_instruction_call_tests.blood#L64) | The prior source and selection remain usable |
 | [instruction-as-call](features.tsv#L164) | **Refused** [Declines an instruction name with missing or ambiguous evidence](../../core/decompile/source_instruction_call_tests.blood#L83) | Ordinary calls and unnamed operations stay unchanged |
+| [lift-instructions](features.tsv#L3) | [Stops execution at UD2 or UDF without an artificial call](../../core/decompile/undefined_trap_tests.blood#L37) | Unprefixed x86 and x64 UD2 and little-endian AArch64 UDF |
 
 ## x86-64 instructions
 
@@ -1298,6 +1299,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [intrinsics-avx](features.tsv#L208) | [Shows strict conditional selection for a returned lane](../../tools/decompile_x86_vex_float_extrema_tests.blood#L90) | VMINPS in default source |
 | [instruction-as-call](features.tsv#L164) | [Renames one timestamp instruction and restores its original display](../../core/decompile/source_instruction_call_tests.blood#L18) | A single named fallback at that instruction |
 | [instruction-as-call](features.tsv#L164) | [Preserves the counter operand and operation slice when changing a name](../../core/decompile/source_instruction_call_tests.blood#L45) | Decoded RDPMC with its original input |
+| [lift-instructions](features.tsv#L3) | [Keeps earlier stores and a separate returning branch](../../core/decompile/undefined_trap_tests.blood#L62) | Exception handlers remain outside the model |
 
 ## Linux x86-64
 
@@ -1586,6 +1588,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines a reused argument if its physical location changes](../../core/decompile/sysv_direct_reused_stack_inputs_tests.blood#L165) | Register gap, partial copy or remapped stack slot |
 | [inline-memory-operations](features.tsv#L85) | [Copies a bounded slice into a complete local array](../../tools/decompile_x64_local_slice_copy_tests.blood#L111) | Disjoint private stack ranges |
 | [inline-memory-operations](features.tsv#L85) | **Refused** [Keeps a partial destination write visible within a local copy](../../tools/decompile_x64_local_slice_copy_tests.blood#L115) | Intervening store to the destination array |
+| [parameter-recovery](features.tsv#L150) | [Forwards a typed record through a direct call](../../core/decompile/sysv_record_source_tests.blood#L43) | Matching fixed declarations and an aligned stack |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects mismatched record types and invalid stack alignment](../../core/decompile/sysv_record_source_tests.blood#L83) | One integer register for the record |
+| [return-recovery](features.tsv#L151) | [Returns a two-field point and updates a packed flag record](../../tools/decompile_sysv_record_tests.blood#L3) | Declared mirror at O0 and O2 and set_room at O2 |
 
 ## Windows x64
 
@@ -3032,6 +3037,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | **Refused** [Declines an incorrectly extended field argument](../../tools/decompile_arm32_bitfield_halfword_tests.blood#L76) | Wrong width or shift kind |
 | [parameter-recovery](features.tsv#L150) | [Recovers a guarded reload after two private spills](../../tools/decompile_thumb_two_spills_tests.blood#L34) | Thumb BL with disjoint initialized slots |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Keeps a reload from a partially initialized slot](../../tools/decompile_thumb_two_spills_tests.blood#L97) | Overlapping Thumb prologue spills |
+| [lift-instructions](features.tsv#L3) | [Stops at an unconditional undefined instruction](../../core/decompile/undefined_trap_tests.blood#L51) | A32 and narrow Thumb UDF outside IT blocks |
 
 ## Reproduce the checks
 

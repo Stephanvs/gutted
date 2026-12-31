@@ -51,7 +51,7 @@ The [scoreboard](features.md) tracks all 19 areas, including work outside this s
 
 ### Prioritize by sample results
 
-Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). The 858 functions in 16 sample builds produce 24 warnings in 20 functions. Nine warnings concern `UndefinedInstructionException` and eight concern `LOCK` or `UNLOCK`. These counts reflect the mix of code in the samples.
+Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus ir_float float_source` to check the graphs and [floating-point output](decompiler/README.md#read-floating-point-arithmetic). Before [undefined instruction traps](design/decompiler.md) were modeled, the 858 functions in 16 sample builds produced 24 warnings in 20 functions. Nine concerned `UndefinedInstructionException` and eight concerned `LOCK` or `UNLOCK`. The trap warning now explains the limit on exception handling. Compare the behavior of each affected path before drawing conclusions from warning counts.
 
 With Clang or GCC installed, the last check compiles six recovered copies of `average_temperature` at two optimization levels. It compares each result bit for bit with the original C for 79 lists, including the empty list. It also checks the types and layout in `push` without executing its absolute-address write.
 

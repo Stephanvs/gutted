@@ -25,6 +25,8 @@ The signature keeps the body length, instruction boundaries, entry position and 
 
 Only one occurrence on each side gives a unique match. For an ambiguous signature, read every member with the same group address, including those on later pages. Use `--unique` to hide these groups or `--unmatched` to inspect functions without a counterpart. The [range and length filters](../comparison/README.md#narrow-a-match) apply before grouping. A match can appear unique after narrowing the search.
 
+To reuse a personal edit, [preview a transfer](../comparison/README.md#review-and-copy-an-annotation) with `transfer SOURCE name ENTRY --by signatures` or `transfer SOURCE prototype ENTRY --by signatures`. The review checks both full projects for competing matches. It requires a local function entry and refuses stubs.
+
 In Blood, call `build_signatures(source)` once and pass the result to `match_signatures(signatures, destination)` for each project. The in-memory snapshot owns the source keys and labels. Look up the source addresses from each group in `signatures.functions()`, which returns labels in address order. Rebuild the snapshot after changing the source if you want those edits included.
 
 ## What it covers
