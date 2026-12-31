@@ -1,0 +1,130 @@
+namespace gutted
+
+/// Includes the trailing LF added by the CLI.
+priv const SIGNATURE_FILE_BYTES: u64 = 8 << 20
+
+@derive(std.Json)
+priv struct SignatureHeader {
+    format: str
+    version: u64
+    processor: str
+    minimum_length: u64
+    counts: ComparisonCounts
+}
+
+@derive(std.Json)
+priv struct SignatureRecord {
+    length: u64
+    key: str
+    function: ComparedFunction
+}
+
+pub fn FunctionSignatures.minimum_length(set: FunctionSignatures) -> u64 { set.minimum }
+
+priv fn invalid_signature_file() -> Refusal {
+    Refusal.bad_input("Invalid function signature file.", "Use a complete version 1 file exported by Gutted.")
+}
+
+priv fn signature_file_limit() -> Refusal {
+    Refusal.bad_input("Function signature files are limited to 8 MiB.", "Select fewer functions or increase the minimum length.")
+}
+
+/// The comparison walk bounds the total, including the entries it skipped.
+/// Unmatched counts belong to a particular destination and cannot be saved.
+priv fn signature_record_count(header: SignatureHeader) -> u64 fails { Refusal } {
+    let counts = header.counts
+    if header.format != "gutted-signatures" || header.version != 1 || header.minimum_length == 0 ||
+        header.processor.is_empty() || header.processor.len() > 256 || header.processor.trim() != header.processor ||
+        escape_control_characters(header.processor) != header.processor ||
+        counts.total > 1_048_576 || counts.incomplete > counts.total || counts.too_short > counts.total - counts.incomplete ||
+        (header.minimum_length == 1 && counts.too_short != 0) || counts.unmatched != 0 {
+        fail invalid_signature_file()
+    }
+    counts.total - counts.incomplete - counts.too_short
+}
+
+priv fn check_signature_label(function: ComparedFunction) fails { Refusal } {
+    if is_import(function.at) || function.name.len() > LONGEST_NAME || function.name.trim().is_empty() ||
+        escape_control_characters(function.name) != function.name {
+        fail Refusal.bad_input("Invalid function signature label.", "Use a local entry and a nonblank name of up to $LONGEST_NAME bytes without control characters.")
+    }
+}
+
+/// A compact JSON array starts with the header, then one record per candidate
+/// in matcher order. Keep the label with its key, including every collision.
+pub fn encode_signatures(set: FunctionSignatures) -> str needs { gutted.model.Monitor } fails { Refusal } {
+    check_comparison()?
+    let header = SignatureHeader {
+        format: "gutted-signatures", version: 1, processor: set.processor.clone(),
+        minimum_length: set.minimum, counts: set.counts,
+    }
+    if signature_record_count(header)? != set.keys.len() || set.labels.len() != set.keys.len() { fail invalid_signature_file() }
+    let out = "[${std.json.encode(header)}"
+    for candidate in set.keys {
+        check_comparison()?
+        let at = candidate.at
+        let index = set.labels.view_of().partition_point { label => label.at < at }
+        if index >= set.labels.len() || set.labels[index].at != at { fail invalid_signature_file() }
+        check_signature_label(set.labels[index])?
+        // Check before expanding a potentially large key into hexadecimal.
+        let left = SIGNATURE_FILE_BYTES - out.len()
+        if candidate.key.sequence.len() > left / 2 { fail signature_file_limit() }
+        let record = std.json.encode(SignatureRecord {
+            length: candidate.key.length, key: std.enc.hex_str(candidate.key.sequence), function: set.labels[index].clone(),
+        })
+        if record.len() + 3 > left { fail signature_file_limit() } // Comma, closing bracket and LF.
+        out.push(",")
+        out.push(record)
+    }
+    out.push("]")
+    check_comparison()?
+    move out
+}
+
+/// Read one canonical record at a time. Never allocate from the declared
+/// count. Re-encoding rejects extra or duplicate fields and address aliases.
+/// The key bytes are opaque and the file does not establish a label's origin.
+pub fn decode_signatures(text: str) -> FunctionSignatures needs { gutted.model.Monitor } fails { Refusal } {
+    check_comparison()?
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    if end >= SIGNATURE_FILE_BYTES { fail signature_file_limit() }
+    if end < 2 || !text.starts_with("[") || text.byte(end - 1) != ']' || !bounded_json_depth(text, 3) {
+        fail invalid_signature_file()
+    }
+    let bytes = std.bytes.of_str(text)
+    let cursor: u64 = 1
+    let header = std.Json.from_json_at<SignatureHeader>(bytes.view_of(), mut cursor, 1) catch { _ => fail invalid_signature_file() }
+    let count = signature_record_count(header)?
+    if std.json.encode(header) != text[1..cursor] { fail invalid_signature_file() }
+    let keys: Vec<Candidate> = []
+    let labels: Vec<ComparedFunction> = []
+    let body_bytes: u64 = 64 << 20
+    for _ in 0..count {
+        check_comparison()?
+        if cursor >= end - 1 || bytes[cursor] != ',' { fail invalid_signature_file() }
+        cursor += 1
+        let start = cursor
+        let record = std.Json.from_json_at<SignatureRecord>(bytes.view_of(), mut cursor, 1) catch { _ => fail invalid_signature_file() }
+        check_signature_label(record.function)?
+        if record.length < header.minimum_length || record.length > body_bytes || record.key.is_empty() ||
+            record.key.len() % 2 != 0 || std.json.encode(record) != text[start..cursor] { fail invalid_signature_file() }
+        body_bytes -= record.length
+        let sequence = std.text.from_hex(record.key) ?? fail invalid_signature_file()
+        if std.enc.hex_str(sequence) != record.key { fail invalid_signature_file() }
+        let candidate = Candidate { key: .{ length: record.length, sequence: move sequence }, at: record.function.at }
+        if !keys.is_empty() && keys[keys.len() - 1] >= candidate { fail invalid_signature_file() }
+        keys.push(move candidate)
+        labels.push(move record.function)
+    }
+    if cursor != end - 1 { fail invalid_signature_file() }
+    check_comparison()?
+    labels.sort_by { a, b => a.at.cmp(b.at) }
+    for i in 1..labels.len() {
+        if labels[i - 1].at == labels[i].at { fail invalid_signature_file() }
+    }
+    check_comparison()?
+    FunctionSignatures {
+        processor: move header.processor, minimum: header.minimum_length, counts: header.counts,
+        keys: move keys, labels: move labels,
+    }
+}
