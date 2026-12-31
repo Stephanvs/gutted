@@ -1,0 +1,196 @@
+namespace gutted
+
+test "suggest-prototypes previews exact declarations and round-trips the CLI request and JSON answer" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = sample()?
+        let gcd = session.place("gcd")?
+        let pair = session.place("first_pair_with_sum")?
+        let version = session.program.version()
+        let command = cli.parse<Request>(["suggest-prototypes", "gcd+0x15", "first_pair_with_sum"])?
+        assert command is .SuggestPrototypes { functions, apply } && functions == ["gcd+0x15", "first_pair_with_sum"] && apply.is_none()
+        assert (try cli.parse<Request>(["suggest-prototypes", "gcd", "--apply"])).is_err()
+        let reply = session.ask(std.json.decode<Request>(std.json.encode(command))?, asker("preview"))?
+        assert reply.additions == Saved {} && session.saved == Saved {} && session.program.version() == version
+        assert std.json.decode<Answer>(std.json.encode(reply.answer))? == reply.answer
+        let .SuggestPrototypes(preview) = reply.answer else { fail NotFound {} }
+        assert !preview.token.is_empty() && [row.at for row in preview.rows] == [gcd, pair]
+        assert preview.rows[0].declaration == "uint32_t gcd(uint32_t a, uint32_t b)"
+        assert preview.rows[1].declaration == "int32_t first_pair_with_sum(int32_t *a, int32_t b, int32_t c)"
+        let text = reply.answer.to_text()
+        assert text.contains("suggestions journal") && text.contains("--apply ${preview.token}")
+        for row in preview.rows {
+            assert text.contains("${row.at}  ${row.declaration};") && session.program.prototype_at(row.at).is_none()
+            let parsed = gutted.types.read_type(session.target, row.declaration, [])
+            assert parsed.problems.is_empty() && parsed.symbols.len() == 1 && parsed.symbols[0].of == .Function(row.prototype.clone())
+        }
+
+        // Change recovery without changing the file, symbol inputs or either journal.
+        let local = local_rename_target(session, "gcd", "b", "divisor", false)?
+        let draft = gutted.model.Draft.new()
+        draft.say(.LocalName { local, name: "divisor" })
+        tell(mut session, PERSON, move draft)
+        let .SuggestPrototypes(changed) = session.ask(command, asker("recover again"))?.answer else { fail NotFound {} }
+        assert changed.rows[0].prototype.parameters[1].name == "divisor" && changed.token != preview.token
+        let old = Request.SuggestPrototypes { functions: ["gcd+0x15", "first_pair_with_sum"], apply: .Some(preview.token.clone()) }
+        assert (try session.ask(old, asker("changed edits"))).err() is .Some(why) && why.message.contains("review token")
+        assert session.saved == Saved {} && session.program.prototype_at(gcd).is_none() && session.program.prototype_at(pair).is_none()
+    } }
+}
+
+test "suggest-prototypes applies one reviewed batch across reopenings and replays its id even after undo" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let original = prototype_group_fixture()?
+        let outer = original.place("chain_outer")?
+        let reader = original.place("chain_reader")?
+        let bridge = original.place("chain_bridge")?
+        let command = cli.parse<Request>(["suggest-prototypes", "chain_outer", "chain_reader"])?
+        let read = original.ask(command, asker("read"))?
+        let .SuggestPrototypes(preview) = read.answer else { fail NotFound {} }
+        assert [row.at for row in preview.rows] == [reader, outer]
+        let apply = cli.parse<Request>(["suggest-prototypes", "chain_outer", "chain_reader", "--apply", preview.token.clone()])?
+        assert apply is .SuggestPrototypes { apply: .Some(token), .. } && token == preview.token
+        let reversed = Request.SuggestPrototypes { functions: ["chain_reader", "chain_outer"], apply: .Some(preview.token.clone()) }
+        assert (try original.ask(reversed, asker("same edits"))).err() is .Some(why) && why.message.contains("review token")
+
+        let session = Session.open(original.program.file.clone(), original.saved)?
+        assert session.analyze() == .Finished && session.program.version() != original.program.version()
+        assert session.ask(command, assistant("repeat preview"))?.answer == read.answer
+        let done = session.ask(std.json.decode<Request>(std.json.encode(apply))?, asker("batch"))?
+        assert done.answer == .Done("Suggested 2 prototypes.") && done.additions.journal.is_empty()
+        assert done.additions.suggestions.lines().len() == 1 && session.saved.journal == original.saved.journal
+        let edits: Vec<gutted.model.Edit> = [.Say(.Prototype { at: row.at, prototype: row.prototype.clone() }) for row in preview.rows]
+        assert session.suggestions.entries().len() == 1 && session.suggestions.entries()[0].act == .Did(edits)
+        let persisted = Saved { journal: original.saved.journal.clone(), suggestions: done.additions.suggestions.clone() }
+        assert session.saved == persisted
+        let reopened = Session.open(original.program.file.clone(), persisted)?
+        assert reopened.analyze() == .Finished
+        for row in preview.rows {
+            let known = reopened.program.prototype_at(row.at) ?? fail NotFound {}
+            assert known.value == row.prototype && reopened.program.layer(known.by).strength == .Suggested
+        }
+        assert reopened.program.prototype_at(bridge) is .Some(known) && reopened.program.layer(known.by).strength == .Stated
+        assert reopened.program.prototype_at(reopened.place("chain_sibling")?).is_none()
+        for who in [asker("batch"), assistant("batch")] {
+            let retry = reopened.ask(apply, who)?
+            assert retry.answer == done.answer && retry.additions == Saved {}
+        }
+        for different in [
+            Request.SuggestPrototypes { functions: ["chain_reader"], apply: .Some(preview.token.clone()) },
+            .SuggestPrototypes { functions: ["chain_outer", "chain_reader"], apply: .Some("different") },
+        ] {
+            assert (try reopened.ask(different, asker("batch"))).err() is .Some(why) &&
+                why.reason == .BadInput && why.message.contains("belongs to another request")
+        }
+        assert reopened.saved == persisted
+        let undo = reopened.ask(.Undo, assistant("take back"))?
+        assert undo.additions.journal.is_empty() && undo.additions.suggestions.lines().len() == 1
+        let after = reopened.saved.clone()
+        let replay = reopened.ask(apply, asker("batch"))?
+        assert replay.answer == done.answer && replay.additions == Saved {}
+        assert (try reopened.ask(apply, asker("stale"))).err() is .Some(why) && why.message.contains("review token")
+        assert reopened.saved == after && after.journal == original.saved.journal
+        assert reopened.program.prototype_at(reader).is_none() && reopened.program.prototype_at(outer).is_none()
+    } }
+}
+
+test "suggest-prototypes leaves reachable unselected functions alone behind a declared callee" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_group_fixture()?
+        let before = session.saved.clone()
+        let outer = session.place("chain_outer")?
+        let reader = session.place("chain_reader")?
+        let command = Request.SuggestPrototypes { functions: ["chain_outer"] }
+        let .SuggestPrototypes(preview) = session.ask(command, assistant("review outer"))?.answer else { fail NotFound {} }
+        assert preview.rows.len() == 1 && preview.rows[0].at == outer && session.saved == before
+        let apply = Request.SuggestPrototypes { functions: ["chain_outer"], apply: .Some(preview.token.clone()) }
+        let done = session.ask(apply, assistant("outer only"))?
+        assert done.additions.journal.is_empty() && session.saved.journal == before.journal
+        assert session.suggestions.entries()[0].act == .Did([.Say(.Prototype { at: outer, prototype: preview.rows[0].prototype.clone() })])
+        assert session.program.prototype_at(outer).is_some() && session.program.prototype_at(reader).is_none()
+    } }
+}
+
+test "suggest-prototypes refuses empty, repeated and blocked selections without partial edits" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_decline_fixture()?
+        let before = session.saved.clone()
+        let version = session.program.version()
+        let leaf = Request.SuggestPrototypes { functions: ["pass_independent"] }
+        let .SuggestPrototypes(preview) = session.ask(leaf, asker("preview"))?.answer else { fail NotFound {} }
+        assert preview.rows.len() == 1 && preview.rows[0].at == session.place("pass_independent")?
+        for invalid in [
+            Request.SuggestPrototypes { functions: [] },
+            .SuggestPrototypes { functions: Vec.filled(101, "pass_reader") },
+            .SuggestPrototypes { functions: ["pass_reader", "0x1021"] },
+        ] {
+            assert (try session.ask(invalid, asker("invalid"))).err() is .Some(why) && why.reason == .BadInput
+        }
+        let mixed = Request.SuggestPrototypes { functions: ["pass_independent", "pass_caller"], apply: .Some(preview.token.clone()) }
+        assert (try session.ask(mixed, asker("missing"))).err() is .Some(why) &&
+            why.reason == .BadInput && why.message.contains("no recorded prototype") && why.message.contains("0x1020")
+        let dependent = Request.SuggestPrototypes { functions: ["pass_independent", "pass_caller", "pass_reader"] }
+        assert (try session.ask(dependent, asker("dependent"))).err() is .Some(why) &&
+            why.reason == .BadInput && why.message.contains("also selected") && why.message.contains("0x1020")
+        assert session.saved == before && session.program.version() == version
+        for name in ["pass_independent", "pass_caller", "pass_reader"] {
+            assert session.program.prototype_at(session.place(name)?).is_none()
+        }
+    } }
+}
+
+test "suggest-prototypes cancels safely and binds approval to selectors, bytes, symbols and both journals" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_pass_fixture()?
+        let before = session.saved.clone()
+        let version = session.program.version()
+        let command = Request.SuggestPrototypes { functions: ["pass_reader"] }
+        let .SuggestPrototypes(preview) = session.ask(command, asker("read"))?.answer else { fail NotFound {} }
+        let apply = Request.SuggestPrototypes { functions: ["pass_reader"], apply: .Some(preview.token.clone()) }
+        provide { Monitor.Stopping } {
+            assert (try session.ask(command, asker("cancel preview"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        provide { Monitor.StopPrototypePage } {
+            assert (try session.ask(apply, assistant("cancel apply"))).err() is .Some(why) && why.reason == .Cancelled
+        }
+        let alias = Request.SuggestPrototypes { functions: ["0x1020"], apply: .Some(preview.token.clone()) }
+        assert (try session.ask(alias, asker("same entry"))).err() is .Some(why) && why.message.contains("review token")
+        let byte = session.program.file[0]
+        session.program.file[0] = byte ^ 1
+        assert (try session.ask(apply, asker("changed bytes"))).err() is .Some(why) && why.message.contains("review token")
+        session.program.file[0] = byte
+        let symbols = session.symbol_key.clone()
+        session.symbol_key = "different debug companion"
+        assert (try session.ask(apply, asker("changed symbols"))).err() is .Some(why) && why.message.contains("review token")
+        session.symbol_key = move symbols
+        assert session.saved == before && session.program.version() == version
+
+        let _ = session.ask(.Notepad { text: .Some("personal note") }, asker("note"))?
+        let personal = session.saved.clone()
+        assert personal.journal != before.journal && personal.suggestions == before.suggestions
+        assert (try session.ask(apply, asker("changed journal"))).err() is .Some(why) && why.message.contains("review token")
+        let .SuggestPrototypes(current) = session.ask(command, asker("refresh"))?.answer else { fail NotFound {} }
+        assert current.rows == preview.rows && current.token != preview.token && session.saved == personal
+        let fresh = Request.SuggestPrototypes { functions: ["pass_reader"], apply: .Some(current.token.clone()) }
+        let _ = session.ask(.Notepad { text: .Some("suggested note") }, assistant("suggest note"))?
+        let both = session.saved.clone()
+        assert both.suggestions != personal.suggestions && both.journal == personal.journal
+        assert (try session.ask(fresh, asker("changed suggestions"))).err() is .Some(why) && why.message.contains("review token")
+        assert session.saved == both && session.program.prototype_at(at(0x1020)).is_none()
+    } }
+}
+
+test "suggest-prototypes preserves edit-based replay for direct Blood reviews" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = prototype_pass_fixture()?
+        let review = session.review_prototype_suggestions(["pass_reader"], [at(0x1020)])?
+        let stamp = gutted.model.Stamp { id: "direct", author: "ada", time: 0, request: "caller value" }
+        let done = session.apply_prototype_suggestions(review, stamp)?
+        let saved = session.saved.clone()
+        assert session.suggestions.entries()[0].stamp.request.starts_with("prototype-suggestions:")
+        let retry = session.apply_prototype_suggestions(review, prototype_pass_stamp("direct"))?
+        assert retry.answer == done.answer && retry.additions == Saved {}
+        let other = Request.SuggestPrototypes { functions: ["pass_reader"], apply: .Some("different") }
+        assert (try session.ask(other, asker("direct"))).err() is .Some(why) && why.message.contains("belongs to another request")
+        assert session.saved == saved
+    } }
+}
