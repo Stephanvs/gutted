@@ -1,0 +1,53 @@
+#define _CRT_SECURE_NO_WARNINGS
+#include "../../include/gutted.h"
+#include <limits.h>
+#include <stddef.h>
+#include <stdio.h>
+#include "record_copies.c"
+#include <recovered.h>
+
+/* Each CLI answer includes its own recovered struct definition. */
+#define CHECK(name, original_type, original_args, recovered_args) do { \
+    struct original_type expected = name original_args; \
+    struct name##_pair actual = recovered_##name recovered_args; \
+    _Static_assert(sizeof(expected) == sizeof(actual), "pair size"); \
+    _Static_assert(offsetof(struct original_type, right) == offsetof(struct name##_pair, right), "pair layout"); \
+    if (expected.left != actual.left || expected.right != actual.right) { \
+        fprintf(stderr, #name " differs for input %u\n", i); \
+        return 1; \
+    } \
+    checks++; \
+} while (0)
+#define PAIR(name, x, y) ((struct name##_pair){(x), (y)})
+#define UNARY(name) CHECK(name, wide_pair, (p), (PAIR(name, a, b)))
+
+int main(void) {
+    static const unsigned long long edge[] = {
+        0, 1, 0xffffffff, 0x100000000ULL, 0x7fffffffffffffffULL,
+        0x8000000000000000ULL, ULLONG_MAX - 1, ULLONG_MAX
+    };
+    unsigned checks = 0;
+    for (unsigned i = 0; i < 16384; i++) {
+        unsigned long long a = i < 64 ? edge[i & 7] : i * 0x9e3779b97f4a7c15ULL;
+        unsigned long long b = i < 64 ? edge[i >> 3] : i * 0xc2b2ae3d27d4eb4fULL + 1;
+        unsigned long long c = ~a ^ (b << 7);
+        unsigned long long d = ~b ^ (a >> 11);
+        struct wide_pair p = {a, b}, q = {c, d};
+        UNARY(flip_pair);
+        UNARY(copy_pair);
+        UNARY(repeat_left);
+        UNARY(repeat_right);
+        CHECK(replace_left, wide_pair, (p, c), (PAIR(replace_left, a, b), c));
+        CHECK(replace_right, wide_pair, (p, c), (PAIR(replace_right, a, b), c));
+        CHECK(make_pair, wide_pair, (a, b), (a, b));
+        CHECK(reverse_pair, wide_pair, (a, b), (a, b));
+        CHECK(join_pairs, wide_pair, (p, q), (PAIR(join_pairs, a, b), PAIR(join_pairs, c, d)));
+        CHECK(prepend_word, wide_pair, (a, q), (a, PAIR(prepend_word, c, d)));
+        int x = (int)(a >> 32), y = (int)(b >> 32);
+        struct narrow_pair words = {x, y};
+        CHECK(flip_words, narrow_pair, (words), (PAIR(flip_words, x, y)));
+        CHECK(make_words, narrow_pair, (x, y), (x, y));
+    }
+    printf("%u comparisons passed\n", checks);
+    return 0;
+}
