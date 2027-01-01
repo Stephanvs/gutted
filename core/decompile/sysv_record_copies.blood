@@ -1,0 +1,122 @@
+namespace gutted.decompile
+
+/// Simplification can discard a dead register write. Prove separately that
+/// every instruction touches only volatile registers or private frame slots.
+priv fn sysv_record_copy_instruction(bytes: [u8], framed: bool) -> bool {
+    if sysv_tail_permutation_copy(bytes, false, 0, 0) { return true }
+    let rex = if bytes[0] >= 0x40 && bytes[0] <= 0x4f { bytes[0] } else { 0u8 }
+    let start = if rex == 0 { 0u64 } else { 1u64 }
+    if bytes.len() < start + 2 { return false }
+    let opcode = bytes[start]
+    let modrm = bytes[start + 1]
+    let reg = (modrm >> 3 & 7) + if rex & 4 == 0 { 0 } else { 8 }
+    let rm = (modrm & 7) + if rex & 1 == 0 { 0 } else { 8 }
+    if modrm & 0xc0 == 0xc0 {
+        if !sysv_tail_volatile_gpr(rm) { return false }
+        // Register OR and constant ROL, ROR, SHL or SHR. The byte projection
+        // below must still recover disjoint, complete fields from the result.
+        if opcode == 0xc1 { return bytes.len() == start + 3 && reg is 0 | 1 | 4 | 5 }
+        return bytes.len() == start + 2 && opcode is 0x09 | 0x0b && sysv_tail_volatile_gpr(reg)
+    }
+    if !framed || rex & 1 != 0 { return false }
+    // A negative, naturally aligned disp8 stays below the saved RBP and
+    // inside the 128-byte red zone. RBP itself is aligned after PUSH.
+    let width: u8 = if opcode is 0x89 | 0x8b && bytes.len() == start + 3 &&
+        modrm & 0xc7 == 0x45 && sysv_tail_volatile_gpr(reg) {
+        if rex & 8 == 0 { 4 } else { 8 }
+    } else if opcode == 0x0f && bytes.len() == start + 4 &&
+        modrm is 0x10 | 0x11 | 0x28 | 0x29 && bytes[start + 2] & 0xc7 == 0x45 {
+        16
+    } else { return false }
+    let displacement = bytes[bytes.len() - 1]
+    displacement >= 0x80 && displacement % width == 0
+}
+
+@derive(Copy)
+priv struct SysvFieldCopy { parameter: u64, from: u64 }
+
+/// A partial field, a widening conversion or a mix of input bytes is not
+/// a C field assignment. Check the original declared types as well as bits.
+priv fn sysv_field_copy(
+    f: gutted.ir.Function, returned: gutted.ir.ValueId, places: [gutted.ir.Input],
+    tree: Tree, offset: u64, of: CType,
+) -> Option<SysvFieldCopy> {
+    let origins: Vec<gutted.ir.OriginId> = []
+    let budget = 1024u64
+    let .Part(input, from) = project_byte(f, returned, offset, mut origins, mut budget)? else { return .None }
+    if f.op(input) != .Input { return .None }
+    let place = f.inputs[f.values[input.index].number]
+    let parameter = places.find_index({ candidate => candidate == place })?
+    let source = tree.variables[tree.parameters[parameter].index].of
+    if source == tree.result {
+        if !tree.records[0].fields.contains((from, of)) { return .None }
+    } else if from != 0 || source != of { return .None }
+    for i in 1u64..of.size().to_u64() {
+        if project_byte(f, returned, offset + i, mut origins, mut budget)? != .Part(input, from + i) { return .None }
+    }
+    .Some(.{ parameter, from })
+}
+
+/// RDX can already hold the requested field at entry. In that case the RET
+/// itself is the only instruction that uses the argument as a result.
+priv fn sysv_record_write(listing: Listing, abi: Convention, register: u64) -> u64 {
+    let address = listing.instructions[listing.instructions.len() - 1].address
+    for ins in listing.instructions {
+        for index in ins.first..ins.end {
+            if listing.code.ops[index].output is .Some(out) && out.space == abi.registers &&
+                out.offset == register { address = ins.address }
+        }
+    }
+    address
+}
+
+priv fn sysv_record_copies(
+    d: Decompiler, bound: BoundSignature, listing: Listing, code: [Vec<u8>],
+    mut tree: Tree, mut origins: gutted.ir.Function,
+) -> Option<ExpressionId> {
+    if !tree.records[0].bit_fields.is_empty() { return .None }
+    let (start, end) = sysv_record_body(code)
+    for i in start..end {
+        if !sysv_record_copy_instruction(code[i], start != 0) { return .None }
+    }
+    let saved: Vec<i64> = []
+    let issues: Vec<Trouble> = []
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    let f = stack_stages(origins.clone(), d.convention, d.rules, mut saved, mut issues, .Final, mut shown)?
+    if !issues.is_empty() || f.blocks.len() != 1 || !f.blocks[0].effects.is_empty() ||
+        !f.blocks[0].phis.is_empty() || !f.unmodeled.is_empty() || !f.faults().is_empty() { return .None }
+    let .Return { value: .Some(returned) } = f.blocks[0].end else { return .None }
+    if f.width(returned) != bound.width { return .None }
+    let places = bound_input_places(bound)
+    let copies: Vec<SysvFieldCopy> = []
+    let whole = true
+    for (offset, of) in tree.records[0].fields {
+        let copy = sysv_field_copy(f, returned, places, tree, offset, of)?
+        if copy.from != offset || tree.variables[tree.parameters[copy.parameter].index].of != tree.result ||
+            !copies.is_empty() && copy.parameter != copies[0].parameter { whole = false }
+        copies.push(copy)
+    }
+    let low = origins.one_origin(sysv_record_write(listing, d.convention, bound.result))
+    let high = if bound.result_high is .Some(reg) {
+        origins.one_origin(sysv_record_write(listing, d.convention, reg))
+    } else { gutted.ir.NOWHERE }
+    let both = origins.join_origins(low, high)
+    if whole { return .Some(tree.express(.Variable(tree.parameters[copies[0].parameter]), tree.result, both)) }
+    let result = VariableId { index: tree.variables.len().to_u32() }
+    tree.variables.push(.{ name: "result", of: tree.result })
+    tree.body.push(tree.state(.Declare { variable: result, value: .None }))
+    for i in 0..copies.len() {
+        let (offset, of) = tree.records[0].fields[i]
+        let origin = if offset < 8 { low } else { high }
+        let parameter = tree.parameters[copies[i].parameter]
+        let source = tree.variables[parameter.index].of
+        let input = tree.express(.Variable(parameter), source, origin)
+        let value = if source == tree.result {
+            tree.express(.Field { base: input, offset: copies[i].from }, of, origin)
+        } else { input }
+        let base = tree.express(.Variable(result), tree.result, origin)
+        let to = tree.express(.Field { base, offset }, of, origin)
+        tree.body.push(tree.state(.Assign { to, value }))
+    }
+    .Some(tree.express(.Variable(result), tree.result, both))
+}
