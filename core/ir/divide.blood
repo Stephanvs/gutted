@@ -13,8 +13,17 @@ priv fn undo_division(mut b: Builder, op: Op, width: u8, args: [ValueId], origin
         },
         .MulHigh => undo_high(mut b, width, args[0], args[1], 0, origin),
         .Add => undo_signed(mut b, width, args, origin),
+        .Truncate if width == 4 && b.f.width(args[0]) == 8 && b.f.op(args[0]) == .Add => {
+            // AArch64 can use two logical shifts if only Wd survives the
+            // addition. The full Xd sum need not be a signed quotient.
+            let sum = args[0]
+            let (a, c) = (b.f.arg(sum, 0), b.f.arg(sum, 1))
+            if b.f.op(a) != .Shr || b.f.op(c) != .Shr { return .None }
+            undo_signed(mut b, width, [a, c], origin, .Some(sum))
+        },
         .Sar | .And => undo_power(mut b, op, width, args, origin),
         .Mul | .Sub => {
+            if op == .Sub && width == 4 && low_word_remainder(mut b, args, origin) is .Some(rest) { return .Some(rest) }
             let negative = undo_negative_power(mut b, op, width, args, origin)
             if negative.is_some() || op is .Mul { negative } else { undo_power(mut b, op, width, args, origin) }
         },
@@ -339,8 +348,42 @@ priv fn undo_power(mut b: Builder, op: Op, width: u8, args: [ValueId], origin: O
     if op is .And { .Some(b.make(.Mul, width, [quotient, size], 0, whole)) } else { .Some(quotient) }
 }
 
+/// Match low(x) - low(q(x, k)) * k. The caller must prove that q is
+/// division, either as an IR operation or as a known runtime call.
+pub fn Function.low_word_product(
+    f: Function, low: ValueId, product: ValueId,
+) -> Option<(ValueId, ValueId, ValueId)> {
+    if f.op(low) != .Truncate || f.width(low) != 4 || f.op(product) != .Mul || f.width(product) != 4 { return .None }
+    let dividend = f.arg(low, 0)
+    let (part, scale) = (f.arg(product, 0), f.arg(product, 1))
+    if f.width(dividend) != 8 || f.op(dividend) == .Unknown || f.op(part) != .Truncate || f.width(part) != 4 { return .None }
+    let quotient = f.arg(part, 0)
+    let q = f.values[quotient.index]
+    if q.width != 8 || q.count != 2 || f.arg(quotient, 0) != dividend { return .None }
+    let divisor = f.arg(quotient, 1)
+    let value = f.constant(divisor)?
+    if f.width(divisor) != 8 || f.width(scale) != 4 || value < 2 || value > 0xffff_ffff ||
+        f.constant(scale) != .Some(value) { return .None }
+    .Some((dividend, quotient, divisor))
+}
+
+/// Keep the remainder at dividend width even when only low words survive.
+priv fn low_word_remainder(mut b: Builder, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+    let (low, product) = (args[0], args[1])
+    let (dividend, quotient, divisor) = b.f.low_word_product(low, product)?
+    let q = b.f.values[quotient.index]
+    if !(q.op is .SignedDiv | .Div) || q.has_effect() || q.number != 0 { return .None }
+    let part = b.f.arg(product, 0)
+    let whole = origin
+    for id in [low, product, part, quotient] { whole = b.f.join_origins(whole, b.f.values[id.index].origin) }
+    let rest = b.make(if q.op == .SignedDiv { .SignedRem } else { .Rem }, 8, [dividend, divisor], 0, whole)
+    .Some(b.make(.Truncate, 4, [rest], 0, whole))
+}
+
 /// A signed division adds one when the number is negative: `(p >> shift) + (p >>> 63)`, where p is the product.
-priv fn undo_signed(mut b: Builder, width: u8, args: [ValueId], origin: OriginId) -> Option<ValueId> {
+priv fn undo_signed(
+    mut b: Builder, width: u8, args: [ValueId], origin: OriginId, truncated_sum: Option<ValueId> = .None,
+) -> Option<ValueId> {
     for at in 0u32..2 {
         let (main, sign) = (args[at], args[1 - at])
         let (a, c) = (without_truncate(b.f, main), without_truncate(b.f, sign))
@@ -349,8 +392,10 @@ priv fn undo_signed(mut b: Builder, width: u8, args: [ValueId], origin: OriginId
         let product = b.f.arg(c, 0)
         let shift: u64 = if a == product { 0 } else if b.f.op(a) is .Sar | .Shr && b.f.arg(a, 0) == product { b.f.constant(b.f.arg(a, 1)) ?? continue } else { continue }
         // Without its sign, the shifted product is only right in the low bytes.
-        if shift > 0 && b.f.op(a) is .Shr && 8 * b.f.width(a).to_u64() - shift < 8 * width.to_u64() { continue }
+        let available = 8 * b.f.width(a).to_u64()
+        if shift >= available || shift > 0 && b.f.op(a) is .Shr && available - shift < 8 * width.to_u64() { continue }
         let .Some(f) = signed_fraction(b.f, product) else { continue }
+        if truncated_sum.is_some() && (b.f.width(f.x) != 8 || b.f.op(f.x) == .Unknown) { continue }
         let bits = 8 * b.f.width(f.x).to_u64()
         // With a negative factor the quotient is negative, and rounds the same way unless the product comes out even.
         let is_minus = f.factor >> 63 == 1 && b.f.op(product) is .Mul
@@ -358,14 +403,18 @@ priv fn undo_signed(mut b: Builder, width: u8, args: [ValueId], origin: OriginId
             f.factor = 0u64.wrapping_sub(f.factor)
             if f.factor == 0 || f.shift + shift < bits + f.factor.trailing_zeros() { continue }
         }
+        // An exact power-of-two fraction needs no correction for negative
+        // multiples. Adding the sign bit would change those quotients.
+        if f.factor == 0 || f.factor & (f.factor - 1) == 0 { continue }
         let .Some(d) = divisor_of(f.factor, f.shift + shift, bits - 1) else { continue }
         // C divides small numbers as an `int`.
         let wide = std.num.max(b.f.width(f.x), 4)
         if d > mask_of(wide) >> 1 { continue }
-        let x = if wide == b.f.width(f.x) { f.x } else { b.make(.SignExtend, wide, [f.x], 0, origin) }
-        let quotient = b.make(.SignedDiv, wide, [x, b.constant(wide, d, origin)], 0, origin)
-        if is_minus { quotient = b.make(.Mul, wide, [quotient, b.constant(wide, std.u64.MAX, origin)], 0, origin) }
-        return .Some(if wide == width { quotient } else { b.make(if wide > width { .Truncate } else { .SignExtend }, width, [quotient], 0, origin) })
+        let whole = if truncated_sum is .Some(sum) { rounding_origins(mut b.f, sum, f.x, origin) } else { origin }
+        let x = if wide == b.f.width(f.x) { f.x } else { b.make(.SignExtend, wide, [f.x], 0, whole) }
+        let quotient = b.make(.SignedDiv, wide, [x, b.constant(wide, d, whole)], 0, whole)
+        if is_minus { quotient = b.make(.Mul, wide, [quotient, b.constant(wide, std.u64.MAX, whole)], 0, whole) }
+        return .Some(if wide == width { quotient } else { b.make(if wide > width { .Truncate } else { .SignExtend }, width, [quotient], 0, whole) })
     }
     .None
 }
