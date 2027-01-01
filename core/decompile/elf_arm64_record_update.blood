@@ -1,0 +1,153 @@
+namespace gutted.decompile
+
+/// The two low words in X0 are independent. AND isolates the high word,
+/// NEG Wd clears the upper half, and SUB cannot borrow from a zero low word.
+/// Either order of the first two instructions works if X0 survives for both.
+priv fn arm64_negated_words(code: [u32]) -> Option<Vec<RecordWordNegation>> {
+    if code.len() != 3 { return .None }
+    let mask: u64 = if code[0] & 0xffff_ffe0 == 0x9260_7c00 { 0 } else { 1 }
+    let neg = 1 - mask
+    if code[mask] & 0xffff_ffe0 != 0x9260_7c00 || code[neg] & 0xffff_ffe0 != 0x4b00_03e0 ||
+        code[0] & 31 == 0 { return .None }
+    let high = code[mask] & 31
+    let low = code[neg] & 31
+    if high == low || high > 17 || low > 17 || code[2] != (0xcb00_0000 | low << 5 | high << 16) { return .None }
+    .Some([.{ from: 0, offset: 0, read: neg, write: neg }, .{ from: 4, offset: 4, read: mask, write: 2 }])
+}
+
+/// UBFIZ inserts W1 into an otherwise zero word. AND must clear exactly
+/// those bits of W0, including any padding. Only bit zero may be set after
+/// the two pieces are joined.
+priv fn arm64_updated_bits(code: [u32]) -> Option<(u8, u8, u64)> {
+    if code.len() != 4 { return .None }
+    let insert: u64 = if code[0] & 0xffc0_03e0 == 0x5300_0020 { 0 } else { 1 }
+    let keep = 1 - insert
+    if code[insert] & 0xffc0_03e0 != 0x5300_0020 || code[0] & 31 == insert.to_u32() { return .None }
+    let rotate = code[insert] >> 16 & 63
+    let count = (code[insert] >> 10 & 63) + 1
+    if rotate == 0 || rotate >= 32 || count > rotate { return .None }
+    let first = 32 - rotate
+    let end = first + count
+    // A logical immediate of 32 - count ones, rotated to leave the
+    // bottom 'first' bits intact. Require one contiguous 32-bit mask.
+    let and_word = 0x1200_0000u32 | (32 - end) << 16 | (31 - count) << 10
+    let input = code[insert] & 31
+    let old = code[keep] & 31
+    let combined = code[2] & 31
+    if code[keep] & 0xffff_ffe0 != and_word || old == input || old > 17 || input > 17 || combined > 17 ||
+        code[2] & 0xffe0_fc00 != 0x2a00_0000 || code[3] != (0x3200_0000 | combined << 5) { return .None }
+    let (a, b) = (code[2] >> 5 & 31, code[2] >> 16 & 31)
+    if !(a == old && b == input || a == input && b == old) { return .None }
+    .Some((first.to_u8(), end.to_u8(), insert))
+}
+
+/// Validate a complete, straight-line, register-only leaf before interpreting
+/// its words. Each decoded operation may write only instruction temporaries
+/// and the destination register, with a final return through X30.
+priv fn arm64_update_code(
+    d: Decompiler, mut lens: gutted.model.Lens, entry: gutted.model.Address, listing: Listing, interrupted: () -> bool,
+) -> Option<Vec<u32>> {
+    let p = d.processor
+    let abi = d.convention
+    let count = listing.instructions.len()
+    if !(count is 4 | 5) || listing.mode_refused || listing.exceeded_limit || !listing.troubles.is_empty() ||
+        entry.offset() > std.u64.MAX - count * 4 || !unused_leaf_executable(mut lens, p, entry, count * 4, entry, true) { return .None }
+    let words: Vec<u32> = []
+    let spaces = p.spaces()
+    for i in 0..count {
+        let ins = listing.instructions[i]
+        let at = entry.plus(i * 4)?
+        if interrupted() || !lens.step() || !ins.decoded || ins.address != at.offset() || ins.length != 4 ||
+            ins.first >= ins.end || ins.tail.is_some() || ins.fusion.is_some() ||
+            !arm64_unused_context(mut lens, p, ins.address) { return .None }
+        for j in 0u64..4 {
+            let byte = at.plus(j)?
+            if lens.thunk_at(byte).is_some() || lens.import_at(byte).is_some() ||
+                byte != entry && lens.prototype_at(byte).is_some() ||
+                lens.call_type_at(call_type_key(entry.offset(), byte.offset())).is_some() { return .None }
+            for (_, kind) in lens.links_from(byte) { if kind is .Call | .Jump { return .None } }
+            for (_, kind) in lens.links_to(byte) {
+                if kind == .Write || byte != entry && kind is .Call | .Jump { return .None }
+            }
+        }
+        let word = unused_leaf_word(mut lens, at)?
+        if i + 1 == count {
+            if ins.next.is_some() || word != 0xd65f_03c0 || ins.end - ins.first != 2 { return .None }
+            let copy = listing.code.ops[ins.first]
+            let ret = listing.code.ops[ins.first + 1]
+            let pc = p.register_named("pc")?
+            if copy.opcode != .Copy || copy.output != .Some(pc) || listing.code.inputs(copy) != [p.register_named("x30")?] ||
+                ret.opcode != .Return || ret.output.is_some() || listing.code.inputs(ret) != [pc] { return .None }
+            continue
+        }
+        if ins.next != .Some(ins.address + 4) || word & 31 > 17 { return .None }
+        let dest = linux_arm64_result_register(p, abi, false, word & 31, 8)?
+        for j in ins.first..ins.end {
+            let op = listing.code.ops[j]
+            let out = op.output?
+            if !(op.opcode is .IntNegate | .IntSub | .IntAnd | .IntOr | .IntZeroExtend | .Copy | .IntLeft | .IntRight) ||
+                !unused_leaf_varnode(spaces, abi, out) { return .None }
+            if j + 1 == ins.end {
+                if out != dest { return .None }
+            } else if !(spaces[out.space.index].kind is .Unique) { return .None }
+        }
+        words.push(word)
+    }
+    if lens.was_limited() { return .None }
+    .Some(move words)
+}
+
+/// AAPCS64 passes and returns these complete integer records in X0. Keep
+/// their natural C declarations separate from the machine register width.
+priv fn linux_arm64_record_update(
+    d: Decompiler, mut lens: gutted.model.Lens, address: u64, target: gutted.types.Target,
+    interrupted: () -> bool, mut troubles: Vec<Trouble>,
+) -> Option<(Tree, gutted.ir.Function)> {
+    let abi = d.convention
+    if address % 4 != 0 || !native_elf_arm64(abi) || !supports_arm64_call_types(d.processor, abi) { return .None }
+    let entry = gutted.model.Address.new(address)
+    let (known, strength) = lens.prototype_declaration_at(entry)?
+    if !authoritative_declaration(strength) || known.variadic || !(known.parameters.len() is 1 | 2) ||
+        known.parameters[0].of != known.result || !known.convention.trim().is_empty() && known.convention != abi.name ||
+        !lens.function_at(entry) || lens.returns_at(entry) == .Some(false) { return .None }
+    let .Named(tag) = known.result else { return .None }
+    let record = linux_arm64_integer_word(mut lens, tag, target)?
+    let packed = !record.bit_fields.is_empty()
+    if packed {
+        if record.size != 4 || known.parameters.len() != 2 ||
+            !(known.parameters[1].of is .Integer { signed: false, size: 4 }) { return .None }
+    } else if record.size != 8 || known.parameters.len() != 1 || record.fields.len() != 2 ||
+        !record.fields.all({ field => field.1.base is .Integer { size: 4, .. } }) { return .None }
+    let listing = list_code_until(interrupted, mut lens, d.processor, address, Map.new(), Map.new(), .Discover(5),
+        false, false, .None, .None, .None, lift_bounds(d))
+    if listing.exceeded_limit { troubles = move listing.troubles; return .None }
+    let words = arm64_update_code(d, mut lens, entry, listing, interrupted)?
+    let tree = Tree {
+        name: name_of(mut lens, address), convention: abi.name.clone(),
+        result: .{ base: .Record(0) }, records: [move record],
+    }
+    if !known.convention.trim().is_empty() { tree.convention_owner = .Some(entry) }
+    for i in 0..known.parameters.len() {
+        let parameter = known.parameters[i]
+        let name = if parameter.name.is_empty() { "" } else { identifier(parameter.name) }
+        let of = if i == 0 { tree.result } else { CType.integer(4, false) }
+        let index = i.to_u32()
+        tree.parameters.push(.{ index })
+        tree.variables.push(.{ name: move name, of, about: .Some(.Prototype(entry)) })
+        let width: u32 = if packed { 4 } else { 8 }
+        if d.style.variable_locations && location_register(d.processor, abi, abi.arguments[i], width) is .Some(place) {
+            tree.locations.insert(index, move place)
+        }
+    }
+    let f = gutted.ir.Function.new(address)
+    f.instructions = [ins.address for ins in listing.instructions]
+    let result = if packed {
+        let (first, end, source) = arm64_updated_bits(words)?
+        record_assign_bits(listing, mut tree, mut f, first, 2, source, 3, 3, end)?
+        tree.express(.Variable(tree.parameters[0]), tree.result, f.one_origin(f.instructions[words.len()]))
+    } else {
+        let writes = arm64_negated_words(words)?
+        record_negated_words(listing, mut tree, mut f, writes, words.len())?
+    }
+    finish_record_tree(mut lens, move tree, move f, result, interrupted)
+}
