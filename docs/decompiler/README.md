@@ -354,6 +354,70 @@ The [i386 byte scan fixtures](../../tools/roundtrip/i386_scans.c) show how the d
 
 The bodies of variadic i386 functions remain unsupported.
 
+#### Recover callbacks and list fields from a stripped i386 image
+
+Open the Linux x86 `data_types-O2` sample in a separate project. The dispatcher calls through a table at `0x12de0`. Inspect the table and the destination functions before declaring their arguments.
+
+```sh
+gut open samples/bin/linux-x86/data_types-O2
+gut disassemble 0x11890 --bytes
+gut dump 0x12de0 --count 12
+gut disassemble 0x11d30 --bytes
+gut disassemble 0x11d40 --bytes
+gut disassemble 0x11d50 --bytes
+gut retype 0x11890 "int apply(unsigned index, int a, int b)"
+gut retype 0x11d30 "int add(int a, int b)"
+gut retype 0x11d40 "int subtract(int a, int b)"
+gut retype 0x11d50 "int multiply(int a, int b)"
+gut decompile 0x11890
+```
+
+The [callback check](../../core/decompile/i386_callback.blood) follows the guard, the two pushes and the stack cleanup at the call site. The three cases pass `a` and `b` in the same order. A selector greater than 2 returns zero without reading a slot. Run `gut undo` to remove the last declaration. The decompiler needs a compatible declaration at every destination before it can show the three calls.
+
+The same sample contains a list traversal whose last floating-point instruction loads a double into ST0. Without a declaration, the [return warning](../../core/requests/i386_x87_return_tests.blood) explains the ambiguity with EAX. Use the signature from [the original C](../../samples/src/data_types.c) to select the result.
+
+```sh
+gut decompile 0x11810
+gut retype 0x11810 "double average_temperature(const struct specimen *head)"
+gut decompile 0x11810
+```
+
+The i386 System V layout aligns a double to four bytes. Look for the temperature at offset 36 and the link at offset 44. In the [A32 build](#read-a-stripped-a32-data-structure), the same fields start at 40 and 48.
+
+#### Follow a 64-bit quotient through an i386 call
+
+In the same x86 project, declare the caller and compare the three calls in the disassembly with their operators in C.
+
+```sh
+gut disassemble 0x11930 --bytes
+gut retype 0x11930 "void split_seconds(long long total, int *hours, int *minutes, int *seconds)"
+gut ir 0x11930 --stage optimized
+gut decompile 0x11930
+```
+
+The first division at `0x11954` stores only the low word of `total / 3600`. The second division at `0x11967` passes the entire quotient in EDX and EAX to the remainder call at `0x11977`. Narrowing that quotient before taking the remainder would give the wrong minutes for large inputs.
+
+The [i386 import check](../../core/decompile/i386_division_imports.blood) verifies the direct call, PLT stub, relocation and versioned glibc symbol. It requires eager binding and a read-only relocation table after loading. It supplies both 64-bit arguments for that instruction without saving a declaration. Explicit declarations take precedence. The [request tests](../../core/requests/i386_division_imports_tests.blood) show when edits invalidate the evidence.
+
+#### Compare a string lookup across targets
+
+Open one Linux `data_types-O2` image at a time. Use the entry in the table for each command. For A32, first confirm the instruction mode with `gut arm-mode 0x207c4 a32`.
+
+| Target | Entry | First slot | Contents of each four-byte slot |
+|---|---|---|---|
+| x86 | `0x119a0` | `0x12dec` | Address of the string |
+| x64 | `0x1001b20` | `0x1000588` | Signed displacement from the first slot |
+| A32 | `0x207c4` | `0x311bc` | Address of the string |
+| AArch64 | `0x1010a70` | `0x1000550` | Signed displacement from the first slot |
+
+```sh
+gut retype 0x119a0 "const char *organ_name(unsigned organ)"
+gut ir 0x119a0 --stage optimized
+gut decompile 0x119a0
+```
+
+On i386 the machine uses `0x12de8 + 4 * organ`. The guard admits 1 through 4, so the first read is four bytes past that base. On x64 and AArch64 the compiler subtracts one before indexing and adds the table address to the sign-extended word. The [C view](../../core/requests/indexed_text_return_tests.blood) shows the labels in slot order and keeps the original load in the IR. An edit to one reachable slot or a conflicting type withdraws the whole array.
+
 ### Inspect a Windows x86 leaf
 
 Open `samples/bin/windows-x86/data_types-O2.exe`. The PE32 sample contains an eleven-byte addition at `0x401530`. Declare its calling convention and inspect the inputs and result.
