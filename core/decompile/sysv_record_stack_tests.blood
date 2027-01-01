@@ -1,0 +1,221 @@
+namespace gutted.decompile
+
+priv fn sysv_stack_triple(move code: Vec<u8>, arguments: str = "x") -> gutted.model.Program {
+    let program = sysv_triple_program(move code)
+    let triple = gutted.model.TypeId.of("triple")
+    let parameters: Vec<gutted.model.Parameter> = []
+    for name in arguments.split(" ") {
+        let of = if name is "x" | "y" { gutted.model.Type.Named(triple) }
+            else { gutted.model.Type.Integer { signed: false, size: 8 } }
+        parameters.push(.{ name: name.clone(), of: move of })
+    }
+    says(mut program, "debug", 1, [
+        .Prototype { at: at(0x1000), prototype: .{ result: .Named(triple), parameters: move parameters } },
+    ])
+    move program
+}
+
+priv fn sysv_vector_triple() -> Vec<u8> {
+    // MOVAPS from the aligned stack argument, MOVUPS into the result.
+    [0x48, 0x89, 0xf8, 0x0f, 0x28, 0x44, 0x24, 8, 0x0f, 0x11, 0x07,
+        0x48, 0x8b, 0x4c, 0x24, 24, 0x48, 0x89, 0x4f, 16, 0xc3]
+}
+
+priv fn sysv_shuffle_triple(mask: u8) -> Vec<u8> {
+    [0x48, 0x89, 0xf8, 0xf3, 0x0f, 0x6f, 0x44, 0x24, 16, 0x66, 0x0f, 0x70, 0xc0, mask,
+        0xf3, 0x0f, 0x7f, 0x07, 0x48, 0x8b, 0x4c, 0x24, 8, 0x48, 0x89, 0x4f, 16, 0xc3]
+}
+
+test "System V record source links both copied fields to the same vector store" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        d.style.variable_locations = true
+        let program = sysv_stack_triple(sysv_vector_triple())
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("struct triple reorder(struct triple x /* RSP+8 */)")
+        for (field, site) in [("first", 0x1008u64), ("second", 0x1008), ("third", 0x1010)] {
+            assert source.text.text.contains("result.$field = x.$field;")
+            let links = source.text.spans_for(at(site))
+            let names = [span for span in links if span.about == .Some(.Type(gutted.model.TypeId.of("triple"))) &&
+                source.text.text[span.from..span.to] == field]
+            assert names.len() == 2
+        }
+        // The narrow and wide reads overlap at RSP + 8. Neither can be
+        // promoted in isolation, but both still name whole source fields.
+        let overlap = sysv_stack_triple([
+            0x48, 0x89, 0xf8, 0x0f, 0x28, 0x44, 0x24, 8, 0x48, 0x8b, 0x4c, 0x24, 8,
+            0x48, 0x89, 0x0f, 0x0f, 0x11, 0x47, 8, 0xc3,
+        ])
+        let repeated = d.pseudocode(mut gutted.model.Lens.new(overlap), 0x1000)
+        assert repeated.troubles.is_empty() && repeated.text.text.count(" = x.first;") == 2
+        assert repeated.text.text.contains("result.third = x.second;")
+    }
+}
+
+test "System V record source follows complete shuffled fields and refuses mixed halves" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        for (mask, first, second) in [
+            (0x4eu8, "third", "second"), (0xe4, "second", "third"),
+            (0x44, "second", "second"), (0xee, "third", "third"),
+        ] {
+            let program = sysv_stack_triple(sysv_shuffle_triple(mask))
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.is_empty() && source.text.text.contains("result.first = x.$first;")
+            assert source.text.text.contains("result.second = x.$second;") && source.text.text.contains("result.third = x.first;")
+        }
+        for mask in [0x00u8, 0x1b, 0x4b, 0xe1, 0xe5, 0xff] {
+            let program = sysv_stack_triple(sysv_shuffle_triple(mask))
+            assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text.text.is_empty()
+        }
+        let program = sysv_stack_triple(sysv_shuffle_triple(0x4e))
+        let machine = gutted.emulate.Emulator.new(p, .{})
+        let space = p.code_space()
+        machine.state.write(.{ space, offset: 0x1000, size: program.file.len().to_u32() }, program.file)?
+        machine.state.set(p.register_named("RSP") ?? fail NotFound {}, 0x8008)?
+        machine.state.set(p.register_named("RDI") ?? fail NotFound {}, 0x9008)?
+        machine.state.set(.{ space, offset: 0x8008, size: 8 }, 0x3000)?
+        let words = [0x0123_4567_89ab_cdefu64, 0x8000_0000_0000_0001, 0xfffe_abcd_9876_5432]
+        for i in 0..3u64 { machine.state.set(.{ space, offset: 0x8010 + 8 * i, size: 8 }, words[i])? }
+        machine.jump(p, 0x1000)
+        machine.finish_at(0x3000)
+        assert machine.run(p, 16) == .Finished
+        for i in 0..3u64 {
+            assert machine.state.get(.{ space, offset: 0x8010 + 8 * i, size: 8 }) == .Some(words[i])
+            assert machine.state.get(.{ space, offset: 0x9008 + 8 * i, size: 8 }) == .Some(words[2 - i])
+        }
+    }
+}
+
+test "System V record source checks vector alignment and both ends of a by-value argument" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = sysv_stack_triple(sysv_vector_triple(), "x y")
+        for (index, bad) in [
+            (7u64, 16u8), // misaligned MOVAPS despite two whole fields
+            (9, 0x29), // MOVAPS store requires stronger alignment than the result
+            (7, 24), // crosses from x to y
+            (15, 20), // splits two fields
+            (15, 56), // past the end of y
+            (19, 8), // duplicate second field
+        ] {
+            let saved = program.file[index]
+            program.file[index] = bad
+            assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text.text.is_empty()
+            program.file[index] = saved
+        }
+        program.file[4] = 0x10 // MOVUPS can read two fields at RSP + 16
+        program.file[7] = 16
+        let valid = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert valid.troubles.is_empty() && valid.text.text.contains("result.first = x.second;")
+        program.file[7] = 24
+        assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text.text.is_empty()
+    }
+}
+
+test "System V record source tracks two by-value addresses through a saved frame" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        d.style.variable_locations = true
+        let program = sysv_stack_triple([
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xf8, 0x48, 0x8d, 0x55, 40, 0x48, 0x8d, 0x4d, 16,
+            0x48, 0x8b, 0x31, 0x48, 0x89, 0x37, 0x48, 0x8b, 0x52, 8, 0x48, 0x89, 0x57, 8,
+            0x48, 0x8b, 0x49, 16, 0x48, 0x89, 0x4f, 16, 0x5d, 0xc3,
+        ], "x y")
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("x /* RSP+8 */")
+        assert source.text.text.contains("y /* RSP+32 */") && source.text.text.contains("result.first = x.first;")
+        assert source.text.text.contains("result.second = y.second;") && source.text.text.contains("result.third = x.third;")
+        for (index, bad) in [
+            (9u64, 0x5du8), // LEA would overwrite RBX
+            (10, 48), // the address must start at a declared argument
+            (14, 8), // saved return address
+            (17, 0x36), // dereference RSI, not the stack
+            (24, 24), // read past the second struct
+            (32, 12), // partial field
+        ] {
+            let saved = program.file[index]
+            program.file[index] = bad
+            assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text.text.is_empty()
+            program.file[index] = saved
+        }
+    }
+}
+
+test "System V record source keeps stack scalars on either side of a by-value argument" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        d.style.variable_locations = true
+        let program = sysv_stack_triple([
+            0x48, 0x89, 0xf8, 0x48, 0x8b, 0x4c, 0x24, 40, 0x48, 0x8b, 0x54, 0x24, 8,
+            0x48, 0x8b, 0x74, 0x24, 32, 0x48, 0x89, 0x37, 0x48, 0x89, 0x57, 8, 0x48, 0x89, 0x4f, 16, 0xc3,
+        ], "a b c d e f x g")
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.tree.parameters.len() == 8
+        assert source.text.text.contains("f /* RSP+8 */") && source.text.text.contains("struct triple x /* RSP+16 */")
+        assert source.text.text.contains("g /* RSP+40 */") && source.text.text.contains("result.first = x.third;")
+        assert source.text.text.contains("result.second = f;") && source.text.text.contains("result.third = g;")
+    }
+}
+
+priv fn sysv_stack_packet(move code: Vec<u8>, move left: gutted.model.Type, move right: gutted.model.Type) -> gutted.model.Program {
+    let key = gutted.model.Type.Integer { signed: false, size: 8 }
+    sysv_named_copy_program(move code, [.{ name: "p", of: .Named(gutted.model.TypeId.of("packet")) }],
+        .Struct { size: 24, fields: [
+            .{ name: "key", offset: 0, of: key.clone() }, .{ name: "x", offset: 8, of: move left },
+            .{ name: "y", offset: 12, of: move right }, .{ name: "time", offset: 16, of: move key },
+        ] }, false, "packet")
+}
+
+test "System V record source separates adjacent word fields inside a single stack load" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let words: Vec<u8> = [
+            0x48, 0x89, 0xf8, 0x48, 0x8b, 0x4c, 0x24, 8, 0x48, 0x89, 0x0f, 0xf3, 0x0f, 0x7e, 0x44, 0x24, 16,
+            0x66, 0x0f, 0x70, 0xc0, 0xe1, 0x66, 0x0f, 0xd6, 0x47, 8, 0x48, 0x8b, 0x4c, 0x24, 24,
+            0x48, 0x89, 0x4f, 16, 0xc3,
+        ]
+        let singles: Vec<u8> = [
+            0x48, 0x89, 0xf8, 0x48, 0x8b, 0x4c, 0x24, 8, 0x48, 0x89, 0x0f, 0xf2, 0x0f, 0x10, 0x44, 0x24, 16,
+            0x0f, 0xc6, 0xc0, 0xe1, 0x0f, 0x13, 0x47, 8, 0x48, 0x8b, 0x4c, 0x24, 24, 0x48, 0x89, 0x4f, 16, 0xc3,
+        ]
+        let signed = gutted.model.Type.Integer { signed: true, size: 4 }
+        for program in [
+            sysv_stack_packet(words.clone(), signed.clone(), signed.clone()),
+            sysv_stack_packet(move singles, .Float(4), .Float(4)),
+        ] {
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            assert source.troubles.is_empty() && source.text.text.contains("result.x = p.y;")
+            assert source.text.text.contains("result.y = p.x;") && source.text.text.contains("result.time = p.time;")
+        }
+        // Width alone cannot justify a change of signedness or a bitcast.
+        let mismatched = sysv_stack_packet(words.clone(), signed.clone(), .Integer { signed: false, size: 4 })
+        assert d.pseudocode(mut gutted.model.Lens.new(mismatched), 0x1000).text.text.is_empty()
+        let cast = sysv_stack_packet(move words, move signed, .Float(4))
+        assert d.pseudocode(mut gutted.model.Lens.new(cast), 0x1000).text.text.is_empty()
+    }
+}
+
+test "System V record source invalidates a by-value shuffle after edits and restores both field links" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = sysv_stack_triple(sysv_shuffle_triple(0x4e))
+        let lens = gutted.model.Lens.new(program)
+        let before = d.pseudocode(mut lens, 0x1000)
+        let reads = lens.asked()
+        let revision = program.revision()
+        assert before.troubles.is_empty() && before.text.text.contains("result.first = x.third;")
+        says(mut program, "debug", 2, [.Byte { at: at(0x100d), value: 0xe1 }])
+        assert program.changed_since(reads, revision)
+        assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text.text.is_empty()
+        says(mut program, "debug", 2, [])
+        assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text == before.text
+    }
+}

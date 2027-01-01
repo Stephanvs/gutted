@@ -1,9 +1,9 @@
 namespace gutted.decompile
 
 @derive(Copy)
-priv enum SysvBufferAccess { Argument, Field { offset: u64, width: u8 } }
+priv struct SysvBufferWrite { offset: u64, width: u8, site: u64 }
 
-/// Verify the direction, address space and exact scalar width before
+/// Verify the direction, address space and exact width before
 /// simplification can discard a load or promote a stack slot.
 priv fn sysv_buffer_memory(
     p: gutted.processors.Processor, listing: Listing, i: u64, read: bool, width: u8,
@@ -26,40 +26,44 @@ priv fn sysv_buffer_memory(
     if found { .Some(()) } else { .None }
 }
 
-/// MOV, MOVSD and MOVSS may read one declared argument or write one
-/// field through RDI or its copy in RAX. No segment or indexed addressing.
-priv fn sysv_buffer_access(
-    p: gutted.processors.Processor, listing: Listing, i: u64, bytes: [u8], bound: BoundSignature, framed: bool,
-) -> Option<SysvBufferAccess> {
-    let (at, width, read) = if sysv_scalar_xmm_move(bytes) is .Some(transfer) { transfer } else {
-        let rex = if bytes[0] >= 0x40 && bytes[0] <= 0x4f { bytes[0] } else { 0u8 }
-        let op = if rex == 0 { 0u64 } else { 1u64 }
-        if rex & 3 != 0 || bytes.len() < op + 2 || !(bytes[op] is 0x89 | 0x8b) { return .None }
-        let reg = (bytes[op + 1] >> 3 & 7) + if rex & 4 == 0 { 0 } else { 8 }
-        if !sysv_tail_volatile_gpr(reg) { return .None }
-        (op + 1, if rex & 8 == 0 { 4u8 } else { 8u8 }, bytes[op] == 0x8b)
-    }
-    sysv_buffer_memory(p, listing, i, read, width)?
-    let mode = bytes[at] & 0xc7
-    if read {
-        // RBP points to the saved frame pointer, eight bytes below entry
-        // RSP. Check even dead loads against payloads, excluding padding.
-        let displacement = bytes[bytes.len() - 1]
-        if displacement >= 128 { return .None }
-        let offset = match mode {
-            0x45 if framed && bytes.len() == at + 2 => displacement.to_i64() - 8,
-            0x44 if !framed && bytes.len() == at + 3 && bytes[at + 1] == 0x24 => displacement.to_i64(),
-            _ => return .None,
+/// Check each memory instruction independently of the simplified IR.
+/// RSP + 8 is 16-byte aligned on entry. Only the canonical RSP address
+/// form may have a SIB byte, with no index.
+priv fn sysv_buffer_writes(
+    p: gutted.processors.Processor, listing: Listing, code: [Vec<u8>], places: [gutted.ir.Input],
+    tree: Tree, reads: Map<u64, (i64, u8)>,
+) -> Option<Vec<SysvBufferWrite>> {
+    let (start, end) = sysv_record_body(code)
+    let frame = if start != 0 { 128u64 } else { 0 }
+    let writes: Vec<SysvBufferWrite> = []
+    for i in start..end {
+        let bytes = code[i].view_of()
+        if sysv_record_copy_instruction(bytes, frame) || sysv_buffer_setup(bytes, frame != 0, places) { continue }
+        let transfer = sysv_buffer_move(bytes)?
+        let at = transfer.at
+        let width = transfer.width
+        sysv_buffer_memory(p, listing, i, transfer.read, width)?
+        let mode = bytes[at] & 0xc7
+        let site = listing.instructions[i].address
+        if transfer.read {
+            if mode & 7 == 4 {
+                if mode != 0x44 || bytes.len() != at + 3 || bytes[at + 1] != 0x24 { return .None }
+            } else if !(mode < 8 && mode != 5 && bytes.len() == at + 1 ||
+                mode & 0xc0 == 0x40 && bytes.len() == at + 2) { return .None }
+            let (slot, size) = reads.lookup(site)?
+            if size != width || transfer.aligned && (slot - 8) % 16 != 0 { return .None }
+            let _ = sysv_stack_field(places, tree, slot, width)?
+        } else {
+            // RDI or its copy in RAX, with no index or segment override.
+            let offset = match mode {
+                0 | 7 if bytes.len() == at + 1 => 0u64,
+                0x40 | 0x47 if bytes.len() == at + 2 && bytes[at + 1] < 128 => bytes[at + 1].to_u64(),
+                _ => return .None,
+            }
+            writes.push(.{ offset, width, site })
         }
-        if !bound.arguments.contains((gutted.ir.Input.Stack(offset), width)) { return .None }
-        return .Some(.Argument)
     }
-    let offset = match mode {
-        0 | 7 if bytes.len() == at + 1 => 0u64,
-        0x40 | 0x47 if bytes.len() == at + 2 && bytes[at + 1] < 128 => bytes[at + 1].to_u64(),
-        _ => return .None,
-    }
-    .Some(.Field { offset, width })
+    .Some(move writes)
 }
 
 /// Match every observable store, in order, against the declared fields.
@@ -69,40 +73,44 @@ priv fn sysv_record_buffer(
     d: Decompiler, bound: BoundSignature, listing: Listing, code: [Vec<u8>],
     mut tree: Tree, mut origins: gutted.ir.Function,
 ) -> Option<ExpressionId> {
-    let (start, end) = sysv_record_body(code)
-    let frame = if start != 0 { 128u64 } else { 0 }
-    let writes: Vec<(u64, u8, u64)> = []
-    let seen: Set<u64> = Set.new()
-    for i in start..end {
-        if sysv_record_copy_instruction(code[i], frame) { continue }
-        let access = sysv_buffer_access(d.processor, listing, i, code[i], bound, frame != 0)?
-        let .Field { offset, width } = access else { continue }
-        if !seen.insert(offset) { return .None }
-        writes.push((offset, width, listing.instructions[i].address))
-    }
-    if writes.len() != tree.records[0].fields.len() { return .None }
+    let places = bound_input_places(bound)
+    let reads = sysv_buffer_reads(origins)?
+    let writes = sysv_buffer_writes(d.processor, listing, code, places[1..], tree, reads)?
     let f = sysv_record_promoted(d, origins)?
     let .Return { value: .Some(returned) } = f.blocks[0].end else { return .None }
-    if f.blocks[0].effects.len() != writes.len() ||
-        direct_pointer_input(f, returned, 8) != .Some(bound.arguments[0].0) { return .None }
-    let places = bound_input_places(bound)
+    if direct_pointer_input(f, returned, 8) != .Some(bound.arguments[0].0) { return .None }
+    let offsets = lift_stack_addresses(f)
+    let loads: Vec<(gutted.ir.ValueId, i64)> = []
+    let seen: Set<u64> = Set.new()
+    let count = 0u64
     let result = record_result_local(mut tree)
-    for i in 0..writes.len() {
-        let (offset, width, site) = writes[i]
-        let store = f.blocks[0].effects[i]
-        if f.op(store) != .Store || f.values[store.index].access != .Ordinary ||
-            memory_access_width(f, store)? != width ||
-            !f.addresses(f.values[store.index].source_origin()).contains(site) { return .None }
-        let address = f.arg(store, 0)
-        if offset == 0 {
+    for effect in f.blocks[0].effects {
+        let node = f.values[effect.index]
+        let site = f.first_address(node.source_origin())?
+        if node.access != .Ordinary { return .None }
+        if f.op(effect) == .Load {
+            let (slot, width) = reads.lookup(site)?
+            if offsets[f.arg(effect, 0).index] != .At(slot) || f.width(effect) != width { return .None }
+            loads.push((effect, slot))
+            continue
+        }
+        let write = writes.get_cloned(count)?
+        if f.op(effect) != .Store || site != write.site || memory_access_width(f, effect)? != write.width { return .None }
+        count += 1
+        let address = f.arg(effect, 0)
+        if write.offset == 0 {
             if address != returned { return .None }
-        } else if stack_adjustment(f, address) != .Some((returned, offset.to_i64())) { return .None }
-        let field = tree.records[0].fields.find_index({ item => item.0 == offset })?
-        let of = tree.records[0].fields[field].1
-        if of.size() != width { return .None }
-        let copy = sysv_field_copy(f, f.arg(store, 1), places[1..], tree, 0, of)?
-        record_result_parameter(mut tree, result, copy.parameter, offset, width, origins.one_origin(site))?
+        } else if stack_adjustment(f, address) != .Some((returned, write.offset.to_i64())) { return .None }
+        let (first, after) = sysv_record_span(tree.records[0], write.offset, write.width)?
+        let origin = origins.one_origin(site)
+        for i in first..after {
+            let (offset, of) = tree.records[0].fields[i]
+            if !seen.insert(offset) { return .None }
+            let copy = sysv_field_copy(f, f.arg(effect, 1), places[1..], tree, offset - write.offset, of, loads)?
+            record_result_parameter(mut tree, result, copy.parameter, offset, of.size(), origin, copy.from)?
+        }
     }
+    if count != writes.len() || seen.len() != tree.records[0].fields.len() { return .None }
     let ret = origins.one_origin(listing.instructions[code.len() - 1].address)
     .Some(tree.express(.Variable(result), tree.result, ret))
 }
