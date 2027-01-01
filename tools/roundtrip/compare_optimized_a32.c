@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #include <limits.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -53,8 +54,26 @@ static void copy_release(void *block) {
     heap.order[heap.releases++] = id;
 }
 
+// Both versions of release record the nodes they would free. Leave the
+// backing arrays alive so the comparison can identify each node by address.
+static bool tracing_list;
+static unsigned freed_count;
+static void *freed[8];
+
+static void record_free(void *block) {
+    if (!tracing_list) {
+        copy_release(block);
+        return;
+    }
+    if (!block || freed_count == 8) {
+        fputs("Unexpected free in release\n", stderr);
+        exit(1);
+    }
+    freed[freed_count++] = block;
+}
+
 #define malloc copy_alloc
-#define free copy_release
+#define free record_free
 #define puts record_line
 #define main original_control_flow
 #include "../../samples/src/control_flow.c"
@@ -66,6 +85,62 @@ static void copy_release(void *block) {
 #undef puts
 #undef free
 #undef malloc
+
+// Keep the host pointers separate. The original C and the recovered A32
+// layout describe the same list, with different pointer widths on x64.
+_Static_assert(offsetof(struct node_find, field_4) == 4, "A32 id offset");
+_Static_assert(offsetof(struct node_find, field_48) == 48, "A32 link offset");
+_Static_assert(offsetof(struct node_average_temperature, field_40) == 40, "A32 temperature offset");
+_Static_assert(offsetof(struct node_average_temperature, field_48) == 48, "A32 average link offset");
+_Static_assert(offsetof(struct node_release, field_48) == 48, "A32 release link offset");
+
+static const char *compare_lists(unsigned i, int id) {
+    static const double values[] = {
+        -0.0, 0.0, 0x1p-1074, -0x1p-1022, 4.5, 0x1p53, 1.0, -0x1p53,
+        0.1, 0.2, 0.3, -13.625, 0x1p100, 0x1p-40, -0x1p100, -1.0
+    };
+    struct specimen nodes[8] = {0};
+    struct node_find recovered[8] = {0};
+    struct node_average_temperature temperatures[8] = {0};
+    struct node_release cleanup[8] = {0};
+    unsigned size = i % 9;
+    unsigned first = i & 7;
+    for (unsigned j = 0; j < size; ++j) {
+        unsigned slot = (first + 3 * j) & 7;
+        nodes[slot].id = (uint32_t)id + j % 5;
+        recovered[slot].field_4 = (int)nodes[slot].id;
+        double value = i < 4096 ? values[(i / 9 + j) & 15] : (double)id / (j + 1);
+        nodes[slot].temperature = temperatures[slot].field_40 = value;
+        if (j + 1 < size) {
+            unsigned next = (slot + 3) & 7;
+            nodes[slot].next = &nodes[next];
+            recovered[slot].field_48 = &recovered[next];
+            temperatures[slot].field_48 = &temperatures[next];
+            cleanup[slot].field_48 = &cleanup[next];
+        }
+    }
+    struct specimen *head = size ? &nodes[first] : NULL;
+    uint32_t key = (uint32_t)id + (i / 9) % 7;
+    struct specimen *expected = find(head, key);
+    struct node_find *actual = recovered_find(size ? &recovered[first] : NULL, (int)key);
+    if (actual != (expected ? &recovered[expected - nodes] : NULL)) return "find";
+    double mean = average_temperature(head);
+    double result = recovered_average_temperature(size ? &temperatures[first] : NULL);
+    if (memcmp(&mean, &result, sizeof mean) != 0) return "average_temperature";
+
+    tracing_list = true;
+    freed_count = 0;
+    release(head);
+    if (freed_count != size) return "reference release";
+    void *order[8];
+    for (unsigned j = 0; j < size; ++j) order[j] = &cleanup[(struct specimen *)freed[j] - nodes];
+    freed_count = 0;
+    recovered_release(size ? &cleanup[first] : NULL);
+    tracing_list = false;
+    if (freed_count != size) return "release count";
+    for (unsigned j = 0; j < size; ++j) if (freed[j] != order[j]) return "release order";
+    return NULL;
+}
 
 static int compare_copy(unsigned i) {
     char text[128];
@@ -180,6 +255,27 @@ int main(void) {
         CHECK(add, a, b);
         CHECK(subtract, a, b);
         CHECK(multiply, a, b);
+        // Cover every leaf, the first rejected selector and the unsigned
+        // boundary on every group of vectors. Also sample the full range.
+        unsigned selector = i % 6;
+        if (selector == 4) selector = UINT_MAX;
+        if (selector == 5) selector = (unsigned)c;
+        CHECK(apply, selector, a, b);
+        unsigned organ = i % 12;
+        if (organ == 10) organ = UINT_MAX;
+        if (organ == 11) organ = (unsigned)c;
+        const char *label = recovered_organ_name(organ);
+        if (!label || strcmp(label, organ_name((enum organ)organ)) != 0) {
+            fprintf(stderr, "organ_name failed for %u\n", organ);
+            return 1;
+        }
+        ++total;
+        const char *failed = compare_lists(i, a);
+        if (failed) {
+            fprintf(stderr, "%s failed at vector %u\n", failed, i);
+            return 1;
+        }
+        total += 3;
     }
     printf("%u optimized A32 comparisons passed\n", total);
     return 0;
