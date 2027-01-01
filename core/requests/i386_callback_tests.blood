@@ -1,0 +1,215 @@
+namespace gutted
+
+priv const I386_CALLBACK_SAMPLE: str = "samples/bin/linux-x86/data_types-O2"
+
+priv fn i386_callback_session() -> Session
+    needs { std.sys.Fs, gutted.model.Library, gutted.model.Monitor, std.tasks.Tasks }
+    fails { std.sys.IoError, Refusal } {
+    let session = Session.open(std.sys.Fs.read(I386_CALLBACK_SAMPLE)?, Saved {})?
+    assert session.analyze() == .Finished
+    for (place, text) in [
+        ("0x11890", "int apply(unsigned index, int a, int b)"),
+        ("0x11d30", "int add(int a, int b)"),
+        ("0x11d40", "int subtract(int a, int b)"),
+        ("0x11d50", "int multiply(int a, int b)"),
+    ] {
+        let _ = session.ask(.Retype { place: place.clone(), text: text.clone() }, asker("declare $place"))?
+    }
+    move session
+}
+
+/// Run the original memory call, the checked address switch and the final
+/// selector switch against the same slots. The return must be the low EAX
+/// word of exactly one call, or zero without even touching the table.
+priv fn run_i386_callback(f: gutted.ir.Function, targets: [u64], reads_table: bool) {
+    for index in [0u64, 1, 2, 3, 0x8000_0000, 0xffff_ffff] {
+        let world = gutted.ir.World.new()
+        world.trace_limit = 64
+        for i in 0..targets.len() {
+            world.store(0x12de0 + 4 * i, 4, targets[i])
+            world.counted.insert(targets[i], [4, 4])
+        }
+        world.store(0x80004, 4, index)
+        world.store(0x80008, 4, 0x8000_0001)
+        world.store(0x8000c, 4, 17)
+        let inputs = [match input {
+            .StackPointer => 0x80000u64,
+            .Stack(4) | .Parameter(0) => index,
+            .Stack(8) | .Parameter(1) => 0x8000_0001,
+            .Stack(12) | .Parameter(2) => 17,
+            _ => 0,
+        } for input in f.inputs]
+        let result = f.run(inputs, mut world, 64)
+        assert !world.trace_overflow
+        let reads = [event.address for event in world.trace if event.address >= 0x12de0 && event.address < 0x12df0]
+        assert reads == if reads_table && index < targets.len() { [0x12de0 + 4 * index] } else { [] }
+        if index < targets.len() {
+            assert world.calls.len() == 1 && world.calls[0].target == targets[index]
+            assert world.calls[0].arguments == [0x8000_0001, 17]
+            assert result == .Returned(.Some(world.calls[0].answer & 0xffff_ffff))
+        } else {
+            assert world.calls.is_empty() && result == .Returned(.Some(0))
+        }
+    }
+}
+
+test "i386 guarded callback passes two cdecl words in order and returns the selected result or zero" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_callback_session()?
+        let reply = session.ask(.Decompile { place: "0x11890" }, asker("read dispatcher"))?
+        let .Pseudocode { text, warnings, .. } = reply.answer else { fail NotFound {} }
+        assert warnings.is_empty() && reply.additions == Saved {}
+        for token in ["switch (", "case 0:", "case 1:", "case 2:", "return 0;",
+            "return function_11d30(a, b)", "return function_11d40(a, b)", "return function_11d50(a, b)"] {
+            assert text.text.contains(token)
+        }
+        let p = session.knowledge.processor ?? fail NotFound {}
+        let d = decompiler_for(p, session, at(0x11890))?
+        let targets: Vec<u64> = [0x11d30, 0x11d40, 0x11d50]
+        for target in targets {
+            assert text.spans.any({ span => span.at == .Some(at(0x118b9)) && span.about == .Some(.Name(at(target))) })
+        }
+        d.switch_size_limit = 3
+        d.instruction_limit = .Some(21)
+        d.code_byte_limit = .Some(54)
+        d.frame_byte_limit = .Some(32)
+        d.stack_depth_limit = .Some(32)
+        for stage in [gutted.decompile.IrStage.Lift, .Simplify, .Stack, .Cases, .Calls, .Optimized] {
+            let issues: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(session.program), 0x11890, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty() && f.unmodeled.is_empty()
+            assert f.instructions.len() == 21 && f.instructions.contains(0x118b9) && !targets.any({ target => f.instructions.contains(target) })
+            assert f.calls.all({ call => call.instruction == 0x118b9 && !call.is_jump && !call.overridden })
+            if stage is .Lift | .Simplify {
+                assert f.tables.is_empty() && f.calls.len() == 1 && f.calls[0].target.is_none()
+            } else {
+                assert f.tables.len() == 1 && f.calls.len() == targets.len()
+                if stage == .Stack { assert f.tables[0].values == targets }
+                else { assert f.tables[0].values == [0, 1, 2] }
+                for i in 0..targets.len() { assert f.calls[i].target == .Some(targets[i]) }
+            }
+            run_i386_callback(f, targets, stage is .Lift | .Simplify | .Stack)
+        }
+    } }
+}
+
+test "i386 guarded callback respects a shorter guard and reordered slots without a caller declaration" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let file = std.sys.Fs.read(I386_CALLBACK_SAMPLE)?
+        assert file[0x8a6] == 2 && file[0xde0] == 0x30 && file[0xde4] == 0x40
+        // Change both PIC displacements without moving the table, and keep
+        // one extra alignment unit of padding balanced across the call.
+        file[0x89d] -= 16
+        file[0x8bc] += 16
+        file[0x8b2] += 16
+        file[0x8c2] += 16
+        file[0x8a6] = 1
+        file[0xde0] = 0x40
+        file[0xde4] = 0x30
+        for i in 0xde8u64..0xdec { file[i] = 0 }
+        let session = Session.open(move file, Saved {})?
+        assert session.analyze() == .Finished
+        for place in ["0x11d30", "0x11d40"] {
+            let _ = session.ask(.Retype { place: place.clone(), text: "int op(int a, int b)" }, asker("declare $place"))?
+        }
+        let p = session.knowledge.processor ?? fail NotFound {}
+        let d = decompiler_for(p, session, at(0x11890))?
+        d.switch_size_limit = 2
+        let issues: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(session.program), 0x11890, mut issues, .Cases) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.tables.len() == 1 && f.tables[0].values == [0, 1]
+        run_i386_callback(f, [0x11d40, 0x11d30], false)
+    } }
+}
+
+priv fn refuse_i386_callback(session: Session, maximum: u64 = 3, budget: u64 = std.u64.MAX) fails { NotFound, Refusal } {
+    let p = session.knowledge.processor ?? fail NotFound {}
+    let d = decompiler_for(p, session, at(0x11890))?
+    d.switch_size_limit = maximum
+    let issues: Vec<gutted.decompile.Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(session.program, budget), 0x11890, mut issues, .Cases) ?? fail NotFound {}
+    assert f.faults().is_empty() && f.tables.is_empty() && f.calls.len() == 1 && f.calls[0].target.is_none()
+    for block in f.blocks {
+        for id in block.effects { if f.op(id) == .Call { assert f.args(id).len() == 1 } }
+    }
+}
+
+test "i386 guarded callback needs all declarations, exact arity, convention and enough work" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_callback_session()?
+        refuse_i386_callback(session, 0)?
+        refuse_i386_callback(session, 2)?
+        refuse_i386_callback(session, 3, 70_000)?
+        let p = session.knowledge.processor ?? fail NotFound {}
+        let d = decompiler_for(p, session, at(0x11890))?
+        for (instructions, bytes, frame, depth) in [
+            (20u64, 54u64, 32u64, 32u64), (21, 53, 32, 32), (21, 54, 3, 32), (21, 54, 32, 3),
+        ] {
+            d.instruction_limit = .Some(instructions)
+            d.code_byte_limit = .Some(bytes)
+            d.frame_byte_limit = .Some(frame)
+            d.stack_depth_limit = .Some(depth)
+            let issues: Vec<gutted.decompile.Trouble> = []
+            assert d.at_stage(mut gutted.model.Lens.new(session.program), 0x11890, mut issues, .Cases).is_none()
+            assert !issues.is_empty()
+        }
+        let _ = session.ask(.Undo, asker("omit multiply"))?
+        refuse_i386_callback(session)?
+        let reply = session.ask(.Decompile { place: "0x11890" }, asker("unresolved"))?
+        let .Pseudocode { warnings, .. } = reply.answer else { fail NotFound {} }
+        assert warnings.any({ warning => warning.at == 0x118b9 && warning.what.contains("stack arguments") })
+        for text in ["int op(int a)", "int op(int a, int b, int c)", "int op(int a, int b, ...)",
+            "int op(short a, int b)", "void op(int a, int b)", "int __stdcall op(int a, int b)"] {
+            let _ = session.ask(.Retype { place: "0x11d50", text: text.clone() }, asker("change $text"))?
+            refuse_i386_callback(session)?
+        }
+        let _ = session.ask(.Retype { place: "0x11d50", text: "int op(int a, int b)" }, asker("restore"))?
+        let _ = session.ask(.Retype { place: "0x11890", text: "int apply(int a, int b)" }, asker("missing input"))?
+        refuse_i386_callback(session)?
+    } }
+}
+
+test "i386 guarded callback rejects edits, writable tables, alternate entries and call overrides" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_callback_session()?
+        let fixup = gutted.model.Fixup.number(0, 2, false, .None) ?? fail NotFound {}
+        let changes: Vec<gutted.model.Fact> = [
+            .Region { at: at(0x12de0), mapped: .{ name: ".data.rel.ro", size: 12, access: .{ write: true }, file_offset: 0xde0, file_size: 12 } },
+            .Fixup { at: at(0x12ddf), fixup },
+            .Link { link: .{ from: at(0x11730), to: at(0x12de5) }, kind: .Write },
+            .Link { link: .{ from: at(0x11730), to: at(0x118b0) }, kind: .Jump },
+            .Link { link: .{ from: at(0x118b9), to: at(0x11d30) }, kind: .Call },
+            .Function(at(0x118b9)), .Thunk { at: at(0x11d40), to: at(0x11d30) },
+            .Returns { at: at(0x11d50), returns: false },
+            .CallType { call: .{ caller: at(0x11890), instruction: at(0x118b9) },
+                override: .{ target: at(0x11d30), prototype: .{ result: .Void, parameters: [] } } },
+        ]
+        for address in [0x11890u64, 0x1189d, 0x118a6, 0x118b5, 0x118b9, 0x118bf, 0x118c2,
+            0x12de0, 0x12de5, 0x12deb, 0x11d36, 0x11d48, 0x11d5b] {
+            let value = session.program.byte_at(at(address)) ?? fail NotFound {}
+            changes.push(.Byte { at: at(address), value })
+        }
+        for change in move changes {
+            let draft = session.journal.draft()
+            draft.say(move change)
+            tell(mut session, PERSON, move draft)
+            refuse_i386_callback(session)?
+        }
+    } }
+}
+
+test "i386 guarded callback refuses a changed guard, stack cleanup, forwarding, slot or callee" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_callback_session()?
+        for (offset, byte) in [
+            (0x8a6u64, 3u8), (0x8a7, 0x7e), (0x8b2, 4), (0x8b5, 12), (0x8b8, 8), (0x8c2, 16),
+            (0x8c3, 0x59), (0xde8, 0x51), (0xde8, 0x30), (0xd48, 8), (0xd4a, 0xc2),
+        ] {
+            let old = session.program.file[offset]
+            assert old != byte
+            session.program.file[offset] = byte
+            refuse_i386_callback(session)?
+            session.program.file[offset] = old
+        }
+    } }
+}

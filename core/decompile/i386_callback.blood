@@ -1,0 +1,213 @@
+namespace gutted.decompile
+
+/// A checked selector and its complete list of callees. The call returns to
+/// the dispatcher, so none of these addresses is a local jump destination.
+priv struct I386Callback {
+    block: gutted.ir.BlockId
+    call: gutted.ir.ValueId
+    table: u64
+    targets: Vec<u64>
+}
+
+/// Require a single guarded, ordinary load. A masked index or a bound on a
+/// different path cannot justify a default arm. Check the actual addresses as
+/// well as the loaded pointers so every slot belongs to the same table.
+priv fn i386_callback_table(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, maximum: u64,
+) -> Option<I386Callback> {
+    if maximum < 2 || f.calls.len() != 1 || !f.tables.is_empty() || !f.unmodeled.is_empty() ||
+        f.calls[0].forced_parameter.is_some() || f.instructions.len() > 64 || f.float_result.is_some() ||
+        f.blocks.any({ body => body.end is .Stop }) || lens.was_limited() { return .None }
+    let site = f.calls[0].instruction
+    let call = unique_indirect_effect(f, site)?
+    let pointer = f.arg(call, 0)
+    if f.width(call) != 4 || f.width(pointer) != 4 || f.op(pointer) != .Load ||
+        f.values[pointer.index].access != .Ordinary || f.addresses(f.values[pointer.index].source_origin()) != [site] { return .None }
+    let order = f.order()
+    let block = gutted.ir.BlockId { index: f.blocks.find_index({ body => body.effects.contains(call) })?.to_u32() }
+    let body = f.blocks[block.index]
+    if body.effects != [pointer, call] || !body.phis.is_empty() { return .None }
+    let too_large: Option<u64> = .None
+    let solved = solve_jump(mut lens, f, f.dominators(order), block, pointer, std.num.min(maximum, 8), mut too_large)?
+    let (guard, _) = solved.guard?
+    let index = solved.index
+    if solved.fixed || solved.targets.len() < 2 || body.before != [guard] || guard != gutted.ir.ENTRY ||
+        f.op(index) != .Input || f.width(index) != 4 || f.inputs[f.values[index.index].number] != .Stack(4) { return .None }
+    let address = f.arg(pointer, 0)
+    let table = work_out(mut lens, f, address, index, 0)?
+    if f.width(address) != 4 || table % 4 != 0 || table > 0x1_0000_0000 - 4 * solved.targets.len() { return .None }
+    for i in 0..solved.targets.len() {
+        if !lens.step() || solved.numbers[i] != i || work_out(mut lens, f, address, index, i) != .Some(table + 4 * i) { return .None }
+    }
+    .Some(I386Callback { block, call, table, targets: move solved.targets })
+}
+
+/// The proof covers complete, disjoint file spans, including the interiors
+/// of instructions and table entries. An equal-valued edit is still an edit.
+priv fn i386_callback_span(
+    mut lens: gutted.model.Lens, start: gutted.model.Address, size: u64, code: bool,
+    mut used: Vec<gutted.model.Extent>, branches: [(u64, u64)] = [],
+) -> bool {
+    let span = gutted.model.Extent.new(start, size) ?? return false
+    let mapped = lens.region_at(start) ?? return false
+    let file = lens.file_address(start) ?? return false
+    let backing = gutted.model.Extent.new(file, size) ?? return false
+    if start.offset() < 0x1000 || span.last().offset() > 0xffff_ffff || mapped.strength != .Loaded ||
+        !mapped.value.access.read || mapped.value.access.write || mapped.value.access.execute != code ||
+        mapped.value.hex_pairs || mapped.value.file_size > mapped.value.size ||
+        gutted.model.Extent.new(mapped.extent.start, mapped.value.size) != .Some(mapped.extent) ||
+        !mapped.extent.contains(span.last()) || !lens.fixups_in(span).is_empty() ||
+        used.any({ old => old.contains(file) || backing.contains(old.start) }) { return false }
+    for i in 0..size {
+        let at = start.plus(i) ?? return false
+        let part = lens.region_at(at) ?? return false
+        if !lens.step() || part.strength != .Loaded || part.extent != mapped.extent ||
+            lens.file_address(at) != file.plus(i) || lens.has_byte_patch(at) || lens.import_at(at).is_some() ||
+            lens.thunk_at(at).is_some() || (!code || i != 0) && (lens.function_at(at) || lens.prototype_declaration_at(at).is_some()) ||
+            code && lens.call_type_at(.{ caller: start, instruction: at }).is_some() ||
+            !lens.modes_at(at).is_empty() || lens.decode_range_at(at).is_some() || lens.given_cover_at(at).is_some() { return false }
+        for (link, kind) in lens.links_to(at) {
+            if kind == .Write { return false }
+            if code && i == 0 || !(kind is .Call | .Jump) { continue }
+            if kind != .Jump || !branches.any({ edge => edge.1 == i && start.plus(edge.0) == .Some(link.from) }) { return false }
+        }
+        for (link, kind) in lens.links_from(at) {
+            if !(kind is .Call | .Jump) { continue }
+            if kind != .Jump || !branches.any({ edge => edge.0 == i && start.plus(edge.1) == .Some(link.to) }) { return false }
+        }
+    }
+    used.push(backing)
+    !lens.was_limited()
+}
+
+/// Check the PIC frame independently of stack promotion, which discards
+/// dead saves and restores. The CALL/POP materializes the PC. JBE skips the
+/// zero return, and both cleanups put ESP back at the saved EBX and EBP.
+priv fn i386_callback_frame(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, dispatch: I386Callback, mut used: Vec<gutted.model.Extent>,
+) -> bool {
+    let start = gutted.model.Address.new(f.address)
+    let bytes: [u8; 54] = [0; 54]
+    if !i386_callback_span(mut lens, start, bytes.len(), true, mut used, [(23, 32), (30, 51)]) ||
+        f.calls[0].instruction != f.address + 41 || lens.read(start, mut bytes) != bytes.len() { return false }
+    // Both imm8 adjustments must be positive. The outgoing path removes
+    // the same four-byte reserve as the fallback, plus padding and two pushes.
+    let padding = bytes[34].to_u64()
+    if bytes[..4] != b"\x55\x89\xe5\x53" || !(bytes[4] is 0x50 | 0x51 | 0x52) ||
+        bytes[5..13] != b"\xe8\x00\x00\x00\x00\x5b\x81\xc3" ||
+        bytes[17..22] != b"\x8b\x45\x08\x83\xf8" || bytes[22].to_u64() + 1 != dispatch.targets.len() ||
+        bytes[23..32] != b"\x76\x07\x31\xc0\x83\xc4\x04\xeb\x13" ||
+        bytes[32..34] != b"\x83\xec" || padding % 16 != 8 || padding + 12 >= 128 ||
+        bytes[35..44] != b"\xff\x75\x10\xff\x75\x0c\xff\x94\x83" ||
+        bytes[48..50] != b"\x83\xc4" || bytes[50].to_u64() != padding + 12 || bytes[51..] != b"\x5b\x5d\xc3" { return false }
+    let base = f.address + 10 + std.bytes.load_u32_le(bytes, 13).to_u64()
+    (base + std.bytes.load_u32_le(bytes, 44).to_u64()) & 0xffff_ffff == dispatch.table
+}
+
+/// A declaration establishes arity. The body must independently consume
+/// both complete words and return an integer without popping its arguments.
+priv fn i386_callback_signature(
+    mut lens: gutted.model.Lens, abi: Convention, at: gutted.model.Address, count: u64,
+) -> Option<BoundSignature> {
+    let (known, strength) = lens.prototype_declaration_at(at)?
+    if !authoritative_declaration(strength) || known.variadic || known.parameters.len() != count ||
+        !(known.result is .Integer { size: 4, signed: true }) || known.parameters.any({ item => !(item.of is .Integer { size: 4, .. }) }) ||
+        known.parameters[count - 2].of != known.result || known.parameters[count - 1].of != known.result { return .None }
+    bind_signature(abi, known, if count == 3 { .Entry } else { .Callee }).ok()
+}
+
+priv fn i386_callback_leaf(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention, rules: gutted.ir.Rules,
+    target: u64, mut used: Vec<gutted.model.Extent>,
+) -> bool {
+    let start = gutted.model.Address.new(target)
+    if !lens.given_function_at(start) || !lens.function_at(start) || lens.returns_at(start) == .Some(false) { return false }
+    let bound = i386_callback_signature(mut lens, abi, start, 2) ?? return false
+    // The integer cdecl subset has the same EAX, EBP and RET rules as PE32.
+    if !windows_i386_leaf(mut lens, p, target, .Decompile(.None), bound, .Cdecl) { return false }
+    let listing = list_code(mut lens, p, target, Map.new(), Map.new(), .Discover(32))
+    if !listing.troubles.is_empty() || listing.instructions.is_empty() { return false }
+    let end = target
+    for item in listing.instructions {
+        if !item.decoded || item.address != end || item.tail.is_some() { return false }
+        end += item.length.to_u64()
+    }
+    i386_callback_span(mut lens, start, end - target, true, mut used) &&
+        consumed_i386_word(mut lens, p, abi, rules, target, 0) == .Raw(0x44)
+}
+
+/// Split just the call effect. The original continuation consumes the phi
+/// of the returned EAX values. Keep the actual pointer load until name_cases
+/// replaces it with the selector and merges the guard.
+priv fn split_i386_callback(mut f: gutted.ir.Function, dispatch: I386Callback) {
+    let block = dispatch.block
+    let call = dispatch.call
+    let args = f.args(call).to_vec()
+    let instruction = f.calls[0].instruction
+    let origin = f.values[args[0].index].source_origin()
+    let join = gutted.ir.BlockId { index: f.blocks.len().to_u32() }
+    let continuation = f.blocks[block.index].end
+    let end_origin = f.blocks[block.index].end_origin
+    for to in f.targets(block) {
+        for before in mut f.blocks[to.index].before { if before == block { before = join } }
+    }
+    f.blocks.push(.{ phis: [call], end: continuation, end_origin })
+    f.calls.clear()
+    let results: Vec<gutted.ir.ValueId> = []
+    let table = gutted.ir.Table { values: [], targets: [] }
+    for target in dispatch.targets {
+        let arm = gutted.ir.BlockId { index: f.blocks.len().to_u32() }
+        f.blocks.push(.{ before: [block], end: .Jump(join), end_origin: origin })
+        f.blocks[join.index].before.push(arm)
+        f.calls.push(.{ target: .Some(target), instruction })
+        results.push(ordered_effect(mut f, arm, .Call, 4, args[1..], f.calls.len() - 1, origin))
+        table.values.push(target)
+        table.targets.push(arm)
+    }
+    f.values[call.index].op = .Phi
+    f.set_args(call, results)
+    let other = gutted.ir.BlockId { index: f.blocks.len().to_u32() }
+    f.blocks.push(.{ before: [block] })
+    f.blocks[block.index].effects = [args[0]]
+    f.blocks[block.index].end = .Switch { index: args[0], table: 0, other }
+    f.blocks[block.index].end_origin = origin
+    f.tables.push(move table)
+}
+
+priv fn lift_i386_callback(
+    interrupted: () -> bool, mut lens: gutted.model.Lens, p: gutted.processors.Processor, abi: Convention,
+    rules: gutted.ir.Rules, f: gutted.ir.Function, entry: Option<BoundSignature>, stages: Stages, maximum: u64, bounds: LiftBounds,
+) -> Option<(gutted.ir.Function, Vec<i64>, Vec<Trouble>, Vec<(str, gutted.ir.Function)>)> {
+    if p.id != I386 || abi.windows_i386.is_some() || !is_i386_cdecl(abi) || interrupted() { return .None }
+    let start = gutted.model.Address.new(f.address)
+    if !lens.given_function_at(start) || !lens.function_at(start) || lens.returns_at(start) == .Some(false) ||
+        entry.is_some() && i386_callback_signature(mut lens, abi, start, 3).is_none() { return .None }
+    let dispatch = i386_callback_table(mut lens, f, maximum)?
+    let used: Vec<gutted.model.Extent> = []
+    if !i386_callback_frame(mut lens, f, dispatch, mut used) ||
+        !i386_callback_span(mut lens, gutted.model.Address.new(dispatch.table), 4 * dispatch.targets.len(), false, mut used) { return .None }
+    for target in dispatch.targets {
+        if interrupted() || !i386_callback_leaf(mut lens, p, abi, rules, target, mut used) { return .None }
+    }
+    let site = f.calls[0].instruction
+    let sites: Map<u64, I386Word> = Map.new()
+    sites.insert(site, .Raw(0x44))
+    let issues: Vec<Trouble> = []
+    let (raw, alternatives) = lift_until(interrupted, mut lens, p, abi, f.address, Map.new(), Map.new(), .Decompile(.None), entry,
+        mut issues, mut LiftCapture {}, false, false, Map.new(), sites, .None, .None, .None, bounds)?
+    if !alternatives.is_empty() || !issues.is_empty() || raw.instructions != f.instructions { return .None }
+    let raw = i386_raw_witness(mut lens, move raw, sites, .Some(site), false)?
+    let slots: Vec<i64> = []
+    let shown: Vec<(str, gutted.ir.Function)> = []
+    let promoted = stack_stages(move raw, abi, rules, mut slots, mut issues, stages, mut shown, [], [], entry)?
+    if !issues.is_empty() || !proved_i386_words(mut lens, promoted, sites, .Some(site)) { return .None }
+    let checked = i386_callback_table(mut lens, promoted, maximum)?
+    if checked.table != dispatch.table || checked.targets != dispatch.targets || lens.was_limited() || interrupted() { return .None }
+    for i in 1u32..3 {
+        let arg = promoted.arg(checked.call, i)
+        if promoted.op(arg) != .Input || promoted.inputs[promoted.values[arg.index].number] != .Stack(4 + i.to_i64() * 4) { return .None }
+    }
+    split_i386_callback(mut promoted, checked)
+    if !promoted.faults().is_empty() { return .None }
+    .Some((move promoted, move slots, move issues, move shown))
+}
