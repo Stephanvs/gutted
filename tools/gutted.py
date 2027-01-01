@@ -234,7 +234,7 @@ class Gutted(CliClient):
         after: str | None = None,
     ) -> JsonValue:
         (
-            'Explain a function entry using recorded trials, calls and pointers\n'
+            'Explain a function entry using recorded trials, calls, pointers and ARM mode evidence\n'
             '\n'
             'Parameters\n'
             '----------\n'
@@ -254,6 +254,25 @@ class Gutted(CliClient):
             options=(
                 ('limit', 'u64', limit),
                 ('after', 'Option<str>', after),
+            ),
+        )
+
+    def arm_mode(self, place: str, mode: str) -> JsonValue:
+        (
+            'Specify A32 or Thumb at an ARM function entry, or withdraw your setting\n'
+            '\n'
+            'Parameters\n'
+            '----------\n'
+            'place\n'
+            '    Function entry name or address\n'
+            'mode\n'
+            '    Verified instruction set (a32 or thumb), or auto to withdraw your setting'
+        )
+        return self._invoke(
+            'arm-mode',
+            positionals=(
+                ('place', 'str', place),
+                ('mode', 'ArmModeChoice', mode),
             ),
         )
 

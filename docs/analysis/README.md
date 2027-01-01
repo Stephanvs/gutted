@@ -135,6 +135,22 @@ gut entry-evidence 0x207e4
 
 Look for `TMode = 0` and a body ending at `0x20877`. The A32 instructions compare the second argument with one, set the result to −1 if it is smaller and return under that same condition. The remaining path saves registers and enters the loop. Reading the comparison as two Thumb instructions would send the second instruction into padding in the procedure linkage table.
 
+On 32-bit ARM, `entry-evidence` tells you who supplied the instruction mode and whether it was inferred or specified. A guess can guide disassembly. Decompilation and IR inspection require a specified mode at the entry. In the same file, inspect the short `classify` function before confirming its mode.
+
+```sh
+gut entry-evidence 0x205b0
+gut disassemble 0x205b0 --bytes
+gut arm-mode 0x205b0 a32
+gut decompile 0x205b0
+gut arm-mode 0x205b0 auto
+```
+
+The recovered function returns −1 for a negative input, 0 for zero, 1 for 1 through 9 and 2 for larger inputs. The last command withdraws your setting, leaving the ELF guess visible again. Both edits support `gut undo` and `gut redo`. With `--suggest`, the setting and its withdrawal belong to the suggestions journal.
+
+Use `thumb` for a verified Thumb entry. Supply the actual instruction address, with the low bit clear. A32 requires four-byte alignment and Thumb requires two-byte alignment. Gutted checks the mapped bytes of the first instruction and refuses incompatible symbols, context settings and data ranges. Confirmation is a statement about the entry. All checks on the rest of the function still apply.
+
+In JSON, `EntryEvidence.page.arm_mode` contains `status`, `instruction_set`, `author` and `detail`. The status can be `Specified`, `Inferred`, `Missing`, `Conflicting` or `Invalid`. The offline report shows the same explanation in **Coverage**. Other processor families omit `arm_mode`.
+
 The [Linux sample checks](../../core/requests/stripped_unwind_tests.blood) also hide the unwind headers in memory. They compare every function address against the intact files and check 44 source entries in [control_flow](../../core/requests/entry_evidence_tests.blood) and 60 in [data_types](../../core/requests/stripped_data_types_tests.blood) across x86, x64, A32 and AArch64.
 
 Without those headers, the scanner can recognize a word-aligned A32 frame after a literal pool by matching the saved registers, frame pointer and return. It checks where startup ends by following the import stubs for `__libc_start_main` and `abort`. On A32 it also requires two loads that point to the two words immediately after the final call.

@@ -297,7 +297,8 @@ The [MCP prototype](assistants/README.md#try-the-read-only-mcp-prototype) turns 
 | `ir-slice FUNCTION VALUE [--forward] [--stack-links]` | [Follow dependencies](decompiler/README.md#follow-a-value-through-the-stack) through operands and optional stack transfers. |
 | `ir-block FUNCTION BLOCK` | [Inspect a block](decompiler/README.md#inspect-an-ir-block) with its predecessors, operations and exit. Keep the same `--stage` when following a value or block ID. |
 | `discovery` | Review [accepted and rejected function entries](analysis/README.md#review-function-entry-decisions) from the leftover code pass |
-| `entry-evidence FUNCTION` | [Explain a function entry](analysis/README.md#explain-a-function-entry) with calls, pointers and recorded decisions |
+| `entry-evidence FUNCTION` | [Explain a function entry](analysis/README.md#explain-a-function-entry) with calls, pointers, recorded decisions and ARM instruction mode evidence |
+| `arm-mode FUNCTION a32\|thumb\|auto` | [Confirm an ARM entry mode](analysis/README.md#check-an-arm-entry-against-the-instructions) or withdraw your setting with `auto` |
 | `calls`, `diagnose`, `metrics` | Read [call expressions and recovery diagnostics](decompiler/README.md#inspect-calls-and-recovery-quality) or [measure control flow](graphs/README.md#measure-functions) |
 | `name-history`, `search-old-names` | [Follow a renamed symbol](symbols/README.md#follow-a-rename) through edits, undo and redo |
 | `symbols`, `find-types` | [Find names and aliases](symbols/README.md#browse-the-symbol-table) and [search type declarations](types/README.md#find-a-type) |

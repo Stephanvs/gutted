@@ -396,6 +396,8 @@ For System V x86-64 leaf functions, the machine checker can compare up to 16 dec
 
 ### ARM32 in A32 mode
 
+For a stripped function, start with [the instruction mode evidence](../analysis/README.md#check-an-arm-entry-against-the-instructions). In the Linux ARM `control_flow-O2` sample, `gut entry-evidence 0x205b0` reports an inferred A32 entry. Inspect the bytes with `gut disassemble 0x205b0 --bytes`. Once you have verified the instruction set, `gut arm-mode 0x205b0 a32` lets you inspect the IR and decompile the function. Use `gut arm-mode 0x205b0 auto` to withdraw that setting.
+
 Gutted recognizes little-endian ELF32 files with EABI version 5 and an explicit base or VFP calling convention. Both variants pass up to four integer or pointer words in `r0` through `r3`. Further arguments start at the incoming stack pointer. For instance, in [`i386_stack_args`](../../tools/roundtrip/i386.c) compiled for ARM, the signed halfword `e` occupies the word at `sp+0`, and the last argument `h` is at `sp+12`. `gut argument-storage NAME` shows these locations for a stored prototype.
 
 A declared 64-bit integer occupies `r0:r1`, `r2:r3` or an eight-byte-aligned stack slot. The low word comes first. In [`arm_pair_r1_hole`](../../tools/roundtrip/arm_pair.c), `lead` uses `r0`, `value` skips `r1` and uses `r2:r3`, and `tail` starts at `sp+0`. A 64-bit result uses `r0:r1`. Run `blood run gutted.tools.roundtrip.main -- arm_pair` to check the register gaps and stack alignment.

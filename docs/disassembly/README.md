@@ -17,6 +17,10 @@ Choose `--address absolute` (the default), `qualified` for the memory block and 
 
 `--bytes` displays up to 16 bytes per item. Any byte option also enables this column. Set `--byte-limit` and `--byte-group` between 1 and 64. Groups use a space unless you supply `--byte-separator` with up to four printable ASCII characters. `--reverse-bytes` reverses each instruction before applying the limit. Data stays in memory order. The next line always advances by the full item size.
 
+## Choose A32 or Thumb at an entry
+
+On little-endian 32-bit ARM, use `gut entry-evidence FUNCTION` to see what selected the instruction set. Check the bytes and function boundaries before making a change. The [ARM entry example](../analysis/README.md#check-an-arm-entry-against-the-instructions) shows how to confirm A32 or Thumb, inspect the result and withdraw the setting. The command applies to a known function entry and leaves the original bytes intact.
+
 ## Annotate a program
 
 Open the Linux x86-64 `control_flow-O0` sample. Add a header for the function and two lines above its division instruction.
