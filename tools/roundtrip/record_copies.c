@@ -60,8 +60,12 @@ struct record_flags update_flags(struct record_flags flags, unsigned room) {
     return flags;
 }
 
-struct triple_record triple(unsigned long long a, unsigned long long b, unsigned long long c) {
+__attribute__((noinline)) struct triple_record triple(unsigned long long a, unsigned long long b, unsigned long long c) {
     return (struct triple_record){a, b, c};
+}
+
+struct triple_record forward_triple(unsigned long long a, unsigned long long b, unsigned long long c) {
+    return triple(a, b, c);
 }
 
 struct triple_record rotate_triple(unsigned long long a, unsigned long long b, unsigned long long c) {
@@ -84,4 +88,37 @@ struct five_words make_five(unsigned long long a, unsigned long long b, unsigned
 struct five_words swap_pairs(unsigned long long a, unsigned long long b, unsigned long long c,
                              unsigned long long d, unsigned long long e) {
     return (struct five_words){b, a, d, c, e};
+}
+
+struct six_words all_six(unsigned long long a, unsigned long long b, unsigned long long c,
+                         unsigned long long d, unsigned long long e, unsigned long long f) {
+    return (struct six_words){a, b, c, d, e, f};
+}
+
+struct triple_record last_three(unsigned long long a, unsigned long long b, unsigned long long c,
+                                unsigned long long d, unsigned long long e, unsigned long long f,
+                                unsigned long long g, unsigned long long h) {
+    return (struct triple_record){g, f, h};
+}
+
+struct packet_record packet_stack(unsigned long long key, unsigned long long b, unsigned long long c,
+                                  unsigned long long d, unsigned long long time, int x, int y) {
+    return (struct packet_record){key, x, y, time};
+}
+
+struct measurement measure(unsigned long long k, double a, double b) {
+    return (struct measurement){k, a, b};
+}
+
+struct measurement swap_measure(double a, unsigned long long k, double b) {
+    return (struct measurement){k, b, a};
+}
+
+struct readings read_pair(unsigned long long k, float a, float b, unsigned long long t) {
+    return (struct readings){k, b, a, t};
+}
+
+struct measurement ninth_double(double a, double b, double c, double d, double e, double f, double g,
+                                double h, double i, unsigned long long k) {
+    return (struct measurement){k, i, h};
 }

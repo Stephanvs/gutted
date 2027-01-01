@@ -6,12 +6,19 @@
 #include "record_copies.c"
 struct forward_pair_pair;
 static struct forward_pair_pair call_flip(struct forward_pair_pair p);
+struct forward_triple_pair;
+static struct forward_triple_pair call_triple(uint64_t a, uint64_t b, uint64_t c);
 #include <recovered.h>
 
-/* The wrapper and its target each bring a distinct definition of the pair. */
+/* Each individual answer brings a distinct definition of its struct. */
 static struct forward_pair_pair call_flip(struct forward_pair_pair p) {
     struct flip_pair_pair r = recovered_flip_pair((struct flip_pair_pair){p.left, p.right});
     return (struct forward_pair_pair){r.left, r.right};
+}
+
+static struct forward_triple_pair call_triple(uint64_t a, uint64_t b, uint64_t c) {
+    struct triple_pair r = recovered_triple(a, b, c);
+    return (struct forward_triple_pair){r.first, r.second, r.third};
 }
 
 /* Each CLI answer includes its own recovered struct definition. */
@@ -32,7 +39,8 @@ static struct forward_pair_pair call_flip(struct forward_pair_pair p) {
 /* Buffer constructors take only scalar inputs. Compare members individually
    so no padding bytes participate in the comparison. */
 #define SAME(member) (offsetof(original_record, member) == offsetof(recovered_record, member) && \
-                      sizeof(expected.member) == sizeof(actual.member) && expected.member == actual.member)
+                      sizeof(expected.member) == sizeof(actual.member) && \
+                      memcmp(&expected.member, &actual.member, sizeof(expected.member)) == 0)
 #define CHECK_BUFFER(name, tag, args, equal) do { \
     typedef struct tag original_record; \
     typedef struct name##_pair recovered_record; \
@@ -48,6 +56,7 @@ static struct forward_pair_pair call_flip(struct forward_pair_pair p) {
 #define TRIPLE(name, args) CHECK_BUFFER(name, triple_record, args, SAME(first) && SAME(second) && SAME(third))
 #define FIVE(name) CHECK_BUFFER(name, five_words, (a, b, c, d, e), \
                                 SAME(w) && SAME(x) && SAME(y) && SAME(z) && SAME(end))
+#define MEASUREMENT(name, args) CHECK_BUFFER(name, measurement, args, SAME(key) && SAME(first) && SAME(second))
 
 int main(void) {
     static const unsigned long long edge[] = {
@@ -87,11 +96,23 @@ int main(void) {
         checks++;
         unsigned long long e = (a << 19) ^ (d >> 13) ^ b;
         TRIPLE(triple, (a, b, c));
+        TRIPLE(forward_triple, (a, b, c));
         TRIPLE(rotate_triple, (a, b, c));
         TRIPLE(repeat_value, (a));
         CHECK_BUFFER(packet, packet_record, (a, x, y, d), SAME(key) && SAME(x) && SAME(y) && SAME(time));
         FIVE(make_five);
         FIVE(swap_pairs);
+        CHECK_BUFFER(all_six, six_words, (a, b, c, d, e, ~a),
+                     SAME(a) && SAME(b) && SAME(c) && SAME(d) && SAME(e) && SAME(f));
+        TRIPLE(last_three, (a, b, c, d, e, ~a, ~b, ~c));
+        CHECK_BUFFER(packet_stack, packet_record, (a, b, c, d, e, x, y), SAME(key) && SAME(x) && SAME(y) && SAME(time));
+        /* Compare object representations, including signed zeros and NaN payloads. */
+        double da = double_from_bits(a), db = double_from_bits(b);
+        float fa = float_from_bits((uint32_t)(a >> 32)), fb = float_from_bits((uint32_t)(b >> 32));
+        MEASUREMENT(measure, (c, da, db));
+        MEASUREMENT(swap_measure, (da, c, db));
+        MEASUREMENT(ninth_double, (1., 2., 3., 4., 5., 6., 7., da, db, e));
+        CHECK_BUFFER(read_pair, readings, (c, fa, fb, d), SAME(key) && SAME(low) && SAME(high) && SAME(time));
     }
     printf("%u comparisons passed\n", checks);
     return 0;
