@@ -1,0 +1,452 @@
+namespace gutted.decompile
+
+@derive(Copy, Eq)
+priv enum A32Import { Malloc, Free, Puts, Snprintf }
+
+/// This additional entry shape can only enter the all-import proof. Do not
+/// widen the fixed signatures accepted for local callees or Thumb callers.
+priv fn arm_a32_import_entry(mut lens: gutted.model.Lens, l: Lifter) -> bool {
+    if !is_arm32_aapcs(l.convention) || l.listing.discovering || l.listing.thumb_mode ||
+        !l.listing.arm_blx_calls.is_empty() || l.f.calls.is_empty() || l.f.calls.len() > 16 ||
+        l.call_stacks.len() != l.f.calls.len() { return false }
+    let entry = gutted.model.Address.new(l.f.address)
+    let (known, strength) = lens.prototype_declaration_at(entry) ?? return false
+    if !lens.mode_agrees(entry, "TMode", 0, true) || !authoritative_declaration(strength) ||
+        known.variadic || !known.convention.is_empty() ||
+        !(known.result is .Integer { signed: true, size: 4 }) || known.parameters.len() != 1 ||
+        known.parameters[0].of != .Pointer(.Const(.Character(1))) ||
+        lens.thunk_at(entry).is_some() || lens.import_at(entry).is_some() { return false }
+    for site in l.f.calls {
+        let target = site.target ?? return false
+        let bound = l.callees.get_view(target) ?? return false
+        if site.is_jump || site.overridden || site.forced_parameter.is_some() ||
+            bound.arm32_direct_prototype.is_some() { return false }
+    }
+    !lens.was_limited()
+}
+
+priv struct A32ImportTable {
+    got: gutted.model.Address
+    /// External symbol index and address of its original dynamic name.
+    symbols: Vec<(u64, u64)>
+}
+
+/// The loader read the symbol, string and version tables from the original
+/// file. A patch in any of those tables can invalidate the loaded binding.
+priv fn a32_import_metadata(
+    mut lens: gutted.model.Lens, address: u64, name: str, alignment: u64,
+) -> Option<u64> {
+    let start = gutted.model.Address.new(address)
+    let section = lens.region_at(start)?
+    let size = section.value.size
+    if size > 4096 || section.extent.start != start || section.extent.last().offset() > 0xffff_ffff || section.value.access.write ||
+        !elf_plt_section(mut lens, section.extent, name, false, alignment) ||
+        !lens.fixups_in(section.extent).is_empty() { return .None }
+    for i in 0..size {
+        if lens.is_exhausted() || lens.has_byte_patch(start.plus(i)?) { return .None }
+    }
+    .Some(size)
+}
+
+/// Only accept eagerly bound slots covered by GNU RELRO. A lazy PLT could
+/// run an additional, unexamined resolver before reaching the import.
+priv fn a32_import_table(mut lens: gutted.model.Lens, vfp: bool) -> Option<A32ImportTable> {
+    let file = gutted.model.Space.file()
+    let header: [u8; 52] = [0; 52]
+    if lens.read(file.at(0), mut header) != 52 || header[..7] != b"\x7fELF\x01\x01\x01" ||
+        arm_a32_word(header[16..]) != 0x0028_0002 || arm_a32_word(header[20..]) != 1 ||
+        arm_a32_word(header[36..]) != (if vfp { 0x0500_0400 } else { 0x0500_0200 }) ||
+        arm_a32_word(header[40..]) != 0x0020_0034 { return .None }
+    let start = arm_a32_word(header[28..]).to_u64()
+    let count = (arm_a32_word(header[44..]) & 0xffff).to_u64()
+    if start < 52 || count > 64 || start + 32 * count > 0x1_0000_0000 { return .None }
+    let dynamic: Option<gutted.model.Extent> = .None
+    let relro: Option<gutted.model.Extent> = .None
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..count {
+        if !lens.step() || lens.read(file.at(start + 32 * i), mut bytes) != 32 { return .None }
+        let kind = arm_a32_word(bytes)
+        if !(kind is 2 | 0x6474_e552) { continue }
+        let address = gutted.model.Address.new(arm_a32_word(bytes[8..]).to_u64())
+        let size = arm_a32_word(bytes[20..]).to_u64()
+        let span = gutted.model.Extent.new(address, size)?
+        if span.last().offset() > 0xffff_ffff { return .None }
+        if kind == 2 {
+            if dynamic.is_some() || size > 1024 || size % 8 != 0 || arm_a32_word(bytes[16..]).to_u64() != size ||
+                lens.file_address(address)? != file.at(arm_a32_word(bytes[4..]).to_u64()) ||
+                !elf_plt_section(mut lens, span, ".dynamic", false, 4) { return .None }
+            dynamic = .Some(span)
+        } else {
+            // Linux protects only complete pages at the end of PT_GNU_RELRO.
+            if relro.is_some() || (span.last().offset() + 1) % 4096 != 0 { return .None }
+            relro = .Some(span)
+        }
+    }
+    let table = dynamic?
+    let protected = relro?
+    if !lens.fixups_in(table).is_empty() { return .None }
+    let tags: Map<u32, u64> = Map.new()
+    for i in 0..(table.last().since(table.start)? + 1) / 8 {
+        let at = table.start.plus(8 * i)?
+        if !lens.step() || lens.read(at, mut bytes[..8]) != 8 { return .None }
+        for j in 0u64..8 { if lens.has_byte_patch(at.plus(j)?) { return .None } }
+        let tag = arm_a32_word(bytes)
+        if tag == 0 { break }
+        // A single dependency, PLT relocations, symbol/version tables and
+        // binding flags. Other relocation streams or loader hooks need proof.
+        if tags.contains(tag) || !(tag is 1 | 2 | 3 | 4 | 5 | 6 | 10 | 11 | 20 | 21 | 23 | 24 | 30 |
+            0x6fff_fef5 | 0x6fff_fff0 | 0x6fff_fffb | 0x6fff_fffe | 0x6fff_ffff) { return .None }
+        tags.insert(tag, arm_a32_word(bytes[4..]).to_u64())
+    } else { return .None }
+    // DT_BIND_NOW, DF_BIND_NOW or DF_1_NOW. DT_PLTREL must select Elf32_Rel.
+    if !tags.contains(24) && (tags.lookup(30) ?? 0) & 8 == 0 && (tags.lookup(0x6fff_fffb) ?? 0) & 1 == 0 ||
+        tags.lookup(20) != .Some(17) || tags.lookup(11) != .Some(16) || (tags.lookup(30) ?? 0) & 4 != 0 { return .None }
+    let strings = tags.lookup(5)?
+    let length = a32_import_metadata(mut lens, strings, ".dynstr", 1)?
+    let library = tags.lookup(1)?
+    if length != tags.lookup(10)? || library + 10 > length ||
+        lens.read(gutted.model.Address.new(strings + library), mut bytes[..10]) != 10 ||
+        bytes[..10] != b"libc.so.6\0" { return .None }
+    let symbols = tags.lookup(6)?
+    let bytes_in_symbols = a32_import_metadata(mut lens, symbols, ".dynsym", 4)?
+    let entries = bytes_in_symbols / 16
+    if bytes_in_symbols % 16 != 0 || tags.lookup(0x6fff_ffff) != .Some(1) ||
+        a32_import_metadata(mut lens, tags.lookup(0x6fff_fff0)?, ".gnu.version", 2)? != entries * 2 ||
+        a32_import_metadata(mut lens, tags.lookup(0x6fff_fffe)?, ".gnu.version_r", 4)? < 32 { return .None }
+    let got = gutted.model.Address.new(tags.lookup(3)?)
+    let size = tags.lookup(2)?
+    let rows = tags.lookup(23)?
+    if size % 8 != 0 || a32_import_metadata(mut lens, rows, ".rel.plt", 4)? != size ||
+        lens.region_at(got)?.extent.start != got || lens.region_at(got)?.value.size != 12 + size / 2 || !protected.contains(got) ||
+        !protected.contains(got.plus(12 + size / 2 - 1)?) || lens.was_limited() { return .None }
+    // Exactly one ordered R_ARM_JUMP_SLOT per word ensures no second row
+    // can replace or partially overlap the checked binding at load time.
+    let indices: Vec<(u64, u64)> = []
+    for i in 0..size / 8 {
+        if !lens.step() || lens.read(gutted.model.Address.new(rows + 8 * i), mut bytes[..8]) != 8 ||
+            arm_a32_word(bytes).to_u64() != got.offset() + 12 + 4 * i || bytes[4] != 22 { return .None }
+        let index = (arm_a32_word(bytes[4..]) >> 8).to_u64()
+        if index == 0 || index >= entries ||
+            lens.read(gutted.model.Address.new(symbols + 16 * index), mut bytes[..16]) != 16 ||
+            arm_a32_word(bytes[4..]) != 0 || arm_a32_word(bytes[12..]) != 0x12 { return .None }
+        let name = arm_a32_word(bytes).to_u64()
+        if name == 0 || name >= length { return .None }
+        indices.push((index, strings + name))
+    }
+    .Some(.{ got, symbols: move indices })
+}
+
+/// Follow the A32 ADD/ADD/LDR stub to its one loaded GOT fixup. Check the
+/// symbol index and R_ARM_JUMP_SLOT in the corresponding ELF relocation too.
+priv fn a32_import_kind(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, table: A32ImportTable, target: u64,
+) -> Option<A32Import> {
+    let stub = gutted.model.Address.new(target)
+    let code = arm_elf_plt_bytes(mut lens, stub, 4)?
+    for i in [0u64, 4, 8] {
+        if arm_a32_context(mut lens, p, target + i, false).is_none() { return .None }
+    }
+    let address = target + 8 + (arm_a32_word(code) & 255).to_u64() * 0x10_0000 +
+        (arm_a32_word(code[4..]) & 255).to_u64() * 0x1000 + (arm_a32_word(code[8..]) & 0xfff).to_u64()
+    if !arm_a32_address(address) { return .None }
+    let slot = gutted.model.Address.new(address)
+    let external = elf_plt_slot(mut lens, slot, 4)?
+    if lens.region_at(slot)?.extent.start != table.got || lens.thunk_at(stub) != .Some(external) ||
+        lens.given_thunk_at(stub).is_some() && lens.loaded_thunk_at(stub) != .Some(external) ||
+        !lens.function_at(stub) || lens.import_at(stub).is_some() || lens.prototype_at(stub).is_some() ||
+        lens.thunk_at(external).is_some() || lens.returns_at(stub) == .Some(false) ||
+        lens.returns_at(external) == .Some(false) { return .None }
+    let offset = slot.since(table.got.plus(12)?)?
+    let (index, spelling) = table.symbols.get_cloned(offset / 4)?
+    if index != external.offset() { return .None }
+    let (name, authority) = lens.name_declaration_at(external)?
+    let origin = lens.import_at(external)?
+    let (known, strength) = lens.prototype_declaration_at(external)?
+    if authority != .Loaded || name.role != .Import || text_at(mut lens, spelling)? != name.text || origin.library != "libc.so.6" ||
+        origin.version != .Some("GLIBC_2.4") || origin.ordinal.is_some() ||
+        strength != .Loaded || !known.convention.is_empty() || lens.name_at(stub).is_some() ||
+        lens.was_limited() { return .None }
+    let integer = gutted.model.Type.Integer { signed: true, size: 4 }
+    let size = gutted.model.Type.Integer { signed: false, size: 4 }
+    let text = gutted.model.Type.Pointer(.Const(.Character(1)))
+    let params = known.parameters
+    match name.text {
+        "malloc" if !known.variadic && known.result == .Pointer(.Void) &&
+            params.len() == 1 && params[0].of == size => .Some(.Malloc),
+        "free" if !known.variadic && known.result == .Void &&
+            params.len() == 1 && params[0].of == .Pointer(.Void) => .Some(.Free),
+        "puts" if !known.variadic && known.result == integer &&
+            params.len() == 1 && params[0].of == text => .Some(.Puts),
+        "snprintf" if known.variadic && known.result == integer && params.len() == 3 &&
+            params[0].of == .Pointer(.Character(1)) && params[1].of == size && params[2].of == text => .Some(.Snprintf),
+        _ => .None,
+    }
+}
+
+/// Only word copies and tests, immutable PC-relative strings and one-word
+/// outgoing stores may occur between the frame setup and teardown. No other
+/// instruction can write SP/FP, expose a save or write through an alias.
+priv fn a32_import_word(word: u32, saved: u32) -> bool {
+    let dest = word >> 12 & 15
+    let source = word & 15
+    let written = dest <= 3 || dest == 12 || dest <= 10 && saved & (1u32 << dest) != 0
+    if word & 0xfff0_ffff == 0xe350_0000 { return (word >> 16 & 15) <= 10 } // CMP rn,#0
+    if word & 0xffff_0fff == 0xe58d_0000 { return dest <= 10 || dest == 12 } // STR rt,[sp]
+    if !written { return false }
+    if word & 0xffff_0ff0 == 0xe1a0_0000 { return source <= 10 || source == 12 } // MOV rd,rm
+    if word & 0xffff_0000 == 0xe3a0_0000 || word & 0xffff_0000 == 0xe3e0_0000 { return true } // MOV/MVN imm
+    word & 0xff7f_0003 == 0xe51f_0000 || word & 0xffff_0ff0 == 0xe08f_0000 && source == dest
+}
+
+/// A contiguous, forward-only body has one PUSH, one matching POP and a
+/// common aligned call SP. The saved area starts above every outgoing word.
+priv fn a32_import_frame(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, offsets: [StackAddress],
+) -> Option<(i64, i64)> {
+    let listing = l.listing
+    let entry = l.f.address
+    let count = listing.instructions.len()
+    if count < 4 || count > 128 || listing.code.ops.len() > 4096 ||
+        !listing.troubles.is_empty() || !listing.call_type_troubles.is_empty() ||
+        !listing.call_types.is_empty() || !listing.calls.is_empty() || !listing.jumps.is_empty() ||
+        !l.f.unmodeled.is_empty() || !private_link_slot(l.f, offsets, []) { return .None }
+    let body = gutted.model.Extent.new(gutted.model.Address.new(entry), count * 4)?
+    if !elf_plt_section(mut lens, body, ".text", true, 4) { return .None }
+    let last = entry + 4 * (count - 1)
+    let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, entry, last)?
+    if frame.split_restore.is_some() || frame.returns.len() != 1 { return .None }
+    let push = a32_literal_instruction(mut lens, entry)?
+    let setup = a32_literal_instruction(mut lens, entry + 4)?
+    let low = arm_a32_frame_mask(push.to_u64(), setup.to_u64())?
+    let saved = -4i64 * (low.popcount().to_i64() + 2)
+    let third = a32_literal_instruction(mut lens, entry + 8)?
+    let room = if third & 0xffff_ff03 == 0xe24d_d000 { (third & 255).to_i64() } else { 0i64 }
+    let base = saved - room
+    if base % 8 != 0 { return .None }
+    let restores = if low == 0 { 0xe1a0_d00bu32 } else { 0xe24b_d000 + 4 * low.popcount().to_u32() }
+    let calls = 0u64
+    for i in 0..count {
+        let at = entry + 4 * i
+        let item = listing.instructions[listing.by_address.lookup(at)?]
+        if !lens.step() || !item.decoded || item.length != 4 || item.address != at || item.tail.is_some() ||
+            item.first >= item.end || arm_a32_context(mut lens, p, at, i == 0).is_none() { return .None }
+        let word = a32_literal_instruction(mut lens, at)?
+        if at == last { continue }
+        if item.next != .Some(at + 4) { return .None }
+        if i < 2 || i == 2 && room != 0 || at + 4 == last && word == restores { continue }
+        if word >> 24 == 0xeb {
+            let target = arm_a32_bl_target(at, word)?
+            if !arm_a32_bl_matches(p, listing, item, word, target) ||
+                lens.call_type_at(call_type_key(entry, at)).is_some() ||
+                !l.f.calls.any({ site => site.instruction == at && site.target == .Some(target) }) { return .None }
+            calls += 1
+        } else if (word >> 24) is 0x0a | 0x1a {
+            if !arm_a32_leaf_forward_branch(mut lens, p, listing, item.end - 1) { return .None }
+        } else if !a32_import_word(word, frame.saved) { return .None }
+    }
+    if calls != l.f.calls.len() { return .None }
+    let sp = find_place(l.places, l.convention.registers.index, l.convention.stack_pointer.to_i64())
+    let exits = 0u64
+    for block in l.f.order() {
+        match l.f.blocks[block.index].end {
+            .Return { .. } => {
+                let restored = l.places.ends.lookup((block.index, sp))?
+                if offsets[restored.index] != .At(0) { return .None }
+                exits += 1
+            },
+            .Jump(_) | .Branch { .. } => {},
+            _ => return .None,
+        }
+    }
+    if exits != 1 || lens.was_limited() { return .None }
+    .Some((base, saved))
+}
+
+/// Walk a single-predecessor chain back to the successful arm of CMP p,#0.
+/// A join, a comparison of a different pointer or the null arm proves nothing.
+priv fn a32_allocation_checked(f: gutted.ir.Function, block: gutted.ir.BlockId, pointer: gutted.ir.ValueId) -> bool {
+    let at = block
+    for _ in 0..f.blocks.len() {
+        let before = f.blocks[at.index].before
+        if before.len() != 1 { return false }
+        let next = at
+        at = before[0]
+        let .Branch { condition, yes, no } = f.blocks[at.index].end else { continue }
+        let (flag, inverted) = arm_a32_guard_flag(f, condition) ?? return false
+        if yes == no || (yes == next) != inverted || f.op(flag) != .Eq || f.constant(f.arg(flag, 1)) != .Some(0) { continue }
+        let tested = f.settled(f.arg(flag, 0))
+        if f.op(tested) == .Sub && f.constant(f.arg(tested, 1)) == .Some(0) { tested = f.settled(f.arg(tested, 0)) }
+        if tested == pointer { return true }
+    }
+    false
+}
+
+/// Free can take a joined null/allocation on an error path. Retire every
+/// possible allocation, so a later use requires a distinct malloc result.
+priv fn a32_release_allocation(
+    f: gutted.ir.Function, pointer: gutted.ir.ValueId, mut buffers: Map<gutted.ir.ValueId, u64>,
+) -> bool {
+    let pending: Vec<gutted.ir.ValueId> = [pointer]
+    let seen: Set<gutted.ir.ValueId> = Set.new()
+    while pending.try_pop() is .Some(id) {
+        let value = f.settled(id)
+        if !seen.insert(value) { continue }
+        if f.width(value) != 4 || seen.len() > 64 { return false }
+        if f.op(value) == .Phi {
+            let args = f.args(value)
+            if args.is_empty() || args.len() > 64 { return false }
+            pending.append_copy(args)
+        } else if f.constant(value) != .Some(0) && buffers.remove(value).is_none() { return false }
+    }
+    true
+}
+
+priv struct A32ImportState {
+    buffers: Map<gutted.ir.ValueId, u64> = Map.new()
+    written: Set<gutted.ir.ValueId> = Set.new()
+    outgoing: Set<gutted.ir.ValueId> = Set.new()
+    literals: Set<gutted.ir.ValueId> = Set.new()
+}
+
+/// The entry text is a read-only source. Every other string must have been
+/// written to a still-live allocation earlier in this same basic block.
+priv fn a32_import_text(f: gutted.ir.Function, value: gutted.ir.ValueId, state: A32ImportState) -> bool {
+    let id = f.settled(value)
+    f.width(id) == 4 && (f.op(id) == .Input && f.inputs[f.values[id.index].number] == .Register(0x20) ||
+        state.buffers.contains(id) && state.written.contains(id))
+}
+
+/// A five-word call has one consecutive synthetic read immediately after
+/// the actual STR. The prologue and any earlier call cannot supply that word.
+priv fn a32_import_stack_argument(
+    f: gutted.ir.Function, abi: Convention, offsets: [StackAddress], block: gutted.ir.BlockId, at: u64, base: i64,
+    mut outgoing: Set<gutted.ir.ValueId>,
+) -> Option<gutted.ir.ValueId> {
+    if at < 2 { return .None }
+    let effects = f.blocks[block.index].effects
+    let call = effects[at]
+    let site = f.calls[f.values[call.index].number]
+    let load = effects[at - 1]
+    if f.arg(call, 4) != load || f.op(load) != .Load || f.width(load) != 4 || retains_memory_access(f, load) ||
+        f.addresses(f.values[load.index].effect_origin) != [site.instruction] ||
+        offsets[f.arg(load, 0).index] != .At(base) { return .None }
+    let budget = 4 * (f.values.len() + f.blocks.len())
+    let store = reaching_stack_store(f, offsets, block, at - 1, base, 4, mut budget)?
+    if store != effects[at - 2] || !outgoing.contains(store) ||
+        f.addresses(f.values[store.index].effect_origin) != [site.instruction - 4] { return .None }
+    let _ = outgoing.remove(store)
+    arm32_outgoing_store_value(f, abi, store)
+}
+
+/// Validate the physical layout again at the raw call. An unbound variadic
+/// prefix, a forced count or an arbitrary collection of word arguments is
+/// insufficient evidence for the extent of the callee's stack arguments.
+priv fn a32_import_layout(l: Lifter, kind: A32Import, call: gutted.ir.ValueId, bound: BoundSignature) -> bool {
+    let site = l.f.calls[l.f.values[call.index].number]
+    let args = l.f.args(call)
+    let format = kind == .Snprintf
+    let fixed = if format { 3u64 } else { 1 }
+    if site.double_arguments != 0 || site.call_type_target.is_some() || site.sysv_integer_tail_count.is_some() ||
+        bound.variadic != format || bound.integer_slots != fixed || bound.arguments.len() != fixed ||
+        bound.has_float_parameters || bound.floating_result || has_wide_parameters(bound) ||
+        bound.result_high.is_some() || bound.result_extension.is_some() || !bound.extensions.is_empty() ||
+        bound.result != l.convention.result || bound.width != (if kind == .Free { 0 } else { 4 }) ||
+        l.f.width(call) != bound.width || args.any({ id => l.f.width(id) != 4 }) { return false }
+    for i in 0..fixed {
+        if bound.arguments[i] != (.Register(l.convention.arguments[i]), 4) { return false }
+    }
+    if !format { return args.len() == 1 && !l.extra.contains(site.instruction) }
+    let layout = l.extra.get_view(site.instruction) ?? return false
+    if layout.double_arguments != 0 || !layout.win64_mirrors.is_empty() || !(args.len() is 4 | 5) ||
+        layout.arguments.len() != args.len() - 3 || layout.stack_reads != args.len() - 4 { return false }
+    layout.arguments[0] == (.Register(l.convention.arguments[3]), 4) &&
+        (args.len() == 4 || layout.arguments[1] == (.Stack(0), 4))
+}
+
+/// A positive size bounds every byte snprintf can write. A format with
+/// even one other conversion (in particular %n) has no effect summary here.
+priv fn a32_import_format(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, abi: Convention, offsets: [StackAddress],
+    block: gutted.ir.BlockId, at: u64, base: i64, mut state: A32ImportState,
+) -> Option<i64> {
+    let args = f.args(f.blocks[block.index].effects[at])
+    let destination = f.settled(args[0])
+    let available = state.buffers.lookup(destination)?
+    let left = MOST_ADDRESS_PARTS
+    let size = volatile_address(f, args[1], mut left)?
+    if size == 0 || size > available || !a32_allocation_checked(f, block, destination) { return .None }
+    let format = a32_text_address(mut lens, f, f.settled(args[2]), .None)?
+    let text = gutted.model.Extent.new(gutted.model.Address.new(format.address), format.text.len() + 1)?
+    if format.text != (if args.len() == 4 { "%s" } else { "%s%s" }) ||
+        !elf_plt_section(mut lens, text, ".rodata", false, 1) || !state.literals.contains(format.load) ||
+        f.settled(args[3]) == destination || !a32_import_text(f, args[3], state) { return .None }
+    if args.len() == 5 {
+        let source = a32_import_stack_argument(f, abi, offsets, block, at, base, mut state.outgoing)?
+        if source == destination || !a32_import_text(f, source, state) { return .None }
+    }
+    let _ = state.literals.remove(format.load)
+    let _ = state.written.insert(destination)
+    .Some(if args.len() == 5 { 4 } else { 0 })
+}
+
+/// All calls must agree on one private frame. Verify them in forward
+/// execution order so a missing allocation, free or write invalidates the
+/// entire proof, including any earlier tentative call boundaries.
+priv fn arm_a32_import_limits(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, offsets: [StackAddress],
+) -> Option<Map<u64, i64>> {
+    let (base, saved) = a32_import_frame(mut lens, p, l, offsets)?
+    let table = a32_import_table(mut lens, l.convention.arm32_vfp)?
+    let f = l.f
+    let kinds: Map<u64, A32Import> = Map.new()
+    let limits: Map<u64, i64> = Map.new()
+    let state = A32ImportState {}
+    let seen: Set<gutted.ir.BlockId> = Set.new()
+    for block in f.order() {
+        let body = f.blocks[block.index]
+        if !lens.step() || body.before.any({ prior => !seen.contains(prior) }) { return .None }
+        let _ = seen.insert(block)
+        state.written.clear()
+        for at in 0..body.effects.len() {
+            let id = body.effects[at]
+            let value = f.values[id.index]
+            if value.op == .Store {
+                if f.first_address(value.effect_origin)? != f.address { let _ = state.outgoing.insert(id) }
+                continue
+            }
+            if value.op == .Load {
+                if !(offsets[f.arg(id, 0).index] is .At(_)) { let _ = state.literals.insert(id) }
+                continue
+            }
+            if value.op != .Call || limits.contains(value.number) { return .None }
+            let site = f.calls[value.number]
+            let target = site.target?
+            let stack = l.call_stacks.lookup(value.number)?
+            let bound = l.callees.get_view(target)?
+            let kind = kinds.lookup(target) ?? {
+                let verified = a32_import_kind(mut lens, p, table, target)?
+                kinds.insert(target, verified)
+                verified
+            }
+            if offsets[stack.index] != .At(base) || f.addresses(value.origin) != [site.instruction] ||
+                !a32_import_layout(l, kind, id, bound) { return .None }
+            let first = f.settled(f.arg(id, 0))
+            let bytes = 0i64
+            match kind {
+                .Malloc => {
+                    let left = MOST_ADDRESS_PARTS
+                    let size = volatile_address(f, first, mut left)?
+                    if size == 0 { return .None }
+                    state.buffers.insert(id, size)
+                },
+                .Free => if !a32_release_allocation(f, first, mut state.buffers) { return .None },
+                .Puts => if !a32_import_text(f, first, state) { return .None },
+                .Snprintf => bytes = a32_import_format(mut lens, f, l.convention, offsets, block, at, base, mut state)?,
+            }
+            if base + bytes > saved { return .None }
+            limits.insert(value.number, base + bytes)
+        }
+    }
+    if !state.outgoing.is_empty() || !state.literals.is_empty() || limits.len() != f.calls.len() || lens.was_limited() { return .None }
+    .Some(move limits)
+}
