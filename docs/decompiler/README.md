@@ -426,6 +426,27 @@ For a [guarded relative switch](../analysis/README.md#follow-an-indirect-arm-bra
 
 In the same stripped sample, confirm A32 at `0x206ec` and run `gut retype 0x206ec "const char *http_reason(int status)"`. Then run `gut decompile 0x206ec`. The return for status 301 reads `"Moved Permanently"`. The [literal check](../../core/decompile/arm_a32_texts.blood) follows a PC-relative load and addition through the same condition that guards the return. Editing a byte of the constant or declaring the pool volatile withdraws that substitution. The IR still shows the original load and arithmetic.
 
+#### Read a stripped A32 data structure
+
+Open `samples/bin/linux-arm/data_types-O2` in a separate project. The [callback example](../analysis/README.md#follow-a-table-of-a32-callbacks) shows how to follow a table of function pointers. For the string table and linked lists, inspect the disassembly and confirm A32 at each entry before running these commands.
+
+```sh
+gut arm-mode 0x207c4 a32
+gut retype 0x207c4 "const char *organ_name(unsigned organ)"
+gut decompile 0x207c4
+gut arm-mode 0x20620 a32
+gut decompile 0x20620
+gut arm-mode 0x20664 a32
+gut decompile 0x20664
+gut arm-mode 0x207fc a32
+gut retype 0x207fc "void release(void *head)"
+gut decompile 0x207fc
+```
+
+In `organ_name`, the index is the input minus one. The four table entries read `heart`, `liver`, `spleen` and `kidney`. Both 3 and an input outside 1 through 4 return `spleen`. The table lies immediately after the three callback pointers. The bounds check tells Gutted which words belong to this lookup.
+
+The other three functions follow a pointer at byte offset 48. `find` tests the ID at offset 4. `average_temperature` adds the double at offset 40 and returns zero for an empty list. In `release`, look for the read of the next pointer **before** the call to `free`. The null input returns before the function saves its link register. The loop restores that link after the last call.
+
 ### ARM32 in Thumb mode
 
 On little-endian ARM, a Thumb function can start at any halfword boundary. Gutted uses the function symbol or an explicit mode fact to select Thumb. It checks both halves of a wide instruction and stops at a conflicting mode, data region or split instruction. ELF mapping symbols such as `$t`, `$a` and `$d` must describe the bytes actually mapped at the address. For symbols with extended section indices, Gutted checks the index table linked to their symbol table.

@@ -215,6 +215,28 @@ In `copy_twice`, the first `snprintf` call passes one string in `r3`. The second
 
 In the Linux A32 `data_types-O2` project, run `gut graph flow 0x206d8`. The [dispatch at 0x20704](../../core/analysis/arm_callback_targets.blood) jumps to three separate functions for addition, subtraction and multiplication. On AArch64, `gut graph flow 0x10109bc` shows the corresponding jumps from `0x10109e0`. During the earlier search for entry points, the [AArch64 callback check](../../core/analysis/arm64_callback_dispatch.blood) lets discovery try `0x10109e4` as a new function. It requires an unsigned bound, a read-only table of 2 to 16 distinct targets and a matching load and branch register. Editing a pointer withdraws that evidence. Undo restores it.
 
+### Follow a table of A32 callbacks
+
+Open the stripped `data_types-O2` in a fresh directory. Inspect the instruction bytes at the dispatcher and its three separate destinations before confirming the modes.
+
+```sh
+gut open samples/bin/linux-arm/data_types-O2
+gut disassemble 0x206d8 --bytes
+gut disassemble 0x20be8 --bytes
+gut disassemble 0x20bf8 --bytes
+gut disassemble 0x20c08 --bytes
+gut arm-mode 0x206d8 a32
+gut arm-mode 0x20be8 a32
+gut arm-mode 0x20bf8 a32
+gut arm-mode 0x20c08 a32
+gut retype 0x206d8 "int apply(unsigned index, int a, int b)"
+gut decompile 0x206d8
+```
+
+The comparison at `0x206e0` keeps selectors above 2 away from the table. Those inputs return zero. The [lifted IR](../../core/requests/arm_a32_callback_tail_tests.blood) reads the selected pointer at `0x206f4`. The two register moves pass `a` and `b` in that order. The branch at `0x20704` transfers control to the selected function after restoring the original link. Compare the three cases in the recovered C with [the operations array](../../samples/src/data_types.c).
+
+Run `gut arm-mode 0x20bf8 auto` and decompile the dispatcher again. The flow graph can still identify the destinations, but the decompiler needs a confirmed mode for every callback. Run `gut undo` to restore the mode. An incompatible declaration, a changed table word or an edited leaf also invalidates the [proof](../../core/decompile/arm_a32_callback_targets.blood).
+
 ### Follow a Windows x86 switch
 
 Open `samples/bin/windows-x86/control_flow-O2.exe` and inspect the helper and its inlined copy in `main`.
