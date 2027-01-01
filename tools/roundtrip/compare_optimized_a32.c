@@ -2,6 +2,26 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct calls {
+    unsigned count;
+    const char *lines[5];
+};
+static struct calls output;
+
+static int record_line(const char *text) {
+    if (!text || output.count == 5) {
+        fputs("Unexpected puts argument or extra output\n", stderr);
+        exit(1);
+    }
+    output.lines[output.count++] = text;
+    return 0;
+}
+
+#define puts record_line
 #define main original_control_flow
 #include "../../samples/src/control_flow.c"
 #undef main
@@ -9,6 +29,20 @@
 #include "../../samples/src/data_types.c"
 #undef main
 #include <recovered.h>
+#undef puts
+
+static int compare_countdown(int from) {
+    output.count = 0;
+    countdown(from);
+    const struct calls expected = output;
+    output.count = 0;
+    recovered_countdown(from);
+    if (expected.count != output.count) return 0;
+    for (unsigned i = 0; i < expected.count; ++i) {
+        if (strcmp(expected.lines[i], output.lines[i]) != 0) return 0;
+    }
+    return 1;
+}
 
 static uint32_t next_word(uint32_t *state) {
     *state = *state * 1664525u + 1013904223u;
@@ -39,7 +73,33 @@ int main(void) {
         int month = i < 4096 ? (int)(i & 15) - 1 : a;
         CHECK(classify, a);
         CHECK(days_in_month, month, b);
+        static const int statuses[] = {200, 301, 404, 418, 500, -1, 0, INT_MAX};
+        int status = i < 4096 ? statuses[i & 7] : a;
+        const char *reason = recovered_http_reason(status);
+        if (!reason || strcmp(reason, http_reason(status)) != 0) {
+            fprintf(stderr, "http_reason failed for %d\n", status);
+            return 1;
+        }
+        if (!compare_countdown(month)) {
+            fprintf(stderr, "countdown failed for %d\n", month);
+            return 1;
+        }
+        total += 2;
+        // The reference function makes two recursive calls for each n >= 2.
+        if (i <= 24) CHECK(fibonacci, i);
         CHECK(digits, (unsigned)a);
+        // Include the sample's early zero, a pair beyond it, empty ranges
+        // and a changing suffix with matches and nonmatches.
+        const int values[] = {9, 4, 2, 7, 0, 5, a, b, c};
+        int copy[sizeof values / sizeof values[0]];
+        memcpy(copy, values, sizeof values);
+        int length = (int)(i % 11) - 1;
+        int sum = i % 3 == 0 ? month : (i % 3 == 1 ? a : b + c);
+        CHECK(first_pair_with_sum, length > 0 ? copy : NULL, length, sum);
+        if (memcmp(values, copy, sizeof values) != 0) {
+            fprintf(stderr, "first_pair_with_sum changed the input at vector %u\n", i);
+            return 1;
+        }
         CHECK(in_box, a, b, c);
         CHECK(matrix_sum, a);
         CHECK(swap_bytes, (uint32_t)a);
