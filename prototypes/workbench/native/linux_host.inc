@@ -1,4 +1,4 @@
-// Compiled with Blood 0.0.25's shell_linux.c so the host keeps ownership of both connections.
+// Compiled with Blood's shell_linux.c so the host keeps ownership of both connections.
 static void frame_x11_send(LinuxShell *s, xcb_atom_t type, uint32_t a, uint32_t b,
                            uint32_t c, uint32_t d, uint32_t e) {
     xcb_client_message_event_t msg = {

@@ -8,7 +8,7 @@ The full list is in [features.tsv](features.tsv).
 
 The [stdio server](../../prototypes/mcp) lets a trusted client investigate one to eight binaries selected at launch. The client runs the agent loop. The server keeps an analysis session for each file and exposes read-only queries through `Session.ask`. It has no tools for opening paths, editing projects, running scripts or executing the input.
 
-From the repository root with Blood 0.0.28 and Clang on `PATH`, build the server and run the [stdio tests](../../prototypes/mcp/mcp_tests.blood).
+From the repository root with [Blood 0.0.30 and Clang](../../README.md#try-it) on `PATH`, build the server and run the [stdio tests](../../prototypes/mcp/mcp_tests.blood).
 
 ```sh
 blood run prototypes/mcp/build.blood -- test

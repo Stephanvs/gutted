@@ -6,7 +6,7 @@ An external agent can investigate a binary from file identification to a cited i
 
 ## Build and connect
 
-Use [Blood 0.0.28 and Clang](../../README.md#try-it). Run from the repository root with both tools on `PATH`.
+Use [Blood 0.0.30 and Clang](../../README.md#try-it). Run from the repository root with both tools on `PATH`.
 
 ```sh
 blood run prototypes/mcp/build.blood

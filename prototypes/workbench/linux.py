@@ -1,4 +1,4 @@
-"""Build the prototype with client decorations on Blood 0.0.25's Linux host.
+"""Build the prototype with client decorations on Blood's pinned Linux host.
 
 This SDK version keeps the Linux window handles private. Compile the pinned
 sources with the frame adapter in an isolated workspace, leaving the package
@@ -25,7 +25,7 @@ def adapt(source):
         text = (source / name).read_text()
         for before, after in changes:
             if text.count(before) != 1:
-                raise RuntimeError(f"Unexpected {name} in the Linux UI host. Check the Blood 0.0.25 pin.")
+                raise RuntimeError(f"Unexpected {name} in the Linux UI host. Check the Blood toolchain pin.")
             text = text.replace(before, after)
         (source / name).write_text(text)
 
@@ -51,7 +51,7 @@ static void frame_x11_state(LinuxShell *);
         frame_press(s, s->ptr_x, s->ptr_y, ser, 0, 0)) return;
     if (wayland_button_code(button, &btn)) {"""))
     edit("x11_linux.c",
-         ("if (ui_shell_core_is_visible(&s->core)) xcb_map_window", "frame_x11_decorate(s);\n    if (ui_shell_core_is_visible(&s->core)) xcb_map_window"),
+         ("x11_set_identity(s);", "x11_set_identity(s);\n    frame_x11_decorate(s);"),
          ("if (x11_button_code(bp->detail, &btn)) {", """if (type == XCB_BUTTON_PRESS && bp->detail == 1 &&
                     frame_press(s, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s), 0, bp->root_x, bp->root_y)) {
                     // The window manager owns this press.
@@ -89,7 +89,7 @@ def workspace(folder):
         text = manifest.read_text().replace(", source: .Blood", "")
         manifest.write_text(text.replace(', allow_callbacks: ["blood_ui_live_relayout_cb"]', ""))
     (folder / "workspace.blood").write_text(
-        'Workspace { members: ' + json.dumps(members) + ', toolchain: "0.0.25" }\n'
+        'Workspace { members: ' + json.dumps(members) + ', toolchain: "0.0.30" }\n'
     )
     adapt(folder / "pkg/ui/linux")
 

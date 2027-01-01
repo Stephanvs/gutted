@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <stdint.h>
 
-// Blood 0.0.25's unified frame retains WM_NCHITTEST, resize, snap and system commands.
+// Blood's unified frame retains WM_NCHITTEST, resize, snap and system commands.
 extern void *ui_win_hwnd_for_host(uint64_t);
 extern uint32_t blood_win_set_titlebar(void *, float, uint32_t, const float *, uint32_t);
 

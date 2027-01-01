@@ -9,7 +9,7 @@ The goal is to do everything that Ghidra and IDA Pro do. That means loading any 
 
 ## Try it
 
-You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.28, which needs Clang 16 or newer.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/tree/v0.0.30#get-started) and Clang 16 or newer. AArch64 builds outside Windows require Clang 18+ or Apple Clang 17+.
 
 ```sh
 git clone https://github.com/Stephanvs/gutted

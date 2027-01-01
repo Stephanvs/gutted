@@ -29,7 +29,7 @@ blood run gutted.tools.samples.main -- --check
 
 The Ubuntu workflow job in [CI](.github/workflows/ci.yml) runs Blood Scanner. It reports the full checkout, fails on high or critical findings, and requires a score of at least **80/100** for the source snapshot. Blood Scanner caps the full-checkout score at 69 when native code and compiled files are both present. The source snapshot excludes only files the scanner identifies as compiled binaries under `samples/bin/` and the debug-info, ELF, and Mach-O test fixture directories.
 
-To reproduce both scans from a clean checkout, install [Blood Scanner v0.12.2](https://github.com/hashgraph-online/blood-scanner/tree/v0.12.2#install), Blood 0.0.28, and Clang 16 or newer on Linux, WSL, or macOS. Run these commands in Bash:
+To reproduce both scans from a clean checkout, install [Blood Scanner v0.12.2](https://github.com/hashgraph-online/blood-scanner/tree/v0.12.2#install), Blood 0.0.30 and [the required Clang version](README.md#try-it) on Linux, WSL, or macOS. Run these commands in Bash:
 
 ```bash
 scan_dir=$(mktemp -d)

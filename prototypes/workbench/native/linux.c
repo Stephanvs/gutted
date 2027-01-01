@@ -1,6 +1,6 @@
 #include <stdint.h>
 
-// Blood's Linux host is private in 0.0.25. Only desktop builds need the adapter.
+// Blood's Linux host is private. Only desktop builds need the adapter.
 extern uint32_t gutted_linux_frame(uint64_t, float, float, float) __attribute__((weak));
 extern uint32_t gutted_linux_status(uint64_t) __attribute__((weak));
 extern void gutted_linux_perform(uint64_t, uint32_t) __attribute__((weak));
