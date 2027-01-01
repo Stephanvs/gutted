@@ -62,7 +62,7 @@ static void frame_x11_state(LinuxShell *);
 
 
 def workspace(folder):
-    subprocess.run(["blood", "--frozen", "pkg", "fetch"], cwd=ROOT, check=True)
+    subprocess.run(["blood", "pkg", "fetch"], cwd=ROOT, check=True)
     members = ["core", "core/*", "host", "prototypes/workbench"]
     for path in ["core", "host", "prototypes/workbench"]:
         shutil.copytree(ROOT / path, folder / path, ignore=shutil.ignore_patterns("*_tests.blood", "__pycache__", "fonts"))
