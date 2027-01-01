@@ -4,11 +4,14 @@ namespace gutted.decompile
 /// routine with the 24 displacement bits of each BL cleared. The only
 /// external edges are those calls. The unsigned path skips __divmoddi4.
 /// No caller bytes, file offsets or load addresses enter the signatures.
+priv const A32_UIDIV: (str, u64, str) =
+    ("__aeabi_uidiv", 136, "4c8e60633a5a1f59513b428ac82fa3492378ff09c1a584837109cdaea1e92a58")
+
 priv const A32_LDIVMOD: [(str, u64, str); 4] = [
     ("__aeabi_ldivmod", 36, "010822d1b413705d1a5b8995353e03361311fa0593be5002be9d61fbd51f1054"),
     ("__divmoddi4", 132, "0ec2c6aa34afbc8f10af81d7edb53e20767195460196b37871e8ffd5098f2f69"),
     ("__udivmoddi4", 984, "38c685619c3ad5b3cc3818e0e6adacb961025fd15a7e95e6700f56bfc02a8f4e"),
-    ("__aeabi_uidiv", 136, "4c8e60633a5a1f59513b428ac82fa3492378ff09c1a584837109cdaea1e92a58"),
+    A32_UIDIV,
 ]
 
 priv const A32_UIDIVMOD: [(str, u64, str); 2] = [
@@ -17,7 +20,7 @@ priv const A32_UIDIVMOD: [(str, u64, str); 2] = [
 ]
 
 @derive(Copy, Eq)
-priv enum A32DivisionKind { SignedLong, UnsignedLong, UnsignedWord }
+priv enum A32DivisionKind { SignedLong, UnsignedLong, UnsignedWord { remainder: bool } }
 
 @derive(Copy)
 priv struct A32Division {
@@ -39,9 +42,11 @@ priv fn a32_division_runtime(
     mut lens: gutted.model.Lens, p: gutted.processors.Processor, target: u64, caller: gutted.model.Extent,
 ) -> Option<A32Division> {
     let first = a32_literal_instruction(mut lens, target)?
-    if first == 0xe52d_e004 {
-        if !a32_division_chain(mut lens, p, target, caller, A32_UIDIVMOD, false) { return .None }
-        return .Some(A32Division { target, kind: .UnsignedWord })
+    if first == 0xe52d_e004 || first == 0xe92d_4c10 {
+        let remainder = first == 0xe52d_e004
+        let routines: [(str, u64, str)] = if remainder { A32_UIDIVMOD } else { [A32_UIDIV] }
+        if !a32_division_chain(mut lens, p, target, caller, routines, false) { return .None }
+        return .Some(A32Division { target, kind: .UnsignedWord { remainder } })
     }
     if first != 0xe92d_4010 || target > 0x1_0000_0000 - 36 { return .None }
     let worker = arm_a32_bl_target(target + 16, a32_literal_instruction(mut lens, target + 16)?)?
@@ -139,9 +144,15 @@ priv fn a32_division_caller(
         span.last().offset() > 0xffff_ffff || lens.thunk_at(start).is_some() || lens.import_at(start).is_some() ||
         lens.returns_at(start) == .Some(false) { return .None }
     let runtime = a32_division_runtime(mut lens, p, target, span)?
-    if runtime.kind != .UnsignedWord && f.blocks.len() != 2 { return .None }
+    let word_division = runtime.kind is .UnsignedWord { .. }
+    if !word_division && f.blocks.len() != 2 { return .None }
     let last = f.address + 4 * (count - 1)
-    let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, f.address, last)?
+    // Clang can put CMP r1,#0 and BXEQ LR before the frame save.
+    let early = word_division && f.blocks.len() == 4 && f.calls.len() == 1 &&
+        a32_literal_instruction(mut lens, f.address)? == 0xe351_0000 &&
+        a32_literal_instruction(mut lens, f.address + 4)? == 0x012f_ff1e
+    let save = if early { f.address + 8 } else { f.address }
+    let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, save, last, if early { .Some(f.address + 4) } else { .None })?
     if frame.returns.len() != 1 { return .None }
     let restore = frame.split_restore ?? last
     for i in 0..count {
@@ -151,7 +162,7 @@ priv fn a32_division_caller(
         let word = a32_literal_instruction(mut lens, pc)?
         if !a32_division_flow(mut lens, span, pc, word) { return .None }
         // BNE can enter the division while its zero arm branches to the restore.
-        if pc != last && ins.next != .Some(pc + 4) && (runtime.kind != .UnsignedWord ||
+        if pc != last && ins.next != .Some(pc + 4) && (!word_division ||
             ins.first >= ins.end || word >> 24 != 0xea || arm_a32_branch_target(pc, word) != .Some(restore) ||
             !arm_a32_leaf_forward_branch(mut lens, p, listing, ins.first)) { return .None }
     }
@@ -167,10 +178,41 @@ priv fn a32_division_caller(
     let (trial, link, order, exits) = lift_registers_until(interrupted, mut lens, p, original.convention, f.address,
         listing.clone(), Map.new(), .Some(entry.clone()), mut issues, Map.new(), false, .None, .None, false, .Some(runtime))?
     if !issues.is_empty() || !trial.listing.troubles.is_empty() || !trial.f.calls.is_empty() ||
-        trial.a32_division_sites.len() != f.calls.len() || exits.len() != 1 || exits[0].instruction != last ||
-        runtime.kind == .UnsignedWord && !trial.a32_division_sites.all({ site => a32_word_division_defined(trial.f, site) }) ||
-        !a32_division_frame(mut lens, trial, entry, exits[0], restore) || lens.was_limited() { return .None }
+        trial.a32_division_sites.len() != f.calls.len() ||
+        word_division && !trial.a32_division_sites.all({ site => a32_word_division_defined(trial.f, site) }) ||
+        lens.was_limited() { return .None }
+    let exit = a32_division_framed_exit(mut trial, exits, last, early)?
+    if !a32_division_frame(mut lens, trial, entry, exit, restore) || lens.was_limited() { return .None }
+    // A caller can use a volatile register after the BL only if the
+    // helper actually returns that word. Ignore dead copies before POP.
+    let (live, _) = trial.f.live_values(order)
+    if live.any({ id => trial.f.op(id) == .Unknown && trial.f.values[id.index].number == gutted.ir.UNKNOWN_CALL_CLOBBER }) {
+        return .None
+    }
     .Some((move trial, link, move order, move exits))
+}
+
+/// On a zero divisor the conditional exchange must return through the
+/// entry LR with SP untouched. Only the other arm can enter the frame.
+priv fn a32_division_framed_exit(mut l: Lifter, exits: [IndirectExit], last: u64, early: bool) -> Option<IndirectExit> {
+    if !early { return if exits.len() == 1 && exits[0].instruction == last { .Some(exits[0]) } else { .None } }
+    if exits.len() != 2 || l.f.blocks.len() != 4 || l.a32_division_sites.len() != 1 { return .None }
+    let (skip, framed) = if exits[0].instruction == last { (exits[1], exits[0]) } else { (exits[0], exits[1]) }
+    let .Jump(guard) = l.f.blocks[0].end else { return .None }
+    let .Branch { yes, no, .. } = l.f.blocks[guard.index].end else { return .None }
+    if skip.instruction != l.f.address + 4 || framed.instruction != last ||
+        yes != framed.block || no != skip.block || l.a32_division_sites[0].block != yes ||
+        l.f.blocks[guard.index].before != [gutted.ir.ENTRY] || l.f.blocks[yes.index].before != [guard] ||
+        l.f.blocks[no.index].before != [guard] || !l.f.blocks[guard.index].effects.is_empty() ||
+        !l.f.blocks[no.index].effects.is_empty() { return .None }
+    let lr = l.f.values[skip.target.index]
+    let link = l.convention.link_register?
+    if lr.op != .Input || lr.width != 4 || l.f.inputs[lr.number] != .Register(link) { return .None }
+    let stack = read_place(mut l.places, mut l.f, no, l.convention.registers.index,
+        l.convention.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE)
+    let sp = l.f.values[stack.index]
+    if sp.op != .Input || sp.width != 4 || l.f.inputs[sp.number] != .StackPointer { return .None }
+    .Some(framed)
 }
 
 /// A single incoming edge must test the actual divisor. At a loop

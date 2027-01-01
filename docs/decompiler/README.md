@@ -464,7 +464,11 @@ The `%` operator links to the call at `0x20798`. The first comparison at `0x2078
 
 The same check works for a single call guarded by `if (b != 0)`. The branch can enter the division or skip it. The [A32 caller tests](../../core/decompile/arm_a32_division_tests.blood) follow the quotient in `r0` and the remainder in `r1`. Comparing the wrong argument, replacing `b` after the comparison or entering through an unchecked path keeps the call visible.
 
-To inspect the helper itself, declare the wrapper and its worker. Run the same command again to see the explicit call and how the loop uses the upper word of its result.
+Clang can also compile `if (b == 0) return a;` as `CMP r1, #0` followed by `BXEQ LR`. This path returns before the function saves any registers. Gutted checks that the zero case uses the incoming return address and that the division path restores its saved copy.
+
+For a direct call to `__aeabi_uidiv` (also named `__udivsi3`), only `r0` holds a result. Gutted can show `a / b` once it verifies the runtime and rules out a zero divisor. If the result still depends on `r1` after the call, Gutted keeps the call visible. The [direct-call test](../../core/requests/arm_a32_division_tests.blood) also checks that the `/` links to the call and that a later helper declaration takes precedence.
+
+To inspect the two-result helper used by `gcd`, declare the wrapper and its worker. Decompile `gcd` again to see the explicit call and how the loop uses the upper word of its result.
 
 ```sh
 gut arm-mode 0x20d60 a32

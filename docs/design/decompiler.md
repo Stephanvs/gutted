@@ -224,6 +224,10 @@ The 32-bit unsigned helper `__aeabi_uidivmod` returns the quotient in `r0` and t
 
 With just one incoming edge, the branch must test the same SSA value that reaches the helper in `r1`. For `BEQ` the nonzero case falls through to the call. For `BNE` the nonzero case can jump to the call while the zero case branches directly to the verified restore. A supplied jump that contradicts the decoded branch or enters the caller after the check invalidates the proof. The [machine tests](../../core/decompile/arm_a32_division_tests.blood) exercise both layouts and check the returned word at every IR stage.
 
+A direct call to `__aeabi_uidiv` or its alias `__udivsi3` uses the same verified 136-byte routine as the last step of 64-bit division. It defines only the quotient in `r0`. The lifter invalidates the other volatile registers and checks the live SSA values before accepting the replacement. For example, copying `r1` to a register immediately restored by `POP` is harmless. Returning that copy or using it in a sum keeps the call explicit.
+
+Clang 23 can put `CMP r1, #0` and `BXEQ LR` before the frame save. In this case the two paths must leave the guard directly. The early return uses the original link and stack pointer and has no memory effects. The other path saves the link, calls the division helper and returns through a matching `POP` to `PC` or a separate `BX LR`. The [frame check](../../core/decompile/arm32_leaf.blood) verifies the conditional exchange separately from the restore.
+
 [Normalization](../../core/ir/copy.blood) preserves the instructions that performed each division separately from the other instructions that contributed to its value. This keeps the two divisions in `split_seconds` linked to their own calls after the lifter rejoins register pairs. When a multiply and subtraction become a [low-word remainder](../../core/ir/divide.blood), the operator links to the subtraction. The expression retains all contributing instructions for [comment placement](../../core/request_comment_tests.blood). In x64 `gcd` a comment on the folded store stays beside `a % b`, while the `%` token links to the division.
 
 ## 6. Types

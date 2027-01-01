@@ -5,7 +5,7 @@ priv fn a32_division_word(mut bytes: [u8], offset: u64, word: u32) {
 }
 
 @derive(Copy, Eq)
-priv enum A32DivisionFixture { Runtime, RemainderBySeven, GuardedQuotient, GuardedRemainder }
+priv enum A32DivisionFixture { Runtime, RemainderBySeven, GuardedQuotient, GuardedRemainder, DirectQuotient }
 
 priv fn a32_division_machine(
     p: gutted.processors.Processor, code: [u8], start: u64, kind: A32DivisionKind, fixture: A32DivisionFixture = .Runtime,
@@ -34,13 +34,15 @@ priv fn a32_division_machine(
     let vectors: Vec<(i64, i64)> = [(std.i64.MIN, 3600i64), (std.i64.MIN, -60), (std.i64.MAX, 60),
         (-4_294_967_297, 7), (-61, 60), (0, 60), (59, 60), (60, 60), (61, -60),
         (std.i64.MAX, 4_294_967_297), (std.i64.MIN, std.i64.MIN), (std.i64.MAX, std.i64.MIN)]
-    if kind == .UnsignedWord { vectors.append_cloned([(0, 0), (42, 0), (48, 18), (0xffff_ffff, 1), (0x8000_0000, 3), (0xffff_ffff, 0x8000_0000)]) }
+    if kind is .UnsignedWord { .. } {
+        vectors.append_cloned([(0, 0), (42, 0), (48, 18), (0xffff_ffff, 1), (0x8000_0000, 3), (0xffff_ffff, 0x8000_0000)])
+    }
     for (x, y) in vectors {
         e.state.set(lr, 0x90000)?
         // Even non-flag-setting instructions can read the preserved flags.
         for flag in flags { e.state.set(flag, x.to_u64() & 1)? }
         e.state.set(regs[0], x.to_u64())?
-        if kind == .UnsignedWord {
+        if kind is .UnsignedWord { .. } {
             e.state.set(regs[1], y.to_u64())?
         } else {
             e.state.set(regs[1], x.to_u64() >> 32)?
@@ -51,13 +53,15 @@ priv fn a32_division_machine(
         assert e.run(p, 4096) == .Finished
         assert e.state.get(sp) == .Some(0x80000) && e.state.get(marker) == .Some(0x5a5a_a5a5)
         for i in 4u64..12 { assert e.state.get(regs[i]) == .Some(0x4000 + i) }
-        if kind == .UnsignedWord {
+        if kind is .UnsignedWord { remainder } {
             let a = x.to_u64() & 0xffff_ffff
             let b = y.to_u64() & 0xffff_ffff
             if fixture != .Runtime {
                 // The caller bypasses the worker for b == 0, leaving both inputs intact.
                 assert e.state.get(regs[0]) == .Some(if b == 0 { a } else if fixture == .GuardedRemainder { a % b } else { a / b })
-                assert e.state.get(regs[1]) == .Some(if b == 0 { 0 } else { a % b })
+                // This copy of __aeabi_uidiv leaves the divisor in r1.
+                // Its ABI promises only r0, even when b differs from a % b.
+                assert e.state.get(regs[1]) == .Some(if !remainder || b == 0 { b } else { a % b })
                 continue
             }
             // This worker defines a zero result and leaves the dividend
@@ -89,7 +93,7 @@ test "A32 word division runtime reports both words even when the divisor is zero
     provide { std.sys.Host } { provide { FixtureFolder("library") } {
         let p = gutted.library.open_processor("ARM:LE:32:v8")?
         let sample = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
-        a32_division_machine(p, sample[0xd44..0xdfc], 0x20d44, .UnsignedWord)?
+        a32_division_machine(p, sample[0xd44..0xdfc], 0x20d44, .UnsignedWord { remainder: true })?
     } }
 }
 
@@ -238,17 +242,28 @@ test "A32 signed division follows the exact POP through a separate BX LR" {
     } }
 }
 
-/// Both layouts return a if b is zero. BEQ skips the division, whereas
-/// BNE enters it and the zero case jumps directly to the shared POP.
-priv fn a32_guarded_word_program(sample: [u8], taken: bool, remainder: bool) -> gutted.model.Program {
+@derive(Copy, Eq)
+priv enum A32WordGuard { SkipCall, EnterCall, EarlyReturn }
+
+/// All layouts return a if b is zero. BEQ and BNE share the final POP.
+/// The Clang 23 layout returns via BXEQ LR before the PUSH instead.
+priv fn a32_guarded_word_program(runtime: [u8], guard: A32WordGuard, remainder: bool) -> gutted.model.Program {
     let code = Vec.filled(0x200, 0u8)
-    let words = [
-        0xe92d_4010u32, 0xe351_0000, if taken { 0x1a00_0000 } else { 0x0a00_0002 },
-        if taken { 0xea00_0001 } else { 0xe1a0_4000 },
-        0xeb00_003a, if remainder { 0xe1a0_0001 } else { 0xe1a0_4001 }, 0xe8bd_8010,
-    ]
+    let words: Vec<u32> = if guard == .EarlyReturn {
+        let caller: Vec<u32> = [0xe351_0000, 0x012f_ff1e, 0xe92d_4800, 0xeb00_003b]
+        if remainder { caller.push(0xe1a0_0001) }
+        caller.append_copy([0xe8bd_4800, 0xe12f_ff1e])
+        move caller
+    } else {
+        let taken = guard == .EnterCall
+        [
+            0xe92d_4010u32, 0xe351_0000, if taken { 0x1a00_0000 } else { 0x0a00_0002 },
+            if taken { 0xea00_0001 } else { 0xe1a0_4000 },
+            0xeb00_003a, if remainder { 0xe1a0_0001 } else { 0xe1a0_4001 }, 0xe8bd_8010,
+        ]
+    }
     for i in 0..words.len() { a32_division_word(mut code, 4 * i, words[i]) }
-    for i in 0u64..0xb8 { code[0x100 + i] = sample[0xd44 + i] }
+    for i in 0..runtime.len() { code[0x100 + i] = runtime[i] }
     let program = gutted.model.Program.new(move code, [("file", .Loaded), ("person", .Stated)])
     let entry = at(0x4000)
     let word = gutted.model.Type.Integer { size: 4, signed: false }
@@ -267,17 +282,24 @@ test "A32 word division follows a single nonzero edge to either result register"
         let p = gutted.library.open_processor("ARM:LE:32:v8")?
         let d = a32_pair_decompiler(p)?
         let sample = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
-        for (taken, remainder) in [(false, false), (false, true), (true, false), (true, true)] {
-            let program = a32_guarded_word_program(sample, taken, remainder)
-            a32_division_machine(p, program.file, 0x4000, .UnsignedWord, if remainder { .GuardedRemainder } else { .GuardedQuotient })?
+        let data = std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?
+        let fixtures = [A32DivisionFixture.GuardedQuotient, .GuardedRemainder, .DirectQuotient]
+        for guard in [A32WordGuard.SkipCall, .EnterCall, .EarlyReturn] { for fixture in fixtures {
+            let paired = fixture != .DirectQuotient
+            let remainder = fixture == .GuardedRemainder
+            let runtime = if paired { sample[0xd44..0xdfc] } else { data[0x10a4..0x112c] }
+            let program = a32_guarded_word_program(runtime, guard, remainder)
+            let bl = if guard == .EarlyReturn { 0x400cu64 } else { 0x4010 }
+            a32_division_machine(p, program.file, 0x4000, .UnsignedWord { remainder: paired }, fixture)?
             let issues: Vec<Trouble> = []
             let stages = 0u64
             let result = d.analyze(mut gutted.model.Lens.new(program), 0x4000, mut issues, { stage, f =>
                 stages += 1
                 assert f.faults().is_empty() && f.calls.is_empty()
+                if !paired { assert !f.values.any({ v => v.op is .Rem | .SignedRem }) }
                 let op = if remainder { gutted.ir.Op.Rem } else { gutted.ir.Op.Div }
                 let values = [v for v in f.values if v.op == op]
-                assert values.len() == 1 && f.first_address(values[0].source_origin()) == .Some(0x4010)
+                assert values.len() == 1 && f.first_address(values[0].source_origin()) == .Some(bl)
                 if stage == "lift" {
                     assert values[0].number > 0
                     let home = f.blocks[values[0].number - 1]
@@ -297,8 +319,8 @@ test "A32 word division follows a single nonzero edge to either result register"
             let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x4000)
             let token = if remainder { "%" } else { "/" }
             assert source.troubles.is_empty() && source.text.text.contains("a $token b")
-            assert source.text.spans.any({ span => span.at == .Some(at(0x4010)) && source.text.text[span.from..span.to] == token })
-        }
+            assert source.text.spans.any({ span => span.at == .Some(at(bl)) && source.text.text[span.from..span.to] == token })
+        } }
     } }
 }
 
@@ -309,12 +331,75 @@ priv fn check_a32_guarded_refusal(d: Decompiler, program: gutted.model.Program) 
     assert !f.values.any({ v => v.op is .Div | .Rem })
 }
 
+test "A32 word division keeps a direct call with a live clobber or unproved worker" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_pair_decompiler(p)?
+        let sample = std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?
+        let program = a32_guarded_word_program(sample[0x10a4..0x112c], .SkipCall, false)
+        // Return r1 or r2 through the join, consume r1 in the sum,
+        // let the zero path reach BL, or change one worker instruction.
+        for (offset, word) in [(20u64, 0xe1a0_0001u32), (20, 0xe1a0_0002), (20, 0xe080_0001),
+            (8, 0x0a00_0000), (0x170, 0xe1a0_cfa3)] {
+            let original = std.bytes.load_u32_le(program.file, offset)
+            assert word != original
+            a32_division_word(mut program.file, offset, word)
+            check_a32_guarded_refusal(d, program)?
+            a32_division_word(mut program.file, offset, original)
+        }
+        says(mut program, "person", 0, [.Name { at: at(0x4100), name: .{ role: .Function, text: "__aeabi_uidivmod" } }])
+        check_a32_guarded_refusal(d, program)?
+        for name in ["__aeabi_uidiv", "__udivsi3"] {
+            says(mut program, "person", 0, [.Name { at: at(0x4100), name: .{ role: .Function, text: name.clone() } }])
+            let issues: Vec<Trouble> = []
+            let f = d.lifted(mut gutted.model.Lens.new(program), 0x4000, mut issues) ?? fail NotFound {}
+            assert issues.is_empty() && f.calls.is_empty() && f.values.any({ v => v.op == .Div })
+            assert !f.values.any({ v => v.op == .Rem })
+        }
+    } }
+}
+
+test "A32 word division checks both links and the divisor after an early return" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_pair_decompiler(p)?
+        let sample = std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?
+        let program = a32_guarded_word_program(sample[0x10a4..0x112c], .EarlyReturn, false)
+        // Change the test, link, stack, condition, saved link or restore.
+        for (offset, word) in [(0u64, 0xe350_0000u32), (0, 0xe1a0_e000), (0, 0xe24d_d008),
+            (4, 0x112f_ff1e), (8, 0xe92d_0810), (16, 0xe8bd_4010)] {
+            let original = std.bytes.load_u32_le(program.file, offset)
+            a32_division_word(mut program.file, offset, word)
+            check_a32_guarded_refusal(d, program)?
+            a32_division_word(mut program.file, offset, original)
+        }
+        says(mut program, "person", 0, [.Link { link: .{ from: at(0x5000), to: at(0x4008) }, kind: .Jump }])
+        check_a32_guarded_refusal(d, program)?
+        says(mut program, "person", 0, [])
+        // Insert MOV r1,r0 between the push and call. The branch tested
+        // the original r1, so it no longer protects this divisor.
+        for (offset, word) in [(12u64, 0xe1a0_1000u32), (16, 0xeb00_003a), (20, 0xe8bd_4800), (24, 0xe12f_ff1e)] {
+            a32_division_word(mut program.file, offset, word)
+        }
+        check_a32_guarded_refusal(d, program)?
+        // A dead copy of the input is safe, as is a matching POP to PC.
+        a32_division_word(mut program.file, 12, 0xe1a0_b000)
+        a32_division_word(mut program.file, 20, 0xe8bd_8800)
+        a32_division_machine(p, program.file, 0x4000, .UnsignedWord { remainder: false }, .DirectQuotient)?
+        let issues: Vec<Trouble> = []
+        let f = d.lifted(mut gutted.model.Lens.new(program), 0x4000, mut issues) ?? fail NotFound {}
+        assert issues.is_empty() && f.calls.is_empty() && f.values.any({ v => v.op == .Div })
+        let returns = [f.first_address(block.end_origin) for block in f.blocks if block.end is .Return { .. }]
+        assert returns.len() == 2 && returns.contains(.Some(0x4004)) && returns.contains(.Some(0x4014))
+    } }
+}
+
 test "A32 word division keeps calls for a bypassed guard or a different divisor" {
     provide { std.sys.Host } { provide { FixtureFolder("library") } {
         let p = gutted.library.open_processor("ARM:LE:32:v8")?
         let d = a32_pair_decompiler(p)?
         let sample = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
-        let program = a32_guarded_word_program(sample, false, false)
+        let program = a32_guarded_word_program(sample[0xd44..0xdfc], .SkipCall, false)
         // Compare a or compare b with one, enter on zero, take a second
         // path to the BL, or replace b with a after the comparison.
         for (offset, word) in [(4u64, 0xe350_0000u32), (4, 0xe351_0001), (8, 0x1a00_0002),
@@ -331,7 +416,8 @@ test "A32 word division checks supplied edges against the caller guard" {
     provide { std.sys.Host } { provide { FixtureFolder("library") } {
         let p = gutted.library.open_processor("ARM:LE:32:v8")?
         let d = a32_pair_decompiler(p)?
-        let program = a32_guarded_word_program(std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?, false, true)
+        let sample = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
+        let program = a32_guarded_word_program(sample[0xd44..0xdfc], .SkipCall, true)
         // An external entry, a jump into the middle of the BL, and an
         // altered guard destination each invalidate the proof.
         for (from, to, kind) in [(0x5000u64, 0x4010u64, gutted.model.LinkKind.Jump),
