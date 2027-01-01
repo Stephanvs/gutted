@@ -10,7 +10,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 125 | 341 |
 | [x86-64 instructions](#x86-64-instructions) | 47 | 128 |
-| [Linux x86-64](#linux-x86-64) | 39 | 118 |
+| [Linux x86-64](#linux-x86-64) | 39 | 119 |
 | [Windows x64](#windows-x64) | 14 | 60 |
 | [Intel macOS](#intel-macos) | 9 | 10 |
 | [ARM64 instructions](#arm64-instructions) | 27 | 95 |
@@ -1620,6 +1620,15 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Binds floating inputs independently of the result pointer](../../core/decompile/sysv_record_input_tests.blood#L71) | The first double occupies XMM0 while the first visible integer uses RSI |
 | [parameter-recovery](features.tsv#L150) | [Locates a ninth double on the entry stack](../../core/decompile/sysv_record_input_tests.blood#L102) | Every read must match the declared offset and width |
 | [return-recovery](features.tsv#L151) | [Recovers float fields after private scalar spills](../../core/decompile/sysv_record_input_tests.blood#L126) | Reordered single precision fields retain their original types |
+| [return-recovery](features.tsv#L151) | [Orders RAX and XMM0 by the declared field offsets](../../core/decompile/sysv_record_xmm_tests.blood#L23) | Either bank can supply the low eight bytes and an unchanged lane links to RET |
+| [parameter-recovery](features.tsv#L150) | [Allocates scalar arguments independently of a mixed struct](../../core/decompile/sysv_record_xmm_tests.blood#L53) | The next integer and floating arguments use the next registers in their own banks |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects an unexplained mixed register result](../../core/decompile/sysv_record_xmm_tests.blood#L73) | Covers mismatched halves, missing inputs, exhausted registers and invalid floating-point metadata |
+| [return-recovery](features.tsv#L151) | [Reorders two doubles in XMM0 and XMM1](../../core/decompile/sysv_record_xmm_tests.blood#L110) | Checks negative zero and a NaN payload in the instruction emulator |
+| [return-recovery](features.tsv#L151) | [Keeps double results in XMM registers through an empty frame](../../core/decompile/sysv_record_xmm_tests.blood#L149) | Checks the frame limit, saved register and links to RET |
+| [return-recovery](features.tsv#L151) | [Recovers float pairs from one XMM lane](../../core/decompile/sysv_record_xmm_tests.blood#L175) | An uninitialized upper lane cannot supply a field |
+| [return-recovery](features.tsv#L151) | [Classifies a float and integer in one register as INTEGER](../../core/decompile/sysv_record_xmm_tests.blood#L202) | Checks preservation of both declared types including signedness |
+| [return-recovery](features.tsv#L151) | [Recovers two singles from a private XMM spill](../../core/decompile/sysv_record_xmm_tests.blood#L236) | Checks both source links, a misaligned edit and undo |
+| [return-recovery](features.tsv#L151) | [Verifies a floating-point struct returned by a callee](../../core/decompile/sysv_record_xmm_tests.blood#L263) | A change that selects an unbound lane invalidates the wrapper |
 | [return-recovery](features.tsv#L151) | [Forwards a buffer pointer in a saved register](../../core/decompile/sysv_record_forward_tests.blood#L111) | Covers both move encodings and a volatile push for call alignment |
 | [return-recovery](features.tsv#L151) | **Refused** [Rejects a damaged save or an overwritten return register](../../core/decompile/sysv_record_forward_tests.blood#L131) | Checks full pointer width, the matched restore and both halves of a register result |
 | [return-recovery](features.tsv#L151) | [Forwards a verified caller buffer through a wrapper](../../core/decompile/sysv_record_forward_tests.blood#L158) | Supports the call result and a reload of the original hidden pointer |
