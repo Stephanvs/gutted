@@ -1,0 +1,155 @@
+namespace gutted.decompile
+
+/// One path returns through the untouched LR before the frame exists.
+/// The other must reload that same link after any number of calls to free.
+priv fn arm_a32_cleanup_limit(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, register: u64,
+    exits: [IndirectExit], direct: Set<gutted.ir.ValueId>, reload: gutted.ir.ValueId,
+) -> Option<i64> {
+    let listing = l.listing
+    let f = l.f
+    if listing.discovering || listing.thumb_mode || !listing.arm_blx_calls.is_empty() ||
+        !listing.troubles.is_empty() || !listing.call_type_troubles.is_empty() || !listing.call_types.is_empty() ||
+        !listing.calls.is_empty() || !listing.jumps.is_empty() || !f.unmodeled.is_empty() ||
+        listing.instructions.len() != 11 || listing.code.ops.len() > 256 || f.values.len() > 512 ||
+        f.blocks.len() != 6 || f.calls.len() != 1 || l.call_stacks.len() != 1 ||
+        f.address > 0xffff_ffff - 44 || !private_spill_frame(f) { return .None }
+    let (early, late) = if exits[0].target == reload { (exits[1], exits[0]) } else { (exits[0], exits[1]) }
+    if early.instruction != f.address + 4 || late.instruction != f.address + 40 ||
+        !direct.contains(early.target) || late.target != reload || !lens.begin_best_effort(50_000, 20_000) { return .None }
+    let checked = a32_cleanup_loop(mut lens, p, l, early, late)
+    if !lens.end_best_effort() { return .None }
+    let base = checked?
+
+    // Keep the call boundary provisional until the ordinary reaching-store
+    // proof finds the incoming LR across every iteration.
+    let proof = f.clone()
+    proof.calls[0].preserved_frame_from = .Some(base)
+    let saved = reloaded_links(proof, register, [early.target, reload], [reload], false, 4, Set.new(), [], true)
+    if saved.contains(reload) { .Some(base) } else { .None }
+}
+
+/// The argument phi starts with r0 and advances only through a word read
+/// from the current node before free. Under free's contract these nodes
+/// are allocations, and no address in the private frame escapes to them.
+priv fn a32_cleanup_loop(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, early: IndirectExit, late: IndirectExit,
+) -> Option<i64> {
+    let f = l.f
+    let entry = gutted.model.Address.new(f.address)
+    let site = f.calls[0]
+    let target = site.target?
+    let bound = l.callees.get_view(target)?
+    if site.instruction != f.address + 20 || site.is_jump || site.overridden || site.forced_parameter.is_some() ||
+        bound.arm32_direct_prototype.is_some() || lens.call_type_at(call_type_key(f.address, site.instruction)).is_some() ||
+        lens.thunk_at(entry).is_some() || lens.import_at(entry).is_some() || lens.returns_at(entry) == .Some(false) { return .None }
+    if lens.prototype_declaration_at(entry) is .Some((known, strength)) &&
+        (!authoritative_declaration(strength) || known.variadic || !known.convention.is_empty() || known.result != .Void ||
+            known.parameters.len() != 1 || known.parameters[0].of != .Pointer(.Void)) { return .None }
+
+    let .Jump(guard) = f.blocks[0].end else { return .None }
+    let .Branch { condition: enter, yes: setup, no: skip } = f.blocks[guard.index].end else { return .None }
+    let .Jump(body) = f.blocks[setup.index].end else { return .None }
+    let step = f.blocks[body.index]
+    let .Branch { condition: again, yes, no } = step.end else { return .None }
+    if skip != early.block || yes != body || no != late.block || step.before != [setup, body] ||
+        !(f.blocks[skip.index].end is .Return { .. }) || !(f.blocks[no.index].end is .Return { .. }) ||
+        !f.blocks[0].effects.is_empty() || !f.blocks[guard.index].effects.is_empty() ||
+        !f.blocks[skip.index].effects.is_empty() || step.effects.len() != 2 { return .None }
+    let next = step.effects[0]
+    let call = step.effects[1]
+    if f.op(next) != .Load || f.width(next) != 4 || retains_memory_access(f, next) ||
+        f.addresses(f.values[next.index].effect_origin) != [f.address + 16] ||
+        f.op(call) != .Call || f.values[call.index].number != 0 || f.addresses(f.values[call.index].origin) != [site.instruction] ||
+        !a32_import_layout(l, .Free, call, bound) { return .None }
+    let node = f.arg(call, 0)
+    if f.op(node) != .Phi || !step.phis.contains(node) || f.args(node).len() != 2 || f.arg(node, 1) != next { return .None }
+    let head = f.arg(node, 0)
+    if f.op(head) != .Input || f.inputs[f.values[head.index].number] != .Register(l.convention.arguments[0]) { return .None }
+    for (condition, pointer) in [(enter, head), (again, next)] {
+        let (zero, inverted) = arm_a32_guard_flag(f, condition)?
+        if !inverted || !a32_tests_pointer(f, zero, pointer) { return .None }
+    }
+
+    let (base, field) = a32_cleanup_code(mut lens, p, l.listing, entry, target)?
+    let address = f.arg(next, 0)
+    if !(field == 0 && address == node) && stack_adjustment(f, address) != .Some((node, field)) { return .None }
+    if !a32_cleanup_stack(l, guard, setup, skip, late, base) { return .None }
+    let table = a32_import_table(mut lens, l.convention.arm32_vfp)?
+    if a32_import_kind(mut lens, p, table, target)? != .Free || lens.was_limited() { return .None }
+    .Some(base)
+}
+
+/// SP is untouched on the early path. The other path saves and restores
+/// each frame word exactly once, with the link at entry SP minus four.
+priv fn a32_cleanup_stack(
+    l: Lifter, guard: gutted.ir.BlockId, setup: gutted.ir.BlockId, skip: gutted.ir.BlockId, late: IndirectExit, base: i64,
+) -> bool {
+    let f = l.f
+    let offsets = lift_stack_addresses(f, 4, true)
+    let sp = find_place(l.places, l.convention.registers.index, l.convention.stack_pointer.to_i64())
+    let stack = l.call_stacks.lookup(0) ?? return false
+    let restored = l.places.ends.lookup((late.block.index, sp)) ?? return false
+    if offsets[stack.index] != .At(base) || offsets[restored.index] != .At(0) ||
+        l.places.ends.contains((guard.index, sp)) || l.places.ends.contains((skip.index, sp)) ||
+        offsets[f.arg(late.target, 0).index] != .At(-4) { return false }
+    for (block, op, at) in [(setup, gutted.ir.Op.Store, f.address + 8), (late.block, .Load, f.address + 36)] {
+        let effects = f.blocks[block.index].effects
+        let slots: Set<i64> = Set.new()
+        if effects.len().to_i64() * 4 != -base { return false }
+        for id in effects {
+            if f.op(id) != op || memory_access_width(f, id) != .Some(4) || retains_memory_access(f, id) ||
+                f.addresses(f.values[id.index].effect_origin) != [at] { return false }
+            let .At(slot) = offsets[f.arg(id, 0).index] else { return false }
+            if slot < base || slot > -4 || slot % 4 != 0 || !slots.insert(slot) { return false }
+        }
+    }
+    true
+}
+
+/// Check the complete, contiguous guard, frame, loop and epilogue. The
+/// saved registers, next-field offset and BL destination come from the code.
+priv fn a32_cleanup_code(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, listing: Listing, entry: gutted.model.Address, target: u64,
+) -> Option<(i64, i64)> {
+    let start = entry.offset()
+    if !elf_plt_section(mut lens, gutted.model.Extent.new(entry, 44)?, ".text", true, 4) { return .None }
+    let words: [u32; 11] = [0; 11]
+    for i in 0u64..11 {
+        let at = start + 4 * i
+        let item = listing.instructions[listing.by_address.lookup(at)?]
+        if !lens.step() || !item.decoded || item.address != at || item.length != 4 || item.tail.is_some() ||
+            item.first >= item.end || i < 10 && item.next != .Some(at + 4) ||
+            arm_a32_context(mut lens, p, at, i == 0).is_none() { return .None }
+        words[i] = a32_literal_instruction(mut lens, at)?
+    }
+    let guard = listing.instructions[listing.by_address.lookup(start + 4)?]
+    let bl = listing.instructions[listing.by_address.lookup(start + 20)?]
+    let exit = listing.instructions[listing.by_address.lookup(start + 40)?]
+    let low = arm_a32_frame_mask(words[2].to_u64(), words[3].to_u64())?
+    let kept = words[4] >> 12 & 15
+    let base = -4i64 * (low.popcount().to_i64() + 2)
+    if words[0] != 0xe350_0000 || words[1] != 0x012f_ff1e || guard.end < guard.first + 6 ||
+        arm_a32_leaf_early_link_end(mut lens, p, listing, guard.end - 5) != .Some(guard.end) ||
+        base % 8 != 0 || low.to_u32() & (1u32 << kept) == 0 || words[4] & 0xffff_0003 != 0xe590_0000 ||
+        arm_a32_bl_target(bl.address, words[5]) != .Some(target) || !arm_a32_bl_matches(p, listing, bl, words[5], target) ||
+        words[6] != (0xe1a0_0000 | kept) || words[7] != (0xe350_0000 | kept << 16) ||
+        words[8] >> 24 != 0x1a || arm_a32_branch_target(start + 32, words[8]) != .Some(start + 16) ||
+        words[10] != 0xe12f_ff1e { return .None }
+    let exchange = arm_exchange(p, listing.code, exit.end - 1)?
+    if arm_a32_leaf_split_restore(mut lens, p, listing, start + 8, exit, exchange, low.to_u32() | 0x4800) != .Some(start + 36) {
+        return .None
+    }
+
+    // No other edge can enter after the guard, skip the save or bypass POP.
+    let back = gutted.model.Link { from: entry.plus(32)?, to: entry.plus(16)? }
+    let call = gutted.model.Link { from: entry.plus(20)?, to: gutted.model.Address.new(target) }
+    for i in 0u64..44 {
+        let byte = entry.plus(i)?
+        if !lens.step() || lens.given_cover_at(byte).is_some() || lens.given_thunk_at(byte).is_some() ||
+            i != 0 && lens.given_function_at(byte) { return .None }
+        if i != 0 && lens.links_to(byte).any({ edge => edge.1 == .Call || edge.1 == .Jump && edge.0 != back }) { return .None }
+        if lens.links_from(byte).any({ edge => edge.1 == .Call && edge.0 != call || edge.1 == .Jump && edge.0 != back }) { return .None }
+    }
+    .Some((base, (words[4] & 0xfff).to_i64()))
+}
