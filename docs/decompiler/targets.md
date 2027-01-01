@@ -10,7 +10,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 125 | 341 |
 | [x86-64 instructions](#x86-64-instructions) | 47 | 128 |
-| [Linux x86-64](#linux-x86-64) | 39 | 116 |
+| [Linux x86-64](#linux-x86-64) | 39 | 118 |
 | [Windows x64](#windows-x64) | 14 | 60 |
 | [Intel macOS](#intel-macos) | 9 | 10 |
 | [ARM64 instructions](#arm64-instructions) | 27 | 95 |
@@ -1620,8 +1620,17 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Binds floating inputs independently of the result pointer](../../core/decompile/sysv_record_input_tests.blood#L71) | The first double occupies XMM0 while the first visible integer uses RSI |
 | [parameter-recovery](features.tsv#L150) | [Locates a ninth double on the entry stack](../../core/decompile/sysv_record_input_tests.blood#L102) | Every read must match the declared offset and width |
 | [return-recovery](features.tsv#L151) | [Recovers float fields after private scalar spills](../../core/decompile/sysv_record_input_tests.blood#L126) | Reordered single precision fields retain their original types |
-| [return-recovery](features.tsv#L151) | [Forwards a verified caller buffer through a wrapper](../../core/decompile/sysv_record_forward_tests.blood#L106) | Supports the call result and a reload of the original hidden pointer |
-| [return-recovery](features.tsv#L151) | **Refused** [Rejects a wrapper with a changed buffer or argument](../../core/decompile/sysv_record_forward_tests.blood#L128) | Rechecks the leaf when an edit alters one of its stores |
+| [return-recovery](features.tsv#L151) | [Forwards a buffer pointer in a saved register](../../core/decompile/sysv_record_forward_tests.blood#L111) | Covers both move encodings and a volatile push for call alignment |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects a damaged save or an overwritten return register](../../core/decompile/sysv_record_forward_tests.blood#L131) | Checks full pointer width, the matched restore and both halves of a register result |
+| [return-recovery](features.tsv#L151) | [Forwards a verified caller buffer through a wrapper](../../core/decompile/sysv_record_forward_tests.blood#L158) | Supports the call result and a reload of the original hidden pointer |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects a wrapper with a changed buffer or argument](../../core/decompile/sysv_record_forward_tests.blood#L180) | Rechecks the leaf when an edit alters one of its stores |
+| [return-recovery](features.tsv#L151) | [Links two by-value fields to one vector store](../../core/decompile/sysv_record_stack_tests.blood#L29) | Verifies overlapping wide and narrow loads of the same stack argument |
+| [return-recovery](features.tsv#L151) | [Copies complete shuffled members of a struct](../../core/decompile/sysv_record_stack_tests.blood#L56) | Checks field order against the emulator and rejects mixed halves |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects unaligned or out-of-bounds vector accesses](../../core/decompile/sysv_record_stack_tests.blood#L92) | A load must stay within one argument and a store cannot assume extra alignment |
+| [parameter-recovery](features.tsv#L150) | [Separates two incoming structs addressed through a frame pointer](../../core/decompile/sysv_record_stack_tests.blood#L119) | Checks the addresses of individual members before stack promotion |
+| [parameter-recovery](features.tsv#L150) | [Places a large record between two stack scalars](../../core/decompile/sysv_record_stack_tests.blood#L149) | Keeps the correct entry offset of the scalar following the struct |
+| [return-recovery](features.tsv#L151) | [Swaps two adjacent 32-bit fields of a stack record](../../core/decompile/sysv_record_stack_tests.blood#L175) | Preserves signedness and single precision through vector moves |
+| [return-recovery](features.tsv#L151) | [Rechecks field links when a shuffle changes](../../core/decompile/sysv_record_stack_tests.blood#L205) | An edit that mixes two fields prevents recovery and undo restores the original links |
 | [return-recovery](features.tsv#L151) | [Forwards both halves of a record through calls and tail jumps](../../core/decompile/sysv_record_forward_tests.blood#L28) | Matching declarations, aligned calls and a verified two-register result |
 | [return-recovery](features.tsv#L151) | **Refused** [Rejects wrong record arguments, results and destinations](../../core/decompile/sysv_record_forward_tests.blood#L50) | Checks spill bounds, destination facts and both halves of the forwarded value |
 | [return-recovery](features.tsv#L151) | [Follows a bitfield update through private word spills](../../core/decompile/sysv_record_source_tests.blood#L203) | Preserves the priority bits and the upper half of the original word |
