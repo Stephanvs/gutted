@@ -51,7 +51,16 @@ async function load(bytes) {
     return read;
 }
 
-async function save() {
+function save() {
+    // Capture the UTF-8 input to the real Blob. Waiting for its backing
+    // store can outlast Chromium's virtual-time budget during --dump-dom.
+    const NativeBlob = window.Blob, content = new WeakMap();
+    window.Blob = class extends NativeBlob {
+        constructor(parts, options) {
+            super(parts, options);
+            if (parts.length === 1 && typeof parts[0] === 'string') content.set(this, encoder.encode(parts[0]));
+        }
+    };
     const oldCreate = URL.createObjectURL, oldRevoke = URL.revokeObjectURL;
     const oldClick = HTMLAnchorElement.prototype.click;
     const url = 'blob:null/message-log-probe';
@@ -64,13 +73,15 @@ async function save() {
     };
     try { click('#message-log-save'); }
     finally {
+        window.Blob = NativeBlob;
         URL.createObjectURL = oldCreate;
         URL.revokeObjectURL = oldRevoke;
         HTMLAnchorElement.prototype.click = oldClick;
     }
-    check(download === 'gutted-message-log.txt' && blob?.type.startsWith('text/plain'),
-        'Save downloads a local plain text file');
-    return new Uint8Array(await blob.arrayBuffer());
+    const bytes = content.get(blob);
+    check(download === 'gutted-message-log.txt' && blob?.type.startsWith('text/plain') &&
+        bytes && bytes.length === blob.size, 'Save downloads a local plain text file with the expected UTF-8 size');
+    return bytes;
 }
 
 runCommand('Filter results');
@@ -149,7 +160,7 @@ check(rows().length === 2 && contains('info',markup) && contains('warning',oldWa
     'load plain Unicode text safely and restore the level and timestamp of a saved entry');
 
 timestamps.click();
-const bytes = await save();
+const bytes = save();
 const saved = new TextDecoder('utf-8',{fatal:true}).decode(bytes);
 check(saved.includes('[INFO] ' + markup) && saved.includes('[' + date + '] [WARNING] ' + oldWarning),
     'save UTF-8 with timestamps and levels even when timestamps are hidden');
@@ -183,7 +194,7 @@ click('#message-log-clear');
 check(rows().length === 0 && output.scrollTop === 0, 'clear also resets the overflowing log');
 const wide = '測'.repeat(1024);
 for (let i=0; i<100; i++) reportMessageLog.add('info',i + ' ' + wide);
-const boundedBytes = await save();
+const boundedBytes = save();
 const lines = new TextDecoder('utf-8',{fatal:true}).decode(boundedBytes).trimEnd().split('\n');
 check(lines.length === rows().length && lines.length < 100 && lines.at(-1).endsWith('99 ' + wide) &&
     boundedBytes.length <= 256 * 1024 && boundedBytes.length + encoder.encode(lines[0] + '\n').length > 256 * 1024,
