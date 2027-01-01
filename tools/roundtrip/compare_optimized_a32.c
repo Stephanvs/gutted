@@ -8,19 +8,53 @@
 
 struct calls {
     unsigned count;
-    const char *lines[5];
+    char lines[5][64];
 };
 static struct calls output;
 
 static int record_line(const char *text) {
-    if (!text || output.count == 5) {
+    size_t length = 0;
+    if (text) while (length < sizeof output.lines[0] && text[length]) ++length;
+    if (!text || output.count == 5 || length == sizeof output.lines[0]) {
         fputs("Unexpected puts argument or extra output\n", stderr);
         exit(1);
     }
-    output.lines[output.count++] = text;
+    memcpy(output.lines[output.count++], text, length + 1);
     return 0;
 }
 
+// Exercise the common cleanup path with both allocations, and with each
+// one failing. Keep the output even after the program releases the buffer.
+struct copy_heap {
+    char slots[2][64];
+    unsigned fail, requests, releases, order[2];
+    bool live[2];
+};
+static struct copy_heap heap;
+
+static void *copy_alloc(size_t bytes) {
+    if (bytes != sizeof heap.slots[0] || heap.requests == 2) {
+        fputs("Unexpected allocation in copy_twice\n", stderr);
+        exit(1);
+    }
+    unsigned i = heap.requests++;
+    if (heap.requests == heap.fail) return NULL;
+    heap.live[i] = true;
+    return heap.slots[i];
+}
+
+static void copy_release(void *block) {
+    unsigned id = !block ? 0 : block == heap.slots[0] ? 1 : block == heap.slots[1] ? 2 : 3;
+    if (id > 2 || heap.releases == 2 || (id && !heap.live[id - 1])) {
+        fputs("Unexpected free in copy_twice\n", stderr);
+        exit(1);
+    }
+    if (id) heap.live[id - 1] = false;
+    heap.order[heap.releases++] = id;
+}
+
+#define malloc copy_alloc
+#define free copy_release
 #define puts record_line
 #define main original_control_flow
 #include "../../samples/src/control_flow.c"
@@ -30,6 +64,28 @@ static int record_line(const char *text) {
 #undef main
 #include <recovered.h>
 #undef puts
+#undef free
+#undef malloc
+
+static int compare_copy(unsigned i) {
+    char text[128];
+    size_t length = i % sizeof text;
+    for (size_t j = 0; j < length; ++j) text[j] = (char)(' ' + (i + 17 * j) % 95);
+    text[length] = 0;
+    // Lengths 31/32 and 63/64 cross the second and first buffer limits.
+    unsigned failure = (i / sizeof text) % 3;
+    heap = (struct copy_heap){ .fail = failure };
+    output.count = 0;
+    int status = copy_twice(text);
+    const struct copy_heap expected = heap;
+    const struct calls lines = output;
+    heap = (struct copy_heap){ .fail = failure };
+    output.count = 0;
+    int actual = recovered_copy_twice(text);
+    return actual == status && heap.requests == expected.requests && !heap.live[0] && !heap.live[1] &&
+           heap.releases == expected.releases && memcmp(heap.order, expected.order, sizeof heap.order) == 0 &&
+           output.count == lines.count && (!output.count || strcmp(output.lines[0], lines.lines[0]) == 0);
+}
 
 static int compare_countdown(int from) {
     output.count = 0;
@@ -85,6 +141,24 @@ int main(void) {
             return 1;
         }
         total += 2;
+        if (!compare_copy(i)) {
+            fprintf(stderr, "copy_twice failed at vector %u\n", i);
+            return 1;
+        }
+        ++total;
+        // Verify both layers of the division runtime before the caller.
+        // The helper returns zero and stores the dividend for a zero divisor.
+        unsigned dividend = (unsigned)a, divisor = (unsigned)b;
+        unsigned quotient = divisor ? dividend / divisor : 0;
+        unsigned remainder = divisor ? dividend % divisor : dividend;
+        unsigned out = ~remainder;
+        if (recovered_divide(dividend, divisor, &out) != quotient || out != remainder ||
+            recovered_divmod(dividend, divisor) != ((uint64_t)remainder << 32 | quotient)) {
+            fprintf(stderr, "A32 division helper failed for %u and %u\n", dividend, divisor);
+            return 1;
+        }
+        total += 2;
+        CHECK(gcd, dividend, divisor);
         // The reference function makes two recursive calls for each n >= 2.
         if (i <= 24) CHECK(fibonacci, i);
         CHECK(digits, (unsigned)a);
