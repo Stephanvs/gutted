@@ -1,0 +1,254 @@
+namespace gutted.decompile
+
+priv fn a32_division_word(mut bytes: [u8], offset: u64, word: u32) {
+    for i in 0u64..4 { bytes[offset + i] = (word >> (8 * i).to_u32()).to_u8() }
+}
+
+priv fn a32_division_machine(
+    p: gutted.processors.Processor, code: [u8], start: u64, kind: A32DivisionKind, remainder_by_seven: bool = false,
+)
+    fails { NotFound, gutted.emulate.MemoryFull } {
+    let e = gutted.emulate.Emulator.new(p, .{})
+    e.state.write(.{ space: p.code_space(), offset: start, size: code.len().to_u32() }, code)?
+    let sp = p.register_named("sp") ?? fail NotFound {}
+    let lr = p.register_named("lr") ?? fail NotFound {}
+    let marker = gutted.pcode.Varnode { space: p.code_space(), offset: 0x80000, size: 4 }
+    e.state.set(marker, 0x5a5a_a5a5)?
+    e.state.set(sp, 0x80000)?
+    e.finish_at(0x90000)
+    let variables = p.context_variables()
+    let mode = variables.find_index({ variable => variable.name == "TMode" }) ?? fail NotFound {}
+    let context = p.default_context(start)
+    context.set(variables[mode], 0)
+    let flags: Vec<gutted.pcode.Varnode> = []
+    for name in ["NG", "ZR", "CY", "OV"] { flags.push(p.register_named(name) ?? fail NotFound {}) }
+    let regs: Vec<gutted.pcode.Varnode> = []
+    for i in 0u64..12 {
+        let reg = p.register_named("r$i") ?? fail NotFound {}
+        regs.push(reg)
+        if i >= 4 { e.state.set(reg, 0x4000 + i)? }
+    }
+    let vectors: Vec<(i64, i64)> = [(std.i64.MIN, 3600i64), (std.i64.MIN, -60), (std.i64.MAX, 60),
+        (-4_294_967_297, 7), (-61, 60), (0, 60), (59, 60), (60, 60), (61, -60),
+        (std.i64.MAX, 4_294_967_297), (std.i64.MIN, std.i64.MIN), (std.i64.MAX, std.i64.MIN)]
+    if kind == .UnsignedWord { vectors.append_cloned([(0xffff_ffff, 1), (0x8000_0000, 3), (0xffff_ffff, 0x8000_0000)]) }
+    for (x, y) in vectors {
+        e.state.set(lr, 0x90000)?
+        // Even non-flag-setting instructions can read the preserved flags.
+        for flag in flags { e.state.set(flag, x.to_u64() & 1)? }
+        e.state.set(regs[0], x.to_u64())?
+        if kind == .UnsignedWord {
+            e.state.set(regs[1], y.to_u64())?
+        } else {
+            e.state.set(regs[1], x.to_u64() >> 32)?
+            e.state.set(regs[2], y.to_u64())?
+            e.state.set(regs[3], y.to_u64() >> 32)?
+        }
+        e.jump_with(p, start, context)
+        assert e.run(p, 4096) == .Finished
+        assert e.state.get(sp) == .Some(0x80000) && e.state.get(marker) == .Some(0x5a5a_a5a5)
+        for i in 4u64..12 { assert e.state.get(regs[i]) == .Some(0x4000 + i) }
+        if kind == .UnsignedWord {
+            let a = x.to_u64() & 0xffff_ffff
+            let b = y.to_u64() & 0xffff_ffff
+            // This worker defines a zero result and leaves the dividend
+            // in r1 for a zero divisor. A C operator could not do that.
+            assert e.state.get(regs[0]) == .Some(if b == 0 { 0 } else { a / b })
+            assert e.state.get(regs[1]) == .Some(if b == 0 { a } else { a % b })
+            continue
+        }
+        let divisor = if remainder_by_seven { 7i64 } else { y }
+        let quotient = if kind == .SignedLong { (x / divisor).to_u64() } else { x.to_u64() / divisor.to_u64() }
+        let remainder = if kind == .SignedLong { (x % divisor).to_u64() } else { x.to_u64() % divisor.to_u64() }
+        let first = if remainder_by_seven { remainder } else { quotient }
+        for (i, result) in [(0u64, first), (2, remainder)] {
+            assert e.state.get(regs[i]) == .Some(result & 0xffff_ffff)
+            assert e.state.get(regs[i + 1]) == .Some(result >> 32)
+        }
+    }
+}
+
+test "A32 signed division runtime executes both register pairs and preserves the caller frame" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let sample = std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?
+        a32_division_machine(p, sample[0xc24..0x112c], 0x20c24, .SignedLong)?
+    } }
+}
+
+test "A32 word division runtime reports both words even when the divisor is zero" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let sample = std.sys.Fs.read("samples/bin/linux-arm/control_flow-O2")?
+        a32_division_machine(p, sample[0xd44..0xdfc], 0x20d44, .UnsignedWord)?
+    } }
+}
+
+/// Return both words of x % 7. Place each of the four runtime routines
+/// separately, in a different order from the original link.
+priv fn a32_relocated_division(sample: [u8], signed: bool = true) -> gutted.model.Program {
+    let code = Vec.filled(0x800, 0u8)
+    let words = [0xe92d_4010u32, 0xe3a0_2007, 0xe3a0_3000, 0xeb00_003b, 0xe1a0_0002, 0xe1a0_1003, 0xe8bd_8010]
+    for i in 0..words.len() { a32_division_word(mut code, 4 * i, words[i]) }
+    let first = if signed { 0x200u64 } else { 0x300 }
+    for (from, start, end, worker) in [(0xc24u64, 0x100u64, 0xc48u64, first), (0x1020, 0x200, 0x10a4, 0x300),
+        (0xc48, 0x300, 0x1020, 0x700), (0x10a4, 0x700, 0x112c, 0)] {
+        for i in 0..(end - from) / 4 {
+            let at = start + i * 4
+            let word = std.bytes.load_u32_le(sample, from + i * 4)
+            if word >> 24 == 0xeb { word = 0xeb00_0000 | ((worker - at - 8) / 4).to_u32() }
+            a32_division_word(mut code, at, word)
+        }
+    }
+    let program = gutted.model.Program.new(move code, [("file", .Loaded), ("person", .Stated)])
+    let entry = at(0x4000)
+    let wide = gutted.model.Type.Integer { size: 8, signed }
+    says(mut program, "file", 0, [
+        .Region { at: entry, mapped: .{ name: ".text", size: 0x800, file_offset: 0, file_size: 0x800, access: .{ execute: true } } },
+        .Function(entry), .Mode { at: entry, mode: .{ variable: "TMode", value: 0 } },
+        .Prototype { at: entry, prototype: .{ result: wide.clone(), parameters: [.{ name: "x", of: move wide }] } },
+    ])
+    move program
+}
+
+priv fn check_a32_relocated_division(d: Decompiler, program: gutted.model.Program, accepted: bool) fails { NotFound } {
+    let issues: Vec<Trouble> = []
+    let f = d.at_stage(mut gutted.model.Lens.new(program), 0x4000, mut issues, .Optimized) ?? fail NotFound {}
+    if !accepted {
+        assert !issues.is_empty() && f.calls.len() == 1
+        assert !f.blocks.any({ block => block.end is .Return { .. } })
+        return
+    }
+    assert issues.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+    for x in [std.i64.MIN, -4_294_967_297, -8, -1, 0, 7, 8, std.i64.MAX] {
+        let inputs = [match input {
+            .StackPointer => 0x80000u64, .Parameter(0) => x.to_u64(), _ => 0,
+        } for input in f.inputs]
+        assert f.run(inputs, mut gutted.ir.World.new(), 64) == .Returned(.Some((x % 7).to_u64()))
+    }
+}
+
+test "A32 unsigned division follows the unsigned worker and preserves the top bit of the dividend" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_pair_decompiler(p)?
+        let program = a32_relocated_division(std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?, false)
+        a32_division_machine(p, program.file[0x100..], 0x4100, .UnsignedLong)?
+        for stage in [IrStage.Lift, .Optimized] {
+            let issues: Vec<Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(program), 0x4000, mut issues, stage) ?? fail NotFound {}
+            assert issues.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+            assert f.values.any({ v => v.op == .Rem && v.width == 8 })
+            assert !f.values.any({ v => v.op is .SignedDiv | .SignedRem })
+            for x in [0u64, 6, 7, 8, 0x1_0000_0000, 0x8000_0000_0000_0000, std.u64.MAX] {
+                let inputs = [match input {
+                    .StackPointer => 0x80000u64, .Parameter(0) => x, _ => 0,
+                } for input in f.inputs]
+                assert f.run(inputs, mut gutted.ir.World.new(), 64) == .Returned(.Some(x % 7))
+            }
+        }
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x4000)
+        assert source.troubles.is_empty() && source.text.text.contains("x % 7")
+        says(mut program, "person", 0, [.Name { at: at(0x4100), name: .{ role: .Function, text: "__aeabi_ldivmod" } }])
+        check_a32_relocated_division(d, program, false)?
+    } }
+}
+
+test "A32 signed division follows relocated runtime calls and returns the full signed remainder" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_pair_decompiler(p)?
+        let program = a32_relocated_division(std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?)
+        check_a32_relocated_division(d, program, true)?
+        let limited = gutted.model.Lens.new(program, 65_536)
+        let pending: Vec<Trouble> = []
+        let plain = d.lifted(mut limited, 0x4000, mut pending) ?? fail NotFound {}
+        assert !limited.was_limited() && !pending.is_empty() && plain.calls.len() == 1
+        // Even a patch with identical bytes withdraws file-backed evidence.
+        for address in [0x400cu64, 0x4110, 0x4230, 0x4455, 0x4787] {
+            let value = program.byte_at(at(address)) ?? fail NotFound {}
+            says(mut program, "person", 0, [.Byte { at: at(address), value }])
+            check_a32_relocated_division(d, program, false)?
+        }
+        let edits: Vec<gutted.model.Fact> = [
+            .Mode { at: at(0x4200), mode: .{ variable: "TMode", value: 1 } },
+            .Name { at: at(0x4100), name: .{ role: .Function, text: "other_operation" } },
+            .Prototype { at: at(0x4100), prototype: .{ result: .Void, parameters: [] } },
+            .Link { link: .{ from: at(0x4110), to: at(0x4300) }, kind: .Call },
+            .Link { link: .{ from: at(0x4304), to: at(0x4200) }, kind: .Jump },
+            .Link { link: .{ from: at(0x5000), to: at(0x4304) }, kind: .Jump },
+            .Link { link: .{ from: at(0x4701), to: at(0x4100) }, kind: .Call },
+            .CallType { call: .{ caller: at(0x4100), instruction: at(0x4110) },
+                override: .{ target: at(0x4200), returns: .Some(true), prototype: .{ result: .Void, parameters: [] } } },
+        ]
+        for edit in move edits {
+            says(mut program, "person", 0, [move edit])
+            check_a32_relocated_division(d, program, false)?
+        }
+        // An explicit no-return edit closes the path before the POP.
+        // Keeping this call is correct and needs no unresolved-exit warning.
+        says(mut program, "person", 0, [.Returns { at: at(0x4100), returns: false }])
+        let issues: Vec<Trouble> = []
+        let stopped = d.lifted(mut gutted.model.Lens.new(program), 0x4000, mut issues) ?? fail NotFound {}
+        assert issues.is_empty() && stopped.calls.len() == 1 && stopped.blocks[1].end == .Stop
+        says(mut program, "person", 0, [])
+        check_a32_relocated_division(d, program, true)?
+        for (lo, hi) in [(0xe3a0_2000u32, 0xe3a0_3000u32), (0xe3e0_2000, 0xe3e0_3000), (0xe1a0_2000, 0xe3a0_3000)] {
+            a32_division_word(mut program.file, 4, lo)
+            a32_division_word(mut program.file, 8, hi)
+            check_a32_relocated_division(d, program, false)?
+        }
+    } }
+}
+
+test "A32 signed division follows the exact POP through a separate BX LR" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_pair_decompiler(p)?
+        let program = a32_relocated_division(std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?)
+        // Check the machine results and the decompiled expression with
+        // the same caller before and after splitting the return.
+        for pop in [0xe8bd_8010u32, 0xe8bd_4010] {
+            a32_division_word(mut program.file, 24, pop)
+            a32_division_word(mut program.file, 28, 0xe12f_ff1e)
+            a32_division_machine(p, program.file, 0x4000, .SignedLong, true)?
+            check_a32_relocated_division(d, program, true)?
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x4000)
+            assert source.troubles.is_empty() && source.text.text.contains("x % 7")
+            assert source.text.spans.any({ span => span.at == .Some(at(0x400c)) && source.text.text[span.from..span.to] == "%" })
+        }
+        // Wrong saved register, overwrite of the saved LR, a branch
+        // bypassing the restore, and a new LR between POP and BX.
+        for (offset, word) in [(24u64, 0xe8bd_4020u32), (16, 0xe58d_2004), (20, 0x0a00_0000), (28, 0xe1a0_e003)] {
+            let original = std.bytes.load_u32_le(program.file, offset)
+            a32_division_word(mut program.file, offset, word)
+            a32_division_word(mut program.file, 32, 0xe12f_ff1e)
+            check_a32_relocated_division(d, program, false)?
+            a32_division_word(mut program.file, offset, original)
+        }
+    } }
+}
+
+test "A32 signed division accepts a nonzero variable divisor only when signed overflow is impossible" {
+    provide { std.sys.Host } { provide { FixtureFolder("library") } {
+        let p = gutted.library.open_processor("ARM:LE:32:v8")?
+        let d = a32_pair_decompiler(p)?
+        let program = a32_relocated_division(std.sys.Fs.read("samples/bin/linux-arm/data_types-O2")?)
+        // ORR r2,r0,#1 with a zero high word makes the divisor positive.
+        a32_division_word(mut program.file, 4, 0xe380_2001)
+        let issues: Vec<Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(program), 0x4000, mut issues, .Optimized) ?? fail NotFound {}
+        assert issues.is_empty() && f.faults().is_empty() && f.calls.is_empty()
+        for x in [std.i64.MIN, -4_294_967_297, -61, -1, 0, 60, 4_294_967_299, std.i64.MAX] {
+            let inputs = [match input {
+                .StackPointer => 0x80000u64, .Parameter(0) => x.to_u64(), _ => 0,
+            } for input in f.inputs]
+            let divisor = (x.to_u64() & 0xffff_ffff | 1).to_i64()
+            assert f.run(inputs, mut gutted.ir.World.new(), 64) == .Returned(.Some((x % divisor).to_u64()))
+        }
+        // MVN r3,#0 allows an all-ones divisor. The range proof cannot
+        // exclude a minimum dividend, so retain the original call.
+        a32_division_word(mut program.file, 8, 0xe3e0_3000)
+        check_a32_relocated_division(d, program, false)?
+    } }
+}

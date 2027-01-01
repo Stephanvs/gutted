@@ -113,6 +113,6 @@ To reproduce the three C comparisons in Linux CI, share one CLI built from the r
 blood run gutted.tools.roundtrip.main -- --jobs=2 --gut=PATH_TO_GUT optimized float_comparisons record_returns
 ```
 
-The `optimized` suite checks `main`, [list traversals, callbacks and string tables](tools/roundtrip/optimized_data.h) on x86, x64, A32 and AArch64. It also checks the output stores in `split_seconds` on x86, x64 and AArch64, and both allocation failures in A32 `copy_twice`. The [record checks](tools/roundtrip_record_returns.blood) compare `mirror` and `set_room` on x64 and AArch64, then exercise x64 constructors, copies and field accessors.
+The `optimized` suite checks `main`, [list traversals, callbacks, string tables and the output stores in `split_seconds`](tools/roundtrip/optimized_data.h) on x86, x64, A32 and AArch64. On A32 it also checks `gcd` before and after declaring its division helpers and both allocation failures in `copy_twice`. The [record checks](tools/roundtrip_record_returns.blood) compare `mirror` and `set_room` on x64 and AArch64, then exercise x64 constructors, copies and field accessors.
 
 Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus` to check optimized IR across the 16 bundled x86-64 and AArch64 builds of `control_flow` and `data_types`. This compares exported entries to the function list, checks block and value references, and reports common warnings with example instructions. Use the round-trip tests above to check program behavior.

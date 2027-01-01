@@ -1,0 +1,220 @@
+namespace gutted.decompile
+
+/// Zig 0.17.1 compiler-rt for arm-linux-gnueabihf. Hash each complete
+/// routine with the 24 displacement bits of each BL cleared. The only
+/// external edges are those calls. The unsigned path skips __divmoddi4.
+/// No caller bytes, file offsets or load addresses enter the signatures.
+priv const A32_LDIVMOD: [(str, u64, str); 4] = [
+    ("__aeabi_ldivmod", 36, "010822d1b413705d1a5b8995353e03361311fa0593be5002be9d61fbd51f1054"),
+    ("__divmoddi4", 132, "0ec2c6aa34afbc8f10af81d7edb53e20767195460196b37871e8ffd5098f2f69"),
+    ("__udivmoddi4", 984, "38c685619c3ad5b3cc3818e0e6adacb961025fd15a7e95e6700f56bfc02a8f4e"),
+    ("__aeabi_uidiv", 136, "4c8e60633a5a1f59513b428ac82fa3492378ff09c1a584837109cdaea1e92a58"),
+]
+
+priv const A32_UIDIVMOD: [(str, u64, str); 2] = [
+    ("__aeabi_uidivmod", 28, "3b4f3d4da9cfaa2276b699ba667e437344835b5b510c53e24a9004bfc6d2f28a"),
+    ("__udivmodsi4", 156, "c3e9e7cbde4cec917bdd095e8808607a5e6b710402d32be599583626a7a94ce4"),
+]
+
+@derive(Copy, Eq)
+priv enum A32DivisionKind { SignedLong, UnsignedLong, UnsignedWord }
+
+@derive(Copy)
+priv struct A32Division {
+    target: u64
+    kind: A32DivisionKind
+}
+
+@derive(Copy)
+priv struct A32DivisionSite {
+    block: gutted.ir.BlockId
+    stack: gutted.ir.ValueId
+    divisor: gutted.ir.ValueId
+}
+
+/// The two long wrappers have the same instructions. Select a candidate
+/// from the first worker, then check the complete chain. A register
+/// layout or a helper name alone proves neither sign.
+priv fn a32_division_runtime(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, target: u64, caller: gutted.model.Extent,
+) -> Option<A32Division> {
+    let first = a32_literal_instruction(mut lens, target)?
+    if first == 0xe52d_e004 {
+        if !a32_division_chain(mut lens, p, target, caller, A32_UIDIVMOD, false) { return .None }
+        return .Some(A32Division { target, kind: .UnsignedWord })
+    }
+    if first != 0xe92d_4010 || target > 0x1_0000_0000 - 36 { return .None }
+    let worker = arm_a32_bl_target(target + 16, a32_literal_instruction(mut lens, target + 16)?)?
+    let signed = match a32_literal_instruction(mut lens, worker)? {
+        0xe92d_4df0 => true,
+        0xe92d_4ff0 => false,
+        _ => return .None,
+    }
+    if !a32_division_chain(mut lens, p, target, caller, A32_LDIVMOD, !signed) { return .None }
+    .Some(A32Division { target, kind: if signed { .SignedLong } else { .UnsignedLong } })
+}
+
+/// An A32 BL preserves the instruction set. Check the context throughout
+/// the chain, including bytes in blocks not visited by the caller's inputs.
+priv fn a32_division_chain(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, target: u64, caller: gutted.model.Extent,
+    routines: [(str, u64, str)], unsigned_long: bool,
+) -> bool {
+    let used: Vec<gutted.model.Extent> = [caller]
+    let next: Option<u64> = .Some(target)
+    for (symbol, length, digest) in routines {
+        if unsigned_long && symbol == "__divmoddi4" { continue }
+        let name = if unsigned_long && symbol == "__aeabi_ldivmod" { "__aeabi_uldivmod" } else { symbol }
+        let start = next ?? return false
+        let entry = gutted.model.Address.new(start)
+        let body = gutted.model.Extent.new(entry, length) ?? return false
+        if body.last().offset() > 0xffff_ffff || used.any({ span => span.contains(entry) || body.contains(span.start) }) ||
+            !elf_plt_section(mut lens, body, ".text", true, 4) || !immutable_leaf_code(mut lens, start, length, 4) ||
+            lens.returns_at(entry) == .Some(false) || lens.import_at(entry).is_some() ||
+            lens.thunk_at(entry).is_some() || lens.prototype_at(entry).is_some() { return false }
+        if lens.name_declaration_at(entry) is .Some((label, strength)) && authoritative_declaration(strength) &&
+            label.text != name && !(name == "__aeabi_uidiv" && label.text == "__udivsi3") { return false }
+        used.push(body)
+        let bytes = Vec.filled(length, 0u8)
+        if lens.read(entry, mut bytes) != length { return false }
+        next = .None
+        for i in 0..length / 4 {
+            let at = start + i * 4
+            let pc = gutted.model.Address.new(at)
+            if !lens.step() || arm_a32_context(mut lens, p, at, false).is_none() { return false }
+            let word = std.bytes.load_u32_le(bytes, i * 4)
+            for j in 0u64..4 {
+                let byte = gutted.model.Address.new(at + j)
+                if lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() ||
+                    byte != entry && (lens.given_function_at(byte) || lens.given_thunk_at(byte).is_some()) { return false }
+                // A supplied edge into a worker must agree with the
+                // instruction boundaries and the verified control flow.
+                if byte != entry && lens.links_to(byte).any({ edge => edge.1 == .Call ||
+                    edge.1 == .Jump && (j != 0 || !body.contains(edge.0.from)) }) { return false }
+                for (edge, kind) in move lens.links_from(byte) {
+                    if !(kind is .Call | .Jump) { continue }
+                    if j != 0 || word >> 25 & 7 != 5 || (kind == .Call) != (word >> 24 == 0xeb) ||
+                        arm_a32_branch_target(at, word) != .Some(edge.to.offset()) ||
+                        edge.to.space != entry.space { return false }
+                }
+            }
+            if word >> 24 != 0xeb { continue }
+            let to = arm_a32_bl_target(at, word) ?? return false
+            if next.is_some() && next != .Some(to) || lens.call_type_at(.{ caller: entry, instruction: pc }).is_some() { return false }
+            next = .Some(to)
+            for j in 0u64..3 { bytes[i * 4 + j] = 0 }
+        }
+        if std.enc.hex_32(std.crypto.sha256(bytes)) != digest { return false }
+    }
+    next.is_none() && !lens.was_limited()
+}
+
+/// Work on a second register state so an uncertain divisor, another
+/// callee or a possible frame alias leaves every original call intact.
+priv fn a32_division_caller(
+    interrupted: () -> bool, mut lens: gutted.model.Lens, p: gutted.processors.Processor, original: Lifter, entry: BoundSignature,
+) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
+    let f = original.f
+    let listing = original.listing
+    let count = listing.instructions.len()
+    if listing.thumb_mode || listing.discovering || entry.variadic || entry.has_float_parameters ||
+        f.blocks.len() > 16 || f.calls.is_empty() || f.calls.len() > 16 || count < 3 || count > 128 ||
+        listing.code.ops.len() > 4096 || !listing.troubles.is_empty() || !listing.call_type_troubles.is_empty() ||
+        !original.extra.is_empty() || !original.callees.is_empty() || !listing.arm_blx_calls.is_empty() ||
+        !listing.call_types.is_empty() || !listing.calls.is_empty() || !listing.jumps.is_empty() || !f.unmodeled.is_empty() { return .None }
+    let start = gutted.model.Address.new(f.address)
+    let target = f.calls[0].target?
+    let (_, strength) = lens.prototype_declaration_at(start)?
+    let span = gutted.model.Extent.new(start, 4 * count)?
+    if !authoritative_declaration(strength) || !elf_plt_section(mut lens, span, ".text", true, 4) ||
+        span.last().offset() > 0xffff_ffff || lens.thunk_at(start).is_some() || lens.import_at(start).is_some() ||
+        lens.returns_at(start) == .Some(false) { return .None }
+    let runtime = a32_division_runtime(mut lens, p, target, span)?
+    if runtime.kind != .UnsignedWord && f.blocks.len() != 2 { return .None }
+    let last = f.address + 4 * (count - 1)
+    let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, f.address, last)?
+    if frame.returns.len() != 1 { return .None }
+    for i in 0..count {
+        let pc = f.address + 4 * i
+        let ins = listing.instructions[listing.by_address.lookup(pc)?]
+        if !ins.decoded || ins.length != 4 || ins.tail.is_some() || ins.address != pc ||
+            pc != last && ins.next != .Some(pc + 4) || a32_literal_instruction(mut lens, pc).is_none() { return .None }
+    }
+    for site in f.calls {
+        let pc = site.instruction
+        let ins = listing.instructions[listing.by_address.lookup(pc)?]
+        let word = a32_literal_instruction(mut lens, pc)?
+        if site.target != .Some(target) || site.is_jump || site.overridden || word >> 24 != 0xeb ||
+            !arm_a32_bl_matches(p, listing, ins, word, target) || lens.call_type_at(call_type_key(f.address, pc)).is_some() ||
+            lens.links_from(gutted.model.Address.new(pc)).any({ edge => edge.1 == .Jump ||
+                edge.1 == .Call && edge.0.to != gutted.model.Address.new(target) }) { return .None }
+    }
+
+    let issues: Vec<Trouble> = []
+    let (trial, link, order, exits) = lift_registers_until(interrupted, mut lens, p, original.convention, f.address,
+        listing.clone(), Map.new(), .Some(entry.clone()), mut issues, Map.new(), false, .None, .None, false, .Some(runtime))?
+    if !issues.is_empty() || !trial.listing.troubles.is_empty() || !trial.f.calls.is_empty() ||
+        trial.a32_division_sites.len() != f.calls.len() || exits.len() != 1 || exits[0].instruction != last ||
+        runtime.kind == .UnsignedWord && !trial.a32_division_sites.all({ site => a32_word_division_defined(trial.f, site) }) ||
+        !a32_division_frame(mut lens, trial, entry, exits[0], frame.split_restore ?? last) || lens.was_limited() { return .None }
+    .Some((move trial, link, move order, move exits))
+}
+
+/// At a loop header the divisor can be a different value on each edge.
+/// Wait for the register phis to close, then require a nonzero test on
+/// each corresponding input, including the backedge.
+priv fn a32_word_division_defined(f: gutted.ir.Function, site: A32DivisionSite) -> bool {
+    let divisor = site.divisor
+    if f.definitely_nonzero(divisor) { return true }
+    let block = f.blocks[site.block.index]
+    if !block.phis.contains(divisor) || block.before.is_empty() || f.args(divisor).len() != block.before.len() { return false }
+    for i in 0..block.before.len() {
+        let .Branch { condition, yes, no } = f.blocks[block.before[i].index].end else { return false }
+        if yes == no || yes != site.block && no != site.block { return false }
+        let input = f.args(divisor)[i]
+        let value = condition
+        let nonzero = yes == site.block
+        // CMP followed by BEQ or BNE can leave both a subtraction and
+        // an inversion of the zero flag in the unsimplified IR.
+        for _ in 0..3 {
+            if !(f.op(value) is .Eq | .Ne) || f.constant(f.arg(value, 1)) != .Some(0) { break }
+            if f.op(value) == .Eq { nonzero = !nonzero }
+            value = f.arg(value, 0)
+        }
+        if f.op(value) == .Sub && f.constant(f.arg(value, 1)) == .Some(0) { value = f.arg(value, 0) }
+        if !nonzero || value != input { return false }
+    }
+    true
+}
+
+/// The runtime uses bytes below its aligned entry SP. Every access in
+/// the caller must be above that boundary or through a parameter pointer.
+priv fn a32_division_frame(
+    mut lens: gutted.model.Lens, l: Lifter, entry: BoundSignature, exit: IndirectExit, restore: u64,
+) -> bool {
+    let f = l.f
+    // Both POP-to-PC and POP followed by BX LR must consume the very
+    // word from the verified restore, without a new definition of LR.
+    let target = f.values[exit.target.index]
+    if target.op != .Load || target.width != 4 || f.first_address(target.source_origin()) != .Some(restore) { return false }
+    let offsets = lift_stack_addresses(f, 4, true)
+    let .At(base) = offsets[l.a32_division_sites[0].stack.index] else { return false }
+    if base >= 0 || base < -MOST_SPILL_DISTANCE || base % 8 != 0 ||
+        l.a32_division_sites.any({ site => offsets[site.stack.index] != .At(base) }) || !private_spill_frame(f) { return false }
+    let sp = find_place(l.places, l.convention.registers.index, l.convention.stack_pointer.to_i64())
+    let restored = l.places.ends.lookup((exit.block.index, sp)) ?? return false
+    if offsets[restored.index] != .At(0) { return false }
+    let outside = argument_pointer_accesses(mut lens, f, entry, 4, true)
+    for block in f.blocks {
+        for id in block.effects {
+            if outside.contains(id) { continue }
+            if !(f.op(id) is .Load | .Store) { return false }
+            let .At(slot) = offsets[f.arg(id, 0).index] else { return false }
+            let size = memory_access_width(f, id) ?? return false
+            if slot < base || slot > MOST_SPILL_DISTANCE || slot < 0 && slot + size.to_i64() > 0 ||
+                slot >= 0 && (f.op(id) != .Load || !word_argument_bytes(entry, slot, size.to_i64())) { return false }
+        }
+    }
+    let link = l.convention.link_register ?? return false
+    reloaded_links(f, link, [exit.target], [exit.target], false, 4, outside, [], true).contains(exit.target)
+}

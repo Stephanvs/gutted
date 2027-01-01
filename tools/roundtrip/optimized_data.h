@@ -93,9 +93,32 @@ static void data_input(unsigned i, uint32_t *state, int *a, int *b, int *c) {
     *c = i < 4096 ? boundary[i >> 8] : (int)next_word(state);
 }
 
+static int64_t seconds_vector(unsigned i, int high, int low) {
+    static const int64_t limits[] = {
+        INT64_MIN, INT64_MIN + 1, INT64_MIN + 3599, INT64_MAX, INT64_MAX - 1,
+        -3601, -3600, -3599, -61, -60, -59, -1, 0, 1, 59, 60, 61, 3599, 3600, 3601,
+        INT32_MIN, INT32_MAX, -4294967296LL, 4294967296LL
+    };
+    if (i < sizeof limits / sizeof limits[0]) return limits[i];
+    return (int64_t)((uint64_t)(uint32_t)high << 32 | (uint32_t)low);
+}
+
+static bool compare_seconds(unsigned i, int64_t total) {
+    // Include aliases so moving a store past another one changes the result.
+    static const unsigned outputs[][3] = {{0, 1, 2}, {0, 0, 2}, {0, 1, 0}, {0, 1, 1}, {0, 0, 0}};
+    const unsigned *slot = outputs[i < 4096 ? 0 : i % 5];
+    int expected[3] = {INT_MAX, INT_MIN, -1234};
+    int actual[3];
+    memcpy(actual, expected, sizeof actual);
+    split_seconds(total, &expected[slot[0]], &expected[slot[1]], &expected[slot[2]]);
+    recovered_split_seconds(total, &actual[slot[0]], &actual[slot[1]], &actual[slot[2]]);
+    return memcmp(actual, expected, sizeof actual) == 0;
+}
+
 // Include every valid selector, the first out-of-range one and the
 // unsigned boundary. An additional selector spans the whole word.
 static const char *compare_data(unsigned i, int a, int b, int c) {
+    if (!compare_seconds(i, seconds_vector(i, a, b))) return "split_seconds";
     if (recovered_matrix_sum(a) != matrix_sum(a)) return "matrix_sum";
     if ((uint32_t)recovered_swap_bytes((uint32_t)a) != swap_bytes((uint32_t)a)) return "swap_bytes";
     unsigned selector = i % 6;

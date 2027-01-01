@@ -552,6 +552,9 @@ priv struct Lifter {
     callees: Map<u64, BoundSignature> = Map.new()
     /// Proof for a direct i386 CALL does not apply to a resolved indirect call or a tail jump.
     i386_division_calls: Map<u64, BoundSignature> = Map.new()
+    /// Only set on the tentative lift of a verified A32 runtime caller.
+    a32_division: Option<A32Division> = .None
+    a32_division_sites: Vec<A32DivisionSite> = []
     forced_pointer_call: Option<ForcedPointerCall> = .None
     stdcall_call: Option<WindowsI386StdcallCall> = .None
     /// Callee-entry SP for direct calls that require stack evidence.
@@ -623,6 +626,19 @@ priv fn lift_until(
         if check_apple_tail { apple_layouts } else if check_win64_stack { win64_layouts } else { extra },
         entry, mut troubles, consumed, false, .None, stdcall_call,
         a32_formats && mode is .Decompile(_) && p.id == ARM32 && is_arm32_aapcs(convention))?
+    if mode is .Decompile(_) && p.id == ARM32 && is_arm32_aapcs(convention) && entry is .Some(bound) &&
+        !l.f.calls.is_empty() && troubles.is_empty() && lens.begin_best_effort(65_536, 20_000) {
+        let trial = a32_division_caller(interrupted, mut lens, p, l, bound)
+        if lens.end_best_effort() {
+            if move trial is .Some((changed, new_link, new_order, new_exits)) {
+                l = move changed
+                link = new_link
+                order = move new_order
+                exits = move new_exits
+            }
+        }
+        if interrupted() { return .None }
+    }
     if move try_forced is .Some(retry) {
         let chosen: Option<u64> = if force_call_type.is_some() { force_call_type } else if i386_pointer && l.f.calls.len() == 1 &&
             l.f.calls[0].target.is_none() && !l.f.calls[0].is_jump { .Some(l.f.calls[0].instruction) } else { .None }
@@ -644,7 +660,7 @@ priv fn lift_until(
         return .None
     }
     let outside = if (convention.rv32 || is_arm32_aapcs(convention)) && entry is .Some(bound) {
-        argument_pointer_accesses(mut lens, l.f, bound, stack_width)
+        argument_pointer_accesses(mut lens, l.f, bound, stack_width, l.a32_division.is_some())
     } else { Set.new() }
     mark_volatile_parameters(mut lens, mut l.f, convention, outside)
     if mode is .Decompile(_) { mark_volatile_accesses(mut lens, mut l.f) }
@@ -752,7 +768,7 @@ priv fn lift_registers_until(
     move listing: Listing, extra: Map<u64, VariadicLayout>, entry: Option<BoundSignature>, mut troubles: Vec<Trouble>,
     consumed: Map<u64, I386Word> = Map.new(), speculative_unknown_calls: bool = false,
     forced_pointer_call: Option<ForcedPointerCall> = .None, stdcall_call: Option<WindowsI386StdcallCall> = .None,
-    a32_formats: bool = false,
+    a32_formats: bool = false, a32_division: Option<A32Division> = .None,
 ) -> Option<(Lifter, Option<u64>, Vec<gutted.ir.BlockId>, Vec<IndirectExit>)> {
     let l = Lifter {
         f: gutted.ir.Function.new(address), places: new_places([], false, 0), listing: move listing, blocks: Map.new(), points: []
@@ -779,6 +795,10 @@ priv fn lift_registers_until(
     let order = l.f.order()
     let accesses: Vec<(u32, i64, u32)> = []
     l.call_sizes(order, mut lens, mut accesses, mut troubles, speculative_unknown_calls, a32_formats)?
+    if a32_division.is_some() {
+        l.a32_division = a32_division
+        for offset in convention.arguments { accesses.push((convention.registers.index, offset.to_i64(), 4)) }
+    }
     if forced_pointer_call is .Some(typed) { signature_accesses(l.convention, typed.bound, mut accesses) }
     if entry is .Some(signature) {
         signature_accesses(l.convention, signature, mut accesses)
@@ -1781,6 +1801,35 @@ priv fn Lifter.write_pair(
     write_place(mut l.places, mut l.f, block, registers, high.to_i64(), word.to_u32(), hi, origin)
 }
 
+/// EABI divmod replaces its operands with the quotient and remainder.
+/// The word helper uses r0 and r1, the long helpers use r1:r0 and r3:r2.
+priv fn Lifter.lift_a32_division(mut l: Lifter, block: gutted.ir.BlockId, origin: gutted.ir.OriginId, kind: A32DivisionKind) -> bool {
+    let registers = l.convention.registers.index
+    let word = kind == .UnsignedWord
+    let signed = kind == .SignedLong
+    let width = if word { 4u8 } else { 8 }
+    let numerator = if word { read_place(mut l.places, mut l.f, block, registers, 0x20, 4, origin) }
+        else { l.read_pair(block, 0x20, 0x24, origin) }
+    let divisor = if word { read_place(mut l.places, mut l.f, block, registers, 0x24, 4, origin) }
+        else { l.read_pair(block, 0x28, 0x2c, origin) }
+    if !word && !wide_division_defined(l.f, numerator, divisor, signed) { return false }
+    let stack = read_place(mut l.places, mut l.f, block, registers, l.convention.stack_pointer.to_i64(), 4, origin)
+    l.a32_division_sites.push(.{ block, stack, divisor })
+    // The word divisor can be nonzero only inside this guarded block.
+    let home = if word { block.index.to_u64() + 1 } else { 0 }
+    let quotient = l.f.push(if signed { .SignedDiv } else { .Div }, width, [numerator, divisor], home, origin)
+    let remainder = l.f.push(if signed { .SignedRem } else { .Rem }, width, [numerator, divisor], home, origin)
+    clobber_call_registers(l.convention, mut l.places, mut l.f, block)
+    if word {
+        write_place(mut l.places, mut l.f, block, registers, 0x20, 4, quotient, origin)
+        write_place(mut l.places, mut l.f, block, registers, 0x24, 4, remainder, origin)
+    } else {
+        l.write_pair(block, 0x20, 0x24, quotient, origin)
+        l.write_pair(block, 0x28, 0x2c, remainder, origin)
+    }
+    true
+}
+
 priv fn Lifter.read(mut l: Lifter, block: gutted.ir.BlockId, v: gutted.pcode.Varnode, origin: gutted.ir.OriginId) -> gutted.ir.ValueId {
     let width = std.num.min(rounded(v.size), 16).to_u8()
     if v.space == gutted.pcode.CONSTANT { return l.f.literal(width, v.offset & gutted.ir.mask_of(std.num.min(v.size, 8).to_u8()), origin) }
@@ -2504,6 +2553,8 @@ priv const SAME: [(gutted.pcode.Opcode, gutted.ir.Op); 26] = [
 priv fn Lifter.lift_op(mut l: Lifter, p: gutted.processors.Processor, block: gutted.ir.BlockId, op: gutted.pcode.Op, origin: gutted.ir.OriginId) {
     let inputs = l.listing.code.inputs(op).to_vec()
     if l.listing.call_target(op) is .Some(target) {
+        if op.opcode == .Call && l.a32_division is .Some(runtime) && runtime.target == target &&
+            l.lift_a32_division(block, origin, runtime.kind) { return }
         let editable = op.opcode is .Call && l.listing.call_type_targets.lookup(op.address.offset) == .Some(target)
         l.call(block, .Some(target), .None, op.address.offset, false, origin, if editable { .Some(target) } else { .None })
         return

@@ -160,6 +160,11 @@ int main(void) {
         }
         total += 2;
         CHECK(gcd, dividend, divisor);
+        if (recovered_gcd_declared(dividend, divisor) != gcd(dividend, divisor)) {
+            fprintf(stderr, "A32 gcd with declared helpers failed for %u and %u\n", dividend, divisor);
+            return 1;
+        }
+        ++total;
         // The reference function makes two recursive calls for each n >= 2.
         if (i <= 24) CHECK(fibonacci, i);
         CHECK(digits, (unsigned)a);
@@ -184,7 +189,7 @@ int main(void) {
             fprintf(stderr, "%s failed at vector %u (%d, %d, %d)\n", failed, i, a, b, c);
             return 1;
         }
-        total += 7;
+        total += 8;
     }
     printf("%u optimized A32 comparisons passed\n", total);
     return 0;

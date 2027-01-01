@@ -431,6 +431,47 @@ gut decompile 0x1010a10
 
 For Linux x86-64, use `samples/bin/linux-x86_64/data_types-O2` and entry `0x1001aa0`. In [both builds](../../core/requests/low_division_tests.blood), the hours come from `total / 3600`, the minutes from `(total / 60) % 60` and the seconds from `total % 60`. Only the final values narrow to 32 bits.
 
+#### Follow both results of an A32 division
+
+Open the stripped ARM build in a new project. Confirm the instruction set at the caller and declare the four arguments.
+
+```sh
+gut open samples/bin/linux-arm/data_types-O2
+gut arm-mode 0x2075c a32
+gut retype 0x2075c "void split_seconds(long long total, int *hours, int *minutes, int *seconds)"
+gut disassemble 0x2075c --bytes
+gut ir 0x2075c --stage optimized
+gut decompile 0x2075c
+```
+
+The call at `0x20794` returns the full signed quotient `total / 60` in `r0:r1`. The next call at `0x207a4` divides that pair by 60 again. This time the caller takes the low word of the remainder from `r2` and stores it in `*minutes`. The subtraction at `0x207b8` computes `total % 60` for `*seconds`. The [store checks](../../core/requests/arm_a32_division_tests.blood) exercise both signed 64-bit limits.
+
+The [runtime check](../../core/decompile/arm_a32_division.blood) recognizes the linked Zig 0.17.1 implementation of `__aeabi_ldivmod` and its three workers. It checks all four bodies and follows the direct calls even when the linker moves them. The [unsigned test](../../core/decompile/arm_a32_division_tests.blood) relinks the wrapper to the unsigned worker and checks both words of the remainder. For 64-bit division the caller must have a single straight-line frame and a proved saved link. Gutted must rule out division by zero and signed overflow, including for a variable divisor. A different runtime, a patch or an explicit helper prototype leaves the calls visible.
+
+#### Follow the divisor around an A32 loop
+
+Open the stripped control-flow image in a new project. Declare just the caller.
+
+```sh
+gut open samples/bin/linux-arm/control_flow-O2
+gut arm-mode 0x20784 a32
+gut retype 0x20784 "unsigned gcd(unsigned a, unsigned b)"
+gut disassemble 0x20784 --bytes
+gut decompile 0x20784
+```
+
+The `%` operator links to the call at `0x20798`. The first comparison at `0x2078c` skips the loop for a zero divisor. The comparison at `0x207a0` checks the remainder in `r1` before using it as the next divisor. The [loop tests](../../core/requests/arm_a32_division_tests.blood) change each comparison and branch separately. If either path can reach the division with zero, the call stays visible.
+
+To inspect the helper itself, declare the wrapper and its worker. Run the same command again to see the explicit call and how the loop uses the upper word of its result.
+
+```sh
+gut arm-mode 0x20d60 a32
+gut retype 0x20d60 "unsigned divide(unsigned dividend, unsigned divisor, unsigned *out)"
+gut arm-mode 0x20d44 a32
+gut retype 0x20d44 "uint64_t divmod(unsigned dividend, unsigned divisor)"
+gut decompile 0x20784
+```
+
 #### Compare a string lookup across targets
 
 Open one Linux `data_types-O2` image at a time. Use the entry in the table for each command. For A32, first confirm the instruction mode with `gut arm-mode 0x207c4 a32`.

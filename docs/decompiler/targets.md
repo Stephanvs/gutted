@@ -19,7 +19,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Windows ARM64](#windows-arm64) | 7 | 65 |
 | [Linux i386](#linux-i386) | 16 | 89 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 8 | 47 |
-| [Linux ARM32](#linux-arm32) | 23 | 136 |
+| [Linux ARM32](#linux-arm32) | 25 | 138 |
 
 ## Shared analysis and rendering
 
@@ -33,7 +33,9 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [conditional-constants](features.tsv#L46) | [Propagates a comparison into a store on the equal path](../../core/decompile/conditional_constants_tests.blood#L3) | A single equality edge |
 | [conditional-expressions](features.tsv#L93) | [Preserves two loads separated by a store when recovering a choice](../../core/ir/masked_choice_tests.blood#L46) | Effect order in IR |
 | [enum-constants](features.tsv#L137) | [Displays named switch cases and negative enumeration values](../../core/decompile/enum_display_tests.blood#L27) | Needs an unambiguous declared enumeration |
-| [keep-possible-divide-by-zero](features.tsv#L62) | [Keeps separate potentially faulting divisions in order](../../core/ir/ordered_division_tests.blood#L25) | Requires ordered division in IR |
+| [keep-possible-divide-by-zero](features.tsv#L62) | [Keeps separate potentially faulting divisions in order](../../core/ir/ordered_division_tests.blood#L47) | Requires ordered division in IR |
+| [divide-by-constant](features.tsv#L68) | [Retains division instruction links when shared quotient values merge](../../core/ir/ordered_division_tests.blood#L3) | Repeated division by the same nonzero constant |
+| [remainder-by-constant](features.tsv#L69) | [Links the recovered remainder to the subtraction while retaining the complete calculation in IR](../../core/ir/low_division_tests.blood#L121) | Signed and unsigned low-word products |
 | [locked-types](features.tsv#L119) | [Keeps declared signed and unsigned operands separate for both comparison orders](../../core/decompile/declared_type_tests.blood#L3) | Six integer comparisons in typed IR |
 | [read-only-memory](features.tsv#L59) | [Shows a scalar literal and keeps its source load in SSA](../../core/decompile/constants_tests.blood#L26) | Fully backed read-only data |
 | [redundant-masks](features.tsv#L53) | [Recovers low bytes, halfwords and words from opposing shifts](../../core/ir/word_slice_tests.blood#L11) | Only matching shifts |
@@ -2820,6 +2822,16 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [indirect-return](features.tsv#L29) | **Refused** [Rejects recursive calls that can corrupt the frame or wrap the counter](../../tools/decompile_arm32_recursive_call_tests.blood#L103) | Mutations of the optimized Fibonacci loop |
 | [indirect-return](features.tsv#L29) | [Recovers the caller's saved link across a two-word result wrapper](../../core/requests/arm_a32_stack_call_tests.blood#L99) | One declared direct call and an integer worker with one private output word |
 | [multi-register-returns](features.tsv#L152) | [Joins the worker result in r0 and the word reloaded into r1](../../core/requests/arm_a32_stack_call_tests.blood#L45) | The stripped division wrapper with specified A32 entries |
+| [runtime-helpers](features.tsv#L83) | [Recovers signed division and remainder across a chain of direct runtime calls](../../core/requests/arm_a32_division_tests.blood#L41) | One verified compiler-rt implementation with proved operand ranges |
+| [runtime-helpers](features.tsv#L83) | [Recovers the unsigned remainder in a stripped gcd loop without helper declarations](../../core/requests/arm_a32_division_tests.blood#L85) | Verified compiler-rt wrapper and worker with a nonzero divisor on each edge |
+| [multi-register-returns](features.tsv#L152) | [Executes the original word division helper and checks both result registers](../../core/decompile/arm_a32_division_tests.blood#L79) | The sample returns zero and the original dividend for division by zero |
+| [value-ranges](features.tsv#L52) | **Refused** [Keeps a runtime call if the first or next divisor may be zero](../../core/requests/arm_a32_division_tests.blood#L119) | Changed comparisons, inverted branches and edited helper instructions |
+| [runtime-helpers](features.tsv#L83) | [Selects unsigned arithmetic from the verified worker and checks both result pairs in the emulator](../../core/decompile/arm_a32_division_tests.blood#L131) | Relinked wrapper and unsigned worker from the same runtime |
+| [value-ranges](features.tsv#L52) | [Proves a variable divisor is a positive odd word before replacing a runtime call](../../core/decompile/arm_a32_division_tests.blood#L232) | Conservative if both signed overflow operands are possible |
+| [multi-register-returns](features.tsv#L152) | [Executes the original signed division helper and checks both result pairs, saved registers and stack](../../core/decompile/arm_a32_division_tests.blood#L71) | Signed boundaries and divisors above one word |
+| [runtime-helpers](features.tsv#L83) | **Refused** [Preserves the original calls if any helper or the caller frame lacks evidence](../../core/requests/arm_a32_division_tests.blood#L142) | Changed worker bytes, a redirected call, zero and stack aliases |
+| [multi-register-returns](features.tsv#L152) | [Returns the full signed remainder from r2 and r3 after relinking all four routines](../../core/decompile/arm_a32_division_tests.blood#L157) | Straight-line A32 caller with an aligned private frame |
+| [indirect-return](features.tsv#L29) | [Checks both a return through POP and a separate BX LR after division](../../core/decompile/arm_a32_division_tests.blood#L204) | Matching restore with no bypass or rewrite of the link |
 | [stack-aliasing](features.tsv#L43) | **Refused** [Rejects out parameters or worker stores that can reach the saved link](../../core/requests/arm_a32_stack_call_tests.blood#L76) | Checks both exits and the caller's stack adjustments |
 | [stack-aliasing](features.tsv#L43) | [Keeps the output word in memory and promotes a separate saved link](../../core/decompile/arm32_frame_alias_tests.blood#L65) | Every use needs its own bound |
 | [indirect-return](features.tsv#L29) | [Verifies the saved link across a call to a loaded libc import](../../core/decompile/arm_a32_imports_tests.blood#L91) | Confirmed A32, eager binding and a read-only relocation after loading |
