@@ -1,0 +1,112 @@
+namespace gutted.decompile
+
+priv struct A32CallbackDispatch {
+    tail: IndirectExit
+    fallback: IndirectExit
+    targets: Vec<gutted.model.Address>
+    scale: gutted.ir.ValueId
+    selector: gutted.ir.ValueId
+    zero: gutted.ir.ValueId
+}
+
+/// The dispatcher consumes three full words. Each verified leaf consumes two
+/// and returns one. A declaration can rule this layout out, never establish it.
+priv fn callback_word_signature(
+    mut lens: gutted.model.Lens, abi: Convention, at: gutted.model.Address, count: u64,
+) -> bool {
+    if !lens.function_at(at) || lens.thunk_at(at).is_some() || lens.returns_at(at) == .Some(false) { return false }
+    let .Some((owner, known, strength)) = prototype_source(mut lens, at) else { return !lens.was_limited() }
+    if owner != at || !authoritative_declaration(strength) || known.parameters.len() != count { return false }
+    let .Ok(bound) = bind_signature(abi, known, if count == 3 { .Entry } else { .Callee }) else { return false }
+    bound.width == 4 && arm32_call_signature(known, bound) is .Some(.Integer)
+}
+
+/// The out-of-range POP is a normal return and still needs the ordinary
+/// saved-link proof. BX is a separate transfer to one of the checked leaves.
+priv fn a32_callback_dispatch(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, exits: [IndirectExit], maximum: u64,
+) -> Option<A32CallbackDispatch> {
+    if exits.len() != 2 || maximum < 2 || p.id != ARM32 || !is_arm32_aapcs(l.convention) ||
+        l.listing.discovering || l.listing.thumb_mode || !l.listing.troubles.is_empty() ||
+        l.listing.instructions.len() != 12 || !l.f.calls.is_empty() || !l.f.tables.is_empty() ||
+        !l.f.unmodeled.is_empty() || lens.was_limited() { return .None }
+    let entry = gutted.model.Address.new(l.f.address)
+    let (jump, targets, size) = arm_a32_callback_slots(mut lens, entry, 0x1000,
+        { mapped, code => if code { mapped.name == ".text" } else { mapped.name is ".data.rel.ro" | ".rodata" } })?
+    if targets.len() > maximum || !callback_word_signature(mut lens, l.convention, entry, 3) ||
+        lens.call_type_at(.{ caller: entry, instruction: jump }).is_some() { return .None }
+    for i in 0u64..12 {
+        let pc = entry.plus(4 * i)?
+        let ins = l.listing.instructions[l.listing.by_address.lookup(pc.offset())?]
+        if !ins.decoded || ins.length != 4 || i != 0 && (lens.function_at(pc) ||
+            lens.links_to(pc).any({ edge => edge.1 is .Call | .Jump })) { return .None }
+        if pc != jump && lens.links_from(pc).any({ edge => edge.1 is .Call | .Jump }) { return .None }
+    }
+    let tail = if exits[0].instruction == jump.offset() { 0u64 } else { 1 }
+    let transfer = exits[tail]
+    let fallback = exits[1 - tail]
+    let load = l.f.values[transfer.target.index]
+    if transfer.instruction != jump.offset() || fallback.instruction != entry.offset() + 16 ||
+        load.op != .Load || load.access != .Ordinary || l.f.width(transfer.target) != 4 ||
+        l.f.first_address(load.origin) != .Some(entry.offset() + 28) { return .None }
+    // MOVHI writes zero only on the edge that immediately returns. P-code
+    // joins it with the original r0 before testing HI again at the POP.
+    let address = l.f.arg(transfer.target, 0)
+    if l.f.op(address) != .Add { return .None }
+    let scale = l.f.arg(address, 1)
+    if l.f.op(scale) != .Shl || l.f.constant(l.f.arg(scale, 1)) != .Some(2) ||
+        l.f.first_address(l.f.values[scale.index].origin) != .Some(entry.offset() + 28) { return .None }
+    let choice = l.f.arg(scale, 0)
+    let .Return { value: .Some(other) } = l.f.blocks[fallback.block.index].end else { return .None }
+    if choice != other || l.f.op(choice) != .Phi || l.f.args(choice).len() != 2 || l.f.width(choice) != 4 { return .None }
+    let arm = if l.f.constant(l.f.arg(choice, 0)) == .Some(0) { 0u32 } else { 1 }
+    let zero = l.f.arg(choice, arm)
+    let selector = l.f.arg(choice, 1 - arm)
+    if l.f.constant(zero) != .Some(0) || l.f.op(selector) != .Input ||
+        l.f.inputs[l.f.values[selector.index].number] != .Register(l.convention.arguments[0]) { return .None }
+    let outgoing = lens.links_from(jump)
+    if outgoing.any({ edge => edge.1 == .Call }) { return .None }
+    let links = [link.to for (link, kind) in outgoing if kind == .Jump]
+    if links.len() != targets.len() { return .None }
+    for target in targets {
+        if !links.contains(target) || !callback_word_signature(mut lens, l.convention, target, 2) { return .None }
+        for i in 0..size / 4 {
+            let at = target.plus(i * 4)?
+            if arm_a32_context(mut lens, p, at.offset(), i == 0).is_none() ||
+                i != 0 && lens.function_at(at) { return .None }
+        }
+    }
+    if lens.was_limited() { return .None }
+    .Some(A32CallbackDispatch { tail: transfer, fallback, targets: move targets, scale, selector, zero })
+}
+
+/// Keep the actual loaded pointer in lifted IR. The usual switch solver
+/// translates the pointer back to the selector and merges the bounds check.
+/// The cases are calls, so no callee instruction becomes part of the caller.
+priv fn lift_a32_callback_tail(mut l: Lifter, dispatch: A32CallbackDispatch) {
+    let exit = dispatch.tail
+    let args: Vec<gutted.ir.ValueId> = []
+    for i in 0u64..2 {
+        args.push(read_place(mut l.places, mut l.f, exit.block, l.convention.registers.index,
+            l.convention.arguments[i].to_i64(), 4, exit.origin))
+    }
+    close_places(mut l.places, mut l.f)
+    let shift = l.f.arg(dispatch.scale, 1)
+    l.f.set_args(dispatch.scale, [dispatch.selector, shift])
+    l.f.blocks[dispatch.fallback.block.index].end = .Return { value: .Some(dispatch.zero) }
+    let table = gutted.ir.Table { values: [], targets: [] }
+    for target in dispatch.targets {
+        let block = gutted.ir.BlockId { index: l.f.blocks.len().to_u32() }
+        l.f.blocks.push(.{ before: [exit.block], end_origin: exit.origin })
+        l.f.calls.push(.{ target: .Some(target.offset()), instruction: exit.instruction, is_jump: true })
+        let value = ordered_effect(mut l.f, block, .Call, 4, args, l.f.calls.len() - 1, exit.origin)
+        l.f.blocks[block.index].end = .Return { value: .Some(value) }
+        table.values.push(target.offset())
+        table.targets.push(block)
+    }
+    let other = gutted.ir.BlockId { index: l.f.blocks.len().to_u32() }
+    l.f.blocks.push(.{ before: [exit.block] })
+    l.f.blocks[exit.block.index].end_origin = exit.origin
+    l.f.blocks[exit.block.index].end = .Switch { index: exit.target, table: l.f.tables.len().to_u32(), other }
+    l.f.tables.push(move table)
+}
