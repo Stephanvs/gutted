@@ -10,7 +10,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 125 | 341 |
 | [x86-64 instructions](#x86-64-instructions) | 47 | 128 |
-| [Linux x86-64](#linux-x86-64) | 39 | 114 |
+| [Linux x86-64](#linux-x86-64) | 39 | 116 |
 | [Windows x64](#windows-x64) | 14 | 60 |
 | [Intel macOS](#intel-macos) | 9 | 10 |
 | [ARM64 instructions](#arm64-instructions) | 27 | 95 |
@@ -1615,6 +1615,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Covers all 32 fields of a 128-byte integer result](../../core/decompile/sysv_record_buffer_tests.blood#L150) | Every byte must belong to a naturally aligned field |
 | [return-recovery](features.tsv#L151) | [Rechecks field names and destination offsets after edits](../../core/decompile/sysv_record_buffer_tests.blood#L175) | Undo restores the original C and a renamed member keeps its store link |
 | [return-recovery](features.tsv#L151) | **Refused** [Rejects a missing, repeated or misdirected buffer store](../../core/decompile/sysv_record_buffer_tests.blood#L204) | Checks the pointer, extent, complete field types and preserved registers |
+| [parameter-recovery](features.tsv#L150) | [Uses stack arguments after the five available integer registers](../../core/decompile/sysv_record_input_tests.blood#L3) | Tracks entry RSP offsets and the original buffer through RAX |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects undeclared or partial incoming stack reads](../../core/decompile/sysv_record_input_tests.blood#L35) | Even a discarded load must refer to one declared payload |
+| [parameter-recovery](features.tsv#L150) | [Binds floating inputs independently of the result pointer](../../core/decompile/sysv_record_input_tests.blood#L71) | The first double occupies XMM0 while the first visible integer uses RSI |
+| [parameter-recovery](features.tsv#L150) | [Locates a ninth double on the entry stack](../../core/decompile/sysv_record_input_tests.blood#L102) | Every read must match the declared offset and width |
+| [return-recovery](features.tsv#L151) | [Recovers float fields after private scalar spills](../../core/decompile/sysv_record_input_tests.blood#L126) | Reordered single precision fields retain their original types |
+| [return-recovery](features.tsv#L151) | [Forwards a verified caller buffer through a wrapper](../../core/decompile/sysv_record_forward_tests.blood#L106) | Supports the call result and a reload of the original hidden pointer |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects a wrapper with a changed buffer or argument](../../core/decompile/sysv_record_forward_tests.blood#L128) | Rechecks the leaf when an edit alters one of its stores |
 | [return-recovery](features.tsv#L151) | [Forwards both halves of a record through calls and tail jumps](../../core/decompile/sysv_record_forward_tests.blood#L28) | Matching declarations, aligned calls and a verified two-register result |
 | [return-recovery](features.tsv#L151) | **Refused** [Rejects wrong record arguments, results and destinations](../../core/decompile/sysv_record_forward_tests.blood#L50) | Checks spill bounds, destination facts and both halves of the forwarded value |
 | [return-recovery](features.tsv#L151) | [Follows a bitfield update through private word spills](../../core/decompile/sysv_record_source_tests.blood#L203) | Preserves the priority bits and the upper half of the original word |
