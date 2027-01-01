@@ -1,0 +1,123 @@
+namespace gutted.analysis
+
+pub fn x86_elf_pointer_size(knowledge: Knowledge) -> Option<u64> {
+    let .Some(processor) = knowledge.processor else { return .None }
+    let .Some(abi) = knowledge.convention else { return .None }
+    let machine = abi.machine?
+    if machine.container != .Elf || machine.big_endian { return .None }
+    if machine.number == 3 && machine.bits == 32 && processor.id == "x86:LE:32:default" { return .Some(4) }
+    if machine.number == 62 && machine.bits == 64 && processor.id == "x86:LE:64:default" { return .Some(8) }
+    .None
+}
+
+/// A classic PLT entry has two paths. The six-byte JMP reads the bound
+/// function. Before binding, the slot leads back to PUSH and JMP to PLT0.
+/// Require both paths to select the same import, even without a stub symbol.
+pub fn x86_elf_plt_import(
+    knowledge: Knowledge, mut lens: gutted.model.Lens, stub: gutted.model.Address,
+) -> Option<gutted.model.Address> {
+    if lens.was_limited() || stub.space != gutted.model.Space.main() || stub.offset() % 16 != 0 { return .None }
+    let width = x86_elf_pointer_size(knowledge)?
+    let span = gutted.model.Extent.new(stub, 16)?
+    // The section and loaded slot checks are common to ARM and x86 ELF.
+    if width == 4 && span.last().offset() > 0xffff_ffff ||
+        !arm_plt_section(mut lens, span, ".plt", true, 16) || !lens.fixups_in(span).is_empty() { return .None }
+    let resolver = lens.region_at(stub)?.extent.start
+    let distance = stub.plus(16)?.since(resolver)?
+    let bytes: Vec<u8> = Vec.filled(16, 0)
+    if stub == resolver || distance > 0x8000_0000 || lens.read(stub, mut bytes) != 16 ||
+        bytes[0] != 0xff || bytes[1] != 0x25 || bytes[6] != 0x68 || bytes[11] != 0xe9 ||
+        word_at(bytes[12..], false) != 0x1_0000_0000 - distance { return .None }
+    for i in 0u64..16 {
+        let at = stub.plus(i)?
+        if !lens.step() || lens.has_byte_patch(at) || lens.given_cover_at(at).is_some() ||
+            i != 0 && lens.given_function_at(at) || lens.decode_range_at(at).is_some() ||
+            !lens.given_mode_agrees(at, "longMode", if width == 4 { 0 } else { 1 }) { return .None }
+    }
+
+    // FF 25 uses an absolute address on i386 and a signed RIP displacement on x64.
+    let selector = word_at(bytes[7..11], false)
+    let scratch = new_scratch()
+    scratch.window = Window { start: stub, count: 16, is_all: true, bytes: move bytes }
+    scratch.state = entry_state(knowledge, stub)
+    let context = knowledge.default_context(stub)
+    let step = decode_step(knowledge, mut lens, mut scratch, stub, context)?
+    if step.size != 6 || step.kind != .ComputedJump || step.next.is_some() || step.delay_slot != .None ||
+        !step.changes.is_empty() || !step.targets.is_empty() { return .None }
+    let effects = run_step(knowledge, mut lens, mut scratch, stub, context)?
+    if effects.calls || effects.returns || effects.writes_memory || effects.uses.len() != 1 ||
+        effects.uses[0].kind != .Read || effects.uses[0].size.to_u64() != width { return .None }
+    let slot = effects.uses[0].to
+    let target = arm_plt_slot(mut lens, slot, width)?
+    if effects.target != .Some(target) || lens.loaded_name_at(target)?.role != .Import ||
+        lens.given_thunk_at(stub) is .Some(named) && named != target { return .None }
+
+    // In memory the external fixup hides the original lazy pointer.
+    if x86_plt_file_word(mut lens, slot, width)? != stub.plus(6)?.offset() ||
+        x86_plt_relocation(mut lens, slot, width, selector)? != target || lens.was_limited() { return .None }
+    .Some(target)
+}
+
+priv fn x86_plt_file_word(mut lens: gutted.model.Lens, at: gutted.model.Address, width: u64) -> Option<u64> {
+    let file = lens.file_address(at)?
+    let bytes: [u8; 8] = [0; 8]
+    if lens.read(file, mut bytes[..width]) != width { return .None }
+    .Some(word_at(bytes[..width], false))
+}
+
+/// GOT[0] names the dynamic table. Follow DT_JMPREL to the row selected
+/// by PUSH, without assuming the linker kept relocations in stub order.
+priv fn x86_plt_relocation(
+    mut lens: gutted.model.Lens, slot: gutted.model.Address, width: u64, selector: u64,
+) -> Option<gutted.model.Address> {
+    let got = lens.region_at(slot)?.extent.start
+    if slot.since(got)? < 3 * width { return .None }
+    let dynamic = slot.space.at(x86_plt_file_word(mut lens, got, width)?)
+    let mapped = lens.region_at(dynamic)?
+    if mapped.extent.start != dynamic || !arm_plt_section(mut lens, mapped.extent, ".dynamic", false, width) { return .None }
+    let stride = 2 * width
+    let bytes: [u8; 16] = [0; 16]
+    let file = lens.file_address(dynamic)?
+    let table: Option<gutted.model.Address> = .None
+    let length: u64 = 0
+    let kind: u64 = 0
+    let base: Option<u64> = .None
+    for i in 0..mapped.value.size / stride {
+        if !lens.step() || lens.read(file.plus(i * stride)?, mut bytes[..stride]) != stride { return .None }
+        let tag = word_at(bytes[..width], false)
+        let value = word_at(bytes[width..stride], false)
+        match tag {
+            0 => {
+                // DT_REL on i386, DT_RELA on x64.
+                if base != .Some(got.offset()) || kind != (if width == 4 { 17 } else { 7 }) { return .None }
+                let rows = gutted.model.Extent.new(table?, length)?
+                return x86_plt_row(mut lens, rows, slot, width, selector)
+            }
+            2 => length = value,  // DT_PLTRELSZ
+            3 => base = .Some(value),  // DT_PLTGOT
+            20 => kind = value,  // DT_PLTREL
+            23 => table = .Some(slot.space.at(value)),  // DT_JMPREL
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// i386 pushes a byte offset into Elf32_Rel. x64 pushes an Elf64_Rela index.
+priv fn x86_plt_row(
+    mut lens: gutted.model.Lens, rows: gutted.model.Extent, slot: gutted.model.Address, width: u64, selector: u64,
+) -> Option<gutted.model.Address> {
+    let stride = if width == 4 { 8u64 } else { 24 }
+    let offset = if width == 4 { selector } else { selector * stride }
+    let name = if width == 4 { ".rel.plt" } else { ".rela.plt" }
+    let row = gutted.model.Extent.new(rows.start.plus(offset)?, stride)?
+    if offset % stride != 0 || !rows.contains(row.last()) || !arm_plt_section(mut lens, rows, name, false, width) { return .None }
+    let bytes: [u8; 24] = [0; 24]
+    let file = lens.file_address(row.start)?
+    if lens.read(file, mut bytes[..stride]) != stride || word_at(bytes[..width], false) != slot.offset() { return .None }
+    // JUMP_SLOT is type 7 on both machines. Only RELA carries an addend.
+    let info = word_at(bytes[width..2 * width], false)
+    let bits = if width == 4 { 8u64 } else { 32 }
+    if info & ((1u64 << bits) - 1) != 7 || width == 8 && word_at(bytes[16..], false) != 0 { return .None }
+    .Some(gutted.model.Space.external().at(info >> bits))
+}

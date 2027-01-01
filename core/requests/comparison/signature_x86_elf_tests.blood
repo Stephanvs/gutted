@@ -1,0 +1,196 @@
+namespace gutted
+
+priv fn x86_plt_destination(session: Session, stub: u64) -> Option<gutted.model.Address> {
+    let lens = gutted.model.Lens.new(session.program)
+    gutted.analysis.x86_elf_plt_import(session.knowledge, mut lens, at(stub))
+}
+
+test "x86 ELF PLT follows absolute and RIP-relative jumps through the last lazy slot" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // Stub addresses from llvm-objdump -d -j .plt, slots and symbols
+        // from llvm-readobj --relocations. No inferred thunks are available.
+        let builds: Vec<(str, u64, u64, u64, Vec<str>)> = [
+            ("x86/control_flow-O2", 0x11e50, 0x12f60, 4, ["__libc_start_main", "puts", "malloc", "snprintf", "free", "strtol", "printf"]),
+            ("x86/data_types-O2", 0x11d70, 0x12ea0, 4, ["__libc_start_main", "calloc", "strncpy", "__divdi3", "__moddi3", "free", "printf"]),
+            ("x86_64/control_flow-O0", 0x10023c0, 0x10035a0, 8, ["puts", "malloc", "snprintf", "free", "atoi", "printf", "__stack_chk_fail"]),
+            ("x86_64/control_flow-O2", 0x1002040, 0x1003210, 8, ["puts", "malloc", "snprintf", "free", "strtol", "printf"]),
+            ("x86_64/data_types-O0", 0x10024d0, 0x10036a8, 8, ["calloc", "strncpy", "__stack_chk_fail", "free", "printf"]),
+            ("x86_64/data_types-O2", 0x1001f70, 0x1003138, 8, ["calloc", "strncpy", "free", "printf"]),
+        ]
+        for (sample, first, table, width, names) in builds {
+            let session = Session.open(std.sys.Fs.read("samples/bin/linux-$sample")?, Saved {})?
+            for i in 0..names.len() {
+                let entry = first + 16 * i
+                assert session.program.thunk_at(at(entry)).is_none()
+                let target = x86_plt_destination(session, entry) ?? fail NotFound {}
+                let fixup = session.program.fixup_at(at(table + width * i)) ?? fail NotFound {}
+                assert fixup.value.to() == .Some(target) && target.space == gutted.model.Space.external()
+                assert session.program.name_at(target) is .Some(name) && name.value.text == names[i]
+            }
+            for other in [first - 16, first - 10, first + 6, first + 16 * names.len(), table] {
+                assert x86_plt_destination(session, other).is_none()
+            }
+            let lens = gutted.model.Lens.new(session.program)
+            assert gutted.analysis.x86_elf_plt_import(session.knowledge, mut lens, gutted.model.Space.file().at(first)).is_none()
+            let full = gutted.model.Lens.new(session.program)
+            assert gutted.analysis.x86_elf_plt_import(session.knowledge, mut full, at(first)).is_some()
+            let limited = gutted.model.Lens.new(session.program, full.spent())
+            assert gutted.analysis.x86_elf_plt_import(session.knowledge, mut limited, at(first)).is_none() && limited.is_exhausted()
+        }
+    } }
+}
+
+test "function signatures reject stale x86 ELF PLT slots and selectors for puts and its direct caller" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        // copy_twice calls puts at 0x11ade on i386 and 0x1001c92 on x64.
+        for (cpu, stub, caller, code, pointer, mask) in [
+            ("x86", 0x11e60u64, 0x11a70u64, 0xe60u64, 0xf64u64, 8u8),
+            ("x86_64", 0x1002040, 0x1001c20, 0x1040, 0x1210, 1),
+        ] {
+            let file = std.sys.Fs.read("samples/bin/linux-$cpu/control_flow-O2")?
+            let source = Session.open(file.clone(), Saved {})?
+            assert source.analyze() == .Finished
+            let saved = decode_signatures(encode_signatures(build_signatures(source)?)?)?
+            let puts = gutted.model.Space.external().at(2)
+            assert source.program.thunk_at(at(stub)) is .Some(jump) && jump.value == puts
+            // Point the original slot at malloc's PUSH, or select a different
+            // relocation. The loaded fixup and all six bytes of the JMP survive.
+            for (offset, change) in [(pointer, 0x10u8), (code + 7, mask)] {
+                let bytes = file.clone()
+                bytes[offset] ^= change
+                let changed = Session.open(move bytes, Saved {})?
+                assert changed.analyze() == .Finished
+                assert changed.program.thunk_at(at(stub)) is .Some(jump) && jump.value == puts
+                for entry in [stub, caller] {
+                    let only = Option.Some(ComparisonRange { first: at(entry), last: at(entry) })
+                    let scope = ComparisonScope { source: only, destination: only }
+                    assert match_signatures(saved, source, only)?.groups.len() == 1
+                    assert compare_functions(source, changed, .Bytes, scope)?.groups.len() == 1
+                    let result = match_signatures(saved, changed, only)?
+                    assert result.groups.is_empty() && result.destination == ComparisonCounts { total: 1, incomplete: 1 }
+                    let live = compare_functions(source, changed, .Signatures, scope)?
+                    assert live.groups.is_empty() && live.destination == result.destination
+                }
+                let other = at(stub + 16)
+                let unaffected = match_signatures(saved, changed, .Some(.{ first: other, last: other }))?
+                assert unaffected.groups == [FunctionMatch { length: 6, source: [other], destination: [other] }]
+            }
+        }
+    } }
+}
+
+test "function signatures refuse edited x86 ELF PLT jumps and shadow fixups and recover after removal" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (cpu, stub, slot, width, caller, redirected) in [
+            ("x86", 0x11e60u64, 0x12f64u64, 4u64, 0x11a70u64, 0x68u8),
+            ("x86_64", 0x1002040, 0x1003210, 8, 0x1001c20, 0xd2),
+        ] {
+            let session = Session.open(std.sys.Fs.read("samples/bin/linux-$cpu/control_flow-O2")?, Saved {})?
+            assert session.analyze() == .Finished
+            let saved = build_signatures(session)?
+            let puts = gutted.model.Space.external().at(2)
+            let malloc = gutted.model.Space.external().at(3)
+            let same = gutted.model.Fixup.number(0, width, false, .Some(puts)) ?? fail NotFound {}
+            let one = gutted.model.Fixup.number(0, 1, false, .None) ?? fail NotFound {}
+            // Keep the original analysis. Even an identical shadow fixup
+            // or a patch to the last byte must not reuse a cached match.
+            for fact in [
+                gutted.model.Fact.Byte { at: at(stub + 2), value: redirected },
+                .Byte { at: at(stub), value: 0xff },
+                .Byte { at: at(slot + width - 1), value: 1 },
+                .Fixup { at: at(slot), fixup: same },
+                .Fixup { at: at(slot + 1), fixup: one },
+                .Fixup { at: at(stub + 5), fixup: one },
+                .Thunk { at: at(stub), to: malloc },
+                .Import { at: puts, import: .{ library: "other" } },
+                .Name { at: puts, name: .{ text: "malloc", role: .Import } },
+                .Mode { at: at(stub), mode: .{ variable: "longMode", value: if width == 4 { 1 } else { 0 } } },
+                .Cover { at: at(slot + 1), cover: .Code { size: 1 } },
+                .Function(at(stub + 6)),
+            ] {
+                let edit = gutted.model.Draft.new()
+                edit.say(fact.clone())
+                tell(mut session, PERSON, move edit)
+                for entry in [stub, caller] {
+                    let only = Option.Some(ComparisonRange { first: at(entry), last: at(entry) })
+                    let result = match_signatures(saved, session, only)?
+                    assert result.groups.is_empty() && result.destination == ComparisonCounts { total: 1, incomplete: 1 }
+                }
+            }
+            tell(mut session, PERSON, gutted.model.Draft.new())
+            for entry in [stub, caller] {
+                assert match_signatures(saved, session, .Some(.{ first: at(entry), last: at(entry) }))?.groups.len() == 1
+            }
+        }
+    } }
+}
+
+test "x86 ELF PLT refuses redirected jumps, damaged lazy tails and withdrawn evidence" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (cpu, stub, slot, code, width) in [
+            ("x86", 0x11e60u64, 0x12f64u64, 0xe60u64, 4u8),
+            ("x86_64", 0x1002040, 0x1003210, 0x1040, 8),
+        ] {
+            let session = Session.open(std.sys.Fs.read("samples/bin/linux-$cpu/control_flow-O2")?, Saved {})?
+            let puts = gutted.model.Space.external().at(2)
+            // Select malloc's valid slot, then try a misaligned slot, a
+            // different instruction, or a jump into the middle of PLT0.
+            session.program.file[code + 2] += width
+            assert x86_plt_destination(session, stub).is_none()
+            session.program.file[code + 2] -= width
+            for offset in [1u64, 2, 6, 11, 12] {
+                session.program.file[code + offset] ^= 1
+                assert x86_plt_destination(session, stub).is_none()
+                session.program.file[code + offset] ^= 1
+            }
+            for removed in [gutted.model.Slot.Fixup(at(slot)), .Import(puts), .Function(puts)] {
+                let edit = gutted.model.Draft.new()
+                edit.deny(removed)
+                tell(mut session, PERSON, move edit)
+                assert x86_plt_destination(session, stub).is_none()
+            }
+            tell(mut session, PERSON, gutted.model.Draft.new())
+            assert x86_plt_destination(session, stub) == .Some(puts)
+            let abi = session.knowledge.convention ?? fail NotFound {}
+            let machine = abi.machine ?? fail NotFound {}
+            session.knowledge.convention = .Some(.{ machine: .Some(.{ big_endian: true, ..machine }), ..abi.clone() })
+            assert x86_plt_destination(session, stub).is_none()
+            session.knowledge.convention = .Some(.{ machine: .Some(.{ container: .Pe, ..machine }), ..abi })
+            assert x86_plt_destination(session, stub).is_none()
+        }
+    } }
+}
+
+test "x86 ELF PLT verifies the selected jump slot independently of relocation order" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        for (cpu, stub, code, row, size, selector) in [
+            ("x86", 0x11e60u64, 0xe60u64, 0x32cu64, 8u64, 8u8),
+            ("x86_64", 0x1002040, 0x1040, 0x470, 24, 1),
+        ] {
+            let file = std.sys.Fs.read("samples/bin/linux-$cpu/control_flow-O2")?
+            let puts = gutted.model.Space.external().at(2)
+            let malloc = gutted.model.Space.external().at(3)
+            // GLOB_DAT can produce the same full-width fixup as JUMP_SLOT.
+            let changed = file.clone()
+            let kind = row + (if size == 8 { 4u64 } else { 8 })
+            assert changed[kind] == 7
+            changed[kind] = 6
+            let wrong = Session.open(move changed, Saved {})?
+            assert x86_plt_destination(wrong, stub).is_none() && x86_plt_destination(wrong, stub + 16) == .Some(malloc)
+
+            // Swap both complete records. Only updating both PUSH operands
+            // restores the correspondence between the lazy and bound paths.
+            for i in 0..size {
+                let byte = file[row + i]
+                file[row + i] = file[row + size + i]
+                file[row + size + i] = byte
+            }
+            let swapped = Session.open(file.clone(), Saved {})?
+            assert x86_plt_destination(swapped, stub).is_none() && x86_plt_destination(swapped, stub + 16).is_none()
+            file[code + 7] += selector
+            file[code + 23] -= selector
+            let fixed = Session.open(move file, Saved {})?
+            assert x86_plt_destination(fixed, stub) == .Some(puts) && x86_plt_destination(fixed, stub + 16) == .Some(malloc)
+        }
+    } }
+}
