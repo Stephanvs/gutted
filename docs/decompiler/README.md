@@ -90,6 +90,23 @@ struct Pair reverse_pair(int64_t a, int64_t b) {
 
 The [ARM64 checks](../../core/decompile/elf_arm64_result_source_tree_tests.blood) cover packed fields, homogeneous floating-point results and a caller that returns an entire register pair unchanged. The function needs a verified declaration, a complete body and a known source for every field. The hidden result pointer stays out of the C parameter list. A partial write or ambiguous layout leaves the diagnostic in place.
 
+#### Follow a struct through one ARM64 register
+
+The optimized Linux AArch64 build passes and returns both `struct point` and `struct flags` in x0. In a new project, give the two stripped entries their names before importing the [header](../../tools/roundtrip/record_returns.h).
+
+```sh
+gut open samples/bin/linux-aarch64/data_types-O2
+gut rename 0x10109e4 set_room
+gut rename 0x10109f8 mirror
+gut import types tools/roundtrip/record_returns.h
+gut argument-storage set_room
+gut decompile mirror --variable-locations
+gut decompile set_room --variable-locations
+gut tree set_room
+```
+
+In `mirror`, the low half of x0 holds `p.x` and the high half holds `p.y`. Gutted prints each negation separately. In `set_room`, w0 carries the flags and w1 supplies the new room. The [instruction check](../../core/decompile/elf_arm64_record_update.blood) verifies that the mask clears exactly the declared room field and preserves the priority bits. The final OR sets `f.open`. The two assignments link to different instructions in the tree.
+
 ### Inspect and edit a reconstruction in Blood
 
 When a pointer parameter refers to a named structure with a gap, [`Decompiler.fill_structure_action`](../../core/decompile/fill_structure.blood) can propose an unsigned field for that space. Supply the parameter index, byte offset, width and name. The decompiler checks the existing layout and returns the address of an instruction that reads or writes exactly those bytes. Call `action_if_current` just before recording the edit. If the project has changed, request a new proposal. A read through a [const pointer](../../core/decompile/fill_structure_tail_tests.blood) can also identify an unused field at the end of the record. The edit preserves the existing field offsets, record size and pointer qualifiers.
@@ -382,7 +399,7 @@ gut retype 0x11810 "double average_temperature(const struct specimen *head)"
 gut decompile 0x11810
 ```
 
-The i386 System V layout aligns a double to four bytes. Look for the temperature at offset 36 and the link at offset 44. In the [A32 build](#read-a-stripped-a32-data-structure), the same fields start at 40 and 48.
+The i386 System V layout aligns a double to four bytes. Look for the temperature at offset 36 and the link at offset 44. The [typed loop](../../core/requests/i386_x87_structure_tests.blood) checks for an empty list before entering the `do` block. The C view returns a double while the executable IR retains the ten-byte ST0 value. In the [A32 build](#read-a-stripped-a32-data-structure), the same fields start at 40 and 48.
 
 #### Follow a 64-bit quotient through an i386 call
 
@@ -397,7 +414,22 @@ gut decompile 0x11930
 
 The first division at `0x11954` stores only the low word of `total / 3600`. The second division at `0x11967` passes the entire quotient in EDX and EAX to the remainder call at `0x11977`. Narrowing that quotient before taking the remainder would give the wrong minutes for large inputs.
 
+The subtraction at `0x11987` uses that same quotient to compute seconds. Gutted prints `(int)(total % (int64_t)60)` when the multiplier matches the divisor and the original dividend supplies both values. This avoids signed overflow in a 32-bit multiplication. The [IR keeps all three calls](../../core/requests/i386_runtime_integer_tests.blood).
+
 The [i386 import check](../../core/decompile/i386_division_imports.blood) verifies the direct call, PLT stub, relocation and versioned glibc symbol. It requires eager binding and a read-only relocation table after loading. It supplies both 64-bit arguments for that instruction without saving a declaration. Explicit declarations take precedence. The [request tests](../../core/requests/i386_division_imports_tests.blood) show when edits invalidate the evidence.
+
+#### Read the same calculation on x64 and AArch64
+
+The optimized builds replace the runtime calls with multiplies and shifts. In a new AArch64 project, compare the machine instructions with the recovered divisions and remainders.
+
+```sh
+gut open samples/bin/linux-aarch64/data_types-O2
+gut retype 0x1010a10 "void split_seconds(long long total, int *hours, int *minutes, int *seconds)"
+gut ir 0x1010a10 --stage optimized
+gut decompile 0x1010a10
+```
+
+For Linux x86-64, use `samples/bin/linux-x86_64/data_types-O2` and entry `0x1001aa0`. In [both builds](../../core/requests/low_division_tests.blood), the hours come from `total / 3600`, the minutes from `(total / 60) % 60` and the seconds from `total % 60`. Only the final values narrow to 32 bits.
 
 #### Compare a string lookup across targets
 
