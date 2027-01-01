@@ -1,0 +1,136 @@
+namespace gutted
+
+priv fn check_a32_snprintf_arguments(session: Session, f: gutted.ir.Function, raw: bool, distinct: bool) {
+    let sites: Vec<(u64, u64)> = []
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            if f.op(id) != .Call { continue }
+            let site = f.calls[f.values[id.index].number]
+            if site.target != .Some(0x20e60) { continue }
+            let args = f.args(id)
+            assert !site.is_jump && !site.overridden && site.double_arguments == 0
+            assert f.width(id) == 4 && args.all({ arg => f.width(arg) == 4 })
+            sites.push((site.instruction, args.len()))
+            if raw && args.len() == 5 {
+                assert f.op(args[4]) == .Load && f.first_address(f.values[args[4].index].source_origin()) == .Some(site.instruction)
+            }
+        }
+    }
+    assert sites == [(0x20938, 4), (0x20954, 5)]
+
+    // Let the two synthetic malloc results differ. The second call must
+    // consume the stored pointer, even when it differs from r3.
+    let world = gutted.ir.World.new()
+    world.seed = 0x1234_5678
+    world.counted.insert(0x20e60, [4, 4, 4, 4, 4])
+    for i in 0x984u64..0x98c { world.write(0x20000 + i, session.program.file[i]) }
+    let text = 0x45678u64
+    let inputs = [match input {
+        .StackPointer => 0x80000u64, .Register(0x20) => text, _ => 0,
+    } for input in f.inputs]
+    // The independent saved-link proof can still stop at the final POP.
+    assert f.run(inputs, mut world, 64) is .Returned(_) | .Stopped
+    assert world.calls.len() == 7 && world.calls[0].target == 0x20e50 && world.calls[1].target == 0x20e50
+    let first = world.calls[0].answer & 0xffff_ffff
+    let second = world.calls[1].answer & 0xffff_ffff
+    assert first != second && first != text
+    assert world.calls[2].target == 0x20e60 && world.calls[2].arguments == [first, 64, 0x10475, text]
+    assert world.calls[3].target == 0x20e60 && world.calls[3].arguments == [second, 64, 0x10473, first, if distinct { text } else { first }]
+}
+
+test "A32 snprintf binds separate four and five word calls through the same ELF import" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = a32_text_session(0x208e4, "int copy_twice(const char *text)")?
+        let p = session.knowledge.processor ?? fail NotFound {}
+        let d = decompiler_for(p, session, at(0x208e4))?
+        for stage in [gutted.decompile.IrStage.Lift, .Stack, .Calls, .Optimized] {
+            let issues: Vec<gutted.decompile.Trouble> = []
+            let f = d.at_stage(mut gutted.model.Lens.new(session.program), 0x208e4, mut issues, stage) ?? fail NotFound {}
+            assert f.faults().is_empty() && !issues.any({ issue => issue.what.contains("variadic") })
+            check_a32_snprintf_arguments(session, f, stage == .Lift, false)
+        }
+        let source = d.pseudocode(mut gutted.model.Lens.new(session.program), 0x208e4)
+        assert source.text.text.count("snprintf(") == 2 && source.text.text.contains("\"%s\"") && source.text.text.contains("\"%s%s\"")
+        assert !source.troubles.any({ issue => issue.what.contains("variadic") || issue.what.contains("more arguments on the stack") })
+
+        // STR r8,[sp] instead of STR r4,[sp] passes the original text again.
+        arm_switch_word(mut session, 0x950, 0xe58d_8000)
+        let issues: Vec<gutted.decompile.Trouble> = []
+        let f = d.at_stage(mut gutted.model.Lens.new(session.program), 0x208e4, mut issues, .Optimized) ?? fail NotFound {}
+        check_a32_snprintf_arguments(session, f, false, true)
+    } }
+}
+
+priv fn refuse_a32_snprintf(session: Session, d: gutted.decompile.Decompiler) {
+    let issues: Vec<gutted.decompile.Trouble> = []
+    assert d.lifted(mut gutted.model.Lens.new(session.program), 0x208e4, mut issues).is_none()
+    assert issues.any({ issue => issue.what.contains("variadic") })
+}
+
+test "A32 snprintf refuses unsupported formats and missing or incompatible values before publishing any stage" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = a32_text_session(0x208e4, "int copy_twice(const char *text)")?
+        let p = session.knowledge.processor ?? fail NotFound {}
+        let d = decompiler_for(p, session, at(0x208e4))?
+        // Change file bytes without patch facts. The first format is the
+        // suffix of the second, so changing only the first conversion of
+        // "%s%s" deliberately leaves one independently admissible call.
+        for kind in ['d', 'f', 'n', 'p', '*', 'q'] {
+            session.program.file[0x474] = kind
+            refuse_a32_snprintf(session, d)
+        }
+        session.program.file[0x474] = 's'
+        for (offset, word) in [
+            (0x950u64, 0xe1a0_0000u32), // no outgoing write
+            (0x950, 0xe5cd_4000),       // one byte
+            (0x950, 0xe58d_4004),       // adjacent word
+            (0x950, 0xe58d_1000),       // store the capacity
+            (0x934, 0xe1a0_3003),       // r3 clobbered by malloc
+            (0x948, 0xe1a0_3001),       // r3 holds an integer
+            (0x948, 0xe1a0_3007),       // uninitialized destination used as a string
+            (0x954, 0xea00_0141),       // sibling branch after a verified BL to the same target
+            (0xe68, 0xe5bc_f0ec),       // stale thunk now loads a different relocation
+        ] {
+            let original = gutted.load.Fields.new(session.program.file, false).number(offset, 4) ?? fail NotFound {}
+            arm_switch_word(mut session, offset, word)
+            refuse_a32_snprintf(session, d)
+            arm_switch_word(mut session, offset, original.to_u32())
+        }
+        let _ = session.ask(.Retype { place: "0x208e4", text: "int copy_twice(unsigned int text)" }, asker("integer"))?
+        refuse_a32_snprintf(session, d)
+    } }
+}
+
+test "A32 snprintf rejects patched evidence, shadow declarations and call type overrides" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = a32_text_session(0x208e4, "int copy_twice(const char *text)")?
+        let p = session.knowledge.processor ?? fail NotFound {}
+        let d = decompiler_for(p, session, at(0x208e4))?
+        let stub = at(0x20e60)
+        let lens = gutted.model.Lens.new(session.program)
+        let owner = lens.thunk_at(stub) ?? fail NotFound {}
+        let prototype = lens.prototype_at(owner) ?? fail NotFound {}
+        let relocation = lens.loaded_fixup_at(at(0x30f50)) ?? fail NotFound {}
+        let wrong = prototype.clone()
+        wrong.parameters[1].of = .Integer { size: 4, signed: true }
+        let edits: Vec<gutted.model.Fact> = [
+            .Prototype { at: owner, prototype: move wrong },
+            .Prototype { at: stub, prototype: prototype.clone() },
+            .Import { at: owner, import: .{ library: "other.so" } },
+            .Name { at: owner, name: .{ text: "snprintf", role: .Function } },
+            .Mode { at: at(0x20e68), mode: .{ variable: "TMode", value: 1 } },
+            .Fixup { at: at(0x30f50), fixup: relocation },
+            .CallType { call: .{ caller: at(0x208e4), instruction: at(0x20954) }, override: .{ target: stub, prototype } },
+        ]
+        for address in [0x20920u64, 0x20930, 0x20938, 0x20950, 0x20954, 0x20984, 0x2098b, 0x10473, 0x10476, 0x10477, 0x20e68, 0x30f53] {
+            let value = session.program.byte_at(at(address)) ?? fail NotFound {}
+            edits.push(.Byte { at: at(address), value })
+        }
+        for fact in move edits {
+            let edit = session.journal.draft()
+            edit.say(move fact)
+            tell(mut session, PERSON, move edit)
+            refuse_a32_snprintf(session, d)
+        }
+    } }
+}
