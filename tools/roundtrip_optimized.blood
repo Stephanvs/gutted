@@ -1,0 +1,152 @@
+namespace gutted.tools.roundtrip
+
+priv struct OptimizedMain {
+    arch: str
+    helpers: Vec<(str, str)> = []
+    tables: [u64; 2]
+    image_base: u64 = 0x1000000
+    table_words: u64 = 8
+    declarations: str = ""
+}
+
+priv fn optimized_table_name(arch: str, address: u64) -> str {
+    let hex = gutted.model.Address.new(address).offset_text()
+    "table_${arch}_${hex[2..]}"
+}
+
+/// Inspect the text after an opening parenthesis. Leave casts of variables
+/// and ordinary integer constants in the recovered function alone.
+priv fn optimized_table_operand(part: str) -> Option<str> {
+    let cast = (try std.text.split_once(part, "*)")).ok()?
+    let kind = std.text.join(cast.before.split_whitespace(), " ")
+    if !(kind is "int" | "const int" | "int32_t" | "const int32_t") { return .None }
+    let value = cast.after.trim_start()
+    if !value.starts_with("0x") { return .None }
+    .Some(value.clone())
+}
+
+priv fn optimized_source(fixture: OptimizedMain, image: [u8], code: str) -> str fails { Failure } {
+    let arch = fixture.arch
+    let parts = code.split("(")
+    let body = parts[0].clone()
+    let used: Set<u64> = Set.new()
+    for i in 1..parts.len() {
+        let .Some(value) = optimized_table_operand(parts[i]) else { body.push("(${parts[i]}"); continue }
+        let end = 2u64
+        while end < value.len() {
+            let c = value.byte(end)
+            if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_') { break }
+            end += 1
+        }
+        let literal = value[..end]
+        let address = gutted.model.parse_offset(literal) ?? fail Failure { message: "$arch main has a malformed table address '$literal'." }
+        if !fixture.tables.any({ at => at == address }) { fail Failure { message: "$arch main references an unexpected table at $literal." } }
+        let _ = used.insert(address)
+        body.push("${optimized_table_name(arch, address)}${value[end..]}")
+    }
+
+    let source = ""
+    for address in fixture.tables {
+        let at = gutted.model.Address.new(address)
+        if !used.contains(address) { fail Failure { message: "$arch main is missing the table at $at." } }
+        if address < fixture.image_base || address - fixture.image_base > image.len() ||
+            fixture.table_words > (image.len() - (address - fixture.image_base)) / 4 {
+            fail Failure { message: "$arch table at $at extends outside the image." }
+        }
+        let offset = address - fixture.image_base
+        let values = ["${std.bytes.load_u32_le(image, offset + i * 4).to_i32()}" for i in 0..fixture.table_words]
+        source.push("static const int ${optimized_table_name(arch, address)}[] = {${std.text.join(values, ", ")}};\n")
+    }
+    source.push("#define main recovered_$arch\n$body\n#undef main\n")
+    source
+}
+
+priv fn recover_optimized_main(root: str, gut: str, env: Vec<str>, sums: str, fixture: OptimizedMain) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let sample = "linux-${fixture.arch}/control_flow-O2"
+    let image = std.sys.Fs.read("samples/bin/$sample")?
+    let digest = std.enc.hex_32(std.crypto.sha256(image))
+    if !sums.lines().any({ line => line.split_whitespace() == [digest.clone(), sample.clone()] }) {
+        fail Failure { message: "$sample does not match samples/bin/SHA256SUMS (got $digest)." }
+    }
+    let folder = std.path.join(root, fixture.arch)
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write(std.path.join(folder, "control_flow-O2"), image)?
+    let local = [entry.clone() for entry in env if !entry.starts_with("GUT_CACHE=")]
+    local.push("GUT_CACHE=${std.path.join(folder, "cache")}")
+    let commands: Vec<Vec<str>> = [["--json", "open", "control_flow-O2"]]
+    for (address, name) in fixture.helpers { commands.push(["--json", "rename", address.clone(), name.clone()]) }
+    if !fixture.declarations.is_empty() {
+        std.sys.write_text(std.path.join(folder, "helpers.h"), fixture.declarations)?
+        commands.push(["--json", "import", "types", "helpers.h"])
+    }
+    for args in move commands {
+        let json = record_command(gut, folder, local, move args)?
+        let _ = std.json.decode<gutted.Answer>(json) catch { _ => fail Failure { message: "Invalid answer for $sample.\n$json" } }
+    }
+    let code = record_return_source(gut, folder, local, "main") catch {
+        Failure { message } => fail Failure { message: "$sample: $message" },
+        _ => ?,
+    }
+    optimized_source(fixture, image, code)?
+}
+
+priv fn check_optimized_output(output: str, level: str, inputs: [str], arches: [str]) fails { Failure } {
+    let runs = output.split("===sample===")
+    let width = arches.len() + 1
+    let count = width * inputs.len()
+    if runs.len() != count + 1 {
+        fail Failure { message: "Expected $count optimized main runs at $level, got ${runs.len() - 1}." }
+    }
+    if !runs[0].is_empty() { fail Failure { message: "Unexpected output before the first $level run.\n${runs[0]}" } }
+    for i in 0..inputs.len() {
+        let start = 1 + width * i
+        for j in 0..arches.len() {
+            let actual = runs[start + 1 + j]
+            if actual != runs[start] {
+                fail Failure { message: "${arches[j]} native $level, input ${inputs[i]}\nExpected:\n${runs[start]}Got:\n$actual" }
+            }
+        }
+    }
+}
+
+priv fn compare_optimized_mains(root: str, gut: str, env: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { Failure, std.sys.IoError } {
+    let fixtures: Vec<OptimizedMain> = [
+        // The i386 loads use n as the index with a base nine words before
+        // each table. Preserve both that address and the original subscript.
+        .{ arch: "x86", image_base: 0x10000, table_words: 17, tables: [0x10440, 0x10460],
+            helpers: [("0x11a10", "fibonacci"), ("0x11a70", "copy_twice")],
+            declarations: "unsigned fibonacci(unsigned n);\nint copy_twice(const char *text);\n" },
+        .{ arch: "x86_64", helpers: [("0x1001be0", "fibonacci"), ("0x1001c20", "copy_twice")], tables: [0x1000608, 0x1000628] },
+        .{ arch: "aarch64", helpers: [("0x101094c", "countdown"), ("0x1010b5c", "fibonacci"), ("0x1010ba8", "copy_twice")],
+            tables: [0x1000620, 0x1000640] },
+    ]
+    let sums = std.bytes.to_str(std.sys.Fs.read("samples/bin/SHA256SUMS")?) ?? fail Failure { message: "Invalid UTF-8 in samples/bin/SHA256SUMS." }
+    let folder = std.path.join(root, "optimized")
+    let header = ""
+    let arches = [fixture.arch.clone() for fixture in fixtures]
+    for fixture in fixtures { header.push(recover_optimized_main(folder, gut, env, sums, fixture)?) }
+    let functions = std.text.join(["recovered_$arch" for arch in arches], ", ")
+    header.push("static int (*const functions[])(int, char **) = {original, $functions};\n")
+    std.sys.write_text(std.path.join(folder, "recovered.h"), header)?
+
+    // Hit every switch case and table index without expensive Fibonacci calls.
+    let inputs: Vec<str> = ["default"]
+    for n in 0..27 { inputs.push("$n") }
+    for level in ["-O0", "-O2"] {
+        let runner = std.path.join(folder, "compare$level${std.os.EXE_SUFFIX}")
+        let _ = run("clang", ["-std=c17", "-pedantic-errors", "-Werror", level.clone(), "-I", folder.clone(),
+            "tools/roundtrip/compare_optimized.c", "-o", runner.clone()])?
+        // Process text capture can replace malformed UTF-8. Preserve every byte.
+        let path = std.path.join(folder, "output$level")
+        let command = std.sys.Command {
+            args: [inputs[i].clone() for i in 1..inputs.len()], cwd: folder.clone(),
+            stdout: .File { path: path.clone(), append: false }, ..std.sys.command(runner)
+        }
+        let _ = run_command(move command)?
+        let output = std.bytes.to_str(std.sys.Fs.read(path)?) ?? fail Failure { message: "Invalid UTF-8 from optimized mains at $level." }
+        check_optimized_output(output, level, inputs, arches)?
+        std.sys.Stdio.write_out("  native $level  ${inputs.len() * arches.len()} optimized main comparisons passed\n")?
+    }
+}

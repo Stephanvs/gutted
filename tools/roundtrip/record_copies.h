@@ -25,6 +25,7 @@ struct reading_id { double value; int id; };
 struct stamp { unsigned long long key; int version; };
 struct amount { float value; double weight; };
 struct ratio { double weight; float value; };
+struct quote { int id; double price; int stock; };
 
 struct wide_pair flip_pair(struct wide_pair p);
 struct wide_pair forward_pair(struct wide_pair p);

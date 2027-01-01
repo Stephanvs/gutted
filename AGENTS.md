@@ -107,6 +107,6 @@ For a new module, use `--overlay-new NAME` with its matching `tools/report_NAME.
 
 To compare decompiled functions with their [C source](tools/roundtrip/functions.c), run `blood run gutted.tools.roundtrip.main`. To rerun one suite, append `-- scalars`, `-- records` or another fixture name. This extra check needs Clang with i386, x86-64, ARM, AArch64 and RISC-V support, LLD, and a working native C toolchain. See [how the comparison works](docs/design/decompiler.md#10-tests).
 
-Run `python tools/check_optimized.py PATH_TO_GUT` with Clang on your path to recompile the optimized x86-64 and AArch64 `main` functions. This checks their output and return values using the sample's original C helpers and lookup tables.
+Run `blood run gutted.tools.roundtrip.main -- --gut=PATH_TO_GUT optimized` with Clang on your path to compare the optimized x86, x86-64 and AArch64 `main` functions with the original C. The suite checks output and return values using the sample's helpers and lookup tables. Use a CLI built from the revision under test or omit `--gut` to build it. CI shares one CLI across the parallel suites.
 
 Run `python -B tools/check_cli.py PATH_TO_GUT --only ir_corpus` to check optimized IR across the 16 bundled x86-64 and AArch64 builds of `control_flow` and `data_types`. This compares exported entries to the function list, checks block and value references, and reports common warnings with example instructions. Use the round-trip tests above to check program behavior.
