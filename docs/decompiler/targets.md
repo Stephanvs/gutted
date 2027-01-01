@@ -10,7 +10,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 125 | 341 |
 | [x86-64 instructions](#x86-64-instructions) | 47 | 128 |
-| [Linux x86-64](#linux-x86-64) | 39 | 110 |
+| [Linux x86-64](#linux-x86-64) | 39 | 111 |
 | [Windows x64](#windows-x64) | 14 | 60 |
 | [Intel macOS](#intel-macos) | 9 | 10 |
 | [ARM64 instructions](#arm64-instructions) | 27 | 95 |
@@ -1601,6 +1601,11 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [parameter-recovery](features.tsv#L150) | [Forwards a typed record through a direct call](../../core/decompile/sysv_record_source_tests.blood#L43) | Matching fixed declarations and an aligned stack |
 | [parameter-recovery](features.tsv#L150) | **Refused** [Rejects mismatched record types and invalid stack alignment](../../core/decompile/sysv_record_source_tests.blood#L83) | One integer register for the record |
 | [return-recovery](features.tsv#L151) | [Returns a two-field point and updates a packed flag record](../../tools/decompile_sysv_record_tests.blood#L3) | Declared mirror and set_room at O0 and O2 with an analyzed stack failure import at O0 |
+| [return-recovery](features.tsv#L151) | [Traces both halves of a 16-byte integer record](../../core/decompile/sysv_record_copy_tests.blood#L27) | Whole fields from RDI and RSI returned in RAX and RDX |
+| [parameter-recovery](features.tsv#L150) | [Separates scalar inputs from record fields](../../core/decompile/sysv_record_copy_tests.blood#L53) | An input can already occupy the high result register |
+| [return-recovery](features.tsv#L151) | [Recovers packed fields without a frame pointer](../../core/decompile/sysv_record_copy_tests.blood#L71) | A rotate must preserve every byte of each declared field |
+| [return-recovery](features.tsv#L151) | [Follows a record through private stack slots](../../core/decompile/sysv_record_copy_tests.blood#L96) | Includes aligned 16-byte copies below a saved frame pointer |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects partial copies and unexplained writes](../../core/decompile/sysv_record_copy_tests.blood#L116) | Every result byte must come from a complete declared field or scalar |
 | [return-recovery](features.tsv#L151) | [Preserves the stack guard around a record update](../../core/decompile/sysv_record_guard_tests.blood#L196) | Two volatile thread guard reads, a saved copy and a resolved glibc failure call |
 | [return-recovery](features.tsv#L151) | **Refused** [Rejects a changed record frame or stack check](../../core/decompile/sysv_record_guard_tests.blood#L64) | Checks the layout, writes, guard slots and paths before printing C |
 
