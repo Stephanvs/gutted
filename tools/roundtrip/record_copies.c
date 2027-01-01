@@ -180,3 +180,107 @@ struct five_words rotate_five(struct five_words x) {
 struct triple_record direct_copy(struct triple_record x) {
     return x;
 }
+
+struct tagged make_tagged(unsigned long long k, double v) {
+    return (struct tagged){k, v};
+}
+
+struct tagged copy_tagged(struct tagged t) {
+    return t;
+}
+
+struct tagged replace_key(struct tagged t, unsigned long long k) {
+    return (struct tagged){k, t.value};
+}
+
+struct tagged replace_value(struct tagged t, double v) {
+    return (struct tagged){t.key, v};
+}
+
+struct tagged join_tagged(struct tagged a, struct tagged b) {
+    return (struct tagged){b.key, a.value};
+}
+
+struct reading make_reading(double v, unsigned long long k) {
+    return (struct reading){v, k};
+}
+
+struct reading copy_reading(struct reading r) {
+    return r;
+}
+
+struct reading join_reading(struct reading a, struct reading b) {
+    return (struct reading){b.value, a.key};
+}
+
+struct point make_point(double x, double y) {
+    return (struct point){x, y};
+}
+
+struct point copy_point(struct point p) {
+    return p;
+}
+
+struct point transpose(struct point p) {
+    return (struct point){p.y, p.x};
+}
+
+struct point double_x(struct point p) {
+    return (struct point){p.x, p.x};
+}
+
+struct point join_points(struct point a, struct point b) {
+    return (struct point){a.y, b.x};
+}
+
+struct pixel make_pixel(float x, float y) {
+    return (struct pixel){x, y};
+}
+
+struct pixel copy_pixel(struct pixel p) {
+    return p;
+}
+
+struct pixel swap_pixel(struct pixel p) {
+    return (struct pixel){p.y, p.x};
+}
+
+struct coord make_coord(float x, float y, float z, float w) {
+    return (struct coord){x, y, z, w};
+}
+
+struct coord copy_coord(struct coord p) {
+    return p;
+}
+
+struct coord swap_halves(struct coord p) {
+    return (struct coord){p.z, p.w, p.x, p.y};
+}
+
+struct coord reverse_coord(struct coord p) {
+    return (struct coord){p.w, p.z, p.y, p.x};
+}
+
+struct weighted make_weighted(unsigned long long k, float a, float b) {
+    return (struct weighted){k, a, b};
+}
+
+struct weighted flip_weights(struct weighted a) {
+    return (struct weighted){a.key, a.hi, a.lo};
+}
+
+struct bucket make_bucket(float a, int b) {
+    return (struct bucket){a, b};
+}
+
+struct bucket copy_bucket(struct bucket b) {
+    return b;
+}
+
+struct sample make_sample(double v) {
+    return (struct sample){v};
+}
+
+struct density make_density(float v) {
+    return (struct density){v};
+}

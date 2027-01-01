@@ -53,6 +53,12 @@ static struct forward_triple_result call_triple(uint64_t a, uint64_t b, uint64_t
 #define TRIPLE_INPUT(name) COMPARE(name, triple_record, (t), (INPUT(name, a, b, c)), TRIPLE_FIELDS)
 #define FIVE(name) SCALARS(name, five_words, (a, b, c, d, e), FIVE_FIELDS)
 #define MEASUREMENT(name, args) SCALARS(name, measurement, args, MEASUREMENT_FIELDS)
+#define KEY_FIELDS (SAME(key) && SAME(value))
+#define XY_FIELDS (SAME(x) && SAME(y))
+#define COORD_FIELDS (XY_FIELDS && SAME(z) && SAME(w))
+#define WEIGHT_FIELDS (SAME(key) && SAME(lo) && SAME(hi))
+#define BUCKET_FIELDS (SAME(value) && SAME(id))
+#define UNARY_RECORD(name, tag, input, fields, ...) COMPARE(name, tag, (input), (INPUT(name, __VA_ARGS__)), fields)
 
 int main(void) {
     static const unsigned long long edge[] = {
@@ -132,6 +138,47 @@ int main(void) {
         COMPARE(copy_six, six_words, (six), (INPUT(copy_six, a, b, c, d, e, ~a)), SIX_FIELDS);
         struct five_words five = {a, b, c, d, e};
         COMPARE(rotate_five, five_words, (five), (INPUT(rotate_five, a, b, c, d, e)), FIVE_FIELDS);
+
+        struct tagged tag_a = {c, da}, tag_b = {d, db};
+        SCALARS(make_tagged, tagged, (c, da), KEY_FIELDS);
+        UNARY_RECORD(copy_tagged, tagged, tag_a, KEY_FIELDS, c, da);
+        COMPARE(replace_key, tagged, (tag_a, b), (INPUT(replace_key, c, da), b), KEY_FIELDS);
+        COMPARE(replace_value, tagged, (tag_a, db), (INPUT(replace_value, c, da), db), KEY_FIELDS);
+        COMPARE(join_tagged, tagged, (tag_a, tag_b),
+                (INPUT(join_tagged, c, da), INPUT(join_tagged, d, db)), KEY_FIELDS);
+        struct reading r = {da, c}, s = {db, d};
+        SCALARS(make_reading, reading, (da, c), KEY_FIELDS);
+        UNARY_RECORD(copy_reading, reading, r, KEY_FIELDS, da, c);
+        COMPARE(join_reading, reading, (r, s),
+                (INPUT(join_reading, da, c), INPUT(join_reading, db, d)), KEY_FIELDS);
+
+        double dc = double_from_bits(c), dd = double_from_bits(d);
+        struct point point_a = {da, db}, point_b = {dc, dd};
+        SCALARS(make_point, point, (da, db), XY_FIELDS);
+        UNARY_RECORD(copy_point, point, point_a, XY_FIELDS, da, db);
+        UNARY_RECORD(transpose, point, point_a, XY_FIELDS, da, db);
+        UNARY_RECORD(double_x, point, point_a, XY_FIELDS, da, db);
+        COMPARE(join_points, point, (point_a, point_b),
+                (INPUT(join_points, da, db), INPUT(join_points, dc, dd)), XY_FIELDS);
+
+        float fc = float_from_bits((uint32_t)c), fd = float_from_bits((uint32_t)d);
+        struct pixel px = {fa, fb};
+        SCALARS(make_pixel, pixel, (fa, fb), XY_FIELDS);
+        UNARY_RECORD(copy_pixel, pixel, px, XY_FIELDS, fa, fb);
+        UNARY_RECORD(swap_pixel, pixel, px, XY_FIELDS, fa, fb);
+        struct coord xyzw = {fa, fb, fc, fd};
+        SCALARS(make_coord, coord, (fa, fb, fc, fd), COORD_FIELDS);
+        UNARY_RECORD(copy_coord, coord, xyzw, COORD_FIELDS, fa, fb, fc, fd);
+        UNARY_RECORD(swap_halves, coord, xyzw, COORD_FIELDS, fa, fb, fc, fd);
+        UNARY_RECORD(reverse_coord, coord, xyzw, COORD_FIELDS, fa, fb, fc, fd);
+        struct weighted weights = {c, fa, fb};
+        SCALARS(make_weighted, weighted, (c, fa, fb), WEIGHT_FIELDS);
+        UNARY_RECORD(flip_weights, weighted, weights, WEIGHT_FIELDS, c, fa, fb);
+        struct bucket bucket_a = {fa, y};
+        SCALARS(make_bucket, bucket, (fa, y), BUCKET_FIELDS);
+        UNARY_RECORD(copy_bucket, bucket, bucket_a, BUCKET_FIELDS, fa, y);
+        SCALARS(make_sample, sample, (da), SAME(value));
+        SCALARS(make_density, density, (fa), SAME(value));
     }
     printf("%u comparisons passed\n", checks);
     return 0;
