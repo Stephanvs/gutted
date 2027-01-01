@@ -9,10 +9,21 @@ priv fn sysv_scalar_xmm_move(bytes: [u8]) -> Option<(u64, u8, bool)> {
     .Some((escape + 2, if bytes[0] == 0xf2 { 8u8 } else { 4u8 }, bytes[escape + 1] == 0x10))
 }
 
+/// Register-only lane moves. The byte projection still has to prove that
+/// every returned member is a complete, correctly typed input.
+priv fn sysv_record_lane_copy(bytes: [u8]) -> bool {
+    if bytes.len() == 3 && bytes[..2] == [0x0fu8, 0x14] { return bytes[2] & 0xc0 == 0xc0 } // UNPCKLPS
+    if bytes.len() == 4 && bytes[..2] == [0x0fu8, 0xc6] { return bytes[2] & 0xc0 == 0xc0 } // SHUFPS
+    if bytes.len() == 5 && bytes[..3] == [0x66u8, 0x0f, 0x70] { return bytes[3] & 0xc0 == 0xc0 } // PSHUFD
+    // MOVD from XMM to a volatile general-purpose register.
+    bytes.len() == 4 && bytes[..3] == [0x66u8, 0x0f, 0x7e] &&
+        bytes[3] & 0xc0 == 0xc0 && sysv_tail_volatile_gpr(bytes[3] & 7)
+}
+
 /// Simplification can discard a dead register write. Prove separately that
 /// every instruction touches only volatile registers or private frame slots.
 priv fn sysv_record_copy_instruction(bytes: [u8], frame: u64) -> bool {
-    if sysv_tail_permutation_copy(bytes, false, 0, 0) { return true }
+    if sysv_tail_permutation_copy(bytes, false, 0, 0) || sysv_record_lane_copy(bytes) { return true }
     let rex = if bytes[0] >= 0x40 && bytes[0] <= 0x4f { bytes[0] } else { 0u8 }
     let start = if rex == 0 { 0u64 } else { 1u64 }
     if bytes.len() < start + 2 { return false }
@@ -41,6 +52,8 @@ priv fn sysv_record_copy_instruction(bytes: [u8], frame: u64) -> bool {
     } else if sysv_scalar_xmm_move(bytes) is .Some((at, size, _)) &&
         bytes.len() == at + 2 && bytes[at] & 0xc7 == 0x45 {
         size
+    } else if bytes.len() == 5 && bytes[..3] == [0x66u8, 0x0f, 0x13] && bytes[3] & 0xc7 == 0x45 {
+        8 // MOVLPD spills the low eight bytes of an XMM input.
     } else if opcode == 0x0f && bytes.len() == start + 4 &&
         modrm is 0x10 | 0x11 | 0x28 | 0x29 && bytes[start + 2] & 0xc7 == 0x45 {
         16
@@ -84,14 +97,15 @@ priv fn sysv_field_copy(
     .Some(copy)
 }
 
-/// RDX can already hold the requested field at entry. In that case the RET
-/// itself is the only instruction that uses the argument as a result.
-priv fn sysv_record_write(listing: Listing, abi: Convention, register: u64) -> u64 {
+/// A lane operation can leave the first field untouched and replace its
+/// neighbor in the same XMM register. Use RET only for an unwritten field.
+priv fn sysv_record_write(listing: Listing, field: gutted.pcode.Varnode) -> u64 {
     let address = listing.instructions[listing.instructions.len() - 1].address
     for ins in listing.instructions {
         for index in ins.first..ins.end {
-            if listing.code.ops[index].output is .Some(out) && out.space == abi.registers &&
-                out.offset == register { address = ins.address }
+            if listing.code.ops[index].output is .Some(out) && register_overlap(field, out).is_some() {
+                address = ins.address
+            }
         }
     }
     address
@@ -125,25 +139,26 @@ priv fn sysv_record_copies(
     // Only the bytes in the declared record participate in the proof.
     if f.width(returned) < bound.width { return .None }
     let places = bound_input_places(bound)
-    let copies: Vec<SysvFieldCopy> = []
+    let copies: Vec<(SysvFieldCopy, gutted.ir.OriginId)> = []
+    let writes = gutted.ir.NOWHERE
     let whole = true
     for (offset, of) in tree.records[0].fields {
         let copy = sysv_field_copy(f, returned, places, tree, offset, of)?
         if copy.from != offset || tree.variables[tree.parameters[copy.parameter].index].of != tree.result ||
-            !copies.is_empty() && copy.parameter != copies[0].parameter { whole = false }
-        copies.push(copy)
+            !copies.is_empty() && copy.parameter != copies[0].0.parameter { whole = false }
+        let register = if offset < 8 { bound.result } else { bound.result_high? }
+        let origin = origins.one_origin(sysv_record_write(listing, .{
+            space: d.convention.registers, offset: register + offset % 8, size: of.size().to_u32(),
+        }))
+        writes = origins.join_origins(writes, origin)
+        copies.push((copy, origin))
     }
-    let low = origins.one_origin(sysv_record_write(listing, d.convention, bound.result))
-    let high = if bound.result_high is .Some(reg) {
-        origins.one_origin(sysv_record_write(listing, d.convention, reg))
-    } else { gutted.ir.NOWHERE }
-    let both = origins.join_origins(low, high)
-    if whole { return .Some(tree.express(.Variable(tree.parameters[copies[0].parameter]), tree.result, both)) }
+    if whole { return .Some(tree.express(.Variable(tree.parameters[copies[0].0.parameter]), tree.result, writes)) }
     let result = record_result_local(mut tree)
     for i in 0..copies.len() {
         let (offset, of) = tree.records[0].fields[i]
-        let origin = if offset < 8 { low } else { high }
-        record_result_parameter(mut tree, result, copies[i].parameter, offset, of.size(), origin, copies[i].from)?
+        let (copy, origin) = copies[i]
+        record_result_parameter(mut tree, result, copy.parameter, offset, of.size(), origin, copy.from)?
     }
-    .Some(tree.express(.Variable(result), tree.result, both))
+    .Some(tree.express(.Variable(result), tree.result, writes))
 }

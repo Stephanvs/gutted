@@ -8,12 +8,10 @@ priv struct SysvRecordSignature {
     record: Record
 }
 
-/// Small records use INTEGER registers. Only a MEMORY result can contain
-/// scalar floats here, since an SSE-class register result needs its own lift.
-priv fn sysv_record_scalar(of: gutted.model.Type, target: gutted.types.Target, buffer: bool) -> Option<CType> {
+priv fn sysv_record_scalar(of: gutted.model.Type, target: gutted.types.Target, narrow: bool = false) -> Option<CType> {
     match of {
-        .Integer { size, signed } if size is 4 | 8 || !buffer && size is 1 | 2 => .Some(CType.integer(size, signed)),
-        .Float(size) if buffer && (size == 4 && target.single == 4 || size == 8 && target.double == 8) =>
+        .Integer { size, signed } if size is 4 | 8 || narrow && size is 1 | 2 => .Some(CType.integer(size, signed)),
+        .Float(size) if size == 4 && target.single == 4 || size == 8 && target.double == 8 =>
             .Some(CType.floating(size)),
         _ => .None,
     }
@@ -43,7 +41,7 @@ priv fn sysv_source_record(
     let next = 0u64
     let alignment = 1u64
     for field in fields {
-        let of = sysv_record_scalar(field.of, target, size > 16)?
+        let of = sysv_record_scalar(field.of, target, size <= 16)?
         let width = of.size()
         if target.alignments[width] != width || field.offset != next || next % width.to_u64() != 0 ||
             !gutted.types.source_identifier(field.name) || reserved(field.name) || !seen.insert(field.name.clone()) { return .None }
@@ -56,36 +54,63 @@ priv fn sysv_source_record(
     .Some(move record)
 }
 
-/// Bind the source inputs with the same allocation rules as the argument
-/// storage view. A MEMORY argument occupies consecutive stack slots and
-/// leaves both register banks available to subsequent scalars.
-priv fn sysv_buffer_signature(
+/// Work from the layout already checked through the lens. One integer
+/// field makes its entire eightbyte INTEGER, including any adjacent float.
+priv fn sysv_source_object(record: Record) -> SysvObject {
+    if !record.bit_fields.is_empty() { return sysv_scalar_object(4) }
+    let object = SysvObject { size: record.size, alignment: 1, integer_bytes: 0 }
+    for (offset, field) in record.fields {
+        let part = sysv_scalar_object(field.size(), field.is_float())
+        object.alignment = std.num.max(object.alignment, part.alignment)
+        if record.size <= 16 { object.integer_bytes |= part.integer_bytes << offset.to_u16() }
+    }
+    object
+}
+
+/// Allocate the record result and its inputs independently. A returned
+/// pair uses the two result banks in field order, even when the first
+/// eightbyte is in XMM0 and the second in RAX.
+priv fn sysv_record_binding(
     abi: Convention, target: gutted.types.Target, known: gutted.model.Prototype, record: Record, use: SignatureUse,
 ) -> Option<BoundSignature> {
-    if known.parameters.len() >= MOST_PARAMETERS { return .None }
-    let bound = bind_signature(abi, .{
-        result: .Pointer(.Void), parameters: [.{ name: "", of: .Pointer(.Void) }],
-    }, use).ok()?
-    if bound.result != abi.result || bound.width != 8 || bound.result_high.is_some() ||
-        bound.arguments[0] != (gutted.ir.Input.Register(abi.arguments[0]), 8u8) { return .None }
-    let slots = SysvInputs { integers: 1, stack: abi.stack_arguments }
-    for parameter in known.parameters {
-        let value = if parameter.of == known.result {
-            // All fields in the verified layout have at most word alignment.
-            SysvObject { size: record.size, alignment: 8, integer_bytes: 0 }
-        } else {
-            let of = sysv_record_scalar(parameter.of, target, true)?
-            if of.is_float() {
-                if !abi.x64_float_call_lanes { return .None }
-                bound.has_float_parameters = true
-            }
+    let object = sysv_source_object(record)
+    let indirect = object.size > 16
+    let floating = record.fields.any({ field => field.1.is_float() })
+    if floating && !abi.x64_float_call_lanes { return .None }
+    if !record.bit_fields.is_empty() && known.parameters[0].of != known.result { return .None }
+    let bound = if indirect {
+        if known.parameters.len() >= MOST_PARAMETERS { return .None }
+        let pointer = bind_signature(abi, .{
+            result: .Pointer(.Void), parameters: [.{ name: "", of: .Pointer(.Void) }],
+        }, use).ok()?
+        if pointer.result != abi.result || pointer.width != 8 || pointer.result_high.is_some() ||
+            pointer.arguments[0] != (gutted.ir.Input.Register(abi.arguments[0]), 8u8) { return .None }
+        move pointer
+    } else {
+        let results = SysvInputs { integers: 0, stack: 0 }
+        let (low, high) = sysv_registers(mut results, [abi.result, abi.wide?.result_high], abi.float_arguments, object)?
+        BoundSignature {
+            result: low, result_high: high, width: object.size.to_u8(),
+            floating_result: high.is_none() && low != abi.result, has_float_parameters: false, variadic: false,
+        }
+    }
+    let slots = SysvInputs { integers: if indirect { 1 } else { 0 }, stack: abi.stack_arguments }
+    for i in 0..known.parameters.len() {
+        let parameter = known.parameters[i]
+        if !record.bit_fields.is_empty() && i != 0 && !(parameter.of is .Integer { size: 4 | 8, .. }) { return .None }
+        let value = if parameter.of == known.result { object } else {
+            let of = sysv_record_scalar(parameter.of, target)?
+            if of.is_float() && !abi.x64_float_call_lanes { return .None }
             sysv_scalar_object(of.size(), of.is_float())
         }
         let (place, upper) = sysv_place_input(mut slots, abi, value)
-        if upper.is_some() { return .None }
+        // Register-result recovery has no proof for incoming stack slots.
+        if !indirect && place is .Stack(_) { return .None }
+        if upper is .Some(high) { bound.high.insert(i, high) }
         bound.arguments.push((place, value.size.to_u8()))
     }
     bound.integer_slots = slots.integers
+    bound.has_float_parameters = slots.floats != 0
     .Some(move bound)
 }
 
@@ -101,34 +126,6 @@ priv fn sysv_record_signature(
         use is .Callee && lens.thunk_at(entry).is_some() ||
         lens.import_at(entry).is_some() || lens.returns_at(entry) == .Some(false) { return .None }
     let record = sysv_source_record(mut lens, tag, target)?
-    if record.size > 16 {
-        let bound = sysv_buffer_signature(abi, target, known, record, use)?
-        return .Some(.{ known: move known, bound: move bound, record: move record })
-    }
-    if known.parameters.len() > abi.arguments.len() { return .None }
-    if !record.bit_fields.is_empty() && known.parameters[0].of != known.result { return .None }
-    let carrier = known.clone()
-    carrier.result = .Integer { size: record.size.to_u8(), signed: false }
-    for i in 0..known.parameters.len() {
-        let of = known.parameters[i].of
-        if of == known.result && (i == 0 || record.bit_fields.is_empty()) {
-            carrier.parameters[i].of = carrier.result.clone()
-        } else if !(of is .Integer { size: 4 | 8, .. }) { return .None }
-    }
-    let bound = bind_signature(abi, carrier, use).ok()?
-    if bound.result != abi.result || bound.width.to_u64() != record.size ||
-        bound.result_high != (if record.size == 16 { .Some(abi.arguments[2]) } else { .None }) ||
-        uses_stack_arguments(bound) { return .None }
-    // Both integer classes must fit. A split or rolled-back argument belongs
-    // to the broader storage model, outside this register-only source proof.
-    let slot = 0u64
-    for i in 0..bound.arguments.len() {
-        if bound.arguments[i].0 != .Register(abi.arguments.get_cloned(slot)?) { return .None }
-        slot += 1
-        if bound.arguments[i].1 == 16 {
-            if bound.high.lookup(i) != .Some(.Register(abi.arguments.get_cloned(slot)?)) { return .None }
-            slot += 1
-        }
-    }
+    let bound = sysv_record_binding(abi, target, known, record, use)?
     .Some(.{ known: move known, bound: move bound, record: move record })
 }
