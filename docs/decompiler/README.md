@@ -1516,6 +1516,8 @@ gut export html main --callees --syntax --hide-casts --show-convention --line-co
 | `--line-comments` | Print project comments with `//`. Comments that would hide a control statement's brace move above the statement. |
 | `--comment-indent N` | Start project comments at or beyond this zero-based column, from 0 to 256. |
 
+For an unnamed object in memory, count bytes from the stack pointer on entry. `local_8` is eight bytes below it, `local_0` is at it and `stack_8` is eight bytes above it. For example, `gut decompile entry --variable-locations` on the [Linux AArch64 samples](../../core/requests/arm64_storage_tests.blood) shows `stack_8` beside `/* sp+8, address taken */`. The location stays the same if you rename the object.
+
 In the Linux x86-64 control flow sample, `--numbers decimal --case-labels hex` gives `case 0xc:` and `return 31;` in `days_in_month`. The loop in `digits` divides by `0b1010u`. The `char` mode quotes printable ASCII, escaping single quotes and backslashes. It falls back to decimal for other values and when a width or suffix would be lost. A non-natural number style takes precedence over automatic enum names. Use `--case-labels` to change switch labels independently.
 
 For a single switch in a retained Blood tree, call [`Tree.set_switch_label_format`](../../core/decompile/switch_label_format.blood) with its statement ID and `.Some(.Hex)`, `.Some(.Character)` or another `NumberStyle`. Use `.Some(.Natural)` for recovered enum members or `.None` to inherit the writer's style. A literal override still wins. The choice lives in that tree. Use the same tree and origin function when writing it again.

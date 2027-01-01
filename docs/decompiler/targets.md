@@ -15,7 +15,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Intel macOS](#intel-macos) | 9 | 10 |
 | [ARM64 instructions](#arm64-instructions) | 27 | 95 |
 | [Apple Silicon](#apple-silicon) | 8 | 46 |
-| [Linux ARM64](#linux-arm64) | 18 | 59 |
+| [Linux ARM64](#linux-arm64) | 19 | 59 |
 | [Windows ARM64](#windows-arm64) | 7 | 65 |
 | [Linux i386](#linux-i386) | 16 | 89 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 8 | 47 |
@@ -622,7 +622,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [truncated-enums](features.tsv#L138) | [Names a uniquely converted constant at an unsigned byte or word destination](../../core/decompile/enum_narrow_destination_tests.blood#L3) | Declared call and return |
 | [truncated-enums](features.tsv#L138) | **Refused** [Declines ambiguous members and conversions outside a known destination](../../core/decompile/enum_narrow_destination_tests.blood#L33) | Narrow unsigned enum |
 | [variable-names](features.tsv#L107) | [Uses a declared output parameter to name an addressed scalar frame slot](../../core/decompile/out_parameter_names_tests.blood#L19) | Exact pointer type |
-| [variable-names](features.tsv#L107) | **Refused** [Declines conflicting declarations and addresses inside a local](../../core/decompile/out_parameter_names_tests.blood#L54) | Output parameter |
+| [variable-names](features.tsv#L107) | **Refused** [Declines conflicting declarations and addresses inside a local](../../core/decompile/out_parameter_names_tests.blood#L80) | Output parameter |
 | [offset-references](features.tsv#L141) | [Links both the global and original scalar field through a declared record alias](../../core/decompile/global_record_alias_argument_tests.blood#L44) | Record typedef |
 | [offset-references](features.tsv#L141) | **Refused** [Leaves numeric addresses for padding, unsupported qualifiers, extra indirection or different spaces](../../core/decompile/global_record_alias_argument_tests.blood#L72) | Record typedef |
 | [local-references](features.tsv#L284) | [Follows a printed parameter through source lines, JSON and a saved rename](../../core/requests/local_navigation_tests.blood#L3) | Session lookup |
@@ -2252,6 +2252,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Applies an exact ELF entry declaration to narrow scalar results at lift](../../core/decompile/aapcs64_result_authority_tests.blood#L68) | Little-endian LP64 ELF |
 | [return-recovery](features.tsv#L151) | **Refused** [Keeps decoded integer result width for weak or inherited scalar hints](../../core/decompile/aapcs64_result_authority_tests.blood#L100) | Weak and inherited declarations |
 | [stack-variables](features.tsv#L97) | [Eliminates a redundant ABI alignment mask before local promotion](../../core/decompile/aapcs64_aligned_frame_tests.blood#L80) | Authoritative fixed ELF LP64 entry declaration |
+| [variable-names](features.tsv#L107) | [Names objects above the entry stack pointer by their positive offset and preserves saved names](../../core/requests/arm64_storage_tests.blood#L70) | Entry points in the optimized control_flow and data_types samples |
 | [stack-variables](features.tsv#L97) | **Refused** [Keeps stronger alignment masks and overlapping transfers in memory](../../core/decompile/aapcs64_aligned_frame_tests.blood#L97) | Tested entry stack alignments |
 | [return-recovery](features.tsv#L151) | [Selects the declared double result from D0 even when X0 contains unrelated data](../../core/decompile/aapcs64_result_authority_tests.blood#L153) | Exact ELF entry declaration |
 | [return-recovery](features.tsv#L151) | **Refused** [Leaves extension of a narrow result to the decoded caller](../../core/decompile/aapcs64_result_authority_tests.blood#L170) | Linux AAPCS64 direct call |
