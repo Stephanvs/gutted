@@ -284,3 +284,147 @@ struct sample make_sample(double v) {
 struct density make_density(float v) {
     return (struct density){v};
 }
+
+struct vec3 make_vec3(float x, float y, float z) {
+    return (struct vec3){x, y, z};
+}
+
+struct vec3 copy_vec3(struct vec3 p) {
+    return p;
+}
+
+struct vec3 reverse_vec3(struct vec3 p) {
+    return (struct vec3){p.z, p.y, p.x};
+}
+
+struct vec3 swap_vec3(struct vec3 p) {
+    return (struct vec3){p.y, p.x, p.z};
+}
+
+struct vec3 roll_vec3(struct vec3 p) {
+    return (struct vec3){p.y, p.z, p.x};
+}
+
+struct vec3 join_vec3(struct vec3 a, struct vec3 b) {
+    return (struct vec3){b.x, b.y, a.z};
+}
+
+struct vec3 set_z(struct vec3 p, float z) {
+    return (struct vec3){p.x, p.y, z};
+}
+
+struct three_ints make_three(int x, int y, int z) {
+    return (struct three_ints){x, y, z};
+}
+
+struct three_ints copy_three(struct three_ints p) {
+    return p;
+}
+
+struct three_ints flip_three(struct three_ints p) {
+    return (struct three_ints){p.z, p.y, p.x};
+}
+
+struct three_ints roll_three(struct three_ints p) {
+    return (struct three_ints){p.y, p.z, p.x};
+}
+
+struct three_ints join_three(struct three_ints a, struct three_ints b) {
+    return (struct three_ints){a.x, a.y, b.z};
+}
+
+struct three_ints change_third(struct three_ints p, int z) {
+    return (struct three_ints){p.x, p.y, z};
+}
+
+struct marked make_marked(float x, float y, int id) {
+    return (struct marked){x, y, id};
+}
+
+struct marked copy_marked(struct marked p) {
+    return p;
+}
+
+struct marked swap_marked(struct marked p) {
+    return (struct marked){p.y, p.x, p.id};
+}
+
+struct marked join_marked(struct marked a, struct marked b) {
+    return (struct marked){a.x, a.y, b.id};
+}
+
+struct scaled make_scaled(int x, int y, float f) {
+    return (struct scaled){x, y, f};
+}
+
+struct scaled copy_scaled(struct scaled p) {
+    return p;
+}
+
+struct scaled swap_scaled(struct scaled p) {
+    return (struct scaled){p.y, p.x, p.factor};
+}
+
+struct scaled join_scaled(struct scaled a, struct scaled b) {
+    return (struct scaled){b.x, b.y, a.factor};
+}
+
+struct price make_price(int id, double c) {
+    return (struct price){id, c};
+}
+
+struct price copy_price(struct price p) {
+    return p;
+}
+
+struct price join_price(struct price p, struct price q) {
+    return (struct price){q.id, p.cost};
+}
+
+struct reading_id make_id(double d, int id) {
+    return (struct reading_id){d, id};
+}
+
+struct reading_id copy_id(struct reading_id p) {
+    return p;
+}
+
+struct reading_id join_id(struct reading_id p, struct reading_id q) {
+    return (struct reading_id){q.value, p.id};
+}
+
+struct stamp make_stamp(unsigned long long k, int v) {
+    return (struct stamp){k, v};
+}
+
+struct stamp copy_stamp(struct stamp p) {
+    return p;
+}
+
+struct stamp join_stamp(struct stamp p, struct stamp q) {
+    return (struct stamp){p.key, q.version};
+}
+
+struct amount make_amount(float v, double w) {
+    return (struct amount){v, w};
+}
+
+struct amount copy_amount(struct amount p) {
+    return p;
+}
+
+struct amount join_amount(struct amount p, struct amount q) {
+    return (struct amount){q.value, p.weight};
+}
+
+struct ratio make_ratio(double w, float v) {
+    return (struct ratio){w, v};
+}
+
+struct ratio copy_ratio(struct ratio p) {
+    return p;
+}
+
+struct ratio join_ratio(struct ratio p, struct ratio q) {
+    return (struct ratio){p.weight, q.value};
+}

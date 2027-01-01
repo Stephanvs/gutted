@@ -32,6 +32,7 @@ static struct forward_triple_result call_triple(uint64_t a, uint64_t b, uint64_t
     original_record expected = name original_args; \
     recovered_record actual = recovered_##name recovered_args; \
     _Static_assert(sizeof(expected) == sizeof(actual), "record size"); \
+    _Static_assert(_Alignof(original_record) == _Alignof(recovered_record), "record alignment"); \
     if (!(equal)) { \
         fprintf(stderr, #name " differs for input %u\n", i); \
         return 1; \
@@ -57,7 +58,13 @@ static struct forward_triple_result call_triple(uint64_t a, uint64_t b, uint64_t
 #define XY_FIELDS (SAME(x) && SAME(y))
 #define COORD_FIELDS (XY_FIELDS && SAME(z) && SAME(w))
 #define WEIGHT_FIELDS (SAME(key) && SAME(lo) && SAME(hi))
-#define BUCKET_FIELDS (SAME(value) && SAME(id))
+#define VALUE_ID_FIELDS (SAME(value) && SAME(id))
+#define XYZ_FIELDS (XY_FIELDS && SAME(z))
+#define MARKED_FIELDS (XY_FIELDS && SAME(id))
+#define SCALED_FIELDS (XY_FIELDS && SAME(factor))
+#define PRICE_FIELDS (SAME(id) && SAME(cost))
+#define STAMP_FIELDS (SAME(key) && SAME(version))
+#define AMOUNT_FIELDS (SAME(weight) && SAME(value))
 #define UNARY_RECORD(name, tag, input, fields, ...) COMPARE(name, tag, (input), (INPUT(name, __VA_ARGS__)), fields)
 
 int main(void) {
@@ -175,10 +182,69 @@ int main(void) {
         SCALARS(make_weighted, weighted, (c, fa, fb), WEIGHT_FIELDS);
         UNARY_RECORD(flip_weights, weighted, weights, WEIGHT_FIELDS, c, fa, fb);
         struct bucket bucket_a = {fa, y};
-        SCALARS(make_bucket, bucket, (fa, y), BUCKET_FIELDS);
-        UNARY_RECORD(copy_bucket, bucket, bucket_a, BUCKET_FIELDS, fa, y);
+        SCALARS(make_bucket, bucket, (fa, y), VALUE_ID_FIELDS);
+        UNARY_RECORD(copy_bucket, bucket, bucket_a, VALUE_ID_FIELDS, fa, y);
         SCALARS(make_sample, sample, (da), SAME(value));
         SCALARS(make_density, density, (fa), SAME(value));
+
+        struct vec3 v = {fa, fb, fc}, w = {fb, fc, fd};
+        SCALARS(make_vec3, vec3, (fa, fb, fc), XYZ_FIELDS);
+        UNARY_RECORD(copy_vec3, vec3, v, XYZ_FIELDS, fa, fb, fc);
+        UNARY_RECORD(reverse_vec3, vec3, v, XYZ_FIELDS, fa, fb, fc);
+        UNARY_RECORD(swap_vec3, vec3, v, XYZ_FIELDS, fa, fb, fc);
+        UNARY_RECORD(roll_vec3, vec3, v, XYZ_FIELDS, fa, fb, fc);
+        COMPARE(join_vec3, vec3, (v, w),
+                (INPUT(join_vec3, fa, fb, fc), INPUT(join_vec3, fb, fc, fd)), XYZ_FIELDS);
+        COMPARE(set_z, vec3, (v, fd), (INPUT(set_z, fa, fb, fc), fd), XYZ_FIELDS);
+
+        int z = (int)c, last = (int)d;
+        struct three_ints three = {x, y, z}, other = {y, z, last};
+        SCALARS(make_three, three_ints, (x, y, z), XYZ_FIELDS);
+        UNARY_RECORD(copy_three, three_ints, three, XYZ_FIELDS, x, y, z);
+        UNARY_RECORD(flip_three, three_ints, three, XYZ_FIELDS, x, y, z);
+        UNARY_RECORD(roll_three, three_ints, three, XYZ_FIELDS, x, y, z);
+        COMPARE(join_three, three_ints, (three, other),
+                (INPUT(join_three, x, y, z), INPUT(join_three, y, z, last)), XYZ_FIELDS);
+        COMPARE(change_third, three_ints, (three, last), (INPUT(change_third, x, y, z), last), XYZ_FIELDS);
+
+        struct marked marked_a = {fa, fb, z}, marked_b = {fc, fd, x};
+        SCALARS(make_marked, marked, (fa, fb, z), MARKED_FIELDS);
+        UNARY_RECORD(copy_marked, marked, marked_a, MARKED_FIELDS, fa, fb, z);
+        UNARY_RECORD(swap_marked, marked, marked_a, MARKED_FIELDS, fa, fb, z);
+        COMPARE(join_marked, marked, (marked_a, marked_b),
+                (INPUT(join_marked, fa, fb, z), INPUT(join_marked, fc, fd, x)), MARKED_FIELDS);
+        struct scaled scaled_a = {x, y, fa}, scaled_b = {z, last, fb};
+        SCALARS(make_scaled, scaled, (x, y, fa), SCALED_FIELDS);
+        UNARY_RECORD(copy_scaled, scaled, scaled_a, SCALED_FIELDS, x, y, fa);
+        UNARY_RECORD(swap_scaled, scaled, scaled_a, SCALED_FIELDS, x, y, fa);
+        COMPARE(join_scaled, scaled, (scaled_a, scaled_b),
+                (INPUT(join_scaled, x, y, fa), INPUT(join_scaled, z, last, fb)), SCALED_FIELDS);
+
+        struct price price_a = {x, da}, price_b = {y, db};
+        SCALARS(make_price, price, (x, da), PRICE_FIELDS);
+        UNARY_RECORD(copy_price, price, price_a, PRICE_FIELDS, x, da);
+        COMPARE(join_price, price, (price_a, price_b),
+                (INPUT(join_price, x, da), INPUT(join_price, y, db)), PRICE_FIELDS);
+        struct reading_id id_a = {da, x}, id_b = {db, y};
+        SCALARS(make_id, reading_id, (da, x), VALUE_ID_FIELDS);
+        UNARY_RECORD(copy_id, reading_id, id_a, VALUE_ID_FIELDS, da, x);
+        COMPARE(join_id, reading_id, (id_a, id_b),
+                (INPUT(join_id, da, x), INPUT(join_id, db, y)), VALUE_ID_FIELDS);
+        struct stamp stamp_a = {a, x}, stamp_b = {b, y};
+        SCALARS(make_stamp, stamp, (a, x), STAMP_FIELDS);
+        UNARY_RECORD(copy_stamp, stamp, stamp_a, STAMP_FIELDS, a, x);
+        COMPARE(join_stamp, stamp, (stamp_a, stamp_b),
+                (INPUT(join_stamp, a, x), INPUT(join_stamp, b, y)), STAMP_FIELDS);
+        struct amount amount_a = {fa, da}, amount_b = {fb, db};
+        SCALARS(make_amount, amount, (fa, da), AMOUNT_FIELDS);
+        UNARY_RECORD(copy_amount, amount, amount_a, AMOUNT_FIELDS, fa, da);
+        COMPARE(join_amount, amount, (amount_a, amount_b),
+                (INPUT(join_amount, fa, da), INPUT(join_amount, fb, db)), AMOUNT_FIELDS);
+        struct ratio ratio_a = {da, fa}, ratio_b = {db, fb};
+        SCALARS(make_ratio, ratio, (da, fa), AMOUNT_FIELDS);
+        UNARY_RECORD(copy_ratio, ratio, ratio_a, AMOUNT_FIELDS, da, fa);
+        COMPARE(join_ratio, ratio, (ratio_a, ratio_b),
+                (INPUT(join_ratio, da, fa), INPUT(join_ratio, db, fb)), AMOUNT_FIELDS);
     }
     printf("%u comparisons passed\n", checks);
     return 0;
