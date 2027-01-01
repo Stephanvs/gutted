@@ -10,7 +10,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 |---|---:|---:|
 | [Shared analysis and rendering](#shared-analysis-and-rendering) | 125 | 341 |
 | [x86-64 instructions](#x86-64-instructions) | 47 | 128 |
-| [Linux x86-64](#linux-x86-64) | 39 | 119 |
+| [Linux x86-64](#linux-x86-64) | 39 | 121 |
 | [Windows x64](#windows-x64) | 14 | 60 |
 | [Intel macOS](#intel-macos) | 9 | 10 |
 | [ARM64 instructions](#arm64-instructions) | 27 | 95 |
@@ -1635,6 +1635,13 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [return-recovery](features.tsv#L151) | [Reads two adjacent integers at four-byte alignment](../../core/decompile/sysv_record_partial_tests.blood#L80) | Rejects a read crossing into the saved frame pointer |
 | [return-recovery](features.tsv#L151) | [Allows natural padding between or after register fields](../../core/decompile/sysv_record_partial_tests.blood#L114) | Checks declared offsets, size and the source of each byte |
 | [return-recovery](features.tsv#L151) | [Recognizes private padding initialization](../../core/decompile/sysv_record_partial_tests.blood#L135) | Rejects a clear that overwrites a member or reaches the caller |
+| [return-recovery](features.tsv#L151) | [Returns an integer field from a struct parameter](../../core/decompile/sysv_record_member_tests.blood#L13) | Checks the field and prototype links after an edit and undo |
+| [parameter-recovery](features.tsv#L150) | [Separates mixed struct parameters across both register banks](../../core/decompile/sysv_record_member_tests.blood#L55) | Checks both orders of the double and integer fields |
+| [return-recovery](features.tsv#L151) | [Returns one float from a packed register](../../core/decompile/sysv_record_member_tests.blood#L77) | Checks shuffles, integer transfers and spare lanes |
+| [parameter-recovery](features.tsv#L150) | [Selects a field from the second stack argument](../../core/decompile/sysv_record_member_tests.blood#L105) | Uses entry stack offsets and checks an address computed through a frame pointer |
+| [parameter-recovery](features.tsv#L150) | [Spills the entire mixed argument when one bank fills](../../core/decompile/sysv_record_member_tests.blood#L133) | The next scalar still receives the unused XMM register |
+| [parameter-recovery](features.tsv#L150) | **Refused** [Rejects reads from a gap in a stack argument](../../core/decompile/sysv_record_member_tests.blood#L153) | Accepts a complete member and checks padding at both ends of a double |
+| [return-recovery](features.tsv#L151) | **Refused** [Rejects a partial field or a hidden side effect](../../core/decompile/sysv_record_member_tests.blood#L195) | Checks signedness, register writes, stores and the instruction limit |
 | [return-recovery](features.tsv#L151) | [Forwards a buffer pointer in a saved register](../../core/decompile/sysv_record_forward_tests.blood#L111) | Covers both move encodings and a volatile push for call alignment |
 | [return-recovery](features.tsv#L151) | **Refused** [Rejects a damaged save or an overwritten return register](../../core/decompile/sysv_record_forward_tests.blood#L131) | Checks full pointer width, the matched restore and both halves of a register result |
 | [return-recovery](features.tsv#L151) | [Forwards a verified caller buffer through a wrapper](../../core/decompile/sysv_record_forward_tests.blood#L158) | Supports the call result and a reload of the original hidden pointer |

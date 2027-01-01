@@ -57,6 +57,10 @@ A [mixed record](../../core/decompile/sysv_record_xmm_tests.blood) can use two r
 
 In the optimized `make_point(double x, double y)` example, both arguments already occupy their return registers, XMM0 and XMM1. The entire function can be a single `ret`. Gutted links both assignments to that instruction. For two floats in one XMM register, only the low eight bytes belong to the pair. A shuffle that reads either field from the unused upper half prevents recovery.
 
+A function can also [return one field](../../core/decompile/sysv_record_member_tests.blood) of a struct passed by value. For example, a function that takes `struct tagged p` and returns a `double` can consist of just `ret`. The argument's `value` field already occupies XMM0, so Gutted prints `return p.value;`. A field can also come from the stack. For `struct quote { int id; double price; int stock; }` as the first argument, the struct starts at `RSP+8` and the price starts at `RSP+16`.
+
+The accessor must return a complete 32- or 64-bit integer, `float` or `double` with the declared type. Gutted checks every incoming load, even if the function discards its value. A read from padding, a change in signedness or a write outside the private frame prevents recovery. A code patch invalidates the proof until you undo it. Renaming a field in the declaration updates the return expression and its link to the instruction.
+
 Larger structs use a [caller-provided result buffer](../../core/decompile/sysv_record_buffer.blood). For example, `rotate_triple(a, b, c)` receives the buffer in RDI and its three arguments in RSI, RDX and RCX. Run `gut decompile rotate_triple --variable-locations` to see these registers beside the arguments. The C assigns `c`, `a` and `b` to the three fields and returns the struct. The buffer stays out of the parameter list.
 
 For a straight-line constructor returning more than 16 and up to 128 bytes, each naturally aligned field must be written once from a scalar argument or a complete field of the same type. Gutted accepts 32- and 64-bit integers, `float` and `double`. The struct must have no gaps or padding. RAX must return the original pointer.

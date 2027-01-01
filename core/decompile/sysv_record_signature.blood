@@ -1,11 +1,16 @@
 namespace gutted.decompile
 
+/// The source tree has one authoritative record, whether the function
+/// returns that record or extracts a scalar member from an argument.
+priv const SYSV_SOURCE_RECORD: CType = CType { base: .Record(0) }
+
 /// Keep the source declaration separate from the private register carrier
 /// or the hidden buffer pointer used by the lifter.
 priv struct SysvRecordSignature {
     known: gutted.model.Prototype
     bound: BoundSignature
     record: Record
+    result: CType
 }
 
 priv fn sysv_record_scalar(of: gutted.model.Type, target: gutted.types.Target, narrow: bool = false) -> Option<CType> {
@@ -34,9 +39,8 @@ priv fn sysv_source_record(
         record.name = move name
         return .Some(move record)
     }
-    // The C writer uses the target's natural alignment. Register copies
-    // project only named fields. A buffer still needs a gap-free layout
-    // because its proof accounts for every byte of every store.
+    // The C writer uses the target's natural alignment. Check the gaps
+    // here and exclude them from individual field reads and copies.
     let record = Record { name: move name, size, fields: [], declaration: .Some(tag) }
     let seen: Set<str> = Set.new()
     let next = 0u64
@@ -46,14 +50,14 @@ priv fn sysv_source_record(
         let width = of.size()
         let align = width.to_u64()
         let offset = sysv_aligned(next, align)
-        if target.alignments[width] != width || field.offset != offset || size > 16 && offset != next ||
+        if target.alignments[width] != width || field.offset != offset ||
             !gutted.types.source_identifier(field.name) || reserved(field.name) || !seen.insert(field.name.clone()) { return .None }
         record.fields.push((offset, of))
         record.names.insert(offset, field.name.clone())
         alignment = std.num.max(alignment, align)
         next = offset + align
     }
-    if sysv_aligned(next, alignment) != size || size > 16 && next != size { return .None }
+    if sysv_aligned(next, alignment) != size { return .None }
     .Some(move record)
 }
 
@@ -74,15 +78,21 @@ priv fn sysv_source_object(record: Record) -> SysvObject {
 /// pair uses the two result banks in field order, even when the first
 /// eightbyte is in XMM0 and the second in RAX.
 priv fn sysv_record_binding(
-    abi: Convention, target: gutted.types.Target, known: gutted.model.Prototype, record: Record, use: SignatureUse,
+    abi: Convention, target: gutted.types.Target, known: gutted.model.Prototype, record: Record, result: CType, use: SignatureUse,
 ) -> Option<BoundSignature> {
     let object = sysv_source_object(record)
-    let indirect = object.size > 16
+    let indirect = result == SYSV_SOURCE_RECORD && object.size > 16
     let floating = record.fields.any({ field => field.1.is_float() })
     if floating && !abi.x64_float_call_lanes { return .None }
     if !record.bit_fields.is_empty() && known.parameters[0].of != known.result { return .None }
-    let bound = if indirect {
+    let bound = if result != SYSV_SOURCE_RECORD {
+        if !record.bit_fields.is_empty() || !record.fields.any({ field => field.1 == result }) { return .None }
+        bind_signature(abi, .{ result: known.result.clone(), parameters: [] }, use).ok()?
+    } else if indirect {
         if known.parameters.len() >= MOST_PARAMETERS { return .None }
+        // The buffer proof accounts for every byte of the result, so it
+        // still needs a gap-free layout, unlike an incoming stack record.
+        let _ = sysv_record_span(record, 0, record.size.to_u8())?
         let pointer = bind_signature(abi, .{
             result: .Pointer(.Void), parameters: [.{ name: "", of: .Pointer(.Void) }],
         }, use).ok()?
@@ -103,14 +113,15 @@ priv fn sysv_record_binding(
     for i in 0..known.parameters.len() {
         let parameter = known.parameters[i]
         if !record.bit_fields.is_empty() && i != 0 && !(parameter.of is .Integer { size: 4 | 8, .. }) { return .None }
-        let value = if parameter.of == known.result { object } else {
+        let value = if parameter.of is .Named(tag) && record.declaration == .Some(tag) { object } else {
             let of = sysv_record_scalar(parameter.of, target)?
             if of.is_float() && !abi.x64_float_call_lanes { return .None }
             sysv_scalar_object(of.size(), of.is_float())
         }
         let (place, upper) = sysv_place_input(mut slots, abi, value)
-        // Register-result recovery has no proof for incoming stack slots.
-        if !indirect && place is .Stack(_) { return .None }
+        // A scalar accessor and a buffer constructor check each incoming
+        // read against the original lift. Register copies require register inputs.
+        if result == SYSV_SOURCE_RECORD && !indirect && place is .Stack(_) { return .None }
         if upper is .Some(high) { bound.high.insert(i, high) }
         bound.arguments.push((place, if upper.is_some() { 16 } else { value.size.to_u8() }))
     }
@@ -123,14 +134,19 @@ priv fn sysv_record_signature(
     mut lens: gutted.model.Lens, abi: Convention, target: gutted.types.Target, entry: gutted.model.Address, use: SignatureUse,
 ) -> Option<SysvRecordSignature> {
     let (known, strength) = lens.prototype_declaration_at(entry)?
-    let .Named(tag) = known.result else { return .None }
     if !authoritative_declaration(strength) || known.variadic ||
         !known.convention.trim().is_empty() && known.convention != abi.name ||
         known.parameters.is_empty() || known.parameters.len() > MOST_PARAMETERS ||
         !lens.function_at(entry) ||
         use is .Callee && lens.thunk_at(entry).is_some() ||
         lens.import_at(entry).is_some() || lens.returns_at(entry) == .Some(false) { return .None }
+    let (tag, result) = if known.result is .Named(tag) { (tag, SYSV_SOURCE_RECORD) } else {
+        if !(use is .Entry) { return .None }
+        let index = known.parameters.find_index({ parameter => parameter.of is .Named(_) })?
+        let .Named(tag) = known.parameters[index].of else { return .None }
+        (tag, sysv_record_scalar(known.result, target)?)
+    }
     let record = sysv_source_record(mut lens, tag, target)?
-    let bound = sysv_record_binding(abi, target, known, record, use)?
-    .Some(.{ known: move known, bound: move bound, record: move record })
+    let bound = sysv_record_binding(abi, target, known, record, result, use)?
+    .Some(.{ known: move known, bound: move bound, record: move record, result })
 }
