@@ -19,7 +19,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Windows ARM64](#windows-arm64) | 7 | 65 |
 | [Linux i386](#linux-i386) | 16 | 89 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 8 | 47 |
-| [Linux ARM32](#linux-arm32) | 21 | 131 |
+| [Linux ARM32](#linux-arm32) | 23 | 136 |
 
 ## Shared analysis and rendering
 
@@ -2818,11 +2818,23 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [indirect-return](features.tsv#L29) | [Recovers the saved link return after a direct A32 call and compares captured base and VFP ABI callers with machine execution](../../tools/decompile_arm32_nonleaf_capture_tests.blood#L198) | Fixed integer signatures and a local same-mode leaf callee |
 | [indirect-return](features.tsv#L29) | [Checks the return through a private frame across a decreasing recursive call](../../tools/decompile_arm32_recursive_call_tests.blood#L49) | One unsigned counter, one direct self-call and a matching restore |
 | [indirect-return](features.tsv#L29) | **Refused** [Rejects recursive calls that can corrupt the frame or wrap the counter](../../tools/decompile_arm32_recursive_call_tests.blood#L103) | Mutations of the optimized Fibonacci loop |
+| [indirect-return](features.tsv#L29) | [Recovers the caller's saved link across a two-word result wrapper](../../core/requests/arm_a32_stack_call_tests.blood#L99) | One declared direct call and an integer worker with one private output word |
+| [multi-register-returns](features.tsv#L152) | [Joins the worker result in r0 and the word reloaded into r1](../../core/requests/arm_a32_stack_call_tests.blood#L45) | The stripped division wrapper with specified A32 entries |
+| [stack-aliasing](features.tsv#L43) | **Refused** [Rejects out parameters or worker stores that can reach the saved link](../../core/requests/arm_a32_stack_call_tests.blood#L76) | Checks both exits and the caller's stack adjustments |
+| [stack-aliasing](features.tsv#L43) | [Keeps the output word in memory and promotes a separate saved link](../../core/decompile/arm32_frame_alias_tests.blood#L65) | Every use needs its own bound |
+| [indirect-return](features.tsv#L29) | [Verifies the saved link across a call to a loaded libc import](../../core/decompile/arm_a32_imports_tests.blood#L91) | Confirmed A32, eager binding and a read-only relocation after loading |
+| [indirect-return](features.tsv#L29) | **Refused** [Rejects imported calls when the code, slot or frame disagrees](../../core/decompile/arm_a32_imports_tests.blood#L122) | Includes a changed return address and a write into the saved frame |
+| [variadic-arguments](features.tsv#L154) | [Reads a string from r3 and a second string from the outgoing stack word](../../core/requests/arm_a32_snprintf_tests.blood#L43) | Two checked snprintf calls in the stripped copy_twice function |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Rejects incomplete outgoing words and unproved variadic values](../../core/requests/arm_a32_snprintf_tests.blood#L77) | One invalid call invalidates the lift |
+| [variadic-arguments](features.tsv#L154) | [Checks each printf format and its argument in r1 independently](../../core/requests/arm_a32_main_tests.blood#L19) | One plain signed integer, unsigned integer or string per call |
+| [variadic-arguments](features.tsv#L154) | **Refused** [Rejects changes to the call, format or selected string](../../core/requests/arm_a32_main_tests.blood#L80) | Includes an edit to just one incoming branch |
+| [read-only-memory](features.tsv#L59) | [Shows bounded word reads as indexed accesses to two read-only tables](../../core/requests/arm_a32_main_tests.blood#L54) | Checks both ends of a table and the PC-relative displacement |
+| [value-ranges](features.tsv#L52) | **Refused** [Declines indexed table recovery when the guard can be bypassed or checks another range](../../core/decompile/arm_a32_table_tests.blood#L3) | Word stride and offset must agree with the guarded index |
 | [switch-statements](features.tsv#L185) | [Recovers the selector order and call sequence from an inline table of relative offsets](../../core/requests/arm_a32_switch_lift_tests.blood#L68) | Stripped countdown with a shared jump to puts |
 | [switch-bounds](features.tsv#L187) | [Counts table entries separately when two selectors share a destination](../../core/requests/arm_a32_switch_lift_tests.blood#L227) | Six relative offsets and five distinct targets |
 | [switch-bounds](features.tsv#L187) | **Refused** [Rejects a path around the unsigned bound or stack restore](../../core/requests/arm_a32_switch_lift_tests.blood#L117) | Altered instructions and offsets in the stripped sample |
 | [strings-read-only](features.tsv#L144) | [Quotes typed returns from checked PC-relative loads and additions](../../core/requests/arm_a32_text_tests.blood#L21) | Six HTTP status messages including two conditional loads |
-| [strings-read-only](features.tsv#L144) | **Refused** [Keeps arithmetic for volatile or edited literals and integer results](../../core/requests/arm_a32_text_tests.blood#L47) | Checks the instruction, pool word and string bytes |
+| [strings-read-only](features.tsv#L144) | **Refused** [Keeps arithmetic for volatile or edited literals and integer results](../../core/requests/arm_a32_text_tests.blood#L48) | Checks the instruction, pool word and string bytes |
 | [multi-register-returns](features.tsv#L152) | [Combines distinct A32 r0 and r1 words into one 64-bit return in optimized IR and recovers its prototype under both calling conventions](../../tools/decompile_arm32_pair_location_tests.blood#L35) | One fixed unsigned integer result with a declared prototype |
 | [predicated-instructions](features.tsv#L31) | [Renders two adjacent A32 stores under one condition and preserves store order in optimized IR](../../tools/decompile_arm32_predicated_effects_tests.blood#L18) | One captured pair of stores under the base calling convention |
 | [predicated-instructions](features.tsv#L31) | [Eliminates a spurious register input when the skipped word cannot be observed](../../core/decompile/shape/predicated_load_tests.blood#L49) | Checks return values and read order in the stripped pair search |

@@ -181,7 +181,37 @@ Follow input `3` through the cases. It prints `three`, `two` and `one` in that o
 
 Try `gut retype 0x20664 "volatile uint32_t"` on a copy. The first table entry could now change between reads, so `gut list problems` reports a computed jump at `0x20660`. The inlined copy still has six destinations. Run `gut undo` to restore the original graph.
 
-The wrapper at `0x20d44` ends with `ldr pc,[sp],#4`. Its call passes a pointer to a local word beside the saved return address. The [return check](../../core/analysis/arm_stack_return.blood) verifies the stack adjustments and follows the callee to check what it can write. With `--split-calls`, the block starting at `0x20d54` appears as a return. If a store can overwrite the saved link, the graph keeps the unknown target.
+The wrapper at `0x20d44` ends with `ldr pc,[sp],#4`. Its call passes a pointer to a local word beside the saved return address. The [return check](../../core/decompile/arm_a32_stack_return.blood) verifies the stack adjustments and follows the callee to check what it can write. With `--split-calls`, the block starting at `0x20d54` appears as a return. If a store can overwrite the saved link, the graph keeps the unknown target.
+
+To follow that word into the caller, inspect the three entries and apply their declarations. The worker at `0x20d60` returns the quotient in `r0` and stores the remainder through `r2`. The wrapper reloads the remainder into `r1`. Its two result registers form a 64-bit value.
+
+```sh
+gut arm-mode 0x20d60 a32
+gut retype 0x20d60 "unsigned divide(unsigned dividend, unsigned divisor, unsigned *out)"
+gut arm-mode 0x20d44 a32
+gut retype 0x20d44 "uint64_t divmod(unsigned dividend, unsigned divisor)"
+gut arm-mode 0x20784 a32
+gut retype 0x20784 "unsigned gcd(unsigned a, unsigned b)"
+gut decompile 0x20d44
+gut decompile 0x20784
+```
+
+In the loop at `0x20784`, a shift by 32 selects the high word for the next iteration. Gutted keeps the function call visible. The [tests](../../core/requests/arm_a32_stack_call_tests.blood) also change the worker to copy a different value through the same pointer, and reject a store one word beyond it.
+
+Continue in the same project to see how the program passes a fifth argument and reuses the result of the division wrapper. After checking the entry evidence and instructions, confirm the remaining declarations.
+
+```sh
+gut arm-mode 0x208ac a32
+gut retype 0x208ac "unsigned fibonacci(unsigned n)"
+gut arm-mode 0x208e4 a32
+gut retype 0x208e4 "int copy_twice(const char *text)"
+gut decompile 0x208e4
+gut arm-mode main a32
+gut retype main "int main(int argc, char **argv)"
+gut decompile main
+```
+
+In `copy_twice`, the first `snprintf` call passes one string in `r3`. The second passes the same buffer twice, once in `r3` and once on the stack. In `main`, compare the `printf` call at `0x20b74` with its predecessors. The format is fixed, but the selected HTTP status text depends on the branch. Two read-only word tables at `0x1052c` and `0x1054c` supply the pair-search result for a subset of inputs from 9 through 16.
 
 In the Linux A32 `data_types-O2` project, run `gut graph flow 0x206d8`. The [dispatch at 0x20704](../../core/analysis/arm_callback_targets.blood) jumps to three separate functions for addition, subtraction and multiplication. On AArch64, `gut graph flow 0x10109bc` shows the corresponding jumps from `0x10109e0`. During the earlier search for entry points, the [AArch64 callback check](../../core/analysis/arm64_callback_dispatch.blood) lets discovery try `0x10109e4` as a new function. It requires an unsigned bound, a read-only table of 2 to 16 distinct targets and a matching load and branch register. Editing a pointer withdraws that evidence. Undo restores it.
 
