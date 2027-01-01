@@ -29,6 +29,26 @@ static struct forward_pair_pair call_flip(struct forward_pair_pair p) {
 #define PAIR(name, x, y) ((struct name##_pair){(x), (y)})
 #define UNARY(name) CHECK(name, wide_pair, (p), (PAIR(name, a, b)))
 
+/* Buffer constructors take only scalar inputs. Compare members individually
+   so no padding bytes participate in the comparison. */
+#define SAME(member) (offsetof(original_record, member) == offsetof(recovered_record, member) && \
+                      sizeof(expected.member) == sizeof(actual.member) && expected.member == actual.member)
+#define CHECK_BUFFER(name, tag, args, equal) do { \
+    typedef struct tag original_record; \
+    typedef struct name##_pair recovered_record; \
+    original_record expected = name args; \
+    recovered_record actual = recovered_##name args; \
+    _Static_assert(sizeof(expected) == sizeof(actual), "buffer size"); \
+    if (!(equal)) { \
+        fprintf(stderr, #name " differs for input %u\n", i); \
+        return 1; \
+    } \
+    checks++; \
+} while (0)
+#define TRIPLE(name, args) CHECK_BUFFER(name, triple_record, args, SAME(first) && SAME(second) && SAME(third))
+#define FIVE(name) CHECK_BUFFER(name, five_words, (a, b, c, d, e), \
+                                SAME(w) && SAME(x) && SAME(y) && SAME(z) && SAME(end))
+
 int main(void) {
     static const unsigned long long edge[] = {
         0, 1, 0xffffffff, 0x100000000ULL, 0x7fffffffffffffffULL,
@@ -65,6 +85,13 @@ int main(void) {
             return 1;
         }
         checks++;
+        unsigned long long e = (a << 19) ^ (d >> 13) ^ b;
+        TRIPLE(triple, (a, b, c));
+        TRIPLE(rotate_triple, (a, b, c));
+        TRIPLE(repeat_value, (a));
+        CHECK_BUFFER(packet, packet_record, (a, x, y, d), SAME(key) && SAME(x) && SAME(y) && SAME(time));
+        FIVE(make_five);
+        FIVE(swap_pairs);
     }
     printf("%u comparisons passed\n", checks);
     return 0;

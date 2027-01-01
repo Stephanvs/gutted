@@ -1,6 +1,9 @@
 struct wide_pair { unsigned long long left; unsigned long long right; };
 struct narrow_pair { int left; int right; };
 struct record_flags { unsigned ready : 1; unsigned priority : 3; unsigned room : 12; };
+struct triple_record { unsigned long long first, second, third; };
+struct packet_record { unsigned long long key; int x, y; unsigned long long time; };
+struct five_words { unsigned long long w, x, y, z, end; };
 
 struct wide_pair flip_pair(struct wide_pair p);
 struct wide_pair forward_pair(struct wide_pair p);
@@ -16,3 +19,11 @@ struct wide_pair prepend_word(unsigned long long a, struct wide_pair b);
 struct narrow_pair flip_words(struct narrow_pair p);
 struct narrow_pair make_words(int a, int b);
 struct record_flags update_flags(struct record_flags flags, unsigned room);
+struct triple_record triple(unsigned long long a, unsigned long long b, unsigned long long c);
+struct triple_record rotate_triple(unsigned long long a, unsigned long long b, unsigned long long c);
+struct triple_record repeat_value(unsigned long long x);
+struct packet_record packet(unsigned long long key, int x, int y, unsigned long long time);
+struct five_words make_five(unsigned long long a, unsigned long long b, unsigned long long c,
+                            unsigned long long d, unsigned long long e);
+struct five_words swap_pairs(unsigned long long a, unsigned long long b, unsigned long long c,
+                             unsigned long long d, unsigned long long e);

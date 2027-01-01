@@ -59,3 +59,29 @@ struct record_flags update_flags(struct record_flags flags, unsigned room) {
     flags.ready = 1;
     return flags;
 }
+
+struct triple_record triple(unsigned long long a, unsigned long long b, unsigned long long c) {
+    return (struct triple_record){a, b, c};
+}
+
+struct triple_record rotate_triple(unsigned long long a, unsigned long long b, unsigned long long c) {
+    return (struct triple_record){c, a, b};
+}
+
+struct triple_record repeat_value(unsigned long long x) {
+    return (struct triple_record){x, x, x};
+}
+
+struct packet_record packet(unsigned long long key, int x, int y, unsigned long long time) {
+    return (struct packet_record){key, x, y, time};
+}
+
+struct five_words make_five(unsigned long long a, unsigned long long b, unsigned long long c,
+                            unsigned long long d, unsigned long long e) {
+    return (struct five_words){a, b, c, d, e};
+}
+
+struct five_words swap_pairs(unsigned long long a, unsigned long long b, unsigned long long c,
+                             unsigned long long d, unsigned long long e) {
+    return (struct five_words){b, a, d, c, e};
+}
