@@ -1,0 +1,121 @@
+namespace gutted.decompile
+
+priv struct Elf32ImportTable {
+    dynamic: gutted.model.Address
+    got: gutted.model.Address
+    /// External symbol index and address of its original dynamic name.
+    symbols: Vec<(u64, u64)>
+}
+
+/// The loader read the symbol, string and version tables from the original
+/// file. A patch in any of those tables can invalidate the loaded binding.
+priv fn elf32_import_metadata(
+    mut lens: gutted.model.Lens, address: u64, name: str, alignment: u64,
+) -> Option<u64> {
+    let start = gutted.model.Address.new(address)
+    let section = lens.region_at(start)?
+    let size = section.value.size
+    if size > 4096 || section.extent.start != start || section.extent.last().offset() > 0xffff_ffff || section.value.access.write ||
+        !elf_plt_section(mut lens, section.extent, name, false, alignment) ||
+        !lens.fixups_in(section.extent).is_empty() { return .None }
+    for i in 0..size {
+        if lens.is_exhausted() || lens.has_byte_patch(start.plus(i)?) { return .None }
+    }
+    .Some(size)
+}
+
+@derive(Copy)
+priv enum Elf32LibcAbi { A32(bool), I386 }
+
+/// Only accept eagerly bound slots covered by GNU RELRO. A lazy PLT could
+/// run an additional, unexamined resolver before reaching the import.
+priv fn elf32_libc_import_table(mut lens: gutted.model.Lens, abi: Elf32LibcAbi) -> Option<Elf32ImportTable> {
+    // ET_EXEC with e_machine, processor flags and the machine's JUMP_SLOT.
+    let (identity, flags, jump_slot): (u32, u32, u8) = match abi {
+        .A32(vfp) => (0x0028_0002, if vfp { 0x0500_0400 } else { 0x0500_0200 }, 22),
+        .I386 => (0x0003_0002, 0, 7),
+    }
+    let file = gutted.model.Space.file()
+    let header: [u8; 52] = [0; 52]
+    if lens.read(file.at(0), mut header) != 52 || header[..7] != b"\x7fELF\x01\x01\x01" ||
+        abi is .I386 && !(header[7] is 0 | 3) || std.bytes.load_u32_le(header, 16) != identity ||
+        std.bytes.load_u32_le(header, 20) != 1 || std.bytes.load_u32_le(header, 36) != flags ||
+        std.bytes.load_u32_le(header, 40) != 0x0020_0034 { return .None }
+    let start = std.bytes.load_u32_le(header, 28).to_u64()
+    let count = (std.bytes.load_u32_le(header, 44) & 0xffff).to_u64()
+    if start < 52 || count > 64 || start + 32 * count > 0x1_0000_0000 { return .None }
+    let dynamic: Option<gutted.model.Extent> = .None
+    let relro: Option<gutted.model.Extent> = .None
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..count {
+        if !lens.step() || lens.read(file.at(start + 32 * i), mut bytes) != 32 { return .None }
+        let kind = std.bytes.load_u32_le(bytes, 0)
+        if !(kind is 2 | 0x6474_e552) { continue }
+        let address = gutted.model.Address.new(std.bytes.load_u32_le(bytes, 8).to_u64())
+        let size = std.bytes.load_u32_le(bytes, 20).to_u64()
+        let span = gutted.model.Extent.new(address, size)?
+        if span.last().offset() > 0xffff_ffff { return .None }
+        if kind == 2 {
+            if dynamic.is_some() || size > 1024 || size % 8 != 0 || std.bytes.load_u32_le(bytes, 16).to_u64() != size ||
+                lens.file_address(address)? != file.at(std.bytes.load_u32_le(bytes, 4).to_u64()) ||
+                !elf_plt_section(mut lens, span, ".dynamic", false, 4) { return .None }
+            dynamic = .Some(span)
+        } else {
+            // Linux protects only complete pages at the end of PT_GNU_RELRO.
+            if relro.is_some() || (span.last().offset() + 1) % 4096 != 0 { return .None }
+            relro = .Some(span)
+        }
+    }
+    let table = dynamic?
+    let protected = relro?
+    if !lens.fixups_in(table).is_empty() { return .None }
+    let tags: Map<u32, u64> = Map.new()
+    for i in 0..(table.last().since(table.start)? + 1) / 8 {
+        let at = table.start.plus(8 * i)?
+        if !lens.step() || lens.read(at, mut bytes[..8]) != 8 { return .None }
+        for j in 0u64..8 { if lens.has_byte_patch(at.plus(j)?) { return .None } }
+        let tag = std.bytes.load_u32_le(bytes, 0)
+        if tag == 0 { break }
+        // A single dependency, PLT relocations, symbol/version tables and
+        // binding flags. Other relocation streams or loader hooks need proof.
+        if tags.contains(tag) || !(tag is 1 | 2 | 3 | 4 | 5 | 6 | 10 | 11 | 20 | 21 | 23 | 24 | 30 |
+            0x6fff_fef5 | 0x6fff_fff0 | 0x6fff_fffb | 0x6fff_fffe | 0x6fff_ffff) { return .None }
+        tags.insert(tag, std.bytes.load_u32_le(bytes, 4).to_u64())
+    } else { return .None }
+    // DT_BIND_NOW, DF_BIND_NOW or DF_1_NOW. DT_PLTREL must select Elf32_Rel.
+    if !tags.contains(24) && (tags.lookup(30) ?? 0) & 8 == 0 && (tags.lookup(0x6fff_fffb) ?? 0) & 1 == 0 ||
+        tags.lookup(20) != .Some(17) || tags.lookup(11) != .Some(16) || (tags.lookup(30) ?? 0) & 4 != 0 { return .None }
+    let strings = tags.lookup(5)?
+    let length = elf32_import_metadata(mut lens, strings, ".dynstr", 1)?
+    let library = tags.lookup(1)?
+    if length != tags.lookup(10)? || library + 10 > length ||
+        lens.read(gutted.model.Address.new(strings + library), mut bytes[..10]) != 10 ||
+        bytes[..10] != b"libc.so.6\0" { return .None }
+    let symbols = tags.lookup(6)?
+    let bytes_in_symbols = elf32_import_metadata(mut lens, symbols, ".dynsym", 4)?
+    let entries = bytes_in_symbols / 16
+    if bytes_in_symbols % 16 != 0 || tags.lookup(0x6fff_ffff) != .Some(1) ||
+        elf32_import_metadata(mut lens, tags.lookup(0x6fff_fff0)?, ".gnu.version", 2)? != entries * 2 ||
+        elf32_import_metadata(mut lens, tags.lookup(0x6fff_fffe)?, ".gnu.version_r", 4)? < 32 { return .None }
+    let got = gutted.model.Address.new(tags.lookup(3)?)
+    let size = tags.lookup(2)?
+    let rows = tags.lookup(23)?
+    if size % 8 != 0 || elf32_import_metadata(mut lens, rows, ".rel.plt", 4)? != size ||
+        lens.region_at(got)?.extent.start != got || lens.region_at(got)?.value.size != 12 + size / 2 || !protected.contains(got) ||
+        !protected.contains(got.plus(12 + size / 2 - 1)?) || lens.was_limited() { return .None }
+    // Exactly one ordered JUMP_SLOT per word ensures no second row
+    // can replace or partially overlap the checked binding at load time.
+    let indices: Vec<(u64, u64)> = []
+    for i in 0..size / 8 {
+        if !lens.step() || lens.read(gutted.model.Address.new(rows + 8 * i), mut bytes[..8]) != 8 ||
+            std.bytes.load_u32_le(bytes, 0).to_u64() != got.offset() + 12 + 4 * i || bytes[4] != jump_slot { return .None }
+        let index = (std.bytes.load_u32_le(bytes, 4) >> 8).to_u64()
+        if index == 0 || index >= entries ||
+            lens.read(gutted.model.Address.new(symbols + 16 * index), mut bytes[..16]) != 16 ||
+            std.bytes.load_u32_le(bytes, 4) != 0 || std.bytes.load_u32_le(bytes, 12) != 0x12 { return .None }
+        let name = std.bytes.load_u32_le(bytes, 0).to_u64()
+        if name == 0 || name >= length { return .None }
+        indices.push((index, strings + name))
+    }
+    .Some(.{ dynamic: table.start, got, symbols: move indices })
+}
