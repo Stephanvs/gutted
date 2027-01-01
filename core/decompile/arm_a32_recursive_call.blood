@@ -1,0 +1,122 @@
+namespace gutted.decompile
+
+/// A guarded loop calls this same word-to-word function once per iteration.
+/// The base path restores its own frame without calling. Each BL takes a
+/// smaller unsigned argument, so the same proof applies to its lower frame.
+priv fn arm_a32_recursive_call(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, bound: BoundSignature,
+    bl: Decoded, offsets: [StackAddress], base: i64,
+) -> bool {
+    let f = l.f
+    let entry = gutted.model.Address.new(f.address)
+    if f.calls.len() != 1 || f.calls[0].overridden || bl.end != bl.first + 2 ||
+        bound.width != 4 || bound.result != 0x20 || bound.arguments.len() != 1 ||
+        bound.arguments[0] != (.Register(0x20), 4) || !f.unmodeled.is_empty() ||
+        !l.listing.troubles.is_empty() || !l.listing.call_type_troubles.is_empty() ||
+        lens.import_at(entry).is_some() || lens.thunk_at(entry).is_some() ||
+        lens.call_type_at(.{ caller: entry, instruction: gutted.model.Address.new(bl.address) }).is_some() { return false }
+
+    let .Jump(start) = f.blocks[0].end else { return false }
+    let .Branch { condition: skip, yes: exit, no: body } = f.blocks[start.index].end else { return false }
+    let step = f.blocks[body.index]
+    let .Branch { condition: again, yes, no } = step.end else { return false }
+    let .Return { value: .Some(result) } = f.blocks[exit.index].end else { return false }
+    if yes != body || no != exit || step.before != [start, body] || step.effects.len() != 1 || f.width(result) != 4 { return false }
+
+    let call = step.effects[0]
+    if f.op(call) != .Call || f.width(call) != 4 || f.args(call).len() != 1 { return false }
+    let arg = f.arg(call, 0)
+    if f.width(arg) != 4 || f.op(arg) != .Sub { return false }
+    let counter = f.arg(arg, 0)
+    if !step.phis.contains(counter) || f.width(counter) != 4 || f.args(counter).len() != 2 { return false }
+    let initial = f.arg(counter, 0)
+    let next = f.arg(counter, 1)
+    if f.op(initial) != .Input || f.inputs[f.values[initial.index].number] != .Register(0x20) ||
+        f.op(next) != .Sub || f.arg(next, 0) != counter { return false }
+    let decrement = f.constant(f.arg(arg, 1)) ?? return false
+    let stride = f.constant(f.arg(next, 1)) ?? return false
+    let minimum = std.num.max(decrement, stride)
+    decrement != 0 && stride != 0 && arm_a32_recursive_guards(f, initial, skip, next, again, minimum) &&
+        arm_a32_recursive_result(f, result, initial, call) &&
+        arm_a32_recursive_frame(mut lens, p, l, bl, offsets, base, exit)
+}
+
+/// BLO skips the loop when the input is too small. BHI repeats only when
+/// both the carry and the nonzero flag compare the updated counter to the
+/// same bound. Neither subtraction can wrap on either incoming edge.
+priv fn arm_a32_recursive_guards(
+    f: gutted.ir.Function, initial: gutted.ir.ValueId, skip: gutted.ir.ValueId,
+    next: gutted.ir.ValueId, again: gutted.ir.ValueId, minimum: u64,
+) -> bool {
+    let (enough, below) = arm_a32_guard_flag(f, skip) ?? return false
+    if !below || f.op(enough) != .LessEqual || f.arg(enough, 1) != initial ||
+        (f.constant(f.arg(enough, 0)) ?? return false) < minimum || f.op(again) != .And { return false }
+    let carry = f.arg(again, 0)
+    let (zero, inverted) = arm_a32_guard_flag(f, f.arg(again, 1)) ?? return false
+    if f.op(carry) != .LessEqual || f.arg(carry, 1) != next ||
+        !inverted || f.op(zero) != .Eq || f.constant(f.arg(zero, 1)) != .Some(0) { return false }
+    let bound = f.constant(f.arg(carry, 0)) ?? return false
+    let difference = f.arg(zero, 0)
+    bound + 1 >= minimum && f.op(difference) == .Sub && f.arg(difference, 0) == next &&
+        f.constant(f.arg(difference, 1)) == .Some(bound)
+}
+
+/// Keep the BL result live through the loop phis. No undeclared input,
+/// saved word or volatile register lost at BL may supply the returned value.
+priv fn arm_a32_recursive_result(
+    f: gutted.ir.Function, result: gutted.ir.ValueId, initial: gutted.ir.ValueId, call: gutted.ir.ValueId,
+) -> bool {
+    let seen: Set<gutted.ir.ValueId> = Set.new()
+    let pending: Vec<gutted.ir.ValueId> = [result]
+    while pending.try_pop() is .Some(id) {
+        if !seen.insert(id) || id == initial || id == call { continue }
+        if f.op(id) is .Input | .Unknown | .Load | .Store | .Call | .Named { return false }
+        pending.append_copy(f.args(id))
+    }
+    seen.contains(call)
+}
+
+/// One unconditional PUSH and its matching POP are the only memory accesses.
+/// Between them, even dead writes must leave SP and unsaved registers alone.
+priv fn arm_a32_recursive_frame(
+    mut lens: gutted.model.Lens, p: gutted.processors.Processor, l: Lifter, bl: Decoded,
+    offsets: [StackAddress], base: i64, exit: gutted.ir.BlockId,
+) -> bool {
+    let listing = l.listing
+    let entry = l.f.address
+    let count = listing.instructions.len()
+    if count < 3 || count > 96 || listing.code.ops.len() > 4096 ||
+        !immutable_leaf_code(mut lens, entry, 4 * count, 4) { return false }
+    let last = entry + 4 * (count - 1)
+    let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, entry, last) ?? return false
+    let bytes = 4 * (frame.saved.to_u64().popcount() + 1)
+    if frame.split_restore.is_some() || frame.returns.len() != 1 || base != -bytes.to_i64() { return false }
+    let sp = find_place(l.places, l.convention.registers.index, l.convention.stack_pointer.to_i64())
+    let restored = l.places.ends.lookup((exit.index, sp)) ?? return false
+    if offsets[restored.index] != .At(0) { return false }
+    for i in 0..count {
+        let at = entry + 4 * i
+        let index = listing.by_address.lookup(at) ?? return false
+        let item = listing.instructions[index]
+        if !item.decoded || item.length != 4 || item.address != at || item.tail.is_some() { return false }
+        if at == entry || at == last || at == bl.address { continue }
+        if item.next != .Some(at + 4) { return false }
+        for j in item.first..item.end {
+            let op = listing.code.ops[j]
+            let inputs = listing.code.inputs(op)
+            if op.opcode == .BranchIf {
+                if j + 1 != item.end || inputs.len() != 2 || inputs[0].space != p.code_space() ||
+                    inputs[0].offset <= entry || !listing.by_address.contains(inputs[0].offset) ||
+                    !arm32_leaf_condition(p, inputs[1]) { return false }
+                continue
+            }
+            if op.opcode is .Load | .Store || !arm32_leaf_opcode(op.opcode, false, false) { return false }
+            let output = op.output ?? return false
+            if !arm32_leaf_varnode(p, output) || output.space == l.convention.registers &&
+                !arm32_predicated_leaf_register(output) &&
+                !arm_a32_leaf_frame_register(l.convention, output, frame.saved, false, false) { return false }
+            for input in inputs { if !arm32_leaf_varnode(p, input) { return false } }
+        }
+    }
+    !lens.was_limited()
+}
