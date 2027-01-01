@@ -1,0 +1,100 @@
+namespace gutted.decompile
+
+/// Check the whole instruction or PLT entry, including point overlays that
+/// would leave the original opcode and the inferred thunk intact.
+priv fn i386_import_code(
+    mut lens: gutted.model.Lens, at: gutted.model.Address, section: str, alignment: u64, mut bytes: [u8],
+) -> bool {
+    let span = gutted.model.Extent.new(at, bytes.len()) ?? return false
+    if span.last().offset() > 0xffff_ffff || at.offset() % alignment != 0 ||
+        !elf_plt_section(mut lens, span, section, true, alignment) || !lens.fixups_in(span).is_empty() ||
+        lens.read(at, mut bytes) != bytes.len() { return false }
+    let mapping = lens.region_at(at) ?? return false
+    for i in 0..bytes.len() {
+        let byte = at.plus(i) ?? return false
+        let part = lens.region_at(byte) ?? return false
+        if !lens.step() || part.strength != .Loaded || part.extent != mapping.extent ||
+            lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() ||
+            i != 0 && lens.given_function_at(byte) || lens.decode_range_at(byte).is_some() ||
+            !lens.mode_agrees(byte, "longMode", 0) { return false }
+    }
+    !lens.was_limited()
+}
+
+/// GOT[0] must lead back to the same dynamic table as PT_DYNAMIC.
+priv fn i386_division_table(mut lens: gutted.model.Lens) -> Option<Elf32ImportTable> {
+    let table = elf32_libc_import_table(mut lens, .I386)?
+    let header = gutted.model.Extent.new(table.got, 4)?
+    let bytes: [u8; 4] = [0; 4]
+    if !elf_plt_section(mut lens, header, ".got.plt", false, 4) || !lens.fixups_in(header).is_empty() ||
+        lens.read(table.got, mut bytes) != 4 || arm_a32_word(bytes).to_u64() != table.dynamic.offset() { return .None }
+    for i in 0u64..4 {
+        let at = table.got.plus(i)?
+        let part = lens.region_at(at)?
+        if part.strength != .Loaded || part.extent.start != table.got || lens.has_byte_patch(at) { return .None }
+    }
+    .Some(move table)
+}
+
+/// The absolute JMP, original lazy pointer and PUSH selector must all
+/// identify the same R_386_JUMP_SLOT. The trailing JMP must return to PLT0.
+priv fn i386_division_stub(
+    mut lens: gutted.model.Lens, stub: gutted.model.Address, external: gutted.model.Address,
+    spelling: str, mut imports: Option<Option<Elf32ImportTable>>,
+) -> bool {
+    let bytes: [u8; 16] = [0; 16]
+    if !i386_import_code(mut lens, stub, ".plt", 16, mut bytes) ||
+        bytes[..2] != b"\xff\x25" || bytes[6] != 0x68 || bytes[11] != 0xe9 { return false }
+    let section = lens.region_at(stub) ?? return false
+    let resolver = section.extent.start
+    if stub == resolver || unused_relative_target(stub.offset() + 16, arm_a32_word(bytes[12..]).to_i32().to_i64()) != .Some(resolver) {
+        return false
+    }
+    let slot = gutted.model.Address.new(arm_a32_word(bytes[2..]).to_u64())
+    let selector = arm_a32_word(bytes[7..]).to_u64()
+    if selector % 8 != 0 || elf_plt_slot(mut lens, slot, 4) != .Some(external) { return false }
+    let pointer: [u8; 4] = [0; 4]
+    let file = lens.file_address(slot) ?? return false
+    if lens.read(file, mut pointer) != 4 || arm_a32_word(pointer).to_u64() != stub.offset() + 6 { return false }
+    // Cache failure as well as success for the duration of this lift.
+    if imports.is_none() { imports = .Some(i386_division_table(mut lens)) }
+    let .Some(.Some(table)) = imports else { return false }
+    let (index, name) = table.symbols.get_cloned(selector / 8) ?? return false
+    if index != external.offset() || table.got.plus(12 + selector / 2) != .Some(slot) { return false }
+    for i in 0u64..4 {
+        let part = lens.region_at(slot.plus(i) ?? return false) ?? return false
+        if part.strength != .Loaded || part.extent.start != table.got { return false }
+    }
+    text_at(mut lens, name) is .Some(raw) && raw == spelling && !lens.was_limited()
+}
+
+/// An existing declaration always wins. Only bind an undeclared CALL rel32
+/// to the versioned glibc helpers, never another transfer to the same address.
+priv fn i386_division_signature(
+    mut lens: gutted.model.Lens, l: Lifter, instruction: u64, stub: gutted.model.Address,
+    mut imports: Option<Option<Elf32ImportTable>>,
+) -> Option<BoundSignature> {
+    let abi = l.convention
+    if !is_i386_cdecl(abi) || abi.windows_i386.is_some() || abi.i386_result_high != .Some(8) ||
+        abi.result != 0 || abi.stack_pointer != 0x10 || l.listing.discovering || l.listing.calls.contains(instruction) ||
+        lens.was_limited() || lens.call_type_at(call_type_key(l.f.address, instruction)).is_some() { return .None }
+    let external = lens.thunk_at(stub)?
+    if external.space != gutted.model.Space.external() || !lens.function_at(stub) ||
+        lens.given_thunk_at(stub).is_some() && lens.loaded_thunk_at(stub) != .Some(external) ||
+        lens.name_at(stub).is_some() || lens.import_at(stub).is_some() || lens.thunk_at(external).is_some() ||
+        lens.returns_at(stub) == .Some(false) || lens.returns_at(external) == .Some(false) { return .None }
+    let (name, authority) = lens.name_declaration_at(external)?
+    let origin = lens.import_at(external)?
+    if authority != .Loaded || name.role != .Import || !(name.text is "__divdi3" | "__moddi3") ||
+        origin.library != "libc.so.6" || origin.version != .Some("GLIBC_2.0") || origin.ordinal.is_some() { return .None }
+    let call = l.listing.instructions[l.listing.by_address.lookup(instruction)?]
+    let bytes: [u8; 5] = [0; 5]
+    if !call.decoded || call.length != 5 ||
+        !i386_import_code(mut lens, gutted.model.Address.new(instruction), ".text", 1, mut bytes) ||
+        bytes[0] != 0xe8 || unused_relative_target(instruction + 5, arm_a32_word(bytes[1..]).to_i32().to_i64()) != .Some(stub) ||
+        !i386_division_stub(mut lens, stub, external, name.text, mut imports) { return .None }
+    let wide = gutted.model.Type.Integer { signed: true, size: 8 }
+    bind_signature(abi, .{ result: wide.clone(), parameters: [
+        .{ name: "a", of: wide.clone() }, .{ name: "b", of: move wide },
+    ] }, .Callee).ok()
+}

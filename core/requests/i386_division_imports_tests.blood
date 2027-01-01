@@ -1,0 +1,210 @@
+namespace gutted
+
+priv fn i386_division_session() -> Session
+    needs { std.sys.Fs, gutted.model.Library, gutted.model.Monitor, std.tasks.Tasks }
+    fails { std.sys.IoError, Refusal } {
+    let session = Session.open(std.sys.Fs.read("samples/bin/linux-x86/data_types-O2")?, Saved {})?
+    assert session.analyze() == .Finished
+    let _ = session.ask(.Retype {
+        place: "0x11930", text: "void split_seconds(long long total, int *hours, int *minutes, int *seconds)"
+    }, asker("type split_seconds"))?
+    move session
+}
+
+priv fn i386_split_calls(f: gutted.ir.Function) -> Vec<gutted.ir.ValueId> {
+    let calls: Vec<gutted.ir.ValueId> = []
+    for block in f.order() {
+        for id in f.blocks[block.index].effects {
+            // The prologue's call to the next instruction materializes the PC.
+            if f.op(id) == .Call && f.calls[f.values[id.index].number].instruction is 0x11954 | 0x11967 | 0x11977 {
+                calls.push(id)
+            }
+        }
+    }
+    move calls
+}
+
+/// Give the middle call a synthetic result with a nonzero high word. The
+/// final helper must receive that entire result, even after narrowing.
+priv fn check_i386_split_arguments(f: gutted.ir.Function) {
+    let total = 0x8123_4567_89ab_cdefu64
+    let inputs = [match input {
+        .StackPointer => 0x8000u64,
+        .Stack(4) => total, .Stack(8) => total >> 32,
+        .Stack(12) => 0x2000, .Stack(16) => 0x3000, .Stack(20) => 0x4000,
+        _ => 0,
+    } for input in f.inputs]
+    let world = gutted.ir.World.new()
+    world.store(0x8004, 8, total)
+    world.store(0x800c, 4, 0x2000)
+    world.store(0x8010, 4, 0x3000)
+    world.store(0x8014, 4, 0x4000)
+    for target in [0x11da0u64, 0x11db0] { world.counted.insert(target, [8, 8]) }
+    assert f.run(inputs, mut world, 64) == .Returned(.None)
+    let calls = [call.clone() for call in world.calls if call.target is 0x11da0 | 0x11db0]
+    assert [call.target for call in calls] == [0x11da0u64, 0x11da0, 0x11db0]
+    assert calls[0].arguments == [total, 3600]
+    assert calls[1].arguments == [total, 60]
+    let quotient = calls[1].answer
+    assert quotient >> 32 != 0 && calls[2].arguments == [quotient, 60]
+    assert world.load(0x2000, 4) == (calls[0].answer & 0xffff_ffff)
+    assert world.load(0x3000, 4) == (calls[2].answer & 0xffff_ffff)
+}
+
+test "i386 division imports retain both wide operands and the full intermediate quotient" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_division_session()?
+        for stage in [gutted.decompile.IrStage.Lift, .Optimized] {
+            let (entry, f, warnings) = inspect_ir(session, "0x11930", stage)?
+            assert entry == at(0x11930) && warnings.is_empty() && f.faults().is_empty()
+            let calls = i386_split_calls(f)
+            assert [f.calls[f.values[id.index].number].instruction for id in calls] == [0x11954u64, 0x11967, 0x11977]
+            for id in calls {
+                let site = f.calls[f.values[id.index].number]
+                assert !site.is_jump && !site.overridden && [f.width(arg) for arg in f.args(id)] == [8u8, 8]
+                if stage == .Lift || site.instruction == 0x11967 { assert f.width(id) == 8 }
+            }
+            check_i386_split_arguments(f)
+        }
+        let reply = session.ask(.Decompile { place: "0x11930" }, asker("split seconds"))?
+        let .Pseudocode { warnings, .. } = reply.answer else { fail NotFound {} }
+        assert !warnings.any({ issue => issue.at is 0x11954 | 0x11967 | 0x11977 }) && reply.additions == Saved {}
+        let ir = Request.Ir { place: "0x11930", stage: .Optimized, detail: true }
+        let inferred = session.ask(ir, asker("inferred calls"))?.answer
+        for (stub, index, name) in [(0x11da0u64, 4u64, "__divdi3"), (0x11db0, 5, "__moddi3")] {
+            assert session.program.prototype_at(at(stub)).is_none()
+            assert session.program.prototype_at(gutted.model.Space.external().at(index)).is_none()
+            let _ = session.ask(.Retype {
+                place: "${at(stub)}", text: "long long $name(long long a, long long b)"
+            }, asker("declare $name"))?
+        }
+        assert session.ask(ir, asker("declared calls"))?.answer == inferred
+    } }
+}
+
+priv fn i386_split_layout(session: Session) -> Vec<(u64, u8, u64)>
+    needs { gutted.model.Monitor } fails { Refusal } {
+    let (_, f, _) = inspect_ir(session, "0x11930", .Lift)?
+    assert f.faults().is_empty()
+    [(f.calls[f.values[id.index].number].instruction, f.width(id), f.args(id).len()) for id in i386_split_calls(f)]
+}
+
+test "i386 division imports respect declarations and reject overrides and replacement evidence" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_division_session()?
+        let stub = at(0x11da0)
+        let external = gutted.model.Space.external().at(4)
+        let word = gutted.model.Type.Integer { signed: true, size: 4 }
+        let other = gutted.model.Prototype { result: word.clone(), parameters: [.{ name: "n", of: move word }] }
+        for address in [stub, external] {
+            let edit = session.journal.draft()
+            edit.say(.Prototype { at: address, prototype: other.clone() })
+            tell(mut session, PERSON, move edit)
+            assert i386_split_layout(session)? == [(0x11954, 4, 1), (0x11967, 4, 1), (0x11977, 8, 2)]
+        }
+        let key = gutted.model.CallTypeKey { caller: at(0x11930), instruction: at(0x11954) }
+        for fact in [
+            gutted.model.Fact.CallType { call: key, override: .{ target: stub, prototype: move other } },
+            .Byte { at: at(0x11958), value: 0 },
+        ] {
+            let edit = session.journal.draft()
+            edit.say(fact.clone())
+            tell(mut session, PERSON, move edit)
+            assert i386_split_layout(session)? == [(0x11954, 4, 0), (0x11967, 8, 2), (0x11977, 8, 2)]
+        }
+        let fixup = gutted.model.Fixup.number(0, 4, false, .Some(external)) ?? fail NotFound {}
+        for fact in [
+            gutted.model.Fact.Name { at: stub, name: .{ text: "__divdi3", role: .Function } },
+            .Name { at: external, name: .{ text: "__moddi3", role: .Import } },
+            .Name { at: external, name: .{ text: "__divdi3", role: .Import } },
+            .Import { at: external, import: .{ library: "other.so", version: .Some("GLIBC_2.0") } },
+            .Import { at: external, import: .{ library: "libc.so.6", version: .Some("GLIBC_2.0") } },
+            .Thunk { at: stub, to: external },
+            .Thunk { at: stub, to: gutted.model.Space.external().at(5) },
+            .Byte { at: at(0x11daf), value: 0xff },
+            .Fixup { at: at(0x12eac), fixup },
+            .Mode { at: stub, mode: .{ variable: "longMode", value: 1 } },
+        ] {
+            let edit = session.journal.draft()
+            edit.say(fact.clone())
+            tell(mut session, PERSON, move edit)
+            assert i386_split_layout(session)? == [(0x11954, 4, 0), (0x11967, 4, 0), (0x11977, 8, 2)]
+        }
+        for removed in [gutted.model.Slot.Fixup(at(0x12eac)), .Import(external), .Function(external), .Thunk(stub)] {
+            let edit = session.journal.draft()
+            edit.deny(removed)
+            tell(mut session, PERSON, move edit)
+            assert i386_split_layout(session)? == [(0x11954, 4, 0), (0x11967, 4, 0), (0x11977, 8, 2)]
+        }
+        let original = session.journal.draft()
+        tell(mut session, PERSON, move original)
+        assert i386_split_layout(session)? == [(0x11954, 8, 2), (0x11967, 8, 2), (0x11977, 8, 2)]
+    } }
+}
+
+test "i386 division imports require intact PLT bytes and the original jump slot" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_division_session()?
+        // Keep the original loader facts and inferred thunk. Change the JMP,
+        // selector, lazy tail, original GOT pointer, relocation, symbol or name.
+        for offset in [0xda1u64, 0xda2, 0xda7, 0xdab, 0xdac, 0xeac, 0xe94, 0x364, 0x365, 0x214, 0x30a] {
+            session.program.file[offset] ^= 1
+            let calls = i386_split_layout(session)?
+            assert calls[0] == (0x11954, 4, 0) && calls[1] == (0x11967, 4, 0)
+            session.program.file[offset] ^= 1
+        }
+        // Same-byte patches to shared evidence still invalidate the proof.
+        for address in [0x12e94u64, 0x12e04, 0x10364, 0x10214, 0x10250, 0x1026e, 0x1030a] {
+            let edit = session.journal.draft()
+            let value = session.program.byte_at(at(address)) ?? fail NotFound {}
+            edit.say(.Byte { at: at(address), value })
+            tell(mut session, PERSON, move edit)
+            assert i386_split_layout(session)? == [(0x11954, 4, 0), (0x11967, 4, 0), (0x11977, 4, 0)]
+        }
+        let original = session.journal.draft()
+        tell(mut session, PERSON, move original)
+        assert i386_split_layout(session)? == [(0x11954, 8, 2), (0x11967, 8, 2), (0x11977, 8, 2)]
+    } }
+}
+
+test "i386 division imports require the native ABI and exclude local names and tail jumps" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_division_session()?
+        let abi = session.knowledge.convention ?? fail NotFound {}
+        session.knowledge.convention = .Some(.{ machine: .None, ..abi.clone() })
+        assert i386_split_layout(session)? == [(0x11954, 4, 0), (0x11967, 4, 0), (0x11977, 4, 0)]
+        session.knowledge.convention = .Some(move abi)
+
+        // A JMP to the very same stub must not inherit the first CALL's signature.
+        session.program.file[0x967] = 0xe9
+        assert i386_split_layout(session)? == [(0x11954, 8, 2), (0x11967, 4, 0)]
+        session.program.file[0x967] = 0xe8
+
+        // Redirect only the first call to a local RET in the alignment padding.
+        session.program.file[0x955] = 0x3d
+        session.program.file[0x956] = 0
+        session.program.file[0x996] = 0xc3
+        let edit = session.journal.draft()
+        edit.say(.Function(at(0x11996)))
+        edit.say(.Name { at: at(0x11996), name: .{ text: "__divdi3", role: .Function } })
+        tell(mut session, PERSON, move edit)
+        assert i386_split_layout(session)? == [(0x11954, 4, 0), (0x11967, 8, 2), (0x11977, 8, 2)]
+    } }
+}
+
+test "i386 division imports never transfer a direct call binding to a resolved indirect call" {
+    provide { std.sys.SystemFs } { provide { Shelf, Desk } {
+        let session = i386_division_session()?
+        // Keep both argument packets and the first direct call. Replace the
+        // hours store with MOV EAX,stub and the second CALL rel32 with CALL EAX.
+        let load = b"\xb8\xa0\x1d\x01\x00"
+        let indirect = b"\xff\xd0\x90\x90\x90"
+        for i in 0u64..5 {
+            session.program.file[0x95c + i] = load[i]
+            session.program.file[0x967 + i] = indirect[i]
+        }
+        let (_, f, _) = inspect_ir(session, "0x11930", .Lift)?
+        assert f.calls.any({ site => site.instruction == 0x11967 && site.target == .Some(0x11da0) })
+        assert i386_split_layout(session)? == [(0x11954, 8, 2), (0x11967, 4, 0), (0x11977, 8, 2)]
+    } }
+}
