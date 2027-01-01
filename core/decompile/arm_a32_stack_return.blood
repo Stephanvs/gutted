@@ -1,0 +1,241 @@
+namespace gutted.decompile
+
+/// A small A32 wrapper returns through its saved LR after collecting a
+/// second result from a local word. The BL exposes SP to the callee, so
+/// balanced adjustments in the wrapper alone cannot prove this return.
+pub fn arm_a32_stack_return(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: gutted.model.Address,
+) -> bool {
+    let code = ArmStackCode.new(p, mut lens, entry, false) ?? return false
+    code.prove(p, mut lens).is_some()
+}
+
+priv struct ArmStackCode {
+    text: gutted.model.Extent
+    wrapper: gutted.model.Extent
+    typed: bool
+    decoded: gutted.processors.Instruction
+    targets: Vec<gutted.pcode.Address>
+}
+
+priv fn ArmStackCode.new(
+    p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: gutted.model.Address, typed: bool,
+) -> Option<ArmStackCode> {
+    if p.id != ARM32 || p.is_big_endian() || entry.space != gutted.model.Space.main() ||
+        !arm_a32_address(entry.offset()) || entry.offset() > 0x1_0000_0000 - 28 || lens.was_limited() { return .None }
+    let mapped = lens.region_at(entry)?
+    if mapped.strength != .Loaded || !mapped.value.access.read || !mapped.value.access.execute || mapped.value.access.write ||
+        mapped.value.hex_pairs || mapped.value.file_size > mapped.value.size ||
+        mapped.value.name.starts_with(".plt") || mapped.value.name == ".iplt" ||
+        gutted.model.Extent.new(mapped.extent.start, mapped.value.size) != .Some(mapped.extent) ||
+        lens.given_returns_at(entry) == .Some(false) || lens.given_thunk_at(entry).is_some() { return .None }
+    .Some(ArmStackCode {
+        text: mapped.extent, wrapper: gutted.model.Extent.new(entry, 28)?, typed,
+        decoded: gutted.processors.Instruction.new(), targets: []
+    })
+}
+
+priv fn ArmStackCode.prove(
+    mut code: ArmStackCode, p: gutted.processors.Processor, mut lens: gutted.model.Lens,
+) -> Option<Arm32PrivateBody> {
+    let entry = code.wrapper.start
+    let callee = entry
+    let words: [u64; 7] = [0; 7]
+    for i in 0u64..7 {
+        let pc = entry.plus(4 * i)?
+        let (word, kind, target) = code.instruction(p, mut lens, entry, pc)?
+        words[i] = word
+        if i == 3 {
+            if word >> 24 != 0xeb || kind != .Call ||
+                lens.call_type_at(.{ caller: entry, instruction: pc }).is_some() { return .None }
+            callee = target?
+        } else if i == 6 {
+            if word != 0xe49d_f004 || kind != .ComputedJump { return .None }
+        } else if kind != .Next { return .None }
+    }
+
+    // STR lr,[sp,#-4]! saves the incoming link. SUB reserves at least a
+    // word and preserves eight-byte alignment at BL. MOV r0-r3,sp passes
+    // the bottom word. LDR reads it before ADD undoes exactly that SUB.
+    // LDR pc,[sp],#4 then reads the untouched link and restores entry SP.
+    let locals = words[1] & 0xff
+    if words[0] != 0xe52d_e004 || words[1] & 0xffff_ff00 != 0xe24d_d000 || locals % 8 != 4 ||
+        words[2] & 0xffff_cfff != 0xe1a0_000d || words[4] & 0xffff_cfff != 0xe59d_0000 ||
+        words[5] != (0xe28d_d000 | locals) || lens.given_returns_at(callee) == .Some(false) ||
+        lens.given_thunk_at(callee).is_some() { return .None }
+    // The pair-returning call forwards r0 and r1, passes its private
+    // output word in r2, and combines it with the worker's r0 result.
+    if code.typed && (words[2] != 0xe1a0_200d || words[4] != 0xe59d_1000) { return .None }
+    let end = code.writes_local(p, mut lens, callee, words[2] >> 12 & 3)?
+    if lens.was_limited() { return .None }
+    .Some(Arm32PrivateBody { end: entry.offset() + 28, worker: .Some((callee.offset(), end)) })
+}
+
+/// Decode just this word in the original read-only mapping. No edge
+/// may bypass the wrapper's save or enter the middle of an instruction.
+priv fn ArmStackCode.instruction(
+    mut code: ArmStackCode, p: gutted.processors.Processor, mut lens: gutted.model.Lens,
+    start: gutted.model.Address, pc: gutted.model.Address,
+) -> Option<(u64, gutted.processors.FlowKind, Option<gutted.model.Address>)> {
+    let span = gutted.model.Extent.new(pc, 4)?
+    if pc.offset() % 4 != 0 || span.last().offset() > 0xffff_ffff || !code.text.contains(pc) ||
+        !code.text.contains(span.last()) || lens.file_address(span.last()).is_none() ||
+        !lens.fixups_in(span).is_empty() { return .None }
+    for i in 0u64..4 {
+        let byte = pc.plus(i)?
+        if !lens.step() || lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() ||
+            byte != start && lens.given_function_at(byte) || lens.region_at(byte)?.extent != code.text ||
+            code.typed && lens.given_thunk_at(byte).is_some() ||
+            i != 0 && !lens.mode_agrees(byte, "TMode", 0) ||
+            lens.modes_at(byte).any({ mode => i != 0 || mode.variable != "TMode" || mode.value != 0 }) { return .None }
+        if byte != start && (code.wrapper.contains(byte) || i != 0) &&
+            lens.links_to(byte).any({ edge => edge.1 is .Call | .Jump }) { return .None }
+        if i != 0 && lens.links_from(byte).any({ edge => edge.1 is .Call | .Jump }) { return .None }
+    }
+    let context = arm_a32_context(mut lens, p, pc.offset(), code.typed && pc == start)?
+    let bytes: [u8; 4] = [0; 4]
+    if context != p.default_context(pc.offset()) || lens.read(pc, mut bytes) != 4 ||
+        (try p.decode(bytes, pc.offset(), context, mut code.decoded)).is_err() ||
+        code.decoded.length() != 4 || !code.decoded.changes().is_empty() { return .None }
+    let word = arm_a32_word(bytes)
+    let step = p.flow(mut code.decoded, mut code.targets)
+    if step.delay_slot != .None || step.next != (if step.kind.continues() { .Some(pc.offset() + 4) } else { .None }) { return .None }
+    let target: Option<gutted.model.Address> = if step.kind is .Call | .ConditionalJump {
+        let to = arm_a32_branch_target(pc.offset(), word)?
+        if code.targets != [.{ space: p.code_space(), offset: to }] { return .None }
+        .Some(lens.resolve(pc.space.at(to)))
+    } else {
+        if !code.targets.is_empty() { return .None }
+        .None
+    }
+    for (link, kind) in move lens.links_from(pc) {
+        if kind is .Call | .Jump && (target != .Some(link.to) ||
+            kind is .Call && step.kind != .Call || kind is .Jump && step.kind != .ConditionalJump) { return .None }
+    }
+    if lens.was_limited() { return .None }
+    .Some((word.to_u64(), step.kind, target))
+}
+
+@derive(Copy)
+priv struct ArmStackPath {
+    saved: u64 = 0
+    wrote: bool = false
+    // The typed worker starts with two scalar inputs. Its pointer is
+    // legal only as the base of the checked store, never as result data.
+    defined: u64 = 3
+}
+
+priv const ARM_STACK_FLAGS: u64 = 1 << 16
+
+/// The argument register stays equal to the wrapper's SP. Each path
+/// may have one PUSH frame below it, with a matching POP before BX LR.
+/// A loop or join must preserve both the frame and the local's definition.
+priv fn ArmStackCode.writes_local(
+    mut code: ArmStackCode, p: gutted.processors.Processor, mut lens: gutted.model.Lens, start: gutted.model.Address, argument: u64,
+) -> Option<u64> {
+    let waiting: Vec<(gutted.model.Address, ArmStackPath)> = [(start, ArmStackPath {})]
+    let seen: Map<u64, ArmStackPath> = Map.new()
+    let returns = false
+    let end = start.offset()
+    while waiting.try_pop() is .Some(item) {
+        let (pc, path) = item
+        if !lens.step() || code.wrapper.contains(pc) || pc.since(start)? >= 64 * 4 { return .None }
+        if seen.lookup(pc.offset()) is .Some(before) {
+            if before.saved != path.saved || before.wrote != path.wrote { return .None }
+            // Revisit a join only when another edge removes a definition.
+            path.defined &= before.defined
+            if path.defined == before.defined { continue }
+        }
+        seen.insert(pc.offset(), path)
+        let (word, kind, target) = code.instruction(p, mut lens, start, pc)?
+        end = std.num.max(end, pc.offset() + 4)
+        if code.typed && word >> 28 < 14 && path.defined & ARM_STACK_FLAGS == 0 { return .None }
+        if word == 0xe12f_ff1e {
+            if kind != .End || path.saved != 0 || !path.wrote { return .None }
+            returns = true
+            continue
+        }
+        if kind == .ConditionalJump {
+            if word >> 28 >= 14 || word & 0x0f00_0000 != 0x0a00_0000 { return .None }
+            waiting.push((target?, path))
+        } else if kind != .Next {
+            return .None
+        } else if word & 0xffff_f00f == 0xe92d_4000 {
+            // PUSH {r4-r11 subset, lr}. Neither SP nor the argument is in the list.
+            if path.saved != 0 || word & 0x0ff0 == 0 { return .None }
+            path.saved = word & 0xffff
+        } else if path.saved != 0 && word == (0xe8bd_0000 | path.saved) {
+            path.defined &= ~path.saved
+            path.saved = 0
+        } else if word & 0xffff_0fff == (0xe580_0000 | argument << 16) {
+            // STR Rd,[argument] is the only store outside the callee's frame.
+            let source = word >> 12 & 15
+            if source >= 13 || code.typed && path.defined & (1u64 << source) == 0 { return .None }
+            path.wrote = true
+        } else if !arm_stack_arithmetic(word, argument, mut path, code.typed) { return .None }
+        waiting.push((pc.plus(4)?, path))
+    }
+    if !returns || code.typed && end - start.offset() != 4 * seen.len() { return .None }
+    // Only the direct branches checked above may enter a second block.
+    for offset in seen.keys_view() {
+        if !lens.step() { return .None }
+        if offset == start.offset() { continue }
+        for (link, kind) in move lens.links_to(start.space.at(offset)) {
+            if kind is .Call || kind is .Jump && (link.from.space != start.space || seen.lookup(link.from.offset()).is_none()) { return .None }
+        }
+    }
+    .Some(end)
+}
+
+/// A32 integer operations with at most one core destination. Only a
+/// scratch register or a register protected by this path's PUSH can change.
+priv fn arm_stack_arithmetic(word: u64, argument: u64, mut path: ArmStackPath, typed: bool) -> bool {
+    if word >> 28 == 15 || word & 0x0c00_0000 != 0 { return false }
+    let dest = word >> 12 & 15
+    let sources = 0u64
+    let flags_only = false
+    let sets_flags = false
+    if word & 0x0ff0_00f0 == 0x0060_0090 {
+        // MLS encodes Rd in bits 19:16. PC is invalid in any operand.
+        if dest == 15 || (word >> 8 & 15) == 15 || word & 15 == 15 { return false }
+        sources = (1u64 << dest) | (1u64 << (word >> 8 & 15)) | (1u64 << (word & 15))
+        dest = word >> 16 & 15
+    } else if word & 0x0fff_0ff0 == 0x016f_0f10 {
+        // CLZ also forbids PC.
+        if word & 15 == 15 { return false }
+        sources = 1u64 << (word & 15)
+    } else {
+        // Data processing, excluding multiply, extra loads/stores and
+        // miscellaneous encodings. Tests and compares only set flags.
+        if word & 0x0200_0090 == 0x90 { return false }
+        if word & 0x0200_0010 == 0x10 && ((word >> 8 & 15) == 15 || word & 15 == 15 || (word >> 16 & 15) == 15) { return false }
+        let op = word >> 21 & 15
+        flags_only = op >= 8 && op <= 11
+        if flags_only && word & 0x0010_f000 != 0x0010_0000 { return false }
+        if !(op is 13 | 15) { sources |= 1u64 << (word >> 16 & 15) }
+        if word & 0x0200_0000 == 0 {
+            sources |= 1u64 << (word & 15)
+            if word & 0x10 != 0 { sources |= 1u64 << (word >> 8 & 15) }
+            if word & 0xff0 == 0x060 { sources |= ARM_STACK_FLAGS } // RRX
+        }
+        if op is 5 | 6 | 7 { sources |= ARM_STACK_FLAGS } // ADC, SBC, RSC
+        // Arithmetic with S writes all four flags. Logical operations
+        // can leave incoming C or V live, so cannot establish them alone.
+        sets_flags = word & 0x0010_0000 != 0 && (op is 2 | 3 | 4 | 5 | 6 | 7 | 10 | 11)
+    }
+    let bit = 1u64 << dest
+    if !flags_only && (dest == argument || !(dest < 4 || dest == 12 || path.saved & bit != 0)) { return false }
+    if !typed { return true }
+    // Setting a saved frame pointer is harmless, but it does not supply
+    // a scalar operand to any later instruction.
+    if word & 0xffff_f000 == 0xe28d_b000 || word == 0xe1a0_b00d {
+        path.defined &= ~bit
+        return true
+    }
+    if sources & ~path.defined != 0 { return false }
+    if word >> 28 == 14 {
+        if !flags_only { path.defined |= bit }
+        if sets_flags { path.defined |= ARM_STACK_FLAGS }
+    }
+    true
+}
