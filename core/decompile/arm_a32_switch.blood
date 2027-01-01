@@ -7,12 +7,82 @@ priv struct A32Switch {
     otherwise: u64
     literal: u64
     slots: Vec<u64>
+    /// A reader must decode exactly the paths that established this table.
+    words: Map<u64, u32> = Map.new()
 }
 
 priv const A32_SWITCH_INSTRUCTIONS: u64 = 4096
 
 @derive(Copy, Eq)
 priv enum A32SwitchPart { Entry, Code, Data }
+
+priv fn a32_switch_jump(word: u32) -> bool { word & 0xfff0_fff0 == 0xe080_f000 }
+
+/// Resolving the tail and naming the selectors also read through the lens.
+/// A budget cut there must not publish an incomplete switch.
+priv fn a32_switch_limited(
+    lens: gutted.model.Lens, convention: Convention, f: gutted.ir.Function, mut troubles: Vec<Trouble>,
+) -> bool {
+    if !lens.was_limited() || f.tables.is_empty() || !is_arm32_aapcs(convention) { return false }
+    note_limit_failure(mut troubles, Trouble { at: f.address, what: "the ARM switch exceeded the analysis work limit" })
+    true
+}
+
+/// For a direct sibling jump, keep the saved link private and the frame
+/// unchanged between the entry PUSH and each verified POP. Indirect returns
+/// still need the ordinary saved-link proof in finish_indirect_exits.
+priv fn a32_switch_lift_complete(l: Lifter) -> bool {
+    if l.f.tables.len() != 1 || !l.f.unmodeled.is_empty() { return false }
+    let restores: Set<u64> = Set.new()
+    for call in l.f.calls {
+        if !call.is_jump { continue }
+        if call.instruction < l.f.address + 4 { return false }
+        let _ = restores.insert(call.instruction - 4)
+    }
+    if restores.is_empty() { return true }
+    if !private_spill_frame(l.f) { return false }
+    let sp = l.convention.stack_pointer
+    for op in l.listing.code.ops {
+        if op.address.offset == l.f.address { continue }
+        if op.opcode == .Store { return false }
+        if op.output is .Some(out) && out.space == l.convention.registers &&
+            out.offset < sp + 4 && out.offset.saturating_add(out.size.to_u64()) > sp &&
+            !restores.contains(op.address.offset) { return false }
+    }
+    true
+}
+
+/// Only after proving every destination is an aligned A32 word can we
+/// replace the exchange with a branch on the unmasked sum. Keep the sum
+/// and indexed load so the ordinary IR solver can recover selector order.
+priv fn lower_a32_switch_jump(
+    p: gutted.processors.Processor, mut code: gutted.pcode.Code, first: u32, at: u64, word: u32,
+) -> bool {
+    if !a32_switch_jump(word) || code.ops.len() != first.to_u64() + 11 { return false }
+    let address = gutted.pcode.Address { space: p.code_space(), offset: at }
+    for i in 0u32..11 {
+        let op = code.ops[first + i]
+        if op.address != address || op.index != i { return false }
+    }
+    let exchange = arm_exchange(p, code, first + 10) ?? return false
+    let base = p.register_named("r${word >> 16 & 15}") ?? return false
+    let offset = p.register_named("r${word & 15}") ?? return false
+    let add = code.ops[first + 3]
+    let jump = code.ops[first + 10]
+    if jump.opcode != .BranchIndirect || jump.output.is_some() || p.spaces()[exchange.source.space.index].kind != .Unique ||
+        add.opcode != .IntAdd || add.output != .Some(exchange.source) || code.inputs(add) != [base, offset] { return false }
+    // The non-S encoding writes only the decoder's temporary flags.
+    for (i, opcode, name) in [
+        (0u32, gutted.pcode.Opcode.Copy, "shift_carry"), (1, .IntCarry, "tmpCY"), (2, .IntSignedCarry, "tmpOV"),
+        (4, .IntSignedLess, "tmpNG"), (5, .IntEqual, "tmpZR"), (7, .IntNotEqual, "TB"),
+    ] {
+        let op = code.ops[first + i]
+        if op.opcode != opcode || op.output.is_none() || op.output != p.register_named(name) { return false }
+    }
+    code.truncate(exchange.first.to_u64())
+    code.push(.BranchIndirect, address, exchange.first - first, .None, [exchange.source])
+    true
+}
 
 /// The destinations in selector order, including repeated destinations.
 /// An unordered set of jump links alone cannot establish this mapping.
@@ -22,9 +92,8 @@ pub fn arm_a32_switch_targets(
     if p.id != ARM32 || !arm_a32_address(entry) || !arm_a32_address(site) || site < entry + 24 ||
         site - entry >= 4 * A32_SWITCH_INSTRUCTIONS { return .None }
     let bytes: [u8; 4] = [0; 4]
-    if lens.read(gutted.model.Address.new(site), mut bytes) != 4 ||
-        arm_a32_word(bytes) & 0xfff0_fff0 != 0xe080_f000 { return .None }
-    let table = arm_a32_switch(p, mut lens, entry, A32_SWITCH_INSTRUCTIONS, MAX_SWITCH_TABLE_ENTRIES)?
+    if lens.read(gutted.model.Address.new(site), mut bytes) != 4 || !a32_switch_jump(arm_a32_word(bytes)) { return .None }
+    let table = arm_a32_switch({ => false }, p, mut lens, entry, .Discover(A32_SWITCH_INSTRUCTIONS), MAX_SWITCH_TABLE_ENTRIES)?
     if table.site != site { return .None }
     .Some(move table.slots)
 }
@@ -33,11 +102,16 @@ pub fn arm_a32_switch_targets(
 /// the switch in the same walk. A late branch from a case can bypass the
 /// guard, so finish the walk before publishing even one destination.
 priv fn arm_a32_switch(
-    p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: u64, limit: u64, maximum: u64,
+    interrupted: () -> bool, p: gutted.processors.Processor, mut lens: gutted.model.Lens, entry: u64,
+    mode: LiftMode, maximum: u64, bounds: LiftBounds = .{},
 ) -> Option<A32Switch> {
+    let limit = if mode is .Discover(limit) { limit } else {
+        std.num.min(bounds.instructions ?? A32_SWITCH_INSTRUCTIONS, (bounds.code_bytes ?? 4 * A32_SWITCH_INSTRUCTIONS) / 4)
+    }
     if p.id != ARM32 || p.is_big_endian() || !arm_a32_address(entry) || limit < 7 || maximum < 2 ||
         lens.was_limited() { return .None }
     let start = gutted.model.Address.new(entry)
+    let lifting = mode is .Decompile(_)
     // Unwind entries supply an inferred mode. If both are missing, require
     // an independently recovered function and a matching A32 frame below.
     let framed = !lens.given_function_at(start)
@@ -63,13 +137,20 @@ priv fn arm_a32_switch(
     while pending.try_pop() is .Some(at) {
         if !lens.step() { return .None }
         if words.contains(at) { continue }
+        if words.len() % 64 == 0 && interrupted() { return .None }
         if words.len() >= limit || at < entry || at - entry >= 4 * A32_SWITCH_INSTRUCTIONS ||
             !arm_a32_address(at) || !text.contains(gutted.model.Address.new(at + 3)) { return .None }
         if found is .Some(table) && (at == table.literal || at > table.site && at <= table.site + 4 * table.slots.len()) {
             return .None
         }
-        let context = arm_a32_context(mut lens, p, at, false)?
         let here = gutted.model.Address.new(at)
+        // The reader can have narrower function boundaries and code ranges
+        // than flow. Never turn a case or the default into a tail call.
+        if lifting && outside_lifted_function(false, mut lens, entry, at) { return .None }
+        if mode is .Decompile(.Some(ranges)) && !containing_instruction_range(ranges, here)?.contains(gutted.model.Address.new(at + 3)) {
+            return .None
+        }
+        let context = arm_a32_context(mut lens, p, at, lifting && at == entry)?
         let part: A32SwitchPart = if at == entry { .Entry } else { .Code }
         if context != p.default_context(at) || !a32_switch_bytes(mut lens, here, part, mut bytes) ||
             (try p.decode(bytes, at, context, mut instruction)).is_err() || instruction.length() != 4 ||
@@ -104,8 +185,13 @@ priv fn arm_a32_switch(
                         // an unnamed PLT stub in a stripped ELF.
                         let stub = lens.region_at(destination)?
                         if flow.kind != .Jump || stub.strength != .Loaded || stub.value.name != ".plt" ||
-                            !stub.value.access.execute || stub.value.access.write { return .None }
+                            !stub.value.access.execute || stub.value.access.write ||
+                            lifting && !outside_lifted_function(false, mut lens, entry, to) { return .None }
+                        if lifting { tails.push((at, to)) }
                     }
+                } else if lifting {
+                    if flow.kind != .Jump || word >> 24 != 0xea { return .None }
+                    tails.push((at, to))
                 }
             },
             .ComputedJump => {
@@ -121,13 +207,17 @@ priv fn arm_a32_switch(
     }
 
     let table = move found ?? return .None
-    if framed {
+    if framed || !tails.is_empty() {
         let lower = arm_a32_frame_mask(words.lookup(entry)?.to_u64(), words.lookup(entry + 4)?.to_u64())?
-        // A branch to an earlier function can end a path after POP.
-        // Check for bypasses after walking every case, including joins.
+        if lifting && branches.contains(entry) { return .None }
+        // A sibling branch after POP can be shared by cases and the default.
+        // No incoming edge may skip the matching restore.
         for (at, to) in tails {
-            if at < entry + 4 || branches.contains(at) || words.lookup(at - 4)?.to_u64() != (0xe8bd_4800 | lower) ||
-                !a32_framed_tail(p, mut lens, at, to) { return .None }
+            if at < entry + 4 || branches.contains(at) || words.lookup(at - 4)?.to_u64() != (0xe8bd_4800 | lower) { return .None }
+            if lifting {
+                if table.otherwise == at || table.slots.contains(at) { return .None }
+                for (_, kind) in lens.links_to(gutted.model.Address.new(at)) { if kind is .Call | .Jump { return .None } }
+            } else if !a32_framed_tail(p, mut lens, at, to) { return .None }
         }
         let restored = false
         words.for_each { _, word =>
@@ -136,6 +226,7 @@ priv fn arm_a32_switch(
         if !restored { return .None }
     }
     if !a32_switch_edges(mut lens, table, words, branches) || lens.was_limited() { return .None }
+    if lifting { table.words = move words }
     .Some(move table)
 }
 
