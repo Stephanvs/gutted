@@ -4,7 +4,15 @@
 #include <stddef.h>
 #include <stdio.h>
 #include "record_copies.c"
+struct forward_pair_pair;
+static struct forward_pair_pair call_flip(struct forward_pair_pair p);
 #include <recovered.h>
+
+/* The wrapper and its target each bring a distinct definition of the pair. */
+static struct forward_pair_pair call_flip(struct forward_pair_pair p) {
+    struct flip_pair_pair r = recovered_flip_pair((struct flip_pair_pair){p.left, p.right});
+    return (struct forward_pair_pair){r.left, r.right};
+}
 
 /* Each CLI answer includes its own recovered struct definition. */
 #define CHECK(name, original_type, original_args, recovered_args) do { \
@@ -34,6 +42,7 @@ int main(void) {
         unsigned long long d = ~b ^ (a >> 11);
         struct wide_pair p = {a, b}, q = {c, d};
         UNARY(flip_pair);
+        UNARY(forward_pair);
         UNARY(copy_pair);
         UNARY(repeat_left);
         UNARY(repeat_right);
@@ -47,6 +56,15 @@ int main(void) {
         struct narrow_pair words = {x, y};
         CHECK(flip_words, narrow_pair, (words), (PAIR(flip_words, x, y)));
         CHECK(make_words, narrow_pair, (x, y), (x, y));
+        struct record_flags flags = {i & 1, (i >> 1) & 7, (i * 13) & 4095};
+        struct update_flags_pair copy = {flags.ready, flags.priority, flags.room};
+        struct record_flags expected = update_flags(flags, (unsigned)c);
+        struct update_flags_pair actual = recovered_update_flags(copy, (unsigned)c);
+        if (expected.ready != actual.ready || expected.priority != actual.priority || expected.room != actual.room) {
+            fprintf(stderr, "update_flags differs for input %u\n", i);
+            return 1;
+        }
+        checks++;
     }
     printf("%u comparisons passed\n", checks);
     return 0;

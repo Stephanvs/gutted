@@ -1,7 +1,11 @@
 #include "record_copies.h"
 
-struct wide_pair flip_pair(struct wide_pair p) {
+__attribute__((noinline)) struct wide_pair flip_pair(struct wide_pair p) {
     return (struct wide_pair){p.right, p.left};
+}
+
+struct wide_pair forward_pair(struct wide_pair p) {
+    return flip_pair(p);
 }
 
 struct wide_pair copy_pair(struct wide_pair p) {
@@ -48,4 +52,10 @@ struct narrow_pair flip_words(struct narrow_pair p) {
 
 struct narrow_pair make_words(int a, int b) {
     return (struct narrow_pair){a, b};
+}
+
+struct record_flags update_flags(struct record_flags flags, unsigned room) {
+    flags.room = room;
+    flags.ready = 1;
+    return flags;
 }
