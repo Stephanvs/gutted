@@ -1,0 +1,190 @@
+namespace gutted.decompile
+
+priv struct A32Text {
+    address: u64
+    text: str
+    input: gutted.ir.ValueId
+    load: gutted.ir.ValueId
+}
+
+/// A conditional literal load can meet an unmodified register at a phi.
+/// The return must take the same arm as the load. Admit only a closed
+/// diamond with the same test, or a switch and its exact equality case.
+priv fn a32_return_load(f: gutted.ir.Function, phi: gutted.ir.ValueId, exit: gutted.ir.BlockId) -> Option<gutted.ir.ValueId> {
+    let tail = f.blocks[exit.index]
+    if tail.before.len() != 1 { return .None }
+    let join = f.blocks[tail.before[0].index]
+    if !join.phis.contains(phi) || join.before.len() != 2 || f.args(phi).len() != 2 { return .None }
+    let .Branch { condition, yes, no } = join.end else { return .None }
+    if yes == no || (yes != exit && no != exit) || f.op(condition) == .Unknown { return .None }
+    let left = f.blocks[join.before[0].index]
+    let right = f.blocks[join.before[1].index]
+    if left.before.len() != 1 || right.before != left.before || left.end != .Jump(tail.before[0]) || right.end != left.end {
+        return .None
+    }
+    let chosen = match f.blocks[left.before[0].index].end {
+        .Branch { condition: tested, yes: first, no: second } if tested == condition && first != second =>
+            if exit == yes { first } else { second },
+        .Switch { index, table, .. } => {
+            if !(f.op(condition) is .Eq | .Ne) || (exit == yes) != (f.op(condition) == .Eq) ||
+                f.arg(condition, 0) != index || f.width(index) != 4 { return .None }
+            let key = f.constant(f.arg(condition, 1))?
+            let cases = f.tables[table]
+            let i = cases.values.find_index({ value => value == key })?
+            cases.targets[i]
+        },
+        _ => return .None,
+    }
+    let i = join.before.find_index({ block => block == chosen })?
+    let load = f.args(phi)[i]
+    if !f.blocks[chosen.index].effects.contains(load) { return .None }
+    .Some(load)
+}
+
+priv fn a32_literal_instruction(mut lens: gutted.model.Lens, at: u64) -> Option<u32> {
+    if at > 0xffff_fff4 || !immutable_leaf_code(mut lens, at, 4, 4) { return .None }
+    let bytes: [u8; 4] = [0; 4]
+    for i in 0u64..4 {
+        let byte = gutted.model.Address.new(at + i)
+        if lens.has_byte_patch(byte) || lens.file_address(byte).is_none() || !lens.decode_kind_agrees(byte, .A32) { return .None }
+    }
+    if lens.read(gutted.model.Address.new(at), mut bytes) != 4 { return .None }
+    .Some(arm_a32_word(bytes))
+}
+
+/// Validate both the PC-relative load and the PC used in the addition.
+/// The pool holds a displacement, not the resulting string address.
+priv fn a32_text_address(
+    mut lens: gutted.model.Lens, f: gutted.ir.Function, id: gutted.ir.ValueId, exit: Option<gutted.ir.BlockId>,
+) -> Option<A32Text> {
+    if f.op(id) != .Add || f.width(id) != 4 { return .None }
+    let at = f.first_address(f.values[id.index].origin)?
+    let add = a32_literal_instruction(mut lens, at)?
+    if add & 0x0fff_0ff0 != 0x008f_0000 || add >> 28 == 15 || (add >> 12 & 15) == 15 { return .None }
+    let which = if f.constant(f.arg(id, 1)) == .Some(at + 8) { 0u32 }
+        else if f.constant(f.arg(id, 0)) == .Some(at + 8) { 1u32 } else { return .None }
+    let input = f.arg(id, which)
+    let load = if f.op(input) == .Phi { a32_return_load(f, input, exit?)? } else { input }
+    if f.op(load) != .Load || f.width(load) != 4 || f.values[load.index].access != .Ordinary { return .None }
+    let read = f.first_address(f.values[load.index].source_origin())?
+    let ldr = a32_literal_instruction(mut lens, read)?
+    if ldr & 0x0f7f_0000 != 0x051f_0000 || ldr >> 28 != add >> 28 || (ldr >> 12 & 15) != (add & 15) ||
+        add & 15 == 15 || read >= at { return .None }
+    let displacement = (ldr & 0xfff).to_i64()
+    let pool = read.to_i64() + 8 + if ldr & 0x0080_0000 != 0 { displacement } else { -displacement }
+    if pool < 0 || !arm_a32_address(pool.to_u64()) || f.constant(f.arg(load, 0)) != .Some(pool.to_u64()) { return .None }
+    for i in 0u64..4 {
+        let byte = gutted.model.Address.new(pool.to_u64() + i)
+        if lens.has_byte_patch(byte) || !lens.decode_kind_agrees(byte, .Data) || lens.given_function_at(byte) { return .None }
+    }
+    let delta = immutable_scalar_value(mut lens, pool.to_u64(), 4, false, false, 4)?
+    let address = (at + 8 + delta.bits) & 0xffff_ffff
+    if address == 0 { return .None }
+    let text = text_at(mut lens, address)?
+    if address + text.len() > 0xffff_ffff { return .None }
+    for i in 0..text.len() + 1 {
+        if lens.has_byte_patch(gutted.model.Address.new(address + i)) { return .None }
+    }
+    if lens.was_limited() { return .None }
+    .Some(A32Text { address, text: move text, input, load })
+}
+
+/// Only publish a group when every leaf is text and its sole outside use
+/// is the typed argument or return. A number shared with an integer use
+/// must retain its value even if it happens to point at a string.
+priv fn a32_text_group(
+    mut lens: gutted.model.Lens, plan: Plan, uses: [u64], root: gutted.ir.ValueId,
+    exit: Option<gutted.ir.BlockId>, mut readable: Readable,
+) {
+    let f = plan.f
+    let open: Vec<gutted.ir.ValueId> = [root]
+    let group: Set<gutted.ir.ValueId> = Set.new()
+    let results: Vec<(gutted.ir.ValueId, A32Text)> = []
+    let readers = 0u64
+    let expected = 1u64
+    while open.try_pop() is .Some(id) {
+        if !group.insert(id) { continue }
+        if group.len() > 32 || f.width(id) != 4 || !lens.step() || plan.retained_value == .Some(id) { return }
+        readers += uses[id.index]
+        if f.op(id) == .Phi {
+            let args = f.args(id)
+            if args.is_empty() || args.len() > 32 || args.any({ arg => f.op(arg) != .Add }) { return }
+            expected += args.len()
+            for arg in args { open.push(arg) }
+        } else {
+            let literal = a32_text_address(mut lens, f, id, exit) ?? return
+            if plan.retained_value == .Some(literal.load) || plan.retained_value == .Some(literal.input) { return }
+            results.push((id, move literal))
+        }
+    }
+    if readers != expected || results.is_empty() { return }
+    for (id, literal) in move results {
+        let _ = readable.text_values32.insert(id)
+        if uses[literal.input.index] == 1 {
+            readable.a32_text_inputs.push(literal.input)
+            if literal.load != literal.input && uses[literal.load.index] == 1 { readable.a32_text_inputs.push(literal.load) }
+        }
+        readable.a32_texts.insert(id, move literal)
+    }
+    let _ = readable.text_values32.insert(root)
+}
+
+priv fn read_a32_texts(mut lens: gutted.model.Lens, plan: Plan, returns_text: bool, mut readable: Readable) {
+    let f = plan.f
+    if !returns_text && readable.text_parameters32.is_empty() || f.values.len() > 16_384 || plan.order.len() > 2048 ||
+        !lens.mode_agrees(gutted.model.Address.new(f.address), "TMode", 0, true) ||
+        !lens.begin_best_effort(65_536, 4096) { return }
+    // The ordered list from live_values omits phis. Count their incoming
+    // operands too, including repeated uses of one address on distinct edges.
+    let (_, live) = f.live_values(plan.order)
+    let uses: Vec<u64> = Vec.filled(f.values.len(), 0)
+    for index in 0..live.len().to_u32() {
+        if live[index] { for arg in f.args(.{ index }) { uses[arg.index] += 1 } }
+    }
+    for block in plan.order {
+        if f.blocks[block.index].end.reads() is .Some(id) { uses[id.index] += 1 }
+    }
+    for block in plan.order {
+        if lens.was_limited() { break }
+        if returns_text && f.blocks[block.index].end is .Return { value: .Some(id) } {
+            a32_text_group(mut lens, plan, uses, id, .Some(block), mut readable)
+        }
+        for id in f.blocks[block.index].effects {
+            if f.op(id) != .Call { continue }
+            let call = f.calls[f.values[id.index].number]
+            let .Some(target) = call.target else { continue }
+            if call.overridden || call.forced_parameter.is_some() { continue }
+            let slots = readable.text_parameters32.lookup(target) ?? continue
+            let args = f.args(id)
+            for index in slots {
+                if index >= args.len() || call.is_double_argument(index) { continue }
+                a32_text_group(mut lens, plan, uses, args[index], .None, mut readable)
+            }
+        }
+    }
+    if !lens.end_best_effort() {
+        readable.a32_texts.clear()
+        readable.a32_text_inputs.clear()
+        readable.text_values32.clear()
+    }
+}
+
+/// The literal replaces the last read of a pool word, sometimes via a
+/// conditional phi. Omit only the corresponding source assignments.
+priv fn hide_a32_text_inputs(mut lens: gutted.model.Lens, mut e: Expresser, slots: [LocalSlots]) {
+    if e.readable.a32_text_inputs.is_empty() { return }
+    let hidden: Set<gutted.ir.ValueId> = Set.new()
+    for id in e.readable.a32_text_inputs {
+        if e.variables.of[id.index] is .Some(variable) {
+            let local = slots[variable.index]
+            if chosen_name(mut lens, local).is_some() || chosen_type(mut lens, local).is_some() { return }
+        }
+        let _ = hidden.insert(id)
+    }
+    for block in e.plan.order {
+        e.plan.blocks[block.index].retain { step => !hidden.contains(step.value) }
+        for phi in e.plan.f.blocks[block.index].phis {
+            if hidden.contains(phi) { e.variables.of[phi.index] = .None }
+        }
+    }
+}
