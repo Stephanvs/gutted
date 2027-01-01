@@ -9,30 +9,6 @@ priv fn a32_snprintf_signature(known: gutted.model.Prototype) -> bool {
         known.parameters[2].of is .Pointer(.Const(.Character(1)))
 }
 
-/// Only file-backed bytes from the loader's original PLT sections can
-/// identify the stub and the relocated slot it reads.
-priv fn a32_format_section(
-    mut lens: gutted.model.Lens, span: gutted.model.Extent, name: str, code: bool,
-) -> bool {
-    let region = lens.region_at(span.start) ?? return false
-    let mapped = region.value
-    if region.strength != .Loaded || mapped.name != name || mapped.hex_pairs || !mapped.access.read ||
-        mapped.access.execute != code || code && mapped.access.write || mapped.file_size != mapped.size ||
-        !region.extent.contains(span.last()) { return false }
-    let size = span.last().offset() - span.start.offset() + 1
-    for i in 0..size {
-        let byte = span.start.plus(i) ?? return false
-        if lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() || lens.file_address(byte).is_none() ||
-            (!code || i != 0) && lens.given_function_at(byte) { return false }
-        let part = lens.region_at(byte) ?? return false
-        if part.strength != .Loaded || part.extent != region.extent { return false }
-        if code {
-            if !lens.given_mode_agrees(byte, "TMode", 0) || !lens.decode_kind_agrees(byte, .A32) { return false }
-        } else if !lens.decode_kind_agrees(byte, .Data) { return false }
-    }
-    !lens.was_limited()
-}
-
 /// Confirm the A32 PLT's ADD ip,pc / ADD ip,ip / LDR pc,[ip]! against the
 /// loader's relocation. A thunk fact alone can be stale or supplied by an edit.
 priv fn a32_format_import(mut lens: gutted.model.Lens, target: u64, spelling: str) -> Option<gutted.model.Prototype> {
@@ -48,24 +24,9 @@ priv fn a32_format_import(mut lens: gutted.model.Lens, target: u64, spelling: st
     if !authoritative_declaration(strength) || name.role != .Import || name.text != spelling ||
         origin.library != "libc.so.6" || origin.ordinal.is_some() || !known.convention.trim().is_empty() { return .None }
 
-    let code = gutted.model.Extent.new(stub, 12)?
-    if !arm_a32_address(target) || code.last().offset() > 0xffff_ffff ||
-        !a32_format_section(mut lens, code, ".plt", true) || !lens.fixups_in(code).is_empty() { return .None }
-    let bytes: [u8; 12] = [0; 12]
-    if lens.read(stub, mut bytes) != 12 { return .None }
-    let first = arm_a32_word(bytes[..4])
-    let second = arm_a32_word(bytes[4..8])
-    let load = arm_a32_word(bytes[8..])
-    if first & 0xffff_ff00 != 0xe28f_c600 || second & 0xffff_ff00 != 0xe28c_ca00 ||
-        load & 0xffff_f000 != 0xe5bc_f000 { return .None }
-    let address = target + 8 + ((first & 255).to_u64() << 20) + ((second & 255).to_u64() << 12) + (load & 4095).to_u64()
-    if !arm_a32_address(address) { return .None }
-    let slot = gutted.model.Address.new(address)
-    let span = gutted.model.Extent.new(slot, 4)?
+    let (slot, external) = a32_plt_binding(mut lens, stub)?
     let expected = gutted.model.Fixup.number(0, 4, false, .Some(owner))?
-    if !a32_format_section(mut lens, span, ".got.plt", false) ||
-        lens.loaded_fixup_at(slot) != .Some(expected) || lens.fixups_in(span) != [(slot, expected)] { return .None }
-    if lens.was_limited() { return .None }
+    if external != owner || lens.loaded_fixup_at(slot) != .Some(expected) || lens.was_limited() { return .None }
     .Some(move known)
 }
 
@@ -195,7 +156,7 @@ priv fn a32_snprintf_arguments(
 
 /// A provisional signature is never a successful lift. Check even the
 /// register-only sites and reject a partial layout map or a lost call.
-priv fn a32_snprintf_calls_complete(
+priv fn a32_format_calls_complete(
     mut lens: gutted.model.Lens, abi: Convention, f: gutted.ir.Function,
     extra: Map<u64, VariadicLayout>, mut troubles: Vec<Trouble>,
 ) -> bool {
@@ -205,12 +166,12 @@ priv fn a32_snprintf_calls_complete(
         let (_, known, _) = raw_prototype_source(mut lens, gutted.model.Address.new(target)) ?? continue
         if !known.variadic { continue }
         if !site.overridden && extra.contains(site.instruction) && pending.insert(site.instruction) { continue }
-        troubles.push(Trouble { at: site.instruction, what: "variadic A32 snprintf needs an immutable supported string format" })
+        troubles.push(Trouble { at: site.instruction, what: "variadic A32 call needs an immutable supported format and matching arguments" })
         return false
     }
     if pending.is_empty() && extra.is_empty() { return true }
     if pending.len() != extra.len() || !f.unmodeled.is_empty() || lens.was_limited() {
-        troubles.push(Trouble { at: f.address, what: "the variadic A32 snprintf proof is incomplete" })
+        troubles.push(Trouble { at: f.address, what: "the variadic A32 call proof is incomplete" })
         return false
     }
     for block in f.order() {
@@ -225,6 +186,12 @@ priv fn a32_snprintf_calls_complete(
             let site = f.calls[f.values[id.index].number]
             let .Some(prior) = extra.lookup(site.instruction) else { previous_buffer = .None; continue }
             let args = f.args(id)
+            if pending.contains(site.instruction) && args.len() == 2 &&
+                a32_printf_layout(mut lens, abi, f, id) == .Some(prior.clone()) {
+                let _ = pending.remove(site.instruction)
+                previous_buffer = .None
+                continue
+            }
             if pending.contains(site.instruction) && args.len() == 3 + prior.arguments.len() &&
                 a32_snprintf_layout(mut lens, abi, f, id) == .Some(prior) &&
                 a32_snprintf_arguments(mut lens, abi, f, args, previous_buffer) {
@@ -232,18 +199,18 @@ priv fn a32_snprintf_calls_complete(
                 previous_buffer = if (f.constant(args[1]) ?? 0) > 0 { .Some(args[0]) } else { .None }
                 continue
             }
-            troubles.push(Trouble { at: site.instruction, what: "variadic A32 snprintf needs the verified format and every string argument" })
+            troubles.push(Trouble { at: site.instruction, what: "variadic A32 call needs the verified format and every argument" })
             return false
         }
     }
     if !pending.is_empty() || lens.was_limited() {
-        troubles.push(Trouble { at: f.address, what: "the variadic A32 snprintf proof is incomplete" })
+        troubles.push(Trouble { at: f.address, what: "the variadic A32 call proof is incomplete" })
         return false
     }
     true
 }
 
-/// Cleanup can trim an unchanged r3 on an untyped call. If the lens can no
+/// Cleanup can trim an unchanged argument on an untyped call. If the lens can no
 /// longer distinguish that case from a proved format, discard the rewrite.
 priv fn settle_a32_calls(
     mut lens: gutted.model.Lens, mut f: gutted.ir.Function, abi: Convention, mut troubles: Vec<Trouble>,
@@ -252,8 +219,9 @@ priv fn settle_a32_calls(
     for block in f.order() {
         for id in f.blocks[block.index].effects {
             let value = f.values[id.index]
-            if value.op == .Call && (value.count is 4 | 5) && f.calls[value.number].target.is_some() &&
-                f.op(f.arg(id, 2)) == .Add { counts.push((id, value.count)) }
+            if value.op == .Call && f.calls[value.number].target.is_some() &&
+                ((value.count is 4 | 5) && f.op(f.arg(id, 2)) == .Add ||
+                    value.count == 2 && f.op(f.arg(id, 0)) == .Add) { counts.push((id, value.count)) }
         }
     }
     settle_calls(mut lens, mut f, abi)
@@ -264,7 +232,7 @@ priv fn settle_a32_calls(
         let target = site.target ?? continue
         let declaration = raw_prototype_source(mut lens, gutted.model.Address.new(target))
         if !lens.was_limited() && !(declaration is .Some((_, known, _)) && known.variadic) { continue }
-        troubles.push(Trouble { at: site.instruction, what: "could not preserve the variadic A32 snprintf arguments" })
+        troubles.push(Trouble { at: site.instruction, what: "could not preserve the variadic A32 call arguments" })
         return false
     }
     true

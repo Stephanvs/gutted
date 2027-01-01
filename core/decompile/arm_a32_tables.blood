@@ -1,0 +1,85 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct A32TableRead {
+    address: u64
+    base: gutted.ir.ValueId
+    index: gutted.ir.ValueId
+}
+
+/// The byte offset is 4*x + k, while the range check uses x + k/4.
+/// A chain of single predecessors makes the checked edge unavoidable.
+priv fn a32_table_index(
+    f: gutted.ir.Function, block: gutted.ir.BlockId, offset: gutted.ir.ValueId,
+) -> Option<(gutted.ir.ValueId, u64)> {
+    if f.width(offset) != 4 { return .None }
+    let (scaled, bytes) = if f.op(offset) == .Add {
+        (f.arg(offset, 0), f.constant(f.arg(offset, 1))?)
+    } else { (offset, 0u64) }
+    if f.op(scaled) != .Mul || f.constant(f.arg(scaled, 1)) != .Some(4) || bytes % 4 != 0 { return .None }
+    let input = f.arg(scaled, 0)
+    let child = block
+    for _ in 0..8 {
+        let incoming = f.blocks[child.index].before
+        if incoming.len() != 1 || child.index == 0 { return .None }
+        let parent = incoming[0]
+        if f.blocks[parent.index].end is .Branch { condition, yes, no } && yes != no && f.op(condition) == .Less {
+            let index = f.arg(condition, if child == no { 1 } else { 0 })
+            let limit = f.arg(condition, if child == no { 0 } else { 1 })
+            if f.width(index) == 4 && f.constant(limit) is .Some(value) && value <= 64 {
+                let count = if child == no { value + 1 } else { value }
+                if count > 0 && count <= 64 && (index == input && bytes == 0 ||
+                    f.op(index) == .Add && f.arg(index, 0) == input &&
+                    f.constant(f.arg(index, 1)) is .Some(bias) && (bias * 4 & 0xffff_ffff) == bytes) {
+                    return .Some((index, count))
+                }
+            }
+        }
+        child = parent
+    }
+    .None
+}
+
+priv fn a32_table_read(
+    mut lens: gutted.model.Lens, e: Expresser, block: gutted.ir.BlockId, id: gutted.ir.ValueId,
+) -> Option<A32TableRead> {
+    let f = e.plan.f
+    if f.op(id) != .Load || f.values[id.index].access != .Ordinary || f.width(id) != 4 { return .None }
+    let address = f.arg(id, 0)
+    if f.op(address) != .Add || f.width(address) != 4 || e.plan.is_named[address.index] { return .None }
+    let base = f.arg(address, 0)
+    let offset = f.arg(address, 1)
+    if f.op(base) != .Add || e.plan.is_named[base.index] || e.plan.is_named[offset.index] { return .None }
+    let (index, count) = a32_table_index(f, block, offset)?
+    let (start, _, pool) = a32_pool_address(mut lens, f, base, .None)?
+    if !e.readable.scalar_loads.contains(pool) || e.plan.is_named[pool.index] ||
+        start % 4 != 0 || start > 0x1_0000_0000 - 4 * count { return .None }
+    let mapping = lens.region_at(gutted.model.Address.new(start))?
+    if mapping.strength != .Loaded || mapping.value.access.execute || mapping.value.access.write ||
+        !mapping.extent.contains(gutted.model.Address.new(start + 4 * count - 1)) { return .None }
+    for i in 0..count {
+        let element = start + i * 4
+        let _ = immutable_scalar_value(mut lens, element, 4, false, false, 4)?
+        for byte in 0u64..4 {
+            let at = gutted.model.Address.new(element + byte)
+            if lens.has_byte_patch(at) || lens.region_at(at)?.extent != mapping.extent { return .None }
+        }
+    }
+    if lens.was_limited() { return .None }
+    .Some(A32TableRead { address: start, base, index })
+}
+
+/// Keep the indexed load and its source location. Only the displayed
+/// address changes, and only if every possible word is immutable.
+priv fn read_a32_tables(mut lens: gutted.model.Lens, mut e: Expresser) {
+    if e.readable.scalar_loads.is_empty() || e.plan.f.values.len() > 16_384 || e.plan.order.len() > 2048 ||
+        !lens.mode_agrees(gutted.model.Address.new(e.plan.f.address), "TMode", 0, true) ||
+        !lens.begin_best_effort(65_536, 4096) { return }
+    for block in e.plan.order {
+        if lens.was_limited() { break }
+        for id in e.plan.f.blocks[block.index].effects {
+            if a32_table_read(mut lens, e, block, id) is .Some(table) { e.readable.a32_tables.insert(id, table) }
+        }
+    }
+    if !lens.end_best_effort() { e.readable.a32_tables.clear() }
+}
