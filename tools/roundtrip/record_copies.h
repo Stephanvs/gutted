@@ -43,3 +43,20 @@ struct measurement swap_measure(double a, unsigned long long k, double b);
 struct readings read_pair(unsigned long long k, float a, float b, unsigned long long t);
 struct measurement ninth_double(double a, double b, double c, double d, double e, double f, double g,
                                 double h, double i, unsigned long long k);
+
+struct triple_record move_struct(struct triple_record x);
+struct triple_record reverse_struct(struct triple_record x);
+struct triple_record replace_struct(struct triple_record x, unsigned long long replacement);
+struct triple_record join_struct(struct triple_record x, struct triple_record y);
+struct triple_record double_first(struct triple_record x);
+struct triple_record mix_slots(unsigned long long a, unsigned long long b, unsigned long long c,
+                               unsigned long long d, unsigned long long e, unsigned long long f,
+                               struct triple_record x, unsigned long long g);
+struct packet_record exchange_xy(struct packet_record x);
+struct packet_record copy_packet(struct packet_record x);
+struct measurement reverse_measurement(struct measurement x);
+struct measurement first_measurement(struct measurement x, double a);
+struct readings exchange_readings(struct readings x);
+struct six_words copy_six(struct six_words x);
+struct five_words rotate_five(struct five_words x);
+struct triple_record direct_copy(struct triple_record x);

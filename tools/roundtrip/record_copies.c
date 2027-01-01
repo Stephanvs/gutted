@@ -122,3 +122,61 @@ struct measurement ninth_double(double a, double b, double c, double d, double e
                                 double h, double i, unsigned long long k) {
     return (struct measurement){k, i, h};
 }
+
+struct triple_record move_struct(struct triple_record x) {
+    return (struct triple_record){x.first, x.second, x.third};
+}
+
+struct triple_record reverse_struct(struct triple_record x) {
+    return (struct triple_record){x.third, x.second, x.first};
+}
+
+struct triple_record replace_struct(struct triple_record x, unsigned long long replacement) {
+    return (struct triple_record){x.first, replacement, x.third};
+}
+
+struct triple_record join_struct(struct triple_record x, struct triple_record y) {
+    return (struct triple_record){x.first, y.second, x.third};
+}
+
+struct triple_record double_first(struct triple_record x) {
+    return (struct triple_record){x.first, x.first, x.second};
+}
+
+struct triple_record mix_slots(unsigned long long a, unsigned long long b, unsigned long long c,
+                               unsigned long long d, unsigned long long e, unsigned long long f,
+                               struct triple_record x, unsigned long long g) {
+    return (struct triple_record){x.third, f, g};
+}
+
+struct packet_record exchange_xy(struct packet_record x) {
+    return (struct packet_record){x.key, x.y, x.x, x.time};
+}
+
+struct packet_record copy_packet(struct packet_record x) {
+    return (struct packet_record){x.key, x.x, x.y, x.time};
+}
+
+struct measurement reverse_measurement(struct measurement x) {
+    return (struct measurement){x.key, x.second, x.first};
+}
+
+struct measurement first_measurement(struct measurement x, double a) {
+    return (struct measurement){x.key, a, x.second};
+}
+
+struct readings exchange_readings(struct readings x) {
+    return (struct readings){x.key, x.high, x.low, x.time};
+}
+
+struct six_words copy_six(struct six_words x) {
+    return (struct six_words){x.a, x.b, x.c, x.d, x.e, x.f};
+}
+
+struct five_words rotate_five(struct five_words x) {
+    return (struct five_words){x.end, x.w, x.x, x.y, x.z};
+}
+
+struct triple_record direct_copy(struct triple_record x) {
+    return x;
+}

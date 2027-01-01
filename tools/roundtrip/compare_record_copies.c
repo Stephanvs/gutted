@@ -4,59 +4,55 @@
 #include <stddef.h>
 #include <stdio.h>
 #include "record_copies.c"
-struct forward_pair_pair;
-static struct forward_pair_pair call_flip(struct forward_pair_pair p);
-struct forward_triple_pair;
-static struct forward_triple_pair call_triple(uint64_t a, uint64_t b, uint64_t c);
+struct forward_pair_result;
+static struct forward_pair_result call_flip(struct forward_pair_result p);
+struct forward_triple_result;
+static struct forward_triple_result call_triple(uint64_t a, uint64_t b, uint64_t c);
 #include <recovered.h>
 
 /* Each individual answer brings a distinct definition of its struct. */
-static struct forward_pair_pair call_flip(struct forward_pair_pair p) {
-    struct flip_pair_pair r = recovered_flip_pair((struct flip_pair_pair){p.left, p.right});
-    return (struct forward_pair_pair){r.left, r.right};
+static struct forward_pair_result call_flip(struct forward_pair_result p) {
+    struct flip_pair_result r = recovered_flip_pair((struct flip_pair_result){p.left, p.right});
+    return (struct forward_pair_result){r.left, r.right};
 }
 
-static struct forward_triple_pair call_triple(uint64_t a, uint64_t b, uint64_t c) {
-    struct triple_pair r = recovered_triple(a, b, c);
-    return (struct forward_triple_pair){r.first, r.second, r.third};
+static struct forward_triple_result call_triple(uint64_t a, uint64_t b, uint64_t c) {
+    struct triple_result r = recovered_triple(a, b, c);
+    return (struct forward_triple_result){r.first, r.second, r.third};
 }
 
-/* Each CLI answer includes its own recovered struct definition. */
-#define CHECK(name, original_type, original_args, recovered_args) do { \
-    struct original_type expected = name original_args; \
-    struct name##_pair actual = recovered_##name recovered_args; \
-    _Static_assert(sizeof(expected) == sizeof(actual), "pair size"); \
-    _Static_assert(offsetof(struct original_type, right) == offsetof(struct name##_pair, right), "pair layout"); \
-    if (expected.left != actual.left || expected.right != actual.right) { \
-        fprintf(stderr, #name " differs for input %u\n", i); \
-        return 1; \
-    } \
-    checks++; \
-} while (0)
-#define PAIR(name, x, y) ((struct name##_pair){(x), (y)})
-#define UNARY(name) CHECK(name, wide_pair, (p), (PAIR(name, a, b)))
-
-/* Buffer constructors take only scalar inputs. Compare members individually
-   so no padding bytes participate in the comparison. */
+/* Compare fields separately, including signed zeros and NaN payloads, and
+   allow the original and recovered C to use their own type declarations. */
 #define SAME(member) (offsetof(original_record, member) == offsetof(recovered_record, member) && \
                       sizeof(expected.member) == sizeof(actual.member) && \
                       memcmp(&expected.member, &actual.member, sizeof(expected.member)) == 0)
-#define CHECK_BUFFER(name, tag, args, equal) do { \
+#define COMPARE(name, tag, original_args, recovered_args, equal) do { \
     typedef struct tag original_record; \
-    typedef struct name##_pair recovered_record; \
-    original_record expected = name args; \
-    recovered_record actual = recovered_##name args; \
-    _Static_assert(sizeof(expected) == sizeof(actual), "buffer size"); \
+    typedef struct name##_result recovered_record; \
+    original_record expected = name original_args; \
+    recovered_record actual = recovered_##name recovered_args; \
+    _Static_assert(sizeof(expected) == sizeof(actual), "record size"); \
     if (!(equal)) { \
         fprintf(stderr, #name " differs for input %u\n", i); \
         return 1; \
     } \
     checks++; \
 } while (0)
-#define TRIPLE(name, args) CHECK_BUFFER(name, triple_record, args, SAME(first) && SAME(second) && SAME(third))
-#define FIVE(name) CHECK_BUFFER(name, five_words, (a, b, c, d, e), \
-                                SAME(w) && SAME(x) && SAME(y) && SAME(z) && SAME(end))
-#define MEASUREMENT(name, args) CHECK_BUFFER(name, measurement, args, SAME(key) && SAME(first) && SAME(second))
+#define INPUT(name, ...) ((struct name##_result){__VA_ARGS__})
+#define CHECK(name, tag, original, recovered) COMPARE(name, tag, original, recovered, SAME(left) && SAME(right))
+#define UNARY(name) CHECK(name, wide_pair, (p), (INPUT(name, a, b)))
+#define SCALARS(name, tag, args, equal) COMPARE(name, tag, args, args, equal)
+
+#define TRIPLE_FIELDS (SAME(first) && SAME(second) && SAME(third))
+#define PACKET_FIELDS (SAME(key) && SAME(x) && SAME(y) && SAME(time))
+#define FIVE_FIELDS (SAME(w) && SAME(x) && SAME(y) && SAME(z) && SAME(end))
+#define SIX_FIELDS (SAME(a) && SAME(b) && SAME(c) && SAME(d) && SAME(e) && SAME(f))
+#define MEASUREMENT_FIELDS (SAME(key) && SAME(first) && SAME(second))
+#define READING_FIELDS (SAME(key) && SAME(low) && SAME(high) && SAME(time))
+#define TRIPLE(name, args) SCALARS(name, triple_record, args, TRIPLE_FIELDS)
+#define TRIPLE_INPUT(name) COMPARE(name, triple_record, (t), (INPUT(name, a, b, c)), TRIPLE_FIELDS)
+#define FIVE(name) SCALARS(name, five_words, (a, b, c, d, e), FIVE_FIELDS)
+#define MEASUREMENT(name, args) SCALARS(name, measurement, args, MEASUREMENT_FIELDS)
 
 int main(void) {
     static const unsigned long long edge[] = {
@@ -75,20 +71,20 @@ int main(void) {
         UNARY(copy_pair);
         UNARY(repeat_left);
         UNARY(repeat_right);
-        CHECK(replace_left, wide_pair, (p, c), (PAIR(replace_left, a, b), c));
-        CHECK(replace_right, wide_pair, (p, c), (PAIR(replace_right, a, b), c));
+        CHECK(replace_left, wide_pair, (p, c), (INPUT(replace_left, a, b), c));
+        CHECK(replace_right, wide_pair, (p, c), (INPUT(replace_right, a, b), c));
         CHECK(make_pair, wide_pair, (a, b), (a, b));
         CHECK(reverse_pair, wide_pair, (a, b), (a, b));
-        CHECK(join_pairs, wide_pair, (p, q), (PAIR(join_pairs, a, b), PAIR(join_pairs, c, d)));
-        CHECK(prepend_word, wide_pair, (a, q), (a, PAIR(prepend_word, c, d)));
+        CHECK(join_pairs, wide_pair, (p, q), (INPUT(join_pairs, a, b), INPUT(join_pairs, c, d)));
+        CHECK(prepend_word, wide_pair, (a, q), (a, INPUT(prepend_word, c, d)));
         int x = (int)(a >> 32), y = (int)(b >> 32);
         struct narrow_pair words = {x, y};
-        CHECK(flip_words, narrow_pair, (words), (PAIR(flip_words, x, y)));
+        CHECK(flip_words, narrow_pair, (words), (INPUT(flip_words, x, y)));
         CHECK(make_words, narrow_pair, (x, y), (x, y));
         struct record_flags flags = {i & 1, (i >> 1) & 7, (i * 13) & 4095};
-        struct update_flags_pair copy = {flags.ready, flags.priority, flags.room};
+        struct update_flags_result copy = {flags.ready, flags.priority, flags.room};
         struct record_flags expected = update_flags(flags, (unsigned)c);
-        struct update_flags_pair actual = recovered_update_flags(copy, (unsigned)c);
+        struct update_flags_result actual = recovered_update_flags(copy, (unsigned)c);
         if (expected.ready != actual.ready || expected.priority != actual.priority || expected.room != actual.room) {
             fprintf(stderr, "update_flags differs for input %u\n", i);
             return 1;
@@ -99,20 +95,43 @@ int main(void) {
         TRIPLE(forward_triple, (a, b, c));
         TRIPLE(rotate_triple, (a, b, c));
         TRIPLE(repeat_value, (a));
-        CHECK_BUFFER(packet, packet_record, (a, x, y, d), SAME(key) && SAME(x) && SAME(y) && SAME(time));
+        SCALARS(packet, packet_record, (a, x, y, d), PACKET_FIELDS);
         FIVE(make_five);
         FIVE(swap_pairs);
-        CHECK_BUFFER(all_six, six_words, (a, b, c, d, e, ~a),
-                     SAME(a) && SAME(b) && SAME(c) && SAME(d) && SAME(e) && SAME(f));
+        SCALARS(all_six, six_words, (a, b, c, d, e, ~a), SIX_FIELDS);
         TRIPLE(last_three, (a, b, c, d, e, ~a, ~b, ~c));
-        CHECK_BUFFER(packet_stack, packet_record, (a, b, c, d, e, x, y), SAME(key) && SAME(x) && SAME(y) && SAME(time));
-        /* Compare object representations, including signed zeros and NaN payloads. */
+        SCALARS(packet_stack, packet_record, (a, b, c, d, e, x, y), PACKET_FIELDS);
         double da = double_from_bits(a), db = double_from_bits(b);
         float fa = float_from_bits((uint32_t)(a >> 32)), fb = float_from_bits((uint32_t)(b >> 32));
         MEASUREMENT(measure, (c, da, db));
         MEASUREMENT(swap_measure, (da, c, db));
         MEASUREMENT(ninth_double, (1., 2., 3., 4., 5., 6., 7., da, db, e));
-        CHECK_BUFFER(read_pair, readings, (c, fa, fb, d), SAME(key) && SAME(low) && SAME(high) && SAME(time));
+        SCALARS(read_pair, readings, (c, fa, fb, d), READING_FIELDS);
+
+        struct triple_record t = {a, b, c}, u = {d, e, ~a};
+        TRIPLE_INPUT(move_struct);
+        TRIPLE_INPUT(reverse_struct);
+        TRIPLE_INPUT(double_first);
+        TRIPLE_INPUT(direct_copy);
+        COMPARE(replace_struct, triple_record, (t, d), (INPUT(replace_struct, a, b, c), d), TRIPLE_FIELDS);
+        COMPARE(join_struct, triple_record, (t, u),
+                (INPUT(join_struct, a, b, c), INPUT(join_struct, d, e, ~a)), TRIPLE_FIELDS);
+        COMPARE(mix_slots, triple_record, (a, b, c, d, e, ~a, t, ~b),
+                (a, b, c, d, e, ~a, INPUT(mix_slots, a, b, c), ~b), TRIPLE_FIELDS);
+        struct packet_record packet_value = {a, x, y, d};
+        COMPARE(exchange_xy, packet_record, (packet_value), (INPUT(exchange_xy, a, x, y, d)), PACKET_FIELDS);
+        COMPARE(copy_packet, packet_record, (packet_value), (INPUT(copy_packet, a, x, y, d)), PACKET_FIELDS);
+        struct measurement measured = {c, da, db};
+        COMPARE(reverse_measurement, measurement, (measured),
+                (INPUT(reverse_measurement, c, da, db)), MEASUREMENT_FIELDS);
+        COMPARE(first_measurement, measurement, (measured, double_from_bits(d)),
+                (INPUT(first_measurement, c, da, db), double_from_bits(d)), MEASUREMENT_FIELDS);
+        struct readings readings = {c, fa, fb, d};
+        COMPARE(exchange_readings, readings, (readings), (INPUT(exchange_readings, c, fa, fb, d)), READING_FIELDS);
+        struct six_words six = {a, b, c, d, e, ~a};
+        COMPARE(copy_six, six_words, (six), (INPUT(copy_six, a, b, c, d, e, ~a)), SIX_FIELDS);
+        struct five_words five = {a, b, c, d, e};
+        COMPARE(rotate_five, five_words, (five), (INPUT(rotate_five, a, b, c, d, e)), FIVE_FIELDS);
     }
     printf("%u comparisons passed\n", checks);
     return 0;
