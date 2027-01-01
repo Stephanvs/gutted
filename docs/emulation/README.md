@@ -21,7 +21,7 @@ return        6
 hex           0x6
 ```
 
-In [the C source](../../samples/src/control_flow.c), `gcd` takes successive remainders of 12, 6 and 0. The last nonzero remainder is 6. The optimized Linux samples omit the name `gcd`. For the same call on Linux AArch64 `control_flow-O2`, use `./gut emulate 0x1010a64 48 18` after opening that file.
+In [the C source](../../samples/src/control_flow.c), `gcd` takes successive remainders of 12, 6 and 0. The last nonzero remainder is 6. The optimized Linux samples omit the name `gcd`. After opening the corresponding `control_flow-O2` file, use `./gut emulate 0x1010a64 48 18` on AArch64 or `./gut emulate 0x20784 48 18` on [32-bit ARM](../decompiler/README.md#follow-the-divisor-around-an-a32-loop).
 
 Check `status` before using the result. Try `./gut emulate gcd 48 18 --steps 1` on the first sample. The call stops at `0x1001f41` with `step limit reached`. A stopped call reports the reason and address and omits the return value.
 
@@ -31,6 +31,7 @@ Check `status` before using the result. Try `./gut emulate gcd 48 18 --steps 1` 
 - Pass up to 64 integers or addresses in decimal or `0x` notation. Put `--` before a negative argument, as in `./gut emulate classify -- -7`. A fixed prototype supplies the width and signedness of the result. Without one, the command prints the unsigned contents of the integer return register. In this example, `0xffffffff` represents the C `int` value `-1`.
 - Each call has 64 MiB of guest memory and a default budget of 100,000 steps. Set `--steps` from 1 to 1,000,000. Repeated operations inside a single instruction can consume extra steps.
 - An external call, an unsupported instruction or a read of an unset value can stop the run. For example, `./gut emulate countdown 2` on the first sample stops at `puts`. On x86-64, pushing a full register onto the stack preserves any unset bytes. The call stops if it later reads one of those bytes.
+- On 32-bit ARM, an instruction such as `add r11, sp, #8` can compute and discard a temporary carry. A call can proceed if the emulator proves the missing flag only affects discarded temporaries. A carry used by `adc` or a conditional branch still needs a value. [Raw instruction stepping and watches](../../core/emulate/arm_call_flags_tests.blood) retain the original stop.
 
 Run `blood test core/requests/emulation_sample_tests.blood` to check the [sample builds](../../samples/README.md) against the source.
 
