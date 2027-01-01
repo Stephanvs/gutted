@@ -165,7 +165,19 @@ gut disassemble 0x20d44 --count 7 --bytes
 gut graph flow 0x20d44 --split-calls
 ```
 
-The switch at `0x20660` selects one of six offsets relative to `0x20664`. Its first case starts at `0x2067c`. The table belongs to the data between instructions, so its six words stay outside the function body. The compiler also inlined this switch into `main` at `0x20a80`. Flow recovery checks the guard, register uses and all reachable paths for a branch that could bypass the guard. This check supplies graph edges only. The A32 decompiler still has its own instruction and mode requirements.
+The switch at `0x20660` selects one of six offsets relative to `0x20664`. Its first case starts at `0x2067c`. The table belongs to the data between instructions, so its six words stay outside the function body. The compiler also inlined this switch into `main` at `0x20a80`. Flow recovery checks the guard, register uses and all reachable paths for a branch that could bypass the guard.
+
+To see which input reaches each destination, check the instructions and confirm A32 mode at the start of the helper. Give it the declaration from [control_flow.c](../../samples/src/control_flow.c).
+
+```sh
+gut disassemble 0x20640 --count 9 --bytes
+gut arm-mode 0x20640 a32
+gut retype 0x20640 "void countdown(int from)"
+gut ir 0x20640 --stage optimized
+gut decompile 0x20640
+```
+
+Follow input `3` through the cases. It prints `three`, `two` and `one` in that order. Input `0` prints only `zero`. An out-of-range input goes directly to `too far`. The [switch tests](../../core/requests/arm_a32_switch_lift_tests.blood) check ordered destinations even when two selectors share the same code. Decompilation also checks the saved registers, stack restoration and final jump to `puts`. Recovering the graph in `main` alone does not establish those properties.
 
 Try `gut retype 0x20664 "volatile uint32_t"` on a copy. The first table entry could now change between reads, so `gut list problems` reports a computed jump at `0x20660`. The inlined copy still has six destinations. Run `gut undo` to restore the original graph.
 

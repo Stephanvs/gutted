@@ -19,7 +19,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Windows ARM64](#windows-arm64) | 7 | 65 |
 | [Linux i386](#linux-i386) | 16 | 89 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 8 | 47 |
-| [Linux ARM32](#linux-arm32) | 18 | 127 |
+| [Linux ARM32](#linux-arm32) | 21 | 131 |
 
 ## Shared analysis and rendering
 
@@ -2816,8 +2816,17 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [target-arm](features.tsv#L225) | [Confirms a halfword-aligned Thumb entry through separate suggestion and personal journals](../../core/requests/arm_mode_tests.blood#L57) | A two-instruction Thumb leaf |
 | [target-arm](features.tsv#L225) | **Refused** [Refuses entry settings that cross a data mapping, function or Thumb instruction boundary](../../core/requests/arm_mode_tests.blood#L154) | File-backed executable A32 or Thumb instruction required |
 | [indirect-return](features.tsv#L29) | [Recovers the saved link return after a direct A32 call and compares captured base and VFP ABI callers with machine execution](../../tools/decompile_arm32_nonleaf_capture_tests.blood#L198) | Fixed integer signatures and a local same-mode leaf callee |
+| [indirect-return](features.tsv#L29) | [Checks the return through a private frame across a decreasing recursive call](../../tools/decompile_arm32_recursive_call_tests.blood#L49) | One unsigned counter, one direct self-call and a matching restore |
+| [indirect-return](features.tsv#L29) | **Refused** [Rejects recursive calls that can corrupt the frame or wrap the counter](../../tools/decompile_arm32_recursive_call_tests.blood#L103) | Mutations of the optimized Fibonacci loop |
+| [switch-statements](features.tsv#L185) | [Recovers the selector order and call sequence from an inline table of relative offsets](../../core/requests/arm_a32_switch_lift_tests.blood#L68) | Stripped countdown with a shared jump to puts |
+| [switch-bounds](features.tsv#L187) | [Counts table entries separately when two selectors share a destination](../../core/requests/arm_a32_switch_lift_tests.blood#L227) | Six relative offsets and five distinct targets |
+| [switch-bounds](features.tsv#L187) | **Refused** [Rejects a path around the unsigned bound or stack restore](../../core/requests/arm_a32_switch_lift_tests.blood#L117) | Altered instructions and offsets in the stripped sample |
+| [strings-read-only](features.tsv#L144) | [Quotes typed returns from checked PC-relative loads and additions](../../core/requests/arm_a32_text_tests.blood#L21) | Six HTTP status messages including two conditional loads |
+| [strings-read-only](features.tsv#L144) | **Refused** [Keeps arithmetic for volatile or edited literals and integer results](../../core/requests/arm_a32_text_tests.blood#L47) | Checks the instruction, pool word and string bytes |
 | [multi-register-returns](features.tsv#L152) | [Combines distinct A32 r0 and r1 words into one 64-bit return in optimized IR and recovers its prototype under both calling conventions](../../tools/decompile_arm32_pair_location_tests.blood#L35) | One fixed unsigned integer result with a declared prototype |
 | [predicated-instructions](features.tsv#L31) | [Renders two adjacent A32 stores under one condition and preserves store order in optimized IR](../../tools/decompile_arm32_predicated_effects_tests.blood#L18) | One captured pair of stores under the base calling convention |
+| [predicated-instructions](features.tsv#L31) | [Eliminates a spurious register input when the skipped word cannot be observed](../../core/decompile/shape/predicated_load_tests.blood#L49) | Checks return values and read order in the stripped pair search |
+| [predicated-instructions](features.tsv#L31) | **Refused** [Keeps a register input when a skipped load can affect the result](../../core/decompile/shape/predicated_load_tests.blood#L87) | Opposite guard, unguarded comparison and observable return |
 | [stack-aliasing](features.tsv#L43) | [Withholds A32 return recovery when stores can overwrite a saved link or its stack address escapes](../../tools/decompile_arm32_proved_link_tests.blood#L52) | Negative cases for a saved link slot under the base calling convention |
 | [target-arm](features.tsv#L225) | [Decompiles captured A32 mixed floating point arithmetic with base and VFP calling conventions and matches the exact machine result](../../tools/decompile_arm32_mixed_real_tests.blood#L139) | One compiled function with rounding and unsigned wraparound cases |
 | [target-arm](features.tsv#L225) | [Decompiles captured Thumb-2 mixed floating point arithmetic with base and VFP calling conventions at each IR stage](../../tools/decompile_thumb_fp_arithmetic_tests.blood#L3) | One compiled function with two expected results and no machine comparison in this test |
