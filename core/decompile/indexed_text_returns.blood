@@ -1,0 +1,113 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv struct IndexedTextAddress {
+    start: u64
+    load: gutted.ir.ValueId
+    index: gutted.ir.ValueId
+    count: u64
+    relative: bool
+}
+
+/// i386 loads an absolute 32-bit pointer. On x64 and AArch64 the
+/// compiler can load a signed displacement and add the same table base.
+/// Never treat a zero extension or an unrelated base as a relative pointer.
+priv fn indexed_text_address(
+    plan: Plan, uses: [u64], block: gutted.ir.BlockId, result: gutted.ir.ValueId, width: u8,
+) -> Option<IndexedTextAddress> {
+    let f = plan.f
+    if f.width(result) != width || !(width is 4 | 8) { return .None }
+    let relative = width == 8
+    let load = result
+    let base = 0u64
+    if relative {
+        if f.op(result) != .Add { return .None }
+        let signed = f.arg(result, 0)
+        if f.op(signed) != .SignExtend || f.width(signed) != 8 || plan.is_named[signed.index] || uses[signed.index] != 1 { return .None }
+        load = f.arg(signed, 0)
+        base = f.constant(f.arg(result, 1))?
+    }
+    if f.op(load) != .Load || f.width(load) != 4 || f.values[load.index].access != .Ordinary ||
+        !f.blocks[block.index].effects.contains(load) || plan.is_named[load.index] || uses[load.index] != 1 { return .None }
+    let address = f.arg(load, 0)
+    if f.op(address) != .Add || f.width(address) != width || plan.is_named[address.index] { return .None }
+    let start = f.constant(f.arg(address, 1))?
+    let scale = f.arg(address, 0)
+    if f.op(scale) != .Mul || f.width(scale) != width || f.constant(f.arg(scale, 1)) != .Some(4) ||
+        plan.is_named[scale.index] { return .None }
+    let input = f.arg(scale, 0)
+    if relative {
+        if base != start || f.op(input) != .ZeroExtend || plan.is_named[input.index] { return .None }
+        input = f.arg(input, 0)
+    }
+    let (index, count, bytes) = guarded_word_selector(f, block, input, if relative { .Some(0) } else { .None }, 1)?
+    if relative && input != index { return .None }
+    // A folded i386 base can precede the actual first slot. Modular
+    // subtraction is the machine's 32-bit addressing rule.
+    if !relative { start = start.wrapping_sub(bytes) & 0xffff_ffff }
+    .Some(IndexedTextAddress { start, load, index, count, relative })
+}
+
+/// One contiguous file-backed range must contain the guard and loads.
+/// These simple leaves end in a near x86 RET or an AArch64 instruction.
+priv fn intact_lookup_code(mut lens: gutted.model.Lens, f: gutted.ir.Function, arm64: bool) -> bool {
+    if f.instructions.is_empty() || f.instructions.len() > 128 || f.instructions[0] != f.address { return false }
+    let last = f.instructions[f.instructions.len() - 1]
+    if last < f.address || last - f.address > 512 { return false }
+    let start = gutted.model.Address.new(f.address)
+    let size = last - f.address + if arm64 { 4u64 } else { 1u64 }
+    let span = gutted.model.Extent.new(start, size) ?? return false
+    let file = lens.file_address(start) ?? return false
+    let mapped = lens.region_at(start) ?? return false
+    if mapped.strength != .Loaded || !mapped.value.access.read || !mapped.value.access.execute ||
+        mapped.value.access.write || mapped.value.hex_pairs || !mapped.extent.contains(span.last()) ||
+        !lens.fixups_in(span).is_empty() { return false }
+    if !arm64 {
+        let byte: [u8; 1] = [0]
+        if lens.read(span.last(), mut byte) != 1 || byte[0] != 0xc3 { return false }
+    }
+    for i in 0..size {
+        let at = start.plus(i) ?? return false
+        let part = lens.region_at(at) ?? return false
+        if !lens.step() || part.strength != .Loaded || part.extent != mapped.extent ||
+            lens.file_address(at) != file.plus(i) || lens.has_byte_patch(at) || lens.import_at(at).is_some() ||
+            lens.thunk_at(at).is_some() || i != 0 && lens.given_function_at(at) { return false }
+    }
+    !lens.was_limited()
+}
+
+priv fn read_indexed_text_returns(mut lens: gutted.model.Lens, mut e: Expresser, abi: Convention) {
+    let f = e.plan.f
+    let size = abi.word_size
+    let text_pointer = CType { base: .Character, stars: 1, pointer_size: size, points_to_const: true }
+    if !e.shows_texts || e.tree.result != text_pointer || e.plan.retained_value.is_some() ||
+        !f.calls.is_empty() || !f.unmodeled.is_empty() || f.values.len() > 2048 ||
+        e.plan.order.len() > 128 || !f.values.any({ v => v.op == .Load }) ||
+        !lens.begin_best_effort(65_536, 4096) { return }
+    let entry = gutted.model.Address.new(f.address)
+    let known = lens.prototype_declaration_at(entry)
+    if known is .Some((signature, strength)) && authoritative_declaration(strength) &&
+        signature_type(signature.result, size) == e.tree.result && intact_lookup_code(mut lens, f, abi.arm64.is_some()) {
+        let uses = text_use_counts(e.plan)
+        for block in e.plan.order {
+            if lens.was_limited() { break }
+            let .Return { value: .Some(id) } = f.blocks[block.index].end else { continue }
+            if uses[id.index] != 1 || e.plan.is_named[id.index] { continue }
+            if size == 4 && f.constant(id) is .Some(address) {
+                if address != 0 && table_literal(mut lens, address, 4) is .Some(text) {
+                    e.readable.return_literals.insert(id, move text)
+                }
+                continue
+            }
+            let table = indexed_text_address(e.plan, uses, block, id, size) ?? continue
+            if !pure_text_selector(e, table.index) { continue }
+            let kind: WordTableKind = if table.relative { .Displacements } else { .Pointers }
+            let entries = immutable_word_table(mut lens, table.start, table.count, kind) ?? continue
+            e.readable.word_tables.insert(id, .{
+                base: f.arg(table.load, 0), index: table.index, load: table.load, data: move entries,
+            })
+        }
+    }
+    if !lens.end_best_effort() { e.readable.word_tables.clear() }
+    if e.readable.word_tables.is_empty() { e.readable.return_literals.clear() }
+}

@@ -1,0 +1,172 @@
+namespace gutted.decompile
+
+@derive(Copy)
+priv enum WordTableKind { Scalars, Pointers, Displacements }
+
+priv enum WordTableData {
+    Words(u64)
+    Texts(Vec<(u64, str)>)
+}
+
+priv struct WordTableRead {
+    base: gutted.ir.ValueId
+    index: gutted.ir.ValueId
+    load: gutted.ir.ValueId
+    data: WordTableData
+}
+
+/// The instruction uses (input * 4 + displacement). The dominating
+/// comparison may already include the element bias in its operand.
+/// Follow only edges on which that unsigned bound is unavoidable.
+priv fn guarded_word_selector(
+    f: gutted.ir.Function, block: gutted.ir.BlockId, input: gutted.ir.ValueId, displacement: Option<u64>, max_edges: u32,
+) -> Option<(gutted.ir.ValueId, u64, u64)> {
+    if f.width(input) != 4 { return .None }
+    let child = block
+    for _ in 0..max_edges {
+        let incoming = f.blocks[child.index].before
+        if incoming.len() != 1 || child == gutted.ir.ENTRY { return .None }
+        let parent = incoming[0]
+        if f.blocks[parent.index].end is .Branch { condition, yes, no } &&
+            (yes == child) != (no == child) && f.op(condition) == .Less {
+            let index = f.arg(condition, if child == no { 1 } else { 0 })
+            let limit = f.arg(condition, if child == no { 0 } else { 1 })
+            if f.width(index) == 4 && f.constant(limit) is .Some(value) && value <= 64 {
+                let count = if child == no { value + 1 } else { value }
+                let bias: Option<u64> = if index == input { .Some(0) }
+                    else if f.op(index) == .Add && f.arg(index, 0) == input { f.constant(f.arg(index, 1)) }
+                    else { .None }
+                if count > 0 && count <= 64 && bias is .Some(elements) {
+                    let bytes = elements * 4 & 0xffff_ffff
+                    if displacement.is_none() || displacement == .Some(bytes) { return .Some((index, count, bytes)) }
+                }
+            }
+        }
+        child = parent
+    }
+    .None
+}
+
+/// A replacement of even the terminating zero invalidates the literal.
+priv fn intact_text(mut lens: gutted.model.Lens, address: u64, width: u8) -> Option<str> {
+    let text = text_at(mut lens, address)?
+    if address > gutted.ir.mask_of(width) - text.len() { return .None }
+    for i in 0..text.len() + 1 {
+        if lens.has_byte_patch(gutted.model.Address.new(address + i)) { return .None }
+    }
+    if lens.was_limited() { return .None }
+    .Some(move text)
+}
+
+priv fn text_use_counts(plan: Plan) -> Vec<u64> {
+    let f = plan.f
+    // The ordered list from live_values omits phis. Count their incoming
+    // operands too, including repeated uses of one address on distinct edges.
+    let (_, live) = f.live_values(plan.order)
+    let uses: Vec<u64> = Vec.filled(f.values.len(), 0)
+    for index in 0..live.len().to_u32() {
+        if live[index] { for arg in f.args(.{ index }) { uses[arg.index] += 1 } }
+    }
+    for block in plan.order {
+        if f.blocks[block.index].end.reads() is .Some(id) { uses[id.index] += 1 }
+    }
+    move uses
+}
+
+/// Reusing the guard as a subscript must not repeat a load or call.
+/// Require a single unsigned parameter, optionally biased by a constant.
+priv fn pure_text_selector(e: Expresser, index: gutted.ir.ValueId) -> bool {
+    let f = e.plan.f
+    let input = if f.op(index) == .Add {
+        if e.plan.is_named[index.index] || f.constant(f.arg(index, 1)).is_none() { return false }
+        f.arg(index, 0)
+    } else { index }
+    let variable = e.variables.of[input.index] ?? return false
+    let of = CType.integer(4, false)
+    e.typing.trusted_integer_formals.contains(input) && f.width(input) == 4 && e.plan.is_named[input.index] &&
+        e.typing.parameter_types.lookup(input) == .Some(of) && e.typing.facts[e.typing.find(input)].declared == .Some(of) &&
+        e.variables.values[variable.index].len() == 1 && e.tree.variables[e.names[variable.index].index].of == of
+}
+
+priv fn table_data_byte(mut lens: gutted.model.Lens, at: gutted.model.Address) -> bool {
+    if lens.given_function_at(at) || lens.thunk_at(at).is_some() ||
+        !lens.decode_kind_agrees(at, .Data) || !lens.modes_at(at).is_empty() { return false }
+    for (_, kind) in lens.links_to(at) {
+        if kind is .Write | .Call | .Jump { return false }
+    }
+    !lens.was_limited()
+}
+
+/// A pointer discovered by analysis is a hint, never evidence for a
+/// string. Read the original little-endian word and prove its target.
+priv fn table_text(mut lens: gutted.model.Lens, element: u64, base: Option<u64>) -> Option<(u64, str)> {
+    let at = gutted.model.Address.new(element)
+    let slot = gutted.model.Extent.new(at, 4)?
+    if !lens.fixups_in(slot).is_empty() { return .None }
+    for i in 0u64..4 {
+        let byte = at.plus(i)?
+        if lens.file_address(byte).is_none() || lens.import_at(byte).is_some() || !table_data_byte(mut lens, byte) { return .None }
+        if lens.cover_at(byte) is .Some(cover) && (base.is_some() || cover.strength != .Guess || cover.extent != slot ||
+            !(cover.value is .Data { size: 4, of: .Pointer(.Void) })) { return .None }
+    }
+    let bytes: [u8; 4] = [0; 4]
+    if lens.read(at, mut bytes) != 4 { return .None }
+    let address = text_slot_address(std.bytes.load_u32_le(bytes, 0).to_u64(), base)?
+    if address == 0 { return .None }
+    let text = table_literal(mut lens, address, if base.is_some() { 8 } else { 4 })?
+    .Some((address, move text))
+}
+
+priv fn table_literal(mut lens: gutted.model.Lens, address: u64, width: u8) -> Option<str> {
+    let mapping = lens.region_at(gutted.model.Address.new(address))?
+    if mapping.strength != .Loaded || mapping.value.access.execute || mapping.value.hex_pairs { return .None }
+    let text = intact_text(mut lens, address, width)?
+    for i in 0..text.len() + 1 {
+        let byte = gutted.model.Address.new(address + i)
+        if !table_data_byte(mut lens, byte) || lens.region_at(byte)?.strength != .Loaded { return .None }
+    }
+    .Some(move text)
+}
+
+/// A single readable mapping must back every slot, including any
+/// unaligned bytes covered by a more specific mapping.
+priv fn immutable_word_table(
+    mut lens: gutted.model.Lens, start: u64, count: u64, kind: WordTableKind,
+) -> Option<WordTableData> {
+    let strings = !(kind is .Scalars)
+    let relative_base: Option<u64> = if kind is .Displacements { .Some(start) } else { .None }
+    let width: u8 = if relative_base.is_some() { 8 } else { 4 }
+    if count == 0 || count > 64 || start % 4 != 0 || start > gutted.ir.mask_of(width) - (4 * count - 1) { return .None }
+    let mapping = lens.region_at(gutted.model.Address.new(start))?
+    if mapping.strength != .Loaded || !mapping.value.access.read || mapping.value.access.execute || mapping.value.access.write ||
+        strings && mapping.value.hex_pairs ||
+        !mapping.extent.contains(gutted.model.Address.new(start + 4 * count - 1)) { return .None }
+    let texts: Vec<(u64, str)> = []
+    for i in 0..count {
+        let element = start + i * 4
+        for byte in 0u64..4 {
+            let at = gutted.model.Address.new(element + byte)
+            let part = lens.region_at(at)?
+            if lens.has_byte_patch(at) || part.strength != .Loaded || part.extent != mapping.extent { return .None }
+        }
+        if strings { texts.push(table_text(mut lens, element, relative_base)?) }
+        else { let _ = immutable_scalar_value(mut lens, element, 4, false, false, 4)? }
+    }
+    if lens.was_limited() { return .None }
+    let data = if strings { WordTableData.Texts(move texts) } else { WordTableData.Words(start) }
+    .Some(move data)
+}
+
+/// Keep the address of every literal distinct from the instruction that
+/// selects it. A negative displacement is relative to the table's first byte.
+priv fn text_slot_address(slot: u64, base: Option<u64>) -> Option<u64> {
+    if slot > 0xffff_ffff { return .None }
+    let .Some(start) = base else { return .Some(slot) }
+    if slot & 0x8000_0000 != 0 {
+        let back = 0x1_0000_0000 - slot
+        if start < back { return .None }
+        return .Some(start - back)
+    }
+    if start > std.u64.MAX - slot { return .None }
+    .Some(start + slot)
+}
