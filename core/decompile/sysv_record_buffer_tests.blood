@@ -1,0 +1,242 @@
+namespace gutted.decompile
+
+priv fn sysv_triple_code() -> Vec<u8> {
+    [0x48, 0x89, 0xf8, 0x48, 0x89, 0x37, 0x48, 0x89, 0x57, 8, 0x48, 0x89, 0x4f, 16, 0xc3]
+}
+
+priv fn sysv_triple_program(
+    move code: Vec<u8>, weak: bool = false, signed: bool = false, count: u64 = 3,
+) -> gutted.model.Program {
+    let names = ["a", "b", "c", "d", "e", "f"]
+    let word = gutted.model.Type.Integer { signed: false, size: 8 }
+    let parameters: Vec<gutted.model.Parameter> = []
+    for i in 0..count {
+        parameters.push(.{ name: names[i].clone(), of: .Integer { signed: signed && i == 1, size: 8 } })
+    }
+    sysv_named_copy_program(move code, move parameters, .Struct { size: 24, fields: [
+        .{ name: "first", offset: 0, of: word.clone() },
+        .{ name: "second", offset: 8, of: word.clone() },
+        .{ name: "third", offset: 16, of: move word },
+    ] }, weak, "triple")
+}
+
+test "System V record source hides the result buffer and links each field to its store" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = sysv_triple_program(sysv_triple_code())
+        let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("struct triple reorder(")
+        assert source.tree.parameters.len() == 3 && source.tree.result.base == .Record(0)
+        assert source.tree.records[0].size == 24 && source.text.text.contains("return result;")
+        for (site, field, name) in [(0x1003u64, "first", "a"), (0x1006, "second", "b"), (0x100a, "third", "c")] {
+            assert source.text.text.contains("result.$field = $name;")
+            let spans = source.text.spans_for(at(site))
+            assert spans.any({ span => span.about == .Some(.Type(gutted.model.TypeId.of("triple"))) &&
+                source.text.text[span.from..span.to] == field })
+            assert spans.any({ span => source.text.text[span.from..span.to] == name })
+        }
+        let machine = gutted.emulate.Emulator.new(p, .{})
+        let space = p.code_space()
+        machine.state.write(.{ space, offset: 0x1000, size: program.file.len().to_u32() }, program.file)?
+        for (reg, bits) in [("RSP", 0x8008u64), ("RDI", 0x9000), ("RSI", 0x8000_0000_0000_0001),
+            ("RDX", 0xfedc_ba98_7654_3210), ("RCX", 0x1234_5678_9abc_def0)] {
+            machine.state.set(p.register_named(reg) ?? fail NotFound {}, bits)?
+        }
+        machine.state.set(.{ space, offset: 0x8008, size: 8 }, 0x3000)?
+        machine.state.set(.{ space, offset: 0x8ff8, size: 8 }, 0xaaaa)?
+        machine.state.set(.{ space, offset: 0x9018, size: 8 }, 0xbbbb)?
+        machine.jump(p, 0x1000)
+        machine.finish_at(0x3000)
+        assert machine.run(p, 16) == .Finished
+        assert machine.state.get(p.register_named("RAX") ?? fail NotFound {}) == .Some(0x9000)
+        for (offset, bits) in [(0x8ff8u64, 0xaaaau64), (0x9000, 0x8000_0000_0000_0001),
+            (0x9008, 0xfedc_ba98_7654_3210), (0x9010, 0x1234_5678_9abc_def0), (0x9018, 0xbbbb)] {
+            assert machine.state.get(.{ space, offset, size: 8 }) == .Some(bits)
+        }
+    }
+}
+
+test "System V record source accepts reordered stores through RAX and private spills within the stack budget" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        // Write the last member first, using RAX as an alias of the incoming RDI.
+        let rotated = sysv_triple_program([
+            0x48, 0x89, 0xf8, 0x48, 0x89, 0x50, 16, 0x48, 0x89, 0x08, 0x48, 0x89, 0x70, 8, 0xc3,
+        ])
+        let source = d.pseudocode(mut gutted.model.Lens.new(rotated), 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("result.first = c;")
+        assert source.text.text.contains("result.second = a;") && source.text.text.contains("result.third = b;")
+        let frame = sysv_triple_program([
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xf8, 0x48, 0x89, 0x75, 0xf8,
+            0x48, 0x89, 0x55, 0xf0, 0x48, 0x89, 0x4d, 0xe8, 0x48, 0x8b, 0x4d, 0xf8,
+            0x48, 0x89, 0x0f, 0x48, 0x8b, 0x4d, 0xf0, 0x48, 0x89, 0x4f, 8,
+            0x48, 0x8b, 0x4d, 0xe8, 0x48, 0x89, 0x4f, 16, 0x5d, 0xc3,
+        ])
+        d.stack_depth_limit = .Some(31)
+        let short = d.pseudocode(mut gutted.model.Lens.new(frame), 0x1000)
+        assert short.text.text.is_empty() && short.troubles[0].what.contains("configured depth of 31 bytes")
+        d.stack_depth_limit = .Some(32)
+        d.frame_byte_limit = .Some(7)
+        let shallow = d.pseudocode(mut gutted.model.Lens.new(frame), 0x1000)
+        assert shallow.text.text.is_empty() && shallow.troubles[0].what.contains("configured limit of 7 bytes")
+        d.frame_byte_limit = .Some(8)
+        let spilled = d.pseudocode(mut gutted.model.Lens.new(frame), 0x1000)
+        assert spilled.troubles.is_empty() && spilled.text.text.contains("result.first = a;")
+        assert spilled.text.text.contains("result.second = b;") && spilled.text.text.contains("result.third = c;")
+        frame.file[10] = 8
+        assert d.pseudocode(mut gutted.model.Lens.new(frame), 0x1000).text.text.is_empty()
+    }
+}
+
+test "System V record source follows signed word stores and both extended argument registers" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let wide = gutted.model.Type.Integer { signed: false, size: 8 }
+        let narrow = gutted.model.Type.Integer { signed: true, size: 4 }
+        let packet = sysv_named_copy_program([
+            0x48, 0x89, 0xf8, 0x48, 0x89, 0x37, 0x89, 0x57, 8, 0x89, 0x4f, 12, 0x4c, 0x89, 0x47, 16, 0xc3,
+        ], [
+            .{ name: "k", of: wide.clone() }, .{ name: "x", of: narrow.clone() },
+            .{ name: "y", of: narrow.clone() }, .{ name: "t", of: wide.clone() },
+        ], .Struct { size: 24, fields: [
+            .{ name: "key", offset: 0, of: wide.clone() }, .{ name: "x", offset: 8, of: narrow.clone() },
+            .{ name: "y", offset: 12, of: move narrow }, .{ name: "time", offset: 16, of: move wide },
+        ] }, false, "packet")
+        let source = d.pseudocode(mut gutted.model.Lens.new(packet), 0x1000)
+        assert source.troubles.is_empty() && source.tree.parameters.len() == 4
+        assert source.text.text.contains("result.x = x;") && source.text.text.contains("result.y = y;")
+        assert source.text.text.contains("result.key = k;") && source.text.text.contains("result.time = t;")
+        d.style.variable_locations = true
+        let located = d.pseudocode(mut gutted.model.Lens.new(packet), 0x1000)
+        assert located.text.text.contains("k /* RSI */") && located.text.text.contains("x /* EDX */")
+        assert located.text.text.contains("y /* ECX */") && located.text.text.contains("t /* R8 */")
+        assert !located.text.text.contains("RDI")
+        let extended = sysv_triple_program([
+            0x48, 0x89, 0xf8, 0x4c, 0x89, 0x0f, 0x4c, 0x89, 0x47, 8, 0x4c, 0x89, 0x4f, 16, 0xc3,
+        ], false, false, 5)
+        let extra = d.pseudocode(mut gutted.model.Lens.new(extended), 0x1000)
+        assert extra.troubles.is_empty() && extra.tree.parameters.len() == 5
+        assert extra.text.text.contains("result.first = e;") && extra.text.text.contains("result.second = d;")
+        assert extra.text.text.contains("result.third = e;")
+        assert extra.text.text.contains("e /* R9 */")
+    }
+}
+
+test "System V record source keeps the configured decode and output limits on a buffer constructor" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = sysv_triple_program(sysv_triple_code())
+        d.instruction_limit = .Some(4)
+        let short = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert short.text.text.is_empty() && short.troubles[0].what.contains("limit of 4 instructions")
+        d.instruction_limit = .Some(5)
+        d.code_byte_limit = .Some(14)
+        let cut = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert cut.text.text.is_empty() && cut.troubles[0].what.contains("limit of 14 instruction bytes")
+        d.code_byte_limit = .Some(15)
+        d.output_limit = .Some(1)
+        let tiny = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert tiny.text.text.is_empty() && tiny.tree.body.is_empty() && tiny.troubles[0].what.contains("rendering budget")
+        d.output_limit = .None
+        let complete = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert complete.troubles.is_empty() && complete.text.text.contains("return result;")
+    }
+}
+
+test "System V record source checks the last byte of a large result and rejects trailing padding" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        for (count, size, accepted) in [(5u64, 20u64, true), (5, 24, false), (32, 128, true), (32, 132, false)] {
+            let word = gutted.model.Type.Integer { signed: false, size: 4 }
+            let fields: Vec<gutted.model.Field> = []
+            let code: Vec<u8> = [0x48, 0x89, 0xf8]
+            for i in 0..count {
+                fields.push(.{ name: "word$i", offset: i * 4, of: word.clone() })
+                // mov [rdi + disp8], esi
+                code.append_copy([0x89, 0x77, (i * 4).to_u8()])
+            }
+            code.push(0xc3)
+            let program = sysv_named_copy_program(move code, [.{ name: "x", of: move word }],
+                .Struct { size, fields: move fields }, false, "words")
+            let source = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+            if accepted {
+                assert source.troubles.is_empty() && source.tree.records[0].size == size
+                assert source.text.text.count(" = x;") == count && source.text.text.contains("result.word${count - 1} = x;")
+            } else { assert source.text.text.is_empty() && !source.troubles.is_empty() }
+        }
+    }
+}
+
+test "System V record source rechecks the hidden buffer after edits to code or field names" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = sysv_triple_program(sysv_triple_code())
+        let lens = gutted.model.Lens.new(program)
+        let source = d.pseudocode(mut lens, 0x1000)
+        assert source.troubles.is_empty() && source.text.text.contains("result.third = c;")
+        let reads = lens.asked()
+        let original = program.revision()
+        says(mut program, "debug", 2, [.Byte { at: at(0x100d), value: 8 }])
+        assert program.changed_since(reads, original)
+        assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text.text.is_empty()
+        says(mut program, "debug", 2, [])
+        assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text == source.text
+        let restored = program.revision()
+        let word = gutted.model.Type.Integer { signed: false, size: 8 }
+        says(mut program, "debug", 3, [.Type(.{ name: "triple", shape: .Struct { size: 24, fields: [
+            .{ name: "first", offset: 0, of: word.clone() },
+            .{ name: "second", offset: 8, of: word.clone() },
+            .{ name: "stamp", offset: 16, of: move word },
+        ] } })])
+        assert program.changed_since(reads, restored)
+        let renamed = d.pseudocode(mut gutted.model.Lens.new(program), 0x1000)
+        assert renamed.troubles.is_empty() && renamed.text.text.contains("result.stamp = c;")
+        assert renamed.text.spans_for(at(0x100a)).any({ span => renamed.text.text[span.from..span.to] == "stamp" })
+    }
+}
+
+test "System V record source rejects incomplete buffer writes, wrong pointers and unexplained inputs" {
+    provide { std.sys.SystemFs } {
+        let p = override_processor()?
+        let d = Decompiler.new(p)?
+        let program = sysv_triple_program(sysv_triple_code())
+        for (index, bad) in [
+            (2u64, 0xf0u8), // return RSI
+            (3, 0x40), // short store
+            (5, 0x36), // write through RSI
+            (5, 0x3f), // expose the hidden pointer as a field
+            (6, 0x4c), // source R10
+            (9, 0), (9, 4), (9, 24), (9, 0xf8), // duplicate, overlap, outside or negative
+            (10, 0xc3), // missing last field
+        ] {
+            let original = program.file[index]
+            program.file[index] = bad
+            assert d.pseudocode(mut gutted.model.Lens.new(program), 0x1000).text.text.is_empty()
+            program.file[index] = original
+        }
+        let extra: Vec<Vec<u8>> = [
+            [0x48, 0x89, 0x77, 24], // write beyond the record
+            [0x48, 0x89, 0xfb], // overwrite RBX
+            [0x48, 0x89, 0xf7], // replace RDI before the stores
+            [0x48, 0x89, 0x36], // unrelated store
+        ]
+        for change in extra {
+            let code = sysv_triple_code()
+            let bytes = code[..3].to_vec()
+            bytes.append_copy(change)
+            for byte in code[3..] { bytes.push(byte) }
+            let altered = sysv_triple_program(move bytes)
+            assert d.pseudocode(mut gutted.model.Lens.new(altered), 0x1000).text.text.is_empty()
+        }
+        for (weak, signed, count) in [(true, false, 3u64), (false, true, 3), (false, false, 2), (false, false, 6)] {
+            let invalid = sysv_triple_program(sysv_triple_code(), weak, signed, count)
+            assert d.pseudocode(mut gutted.model.Lens.new(invalid), 0x1000).text.text.is_empty()
+        }
+    }
+}

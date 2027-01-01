@@ -137,10 +137,7 @@ priv fn sysv_record_transform(
     if tree.parameters.len() != 1 || record.fields.len() != 2 ||
         record.fields[0].1.size() != 4 || record.fields[1].1.size() != 4 { return .None }
     let writes = sysv_record_negations(code, start, end)?
-    let result = VariableId { index: tree.variables.len().to_u32() }
-    tree.variables.push(.{ name: "result", of: tree.result })
-    let declaration = tree.state(.Declare { variable: result, value: .None })
-    tree.body.push(declaration)
+    let result = record_result_local(mut tree)
     for write in writes {
         let from = write.from
         let offset = write.offset
@@ -165,23 +162,29 @@ priv fn sysv_record_transform(
 /// can replace the ordinary refusal for a named type passed by value.
 priv fn sysv_record_source(
     d: Decompiler, mut lens: gutted.model.Lens, address: u64, layout: Option<gutted.types.Target>, interrupted: () -> bool,
-    allow_forward: bool = true,
+    mut troubles: Vec<Trouble>, allow_forward: bool = true,
 ) -> Option<(Tree, gutted.ir.Function)> {
     let abi = d.convention
     let p = d.processor
     if !supports_call_types(p, abi) || d.assume_indirect_target.is_some() ||
         d.force_call_type.is_some() || d.integer_variadic_count.is_some() || d.keep_unused_reads { return .None }
     let target = source_field_target(abi, false, layout)
-    if target.rules != .SystemV || target.big_endian || target.pointer != 8 || target.integer != 4 { return .None }
+    if target.rules != .SystemV || target.big_endian || target.pointer != 8 || target.pointer_alignment != 8 ||
+        target.integer != 4 || target.long != 8 || target.long_long != 8 { return .None }
     let entry = gutted.model.Address.new(address)
     let caller = sysv_record_signature(mut lens, abi, target, entry, .Entry)?
+    let indirect = caller.record.size > 16
     let bounds = lift_bounds(d)
-    // A four-field constructor can use 18 instructions with all inputs spilled.
-    let maximum = if !caller.record.bit_fields.is_empty() &&
+    // A buffer constructor can have up to 32 individual field stores.
+    let maximum = if indirect { 40u64 } else if !caller.record.bit_fields.is_empty() &&
         caller.known.parameters.len() == 2 { MOST_SYSV_GUARD_INSTRUCTIONS } else { 24u64 }
     let listing = list_code_until(interrupted, mut lens, p, address, Map.new(), Map.new(), .Discover(maximum),
         false, false, .None, .None, .None, bounds)
-    let guarded = listing.instructions.len() >= LEAST_SYSV_GUARD_INSTRUCTIONS
+    if listing.exceeded_limit {
+        troubles = move listing.troubles
+        return .None
+    }
+    let guarded = !caller.record.bit_fields.is_empty() && listing.instructions.len() >= LEAST_SYSV_GUARD_INSTRUCTIONS
     let code = sysv_record_instructions(mut lens, p, entry, listing, guarded)?
     let tree = Tree {
         name: name_of(mut lens, address), convention: abi.name.clone(), result: .{ base: .Record(0) },
@@ -193,10 +196,18 @@ priv fn sysv_record_source(
         let name = if parameter.name.is_empty() { "" } else { identifier(parameter.name) }
         tree.parameters.push(.{ index: i.to_u32() })
         tree.variables.push(.{ name: move name, of, about: .Some(.Prototype(entry)) })
+        if d.style.variable_locations {
+            let slot = if indirect { i + 1 } else { i }
+            let (.Register(offset), width) = caller.bound.arguments[slot] else { return .None }
+            let location = if caller.bound.high.lookup(slot) is .Some(upper) {
+                location_register_pair(p, abi, offset, upper)
+            } else { location_register(p, abi, offset, width.to_u32()) }
+            if move location is .Some(label) { tree.locations.insert(i.to_u32(), move label) }
+        }
     }
     let destination: Option<SysvRecordCall> = if !guarded && code.any({ bytes => bytes[0] is 0xe8 | 0xe9 | 0xeb }) {
-        if !allow_forward { return .None }
-        .Some(sysv_record_forward(d, mut lens, target, caller, mut listing, code, mut tree, interrupted)?)
+        if !allow_forward || indirect { return .None }
+        .Some(sysv_record_forward(d, mut lens, target, caller, mut listing, code, mut tree, interrupted, mut troubles)?)
     } else { .None }
     if lens.thunk_at(entry) is .Some(thunk) &&
         !(destination is .Some(call) && call.jump && thunk == gutted.model.Address.new(call.to)) { return .None }
@@ -220,8 +231,11 @@ priv fn sysv_record_source(
     let (lifted, _, order, exits) = lift_registers_until(interrupted, mut lens, p, abi, address,
         move listing, Map.new(), signature, mut issues)?
     if interrupted() || !issues.is_empty() || !lifted.listing.troubles.is_empty() || !exits.is_empty() ||
-        order.len() != (if guarded { 4u64 } else { 2u64 }) || !lifted.f.unmodeled.is_empty() || !lifted.f.faults().is_empty() ||
-        stack_limit_failure(lifted, bounds).is_some() { return .None }
+        order.len() != (if guarded { 4u64 } else { 2u64 }) || !lifted.f.unmodeled.is_empty() || !lifted.f.faults().is_empty() { return .None }
+    if stack_limit_failure(lifted, bounds) is .Some(cause) {
+        note_limit_failure(mut troubles, move cause)
+        return .None
+    }
     let guard: Option<SysvRecordGuard> = if guarded {
         .Some(sysv_record_guard(mut lens, p, lifted, code, tree, interrupted)?)
     } else { .None }
@@ -237,7 +251,9 @@ priv fn sysv_record_source(
         sysv_record_call_value(mut lens, call, mut tree, mut f)
     } else {
         if !f.calls.is_empty() { return .None }
-        if tree.variables[0].of == tree.result && code.len() == 2 &&
+        if indirect {
+            sysv_record_buffer(d, bound, lifted.listing, code, mut tree, mut f)?
+        } else if tree.variables[0].of == tree.result && code.len() == 2 &&
             (tree.records[0].size == 8 && code[0].view_of() == [0x48u8, 0x89, 0xf8] ||
             tree.records[0].size == 4 && code[0].view_of() == [0x89u8, 0xf8]) {
             tree.express(.Variable(tree.parameters[0]), tree.result, f.one_origin(address))
