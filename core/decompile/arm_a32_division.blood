@@ -54,6 +54,25 @@ priv fn a32_division_runtime(
     .Some(A32Division { target, kind: if signed { .SignedLong } else { .UnsignedLong } })
 }
 
+/// A separate entry into a caller could bypass its divisor check. For
+/// both caller and workers, supplied edges must match the instruction
+/// boundaries and the direct branches in the bytes we actually lift.
+priv fn a32_division_flow(mut lens: gutted.model.Lens, body: gutted.model.Extent, at: u64, word: u32) -> bool {
+    for j in 0u64..4 {
+        let byte = gutted.model.Address.new(at + j)
+        if byte != body.start && (lens.given_function_at(byte) || lens.given_thunk_at(byte).is_some() ||
+            lens.links_to(byte).any({ edge => edge.1 == .Call ||
+                edge.1 == .Jump && (j != 0 || !body.contains(edge.0.from)) })) { return false }
+        for (edge, kind) in move lens.links_from(byte) {
+            if !(kind is .Call | .Jump) { continue }
+            if j != 0 || edge.to.space != body.start.space || arm_a32_branch_target(at, word) != .Some(edge.to.offset()) ||
+                kind == .Call && word >> 24 != 0xeb ||
+                kind == .Jump && (word >> 28 == 15 || word >> 24 & 15 != 10) { return false }
+        }
+    }
+    !lens.was_limited()
+}
+
 /// An A32 BL preserves the instruction set. Check the context throughout
 /// the chain, including bytes in blocks not visited by the caller's inputs.
 priv fn a32_division_chain(
@@ -83,20 +102,10 @@ priv fn a32_division_chain(
             let pc = gutted.model.Address.new(at)
             if !lens.step() || arm_a32_context(mut lens, p, at, false).is_none() { return false }
             let word = std.bytes.load_u32_le(bytes, i * 4)
+            if !a32_division_flow(mut lens, body, at, word) { return false }
             for j in 0u64..4 {
                 let byte = gutted.model.Address.new(at + j)
-                if lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() ||
-                    byte != entry && (lens.given_function_at(byte) || lens.given_thunk_at(byte).is_some()) { return false }
-                // A supplied edge into a worker must agree with the
-                // instruction boundaries and the verified control flow.
-                if byte != entry && lens.links_to(byte).any({ edge => edge.1 == .Call ||
-                    edge.1 == .Jump && (j != 0 || !body.contains(edge.0.from)) }) { return false }
-                for (edge, kind) in move lens.links_from(byte) {
-                    if !(kind is .Call | .Jump) { continue }
-                    if j != 0 || word >> 25 & 7 != 5 || (kind == .Call) != (word >> 24 == 0xeb) ||
-                        arm_a32_branch_target(at, word) != .Some(edge.to.offset()) ||
-                        edge.to.space != entry.space { return false }
-                }
+                if lens.has_byte_patch(byte) || lens.given_cover_at(byte).is_some() { return false }
             }
             if word >> 24 != 0xeb { continue }
             let to = arm_a32_bl_target(at, word) ?? return false
@@ -134,20 +143,24 @@ priv fn a32_division_caller(
     let last = f.address + 4 * (count - 1)
     let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, f.address, last)?
     if frame.returns.len() != 1 { return .None }
+    let restore = frame.split_restore ?? last
     for i in 0..count {
         let pc = f.address + 4 * i
         let ins = listing.instructions[listing.by_address.lookup(pc)?]
-        if !ins.decoded || ins.length != 4 || ins.tail.is_some() || ins.address != pc ||
-            pc != last && ins.next != .Some(pc + 4) || a32_literal_instruction(mut lens, pc).is_none() { return .None }
+        if !ins.decoded || ins.length != 4 || ins.tail.is_some() || ins.address != pc { return .None }
+        let word = a32_literal_instruction(mut lens, pc)?
+        if !a32_division_flow(mut lens, span, pc, word) { return .None }
+        // BNE can enter the division while its zero arm branches to the restore.
+        if pc != last && ins.next != .Some(pc + 4) && (runtime.kind != .UnsignedWord ||
+            ins.first >= ins.end || word >> 24 != 0xea || arm_a32_branch_target(pc, word) != .Some(restore) ||
+            !arm_a32_leaf_forward_branch(mut lens, p, listing, ins.first)) { return .None }
     }
     for site in f.calls {
         let pc = site.instruction
         let ins = listing.instructions[listing.by_address.lookup(pc)?]
         let word = a32_literal_instruction(mut lens, pc)?
         if site.target != .Some(target) || site.is_jump || site.overridden || word >> 24 != 0xeb ||
-            !arm_a32_bl_matches(p, listing, ins, word, target) || lens.call_type_at(call_type_key(f.address, pc)).is_some() ||
-            lens.links_from(gutted.model.Address.new(pc)).any({ edge => edge.1 == .Jump ||
-                edge.1 == .Call && edge.0.to != gutted.model.Address.new(target) }) { return .None }
+            !arm_a32_bl_matches(p, listing, ins, word, target) || lens.call_type_at(call_type_key(f.address, pc)).is_some() { return .None }
     }
 
     let issues: Vec<Trouble> = []
@@ -156,22 +169,22 @@ priv fn a32_division_caller(
     if !issues.is_empty() || !trial.listing.troubles.is_empty() || !trial.f.calls.is_empty() ||
         trial.a32_division_sites.len() != f.calls.len() || exits.len() != 1 || exits[0].instruction != last ||
         runtime.kind == .UnsignedWord && !trial.a32_division_sites.all({ site => a32_word_division_defined(trial.f, site) }) ||
-        !a32_division_frame(mut lens, trial, entry, exits[0], frame.split_restore ?? last) || lens.was_limited() { return .None }
+        !a32_division_frame(mut lens, trial, entry, exits[0], restore) || lens.was_limited() { return .None }
     .Some((move trial, link, move order, move exits))
 }
 
-/// At a loop header the divisor can be a different value on each edge.
-/// Wait for the register phis to close, then require a nonzero test on
-/// each corresponding input, including the backedge.
+/// A single incoming edge must test the actual divisor. At a loop
+/// header each edge must test its own input to the divisor's phi.
 priv fn a32_word_division_defined(f: gutted.ir.Function, site: A32DivisionSite) -> bool {
     let divisor = site.divisor
     if f.definitely_nonzero(divisor) { return true }
     let block = f.blocks[site.block.index]
-    if !block.phis.contains(divisor) || block.before.is_empty() || f.args(divisor).len() != block.before.len() { return false }
+    let joined = block.phis.contains(divisor)
+    if block.before.is_empty() || block.before.len() != (if joined { f.args(divisor).len() } else { 1 }) { return false }
     for i in 0..block.before.len() {
         let .Branch { condition, yes, no } = f.blocks[block.before[i].index].end else { return false }
         if yes == no || yes != site.block && no != site.block { return false }
-        let input = f.args(divisor)[i]
+        let input = if joined { f.args(divisor)[i] } else { divisor }
         let value = condition
         let nonzero = yes == site.block
         // CMP followed by BEQ or BNE can leave both a subtraction and

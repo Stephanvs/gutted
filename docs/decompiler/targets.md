@@ -19,7 +19,7 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [Windows ARM64](#windows-arm64) | 7 | 65 |
 | [Linux i386](#linux-i386) | 16 | 89 |
 | [Windows x86 (32-bit)](#windows-x86-32-bit) | 8 | 47 |
-| [Linux ARM32](#linux-arm32) | 25 | 138 |
+| [Linux ARM32](#linux-arm32) | 25 | 140 |
 
 ## Shared analysis and rendering
 
@@ -2824,14 +2824,17 @@ Shared tests cover analysis and rendering in isolation. Processor tests check in
 | [multi-register-returns](features.tsv#L152) | [Joins the worker result in r0 and the word reloaded into r1](../../core/requests/arm_a32_stack_call_tests.blood#L45) | The stripped division wrapper with specified A32 entries |
 | [runtime-helpers](features.tsv#L83) | [Recovers signed division and remainder across a chain of direct runtime calls](../../core/requests/arm_a32_division_tests.blood#L41) | One verified compiler-rt implementation with proved operand ranges |
 | [runtime-helpers](features.tsv#L83) | [Recovers the unsigned remainder in a stripped gcd loop without helper declarations](../../core/requests/arm_a32_division_tests.blood#L85) | Verified compiler-rt wrapper and worker with a nonzero divisor on each edge |
-| [multi-register-returns](features.tsv#L152) | [Executes the original word division helper and checks both result registers](../../core/decompile/arm_a32_division_tests.blood#L79) | The sample returns zero and the original dividend for division by zero |
+| [runtime-helpers](features.tsv#L83) | [Recovers guarded unsigned division and remainder on either branch direction](../../core/decompile/arm_a32_division_tests.blood#L265) | One incoming edge tests the same divisor that reaches the verified helper |
+| [value-ranges](features.tsv#L52) | **Refused** [Keeps the call when a branch fails to exclude a zero divisor](../../core/decompile/arm_a32_division_tests.blood#L312) | Wrong register or constant, replaced divisor, inverted branch and an extra path |
+| [runtime-helpers](features.tsv#L83) | **Refused** [Withdraws the division if a supplied edge could bypass the comparison](../../core/decompile/arm_a32_division_tests.blood#L330) | Rejects external entries and inconsistent targets but accepts the decoded branch and call |
+| [multi-register-returns](features.tsv#L152) | [Executes the original word division helper and checks both result registers](../../core/decompile/arm_a32_division_tests.blood#L88) | The sample returns zero and the original dividend for division by zero |
 | [value-ranges](features.tsv#L52) | **Refused** [Keeps a runtime call if the first or next divisor may be zero](../../core/requests/arm_a32_division_tests.blood#L119) | Changed comparisons, inverted branches and edited helper instructions |
-| [runtime-helpers](features.tsv#L83) | [Selects unsigned arithmetic from the verified worker and checks both result pairs in the emulator](../../core/decompile/arm_a32_division_tests.blood#L131) | Relinked wrapper and unsigned worker from the same runtime |
-| [value-ranges](features.tsv#L52) | [Proves a variable divisor is a positive odd word before replacing a runtime call](../../core/decompile/arm_a32_division_tests.blood#L232) | Conservative if both signed overflow operands are possible |
-| [multi-register-returns](features.tsv#L152) | [Executes the original signed division helper and checks both result pairs, saved registers and stack](../../core/decompile/arm_a32_division_tests.blood#L71) | Signed boundaries and divisors above one word |
+| [runtime-helpers](features.tsv#L83) | [Selects unsigned arithmetic from the verified worker and checks both result pairs in the emulator](../../core/decompile/arm_a32_division_tests.blood#L140) | Relinked wrapper and unsigned worker from the same runtime |
+| [value-ranges](features.tsv#L52) | [Proves a variable divisor is a positive odd word before replacing a runtime call](../../core/decompile/arm_a32_division_tests.blood#L352) | Conservative if both signed overflow operands are possible |
+| [multi-register-returns](features.tsv#L152) | [Executes the original signed division helper and checks both result pairs, saved registers and stack](../../core/decompile/arm_a32_division_tests.blood#L80) | Signed boundaries and divisors above one word |
 | [runtime-helpers](features.tsv#L83) | **Refused** [Preserves the original calls if any helper or the caller frame lacks evidence](../../core/requests/arm_a32_division_tests.blood#L142) | Changed worker bytes, a redirected call, zero and stack aliases |
-| [multi-register-returns](features.tsv#L152) | [Returns the full signed remainder from r2 and r3 after relinking all four routines](../../core/decompile/arm_a32_division_tests.blood#L157) | Straight-line A32 caller with an aligned private frame |
-| [indirect-return](features.tsv#L29) | [Checks both a return through POP and a separate BX LR after division](../../core/decompile/arm_a32_division_tests.blood#L204) | Matching restore with no bypass or rewrite of the link |
+| [multi-register-returns](features.tsv#L152) | [Returns the full signed remainder from r2 and r3 after relinking all four routines](../../core/decompile/arm_a32_division_tests.blood#L166) | Straight-line A32 caller with an aligned private frame |
+| [indirect-return](features.tsv#L29) | [Checks both a return through POP and a separate BX LR after division](../../core/decompile/arm_a32_division_tests.blood#L213) | Matching restore with no bypass or rewrite of the link |
 | [stack-aliasing](features.tsv#L43) | **Refused** [Rejects out parameters or worker stores that can reach the saved link](../../core/requests/arm_a32_stack_call_tests.blood#L76) | Checks both exits and the caller's stack adjustments |
 | [stack-aliasing](features.tsv#L43) | [Keeps the output word in memory and promotes a separate saved link](../../core/decompile/arm32_frame_alias_tests.blood#L65) | Every use needs its own bound |
 | [indirect-return](features.tsv#L29) | [Verifies the saved link across a call to a loaded libc import](../../core/decompile/arm_a32_imports_tests.blood#L91) | Confirmed A32, eager binding and a read-only relocation after loading |

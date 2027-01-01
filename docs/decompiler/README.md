@@ -462,6 +462,8 @@ gut decompile 0x20784
 
 The `%` operator links to the call at `0x20798`. The first comparison at `0x2078c` skips the loop for a zero divisor. The comparison at `0x207a0` checks the remainder in `r1` before using it as the next divisor. The [loop tests](../../core/requests/arm_a32_division_tests.blood) change each comparison and branch separately. If either path can reach the division with zero, the call stays visible.
 
+The same check works for a single call guarded by `if (b != 0)`. The branch can enter the division or skip it. The [A32 caller tests](../../core/decompile/arm_a32_division_tests.blood) follow the quotient in `r0` and the remainder in `r1`. Comparing the wrong argument, replacing `b` after the comparison or entering through an unchecked path keeps the call visible.
+
 To inspect the helper itself, declare the wrapper and its worker. Run the same command again to see the explicit call and how the loop uses the upper word of its result.
 
 ```sh
