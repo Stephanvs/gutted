@@ -26,6 +26,7 @@ priv enum A32DivisionKind { SignedLong, UnsignedLong, UnsignedWord { remainder: 
 priv struct A32Division {
     target: u64
     kind: A32DivisionKind
+    fallback: bool = false
 }
 
 @derive(Copy)
@@ -123,6 +124,41 @@ priv fn a32_division_chain(
     next.is_none() && !lens.was_limited()
 }
 
+/// MOVEQ or MVNEQ writes r0 only on the path returning through BXEQ.
+/// The decoded skips must read the same Z flag on both incoming edges.
+priv fn a32_division_fallback(f: gutted.ir.Function, word: u32) -> bool {
+    let opcode = word & 0xffff_f000
+    if f.blocks.len() != 6 || !(opcode is 0x03a0_0000 | 0x03e0_0000) { return false }
+    let .Jump(guard) = f.blocks[0].end else { return false }
+    let .Branch { condition: first, yes: join, no: assign } = f.blocks[guard.index].end else { return false }
+    let .Branch { condition: second, .. } = f.blocks[join.index].end else { return false }
+    if f.first_address(f.blocks[guard.index].end_origin) != .Some(f.address + 4) ||
+        f.first_address(f.blocks[join.index].end_origin) != .Some(f.address + 8) ||
+        !f.blocks[assign.index].effects.is_empty() || !f.blocks[join.index].effects.is_empty() ||
+        f.op(first) != .Eq || f.op(second) != .Eq ||
+        f.constant(f.arg(first, 1)) != .Some(0) || f.constant(f.arg(second, 1)) != .Some(0) { return false }
+    let flag = f.arg(first, 0)
+    let merged = f.arg(second, 0)
+    f.blocks[join.index].phis.contains(merged) && f.args(merged) == [flag, flag]
+}
+
+/// Thread the nonzero edge straight to PUSH before building register
+/// phis. On the other edge execute the assignment and the return.
+priv fn route_a32_division_fallback(mut f: gutted.ir.Function) -> bool {
+    let .Jump(guard) = f.blocks[0].end else { return false }
+    let .Branch { condition, yes: join, no: assign } = f.blocks[guard.index].end else { return false }
+    let .Branch { yes: call, no: skip, .. } = f.blocks[join.index].end else { return false }
+    if f.blocks.len() != 6 || f.blocks[guard.index].before != [gutted.ir.ENTRY] ||
+        f.blocks[assign.index].before != [guard] || f.blocks[assign.index].end != .Jump(join) ||
+        f.blocks[join.index].before != [guard, assign] || f.blocks[call.index].before != [join] ||
+        f.blocks[skip.index].before != [join] || call == skip { return false }
+    f.blocks[guard.index].end = .Branch { condition, yes: call, no: assign }
+    f.blocks[call.index].before = [guard]
+    f.blocks[join.index].before = [assign]
+    f.blocks[join.index].end = .Jump(skip)
+    true
+}
+
 /// Work on a second register state so an uncertain divisor, another
 /// callee or a possible frame alias leaves every original call intact.
 priv fn a32_division_caller(
@@ -147,12 +183,19 @@ priv fn a32_division_caller(
     let word_division = runtime.kind is .UnsignedWord { .. }
     if !word_division && f.blocks.len() != 2 { return .None }
     let last = f.address + 4 * (count - 1)
-    // Clang can put CMP r1,#0 and BXEQ LR before the frame save.
-    let early = word_division && f.blocks.len() == 4 && f.calls.len() == 1 &&
-        a32_literal_instruction(mut lens, f.address)? == 0xe351_0000 &&
-        a32_literal_instruction(mut lens, f.address + 4)? == 0x012f_ff1e
-    let save = if early { f.address + 8 } else { f.address }
-    let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, save, last, if early { .Some(f.address + 4) } else { .None })?
+    // Clang can return on zero before saving the frame, optionally
+    // putting a constant in r0 under the very same condition.
+    let early: Option<u64> = .None
+    if word_division && f.calls.len() == 1 && a32_literal_instruction(mut lens, f.address)? == 0xe351_0000 {
+        let next = a32_literal_instruction(mut lens, f.address + 4)?
+        if f.blocks.len() == 4 && next == 0x012f_ff1e { early = .Some(f.address + 4) }
+        else if a32_division_fallback(f, next) && a32_literal_instruction(mut lens, f.address + 8)? == 0x012f_ff1e {
+            early = .Some(f.address + 8)
+            runtime.fallback = true
+        }
+    }
+    let save = if early is .Some(bx) { bx + 4 } else { f.address }
+    let frame = arm_a32_leaf_saved_frame(mut lens, p, listing, save, last, early)?
     if frame.returns.len() != 1 { return .None }
     let restore = frame.split_restore ?? last
     for i in 0..count {
@@ -179,7 +222,7 @@ priv fn a32_division_caller(
         listing.clone(), Map.new(), .Some(entry.clone()), mut issues, Map.new(), false, .None, .None, false, .Some(runtime))?
     if !issues.is_empty() || !trial.listing.troubles.is_empty() || !trial.f.calls.is_empty() ||
         trial.a32_division_sites.len() != f.calls.len() ||
-        word_division && !trial.a32_division_sites.all({ site => a32_word_division_defined(trial.f, site) }) ||
+        word_division && !trial.a32_division_sites.all({ site => a32_word_division_defined(trial.f, site, early.is_some()) }) ||
         lens.was_limited() { return .None }
     let exit = a32_division_framed_exit(mut trial, exits, last, early)?
     if !a32_division_frame(mut lens, trial, entry, exit, restore) || lens.was_limited() { return .None }
@@ -194,32 +237,44 @@ priv fn a32_division_caller(
 
 /// On a zero divisor the conditional exchange must return through the
 /// entry LR with SP untouched. Only the other arm can enter the frame.
-priv fn a32_division_framed_exit(mut l: Lifter, exits: [IndirectExit], last: u64, early: bool) -> Option<IndirectExit> {
-    if !early { return if exits.len() == 1 && exits[0].instruction == last { .Some(exits[0]) } else { .None } }
-    if exits.len() != 2 || l.f.blocks.len() != 4 || l.a32_division_sites.len() != 1 { return .None }
+priv fn a32_division_framed_exit(mut l: Lifter, exits: [IndirectExit], last: u64, early: Option<u64>) -> Option<IndirectExit> {
+    let .Some(bx) = early else { return if exits.len() == 1 && exits[0].instruction == last { .Some(exits[0]) } else { .None } }
+    if exits.len() != 2 || l.a32_division_sites.len() != 1 { return .None }
     let (skip, framed) = if exits[0].instruction == last { (exits[1], exits[0]) } else { (exits[0], exits[1]) }
     let .Jump(guard) = l.f.blocks[0].end else { return .None }
     let .Branch { yes, no, .. } = l.f.blocks[guard.index].end else { return .None }
-    if skip.instruction != l.f.address + 4 || framed.instruction != last ||
-        yes != framed.block || no != skip.block || l.a32_division_sites[0].block != yes ||
+    if skip.instruction != bx || framed.instruction != last ||
+        yes != framed.block || l.a32_division_sites[0].block != yes ||
         l.f.blocks[guard.index].before != [gutted.ir.ENTRY] || l.f.blocks[yes.index].before != [guard] ||
         l.f.blocks[no.index].before != [guard] || !l.f.blocks[guard.index].effects.is_empty() ||
         !l.f.blocks[no.index].effects.is_empty() { return .None }
+    // With a predicated constant, only the assignment and the second
+    // guard separate the zero edge from its return.
+    let zero = no
+    if bx == l.f.address + 8 {
+        for _ in 0..2 {
+            let .Jump(next) = l.f.blocks[zero.index].end else { return .None }
+            if l.f.blocks[next.index].before != [zero] || !l.f.blocks[next.index].effects.is_empty() { return .None }
+            zero = next
+        }
+    }
+    if zero != skip.block { return .None }
     let lr = l.f.values[skip.target.index]
     let link = l.convention.link_register?
     if lr.op != .Input || lr.width != 4 || l.f.inputs[lr.number] != .Register(link) { return .None }
-    let stack = read_place(mut l.places, mut l.f, no, l.convention.registers.index,
+    let stack = read_place(mut l.places, mut l.f, zero, l.convention.registers.index,
         l.convention.stack_pointer.to_i64(), 4, gutted.ir.NOWHERE)
     let sp = l.f.values[stack.index]
     if sp.op != .Input || sp.width != 4 || l.f.inputs[sp.number] != .StackPointer { return .None }
     .Some(framed)
 }
 
-/// A single incoming edge must test the actual divisor. At a loop
-/// header each edge must test its own input to the divisor's phi.
-priv fn a32_word_division_defined(f: gutted.ir.Function, site: A32DivisionSite) -> bool {
+/// An early return must test the actual divisor, even if a replacement
+/// is independently nonzero. At a loop header each edge must test its
+/// own input to the divisor's phi.
+priv fn a32_word_division_defined(f: gutted.ir.Function, site: A32DivisionSite, early: bool) -> bool {
     let divisor = site.divisor
-    if f.definitely_nonzero(divisor) { return true }
+    if !early && f.definitely_nonzero(divisor) { return true }
     let block = f.blocks[site.block.index]
     let joined = block.phis.contains(divisor)
     if block.before.is_empty() || block.before.len() != (if joined { f.args(divisor).len() } else { 1 }) { return false }

@@ -466,6 +466,8 @@ The same check works for a single call guarded by `if (b != 0)`. The branch can 
 
 Clang can also compile `if (b == 0) return a;` as `CMP r1, #0` followed by `BXEQ LR`. This path returns before the function saves any registers. Gutted checks that the zero case uses the incoming return address and that the division path restores its saved copy.
 
+Sometimes Clang puts `MOVEQ r0, #0` or `MVNEQ r0, #0` just before `BXEQ LR`. The [guarded callers](../../core/requests/arm_a32_division_tests.blood) return zero for a zero divisor in the quotient example and `0xffffffff` in the remainder example. On the other path, `a / b` or `a % b` still uses the original dividend. Gutted checks that the assignment and return use the same zero flag.
+
 For a direct call to `__aeabi_uidiv` (also named `__udivsi3`), only `r0` holds a result. Gutted can show `a / b` once it verifies the runtime and rules out a zero divisor. If the result still depends on `r1` after the call, Gutted keeps the call visible. The [direct-call test](../../core/requests/arm_a32_division_tests.blood) also checks that the `/` links to the call and that a later helper declaration takes precedence.
 
 To inspect the two-result helper used by `gcd`, declare the wrapper and its worker. Decompile `gcd` again to see the explicit call and how the loop uses the upper word of its result.
